@@ -15,6 +15,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config  # noqa: E402
 
+MAX_BACKUPS = 10
+
 
 def gemini_running() -> bool:
     proc = subprocess.run(
@@ -25,7 +27,7 @@ def gemini_running() -> bool:
     return bool(proc.stdout.strip())
 
 
-def backup_store() -> Path:
+def backup_store(keep: int = MAX_BACKUPS) -> Path:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = config.BACKUP_DIR / stamp
     dest.mkdir(parents=True, exist_ok=True)
@@ -33,13 +35,20 @@ def backup_store() -> Path:
         src = Path(str(config.GEMINI_STORE) + suffix)
         if src.exists():
             shutil.copy2(src, dest / src.name)
+    # Prune old backups so disk usage stays bounded.
+    try:
+        entries = sorted(p for p in config.BACKUP_DIR.iterdir() if p.is_dir())
+        for stale in entries[:-keep]:
+            shutil.rmtree(stale, ignore_errors=True)
+    except OSError:
+        pass
     return dest
 
 
 def inspect_registration() -> dict | None:
     if not config.GEMINI_STORE.exists():
         return None
-    con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
     try:
         row = con.execute(
             """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, length(ZSUPPORTEDOPERATIONSDATA)
@@ -87,9 +96,10 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
 
     summary["backup"] = str(backup_store())
 
-    con = sqlite3.connect(str(config.GEMINI_STORE))
+    con = sqlite3.connect(str(config.GEMINI_STORE), timeout=10.0, isolation_level=None)
     try:
         cur = con.cursor()
+        cur.execute("BEGIN IMMEDIATE")
         row = cur.execute(
             "select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER where ZID=? or ZNAME=?",
             (config.SERVER_ID, config.SERVER_NAME),
@@ -147,7 +157,13 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
             )
             summary["action"] = f"inserted (Z_PK={pk})"
 
-        con.commit()
+        cur.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
     finally:
         con.close()
 
@@ -161,16 +177,23 @@ def unregister(force: bool = False) -> bool:
         raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
 
     backup_store()
-    con = sqlite3.connect(str(config.GEMINI_STORE))
+    con = sqlite3.connect(str(config.GEMINI_STORE), timeout=10.0, isolation_level=None)
     try:
         cur = con.cursor()
+        cur.execute("BEGIN IMMEDIATE")
         cur.execute(
             "delete from ZPERSISTENTCUSTOMLOCALMCPSERVER where ZID=? or ZNAME=?",
             (config.SERVER_ID, config.SERVER_NAME),
         )
         deleted = cur.rowcount > 0
-        con.commit()
+        cur.execute("COMMIT")
         return deleted
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
     finally:
         con.close()
 
