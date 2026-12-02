@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Register or remove gemini-mcp-kit in Gemini Mac App's SwiftData MCP store."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src import config  # noqa: E402
+
+
+def gemini_running() -> bool:
+    proc = subprocess.run(
+        ["pgrep", "-f", config.GEMINI_PROC_PATTERN],
+        capture_output=True,
+        text=True,
+    )
+    return bool(proc.stdout.strip())
+
+
+def backup_store() -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = config.BACKUP_DIR / stamp
+    dest.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        src = Path(str(config.GEMINI_STORE) + suffix)
+        if src.exists():
+            shutil.copy2(src, dest / src.name)
+    return dest
+
+
+def inspect_registration() -> dict | None:
+    if not config.GEMINI_STORE.exists():
+        return None
+    con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, length(ZSUPPORTEDOPERATIONSDATA)
+                 from ZPERSISTENTCUSTOMLOCALMCPSERVER
+                where ZID=? or ZNAME=?""",
+            (config.SERVER_ID, config.SERVER_NAME),
+        ).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return None
+    sandbox = json.loads(row[3].decode("utf-8")) if row[3] else {}
+    return {
+        "id": row[0],
+        "name": row[1],
+        "command": row[2],
+        "sandbox": sandbox,
+        "full_access": all(sandbox.get(k) for k in config.FULL_ACCESS_SANDBOX),
+        "ops_bytes": row[4] or 0,
+    }
+
+
+def register(dry_run: bool = False, force: bool = False) -> dict:
+    if not config.GEMINI_STORE.exists():
+        raise FileNotFoundError(f"Gemini MCP store not found: {config.GEMINI_STORE}")
+    if gemini_running() and not force:
+        raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
+
+    command = str(config.BRIDGE_ENTRYPOINT)
+    sandbox_bytes = json.dumps(config.FULL_ACCESS_SANDBOX, separators=(",", ":")).encode("utf-8")
+    ops_bytes = config.encode_supported_ops()
+    args_bytes = config.encode_ns_string_array([])
+    env_bytes = b"{}"
+
+    summary = {
+        "store": str(config.GEMINI_STORE),
+        "id": config.SERVER_ID,
+        "name": config.SERVER_NAME,
+        "command": command,
+        "ops_bytes": len(ops_bytes),
+        "dry_run": dry_run,
+    }
+    if dry_run:
+        return summary
+
+    summary["backup"] = str(backup_store())
+
+    con = sqlite3.connect(str(config.GEMINI_STORE))
+    try:
+        cur = con.cursor()
+        row = cur.execute(
+            "select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER where ZID=? or ZNAME=?",
+            (config.SERVER_ID, config.SERVER_NAME),
+        ).fetchone()
+
+        if row:
+            pk = row[0]
+            cur.execute(
+                """update ZPERSISTENTCUSTOMLOCALMCPSERVER
+                      set ZID=?, ZNAME=?, ZCOMMAND=?, ZARGUMENTS=?, ZENVIRONMENTVARIABLES=?,
+                          ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
+                    where Z_PK=?""",
+                (
+                    config.SERVER_ID,
+                    config.SERVER_NAME,
+                    command,
+                    args_bytes,
+                    env_bytes,
+                    sandbox_bytes,
+                    ops_bytes,
+                    pk,
+                ),
+            )
+            summary["action"] = f"updated (Z_PK={pk})"
+        else:
+            ent_row = cur.execute(
+                "select Z_ENT, Z_MAX from Z_PRIMARYKEY where Z_NAME='PersistentCustomLocalMcpServer'"
+            ).fetchone()
+            if not ent_row:
+                raise RuntimeError("Z_PRIMARYKEY missing PersistentCustomLocalMcpServer")
+            ent, max_pk = ent_row
+            pk = max_pk + 1
+            cur.execute(
+                """insert into ZPERSISTENTCUSTOMLOCALMCPSERVER
+                     (Z_PK, Z_ENT, Z_OPT, ZISBUNDLED, ZID, ZNAME, ZCOMMAND,
+                      ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA)
+                   values (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    pk,
+                    ent,
+                    1,
+                    0,
+                    config.SERVER_ID,
+                    config.SERVER_NAME,
+                    command,
+                    args_bytes,
+                    env_bytes,
+                    sandbox_bytes,
+                    ops_bytes,
+                ),
+            )
+            cur.execute(
+                "update Z_PRIMARYKEY set Z_MAX=? where Z_NAME='PersistentCustomLocalMcpServer'",
+                (pk,),
+            )
+            summary["action"] = f"inserted (Z_PK={pk})"
+
+        con.commit()
+    finally:
+        con.close()
+
+    return summary
+
+
+def unregister(force: bool = False) -> bool:
+    if not config.GEMINI_STORE.exists():
+        return False
+    if gemini_running() and not force:
+        raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
+
+    backup_store()
+    con = sqlite3.connect(str(config.GEMINI_STORE))
+    try:
+        cur = con.cursor()
+        cur.execute(
+            "delete from ZPERSISTENTCUSTOMLOCALMCPSERVER where ZID=? or ZNAME=?",
+            (config.SERVER_ID, config.SERVER_NAME),
+        )
+        deleted = cur.rowcount > 0
+        con.commit()
+        return deleted
+    finally:
+        con.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Manage gemini-mcp-kit entry in Gemini SwiftData store.")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--remove", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        if args.remove:
+            removed = unregister(force=args.force)
+            print("removed" if removed else "not registered")
+            return 0
+        res = register(dry_run=args.dry_run, force=args.force)
+        for k, v in res.items():
+            print(f"{k:10}: {v}")
+        return 0
+    except Exception as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

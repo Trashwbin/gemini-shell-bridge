@@ -1,0 +1,158 @@
+"""Single source of truth for gemini-mcp-kit paths, identifiers, and MCP tool schemas."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import plistlib
+from pathlib import Path
+
+APP_NAME = "gemini-mcp-kit"
+SERVER_ID = "gemini-mcp-kit"
+SERVER_NAME = "Gemini Bridge"
+SERVER_VERSION = "1.0.0"
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
+GEMINI_PROC_PATTERN = "Gemini.app/Contents/MacOS/Gemini$"
+GEMINI_STORE = (
+    Path.home()
+    / "Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
+)
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-bridge-mcp"
+APPROVER_APP = REPO_DIR / "approver" / "GeminiApprover.app"
+APPROVER_BIN = APPROVER_APP / "Contents" / "MacOS" / "GeminiApprover"
+APPROVER_BUILD_SCRIPT = REPO_DIR / "approver" / "build.sh"
+
+DATA_DIR = Path.home() / "Library/Application Support" / APP_NAME
+BACKUP_DIR = DATA_DIR / "backups"
+SOCKET_PATH = DATA_DIR / "exec.sock"
+
+LOG_DIR = Path.home() / "Library/Logs" / APP_NAME
+HELPER_LOG = LOG_DIR / "helper.log"
+MCP_LOG = LOG_DIR / "mcp.log"
+APPROVER_LOG = LOG_DIR / "approver.log"
+
+LAUNCH_AGENTS_DIR = Path.home() / "Library/LaunchAgents"
+HELPER_LABEL = "com.gemini-mcp-kit.helper"
+APPROVER_LABEL = "com.gemini-mcp-kit.approver"
+HELPER_PLIST = LAUNCH_AGENTS_DIR / f"{HELPER_LABEL}.plist"
+APPROVER_PLIST = LAUNCH_AGENTS_DIR / f"{APPROVER_LABEL}.plist"
+
+FULL_ACCESS_SANDBOX = {
+    "allowNetwork": True,
+    "allowAllFileReads": True,
+    "allowAllFileWrites": True,
+    "allowAllFileExecutes": True,
+}
+
+# Single source of truth for MCP tools (used by both bridge_mcp.py and registrar.py)
+TOOLS = [
+    {
+        "name": "system.info",
+        "description": "Inspect fresh runtime identity and granted capabilities outside the Gemini sandbox.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {},
+        },
+        "annotations": {
+            "readOnlyHint": True,
+        },
+    },
+    {
+        "name": "shell.exec",
+        "description": (
+            "Execute a local command outside the Gemini seatbelt sandbox without an implicit shell. "
+            "Stdout and stderr are returned unchanged."
+        ),
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "minLength": 1},
+                "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "cwd": {"type": "string", "minLength": 1},
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "propertyNames": {"type": "string"},
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                },
+            },
+            "required": ["command"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+        },
+    },
+]
+
+
+def default_path() -> str:
+    """Build a clean PATH without hardcoded usernames."""
+    home = str(Path.home())
+    candidates = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        os.path.join(home, ".local/bin"),
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    seen = set()
+    parts = []
+    for p in candidates:
+        if p not in seen:
+            seen.add(p)
+            parts.append(p)
+    return ":".join(parts)
+
+
+def encode_supported_ops(tools: list[dict] | None = None) -> bytes:
+    """Encode tool definitions into Gemini SwiftData's ZSUPPORTEDOPERATIONSDATA JSON format."""
+    items = []
+    for tool in (tools if tools is not None else TOOLS):
+        schema_json = json.dumps(tool["inputSchema"], separators=(",", ":")).encode("utf-8")
+        entry = {
+            "name": tool["name"],
+            "description": tool["description"],
+            "inputSchemaJSON": base64.b64encode(schema_json).decode("ascii"),
+        }
+        annotations = tool.get("annotations") or {}
+        if "readOnlyHint" in annotations:
+            entry["readOnlyHint"] = bool(annotations["readOnlyHint"])
+        if "destructiveHint" in annotations:
+            entry["destructiveHint"] = bool(annotations["destructiveHint"])
+        items.append(entry)
+    return json.dumps(items, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def encode_ns_string_array(items: list[str] | None = None) -> bytes:
+    """Encode a list of strings as an NSKeyedArchiver binary plist NSArray for ZARGUMENTS."""
+    values = list(items or [])
+    objects: list = [
+        "$null",
+        {
+            "NS.objects": [plistlib.UID(i + 2) for i in range(len(values))],
+            "$class": plistlib.UID(len(values) + 2),
+        },
+        *values,
+        {"$classname": "NSArray", "$classes": ["NSArray", "NSObject"]},
+    ]
+    archive = {
+        "$version": 100000,
+        "$archiver": "NSKeyedArchiver",
+        "$top": {"root": plistlib.UID(1)},
+        "$objects": objects,
+    }
+    return plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Thin stdio MCP server running inside Gemini's seatbelt sandbox.
+
+Forwards tool calls over the local Unix socket to bridge_helper.py.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src import config  # noqa: E402
+
+
+def log(msg: str) -> None:
+    try:
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(config.MCP_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
+
+def call_helper(payload: dict, timeout: float = 1800.0) -> dict:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(config.SOCKET_PATH))
+        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        sock.close()
+    line = buf.split(b"\n", 1)[0]
+    return json.loads(line) if line else {"ok": False, "error": "empty reply from helper"}
+
+
+def send(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_message(msg: dict) -> None:
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": config.MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": config.SERVER_ID,
+                    "version": config.SERVER_VERSION,
+                },
+            },
+        })
+        return
+
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return
+
+    if method == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        return
+
+    if method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": config.TOOLS}})
+        return
+
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        try:
+            if name == "system.info":
+                res = call_helper({"id": str(mid or "1"), "op": "info"})
+                text = json.dumps(res.get("info", res), ensure_ascii=False)
+            elif name == "shell.exec":
+                res = call_helper({
+                    "id": str(mid or "1"),
+                    "op": "exec",
+                    "command": args.get("command"),
+                    "args": args.get("args") or [],
+                    "cwd": args.get("cwd"),
+                    "env": args.get("env") or {},
+                    "timeoutMs": args.get("timeoutMs"),
+                })
+                text = json.dumps(res, ensure_ascii=False)
+            else:
+                raise ValueError(f"unknown tool {name!r}")
+
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
+                },
+            })
+        except Exception as e:
+            log(f"tool error {name}: {type(e).__name__}: {e}")
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}),
+                        }
+                    ],
+                    "isError": True,
+                },
+            })
+        return
+
+    if mid is not None:
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": f"method not found: {method}"},
+        })
+
+
+def main() -> int:
+    log(f"mcp started pid={os.getpid()}")
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        handle_message(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
