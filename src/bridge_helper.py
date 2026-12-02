@@ -14,6 +14,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -24,8 +25,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config  # noqa: E402
 
 MAX_OUTPUT_BYTES = 1024 * 1024
+MAX_CAPTURE_BYTES = 50 * 1024 * 1024
 MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024
+MAX_CONCURRENT_CONNS = 32
 MEDIA_TTL_SECONDS = 24 * 3600
 DEFAULT_TIMEOUT_MS = 900_000
 MAX_TIMEOUT_MS = 3_600_000
@@ -38,23 +41,41 @@ MIME_TO_EXT = {
     "application/pdf": ".pdf",
 }
 
+CONN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+
 
 def log(msg: str) -> None:
     try:
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        config.rotate_log(config.HELPER_LOG)
         with open(config.HELPER_LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:
         pass
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create or verify a user-owned, non-symlink 0700 directory (prevents /tmp symlink hijacking)."""
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlink directory: {path}")
+    if not path.exists():
+        path.mkdir(mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"not a directory: {path}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"directory owned by unexpected uid {st.st_uid}: {path}")
+    os.chmod(path, 0o700)
+
+
 def ensure_media_dir() -> Path:
-    config.MEDIA_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(config.MEDIA_TMP_ROOT)
+    _ensure_private_dir(config.MEDIA_TMP_DIR)
     # Best-effort cleanup of stale temporary artifacts older than 24h.
     cutoff = time.time() - MEDIA_TTL_SECONDS
     try:
         for entry in config.MEDIA_TMP_DIR.iterdir():
-            if entry.is_file() and entry.stat().st_mtime < cutoff:
+            if not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff:
                 entry.unlink(missing_ok=True)
     except OSError:
         pass
@@ -94,7 +115,16 @@ def unique_tmp_path(stem: str, ext: str) -> Path:
 
 def write_tmp_bytes(data: bytes, stem: str, ext: str) -> str:
     dest = unique_tmp_path(stem, ext)
-    dest.write_bytes(data)
+    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return str(dest)
 
 
@@ -106,8 +136,84 @@ def is_binary_payload(data: bytes) -> bool:
     return b"\x00" in data[:4096]
 
 
+def _read_bounded_stream(stream, limit: int, out_buf: bytearray, capped_flag: list[bool]) -> None:
+    """Drain a subprocess pipe without exceeding limit bytes in memory (prevents OOM)."""
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            remaining = limit - len(out_buf)
+            if remaining > 0:
+                out_buf.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    capped_flag[0] = True
+            else:
+                capped_flag[0] = True
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def run_bounded_process(
+    cmd: list[str],
+    cwd: str,
+    env: dict[str, str],
+    stdin_text: str | None,
+    timeout_sec: float,
+) -> tuple[int, bytes, bytes, bool, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    out_capped = [False]
+    err_capped = [False]
+
+    t_out = threading.Thread(
+        target=_read_bounded_stream, args=(proc.stdout, MAX_CAPTURE_BYTES, out_buf, out_capped), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_read_bounded_stream, args=(proc.stderr, MAX_CAPTURE_BYTES, err_buf, err_capped), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    try:
+        if stdin_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        returncode = proc.wait(timeout=timeout_sec)
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+        return returncode, bytes(out_buf), bytes(err_buf), out_capped[0], err_capped[0]
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        raise
+
+
 def stage_files(paths: list[str]) -> tuple[list[dict], list[dict], list[str]]:
-    """Mirror requested files into /tmp/gemini-shell-bridge/media/ and collect inline image payloads."""
+    """Mirror requested files into /tmp/gemini-shell-bridge-<uid>/media/ and collect inline image payloads."""
     files: list[dict] = []
     inline_images: list[dict] = []
     errors: list[str] = []
@@ -133,6 +239,7 @@ def stage_files(paths: list[str]) -> tuple[list[dict], list[dict], list[str]]:
                 ext = base.suffix or MIME_TO_EXT.get(mime, "")
                 dest = unique_tmp_path(base.stem, ext)
                 shutil.copy2(src, dest)
+                os.chmod(dest, 0o600)
                 tmp_path = str(dest)
 
             files.append({
@@ -194,7 +301,6 @@ def handle_request(req: dict) -> dict:
     cwd = req.get("cwd") or os.path.expanduser("~")
     stdin_text = req.get("stdin")
     return_files = list(req.get("returnFiles") or [])
-    # Backward compatibility alias for callers using returnImages.
     for p in req.get("returnImages") or []:
         if p not in return_files:
             return_files.append(p)
@@ -223,21 +329,12 @@ def handle_request(req: dict) -> dict:
             env[k] = v
 
     started = time.monotonic()
-    proc = None
     try:
-        proc = subprocess.Popen(
-            [command, *args],
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
+        returncode, stdout_raw, stderr_raw, out_capped, err_capped = run_bounded_process(
+            [command, *args], cwd=cwd, env=env, stdin_text=stdin_text, timeout_sec=timeout_ms / 1000
         )
-        input_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
-        stdout_raw, stderr_raw = proc.communicate(input=input_bytes, timeout=timeout_ms / 1000)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        log(f"exec {command} {args[:2]} -> {proc.returncode} ({elapsed_ms}ms)")
+        log(f"exec {command} {args[:2]} -> {returncode} ({elapsed_ms}ms)")
 
         files: list[dict] = []
         inline_images: list[dict] = []
@@ -246,7 +343,7 @@ def handle_request(req: dict) -> dict:
         result: dict = {
             "id": rid,
             "ok": True,
-            "exit": proc.returncode,
+            "exit": returncode,
             "stdout": "",
             "stderr": stderr_raw[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
             "durationMs": elapsed_ms,
@@ -257,6 +354,8 @@ def handle_request(req: dict) -> dict:
             ext = MIME_TO_EXT.get(mime, ".bin")
             tmp_path = write_tmp_bytes(stdout_raw, "stdout", ext)
             result["stdoutBinary"] = True
+            if out_capped:
+                result["stdoutCaptureCapped"] = True
             files.append({
                 "source": "<stdout>",
                 "tmpPath": tmp_path,
@@ -272,13 +371,17 @@ def handle_request(req: dict) -> dict:
                 })
         else:
             result["stdout"] = stdout_raw[:MAX_OUTPUT_BYTES].decode("utf-8", "replace")
-            if len(stdout_raw) > MAX_OUTPUT_BYTES:
+            if len(stdout_raw) > MAX_OUTPUT_BYTES or out_capped:
                 result["stdoutTruncated"] = True
                 result["stdoutFile"] = write_tmp_bytes(stdout_raw, "stdout", ".txt")
+                if out_capped:
+                    result["stdoutCaptureCapped"] = True
 
-        if len(stderr_raw) > MAX_OUTPUT_BYTES:
+        if len(stderr_raw) > MAX_OUTPUT_BYTES or err_capped:
             result["stderrTruncated"] = True
             result["stderrFile"] = write_tmp_bytes(stderr_raw, "stderr", ".txt")
+            if err_capped:
+                result["stderrCaptureCapped"] = True
 
         if return_files:
             staged, imgs, errs = stage_files(return_files)
@@ -295,12 +398,6 @@ def handle_request(req: dict) -> dict:
 
         return result
     except subprocess.TimeoutExpired:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.communicate()
         log(f"exec {command} TIMEOUT ({timeout_ms}ms)")
         return {"id": rid, "ok": False, "error": f"timeout after {timeout_ms}ms"}
     except FileNotFoundError:
@@ -336,21 +433,26 @@ def serve_connection(conn: socket.socket) -> None:
             conn.close()
         except Exception:
             pass
+        CONN_SEMAPHORE.release()
 
 
 def main() -> int:
-    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(config.DATA_DIR)
     sock_path = str(config.SOCKET_PATH)
-    if os.path.exists(sock_path):
+    if os.path.exists(sock_path) or os.path.islink(sock_path):
         try:
             os.unlink(sock_path)
         except OSError:
             pass
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(sock_path)
+    finally:
+        os.umask(old_umask)
     os.chmod(sock_path, 0o600)
-    srv.listen(16)
+    srv.listen(MAX_CONCURRENT_CONNS)
     log(f"listening {sock_path} pid={os.getpid()}")
 
     def _shutdown(signum, _frame):
@@ -373,6 +475,13 @@ def main() -> int:
         except OSError as e:
             log(f"accept error: {e}")
             break
+        if not CONN_SEMAPHORE.acquire(blocking=False):
+            try:
+                conn.sendall(b'{"ok":false,"error":"too many concurrent requests"}\n')
+            except Exception:
+                pass
+            conn.close()
+            continue
         threading.Thread(target=serve_connection, args=(conn,), daemon=True).start()
     return 0
 

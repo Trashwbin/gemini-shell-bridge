@@ -18,6 +18,7 @@ from src import config  # noqa: E402
 def log(msg: str) -> None:
     try:
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        config.rotate_log(config.MCP_LOG)
         with open(config.MCP_LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:

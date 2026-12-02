@@ -32,12 +32,24 @@ APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 DATA_DIR = Path.home() / "Library/Application Support" / APP_NAME
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = DATA_DIR / "exec.sock"
-MEDIA_TMP_DIR = Path("/tmp") / APP_NAME / "media"
+MEDIA_TMP_ROOT = Path(f"/tmp/{APP_NAME}-{os.getuid()}")
+MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
 
 LOG_DIR = Path.home() / "Library/Logs" / APP_NAME
 HELPER_LOG = LOG_DIR / "helper.log"
 MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+
+def rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
+    """Rotate a log file to .old when it exceeds max_bytes."""
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            old = path.with_suffix(path.suffix + ".old")
+            os.replace(path, old)
+    except OSError:
+        pass
 
 LAUNCH_AGENTS_DIR = Path.home() / "Library/LaunchAgents"
 HELPER_LABEL = "com.gemini-shell-bridge.helper"
