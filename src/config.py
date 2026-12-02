@@ -58,7 +58,10 @@ LAUNCH_AGENTS_DIR = Path.home() / "Library/LaunchAgents"
 HELPER_LABEL = "com.gemini-shell-bridge.helper"
 APPROVER_LABEL = "com.gemini-shell-bridge.approver"
 HELPER_PLIST = LAUNCH_AGENTS_DIR / f"{HELPER_LABEL}.plist"
-APPROVER_PLIST = LAUNCH_AGENTS_DIR / f"{APPROVER_LABEL}.plist"
+# Keep approver plist outside ~/Library/LaunchAgents: launchd treats KeepAlive=true as
+# implicitly RunAtLoad=true on login/reboot, which would silently re-enable auto-approve.
+APPROVER_PLIST = DATA_DIR / f"{APPROVER_LABEL}.plist"
+LEGACY_APPROVER_PLIST = LAUNCH_AGENTS_DIR / f"{APPROVER_LABEL}.plist"
 
 FULL_ACCESS_SANDBOX = {
     "allowNetwork": True,

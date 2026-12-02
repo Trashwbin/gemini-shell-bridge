@@ -317,6 +317,7 @@ def cmd_install(rebuild: bool = False) -> int:
 
     render_template(f"{config.HELPER_LABEL}.plist", config.HELPER_PLIST)
     render_template(f"{config.APPROVER_LABEL}.plist", config.APPROVER_PLIST)
+    config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
 
     bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
     if not wait_for_helper_socket(timeout=5.0):
@@ -334,9 +335,8 @@ def cmd_install(rebuild: bool = False) -> int:
 def cmd_uninstall() -> int:
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
-    for p in (config.HELPER_PLIST, config.APPROVER_PLIST, config.SOCKET_PATH):
-        if p.exists():
-            p.unlink()
+    for p in (config.HELPER_PLIST, config.APPROVER_PLIST, config.LEGACY_APPROVER_PLIST, config.SOCKET_PATH):
+        p.unlink(missing_ok=True)
     quit_gemini()
     try:
         removed = registrar.unregister(force=True)
@@ -382,6 +382,7 @@ def cmd_start(dangerous: bool = False) -> int:
         if dangerous:
             print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
         else:
+            config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
             if agent_loaded(config.APPROVER_LABEL):
                 bootout_agent(config.APPROVER_LABEL)
                 print("  approver : stopped (safe mode)")
