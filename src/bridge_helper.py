@@ -235,7 +235,7 @@ def run_bounded_process(
         raise
 
 
-def stage_files(paths: list[str]) -> tuple[list[dict], list[dict], list[str]]:
+def stage_files(paths: list[str], cwd: str | None = None) -> tuple[list[dict], list[dict], list[str]]:
     """Mirror requested files into /tmp/gemini-shell-bridge-<uid>/media/ and collect inline image payloads."""
     files: list[dict] = []
     inline_images: list[dict] = []
@@ -243,6 +243,8 @@ def stage_files(paths: list[str]) -> tuple[list[dict], list[dict], list[str]]:
 
     for raw_path in paths:
         src = os.path.expanduser(raw_path)
+        if not os.path.isabs(src) and cwd:
+            src = os.path.join(cwd, src)
         if not os.path.isfile(src):
             errors.append(f"not found: {raw_path}")
             continue
@@ -321,10 +323,24 @@ def handle_request(req: dict) -> dict:
 
     command = req.get("command")
     args = req.get("args") or []
-    cwd = req.get("cwd") or os.path.expanduser("~")
+    raw_cwd = req.get("cwd") or "~"
     stdin_text = req.get("stdin")
-    return_files = list(req.get("returnFiles") or [])
-    for p in req.get("returnImages") or []:
+    raw_return_files = req.get("returnFiles")
+    raw_return_images = req.get("returnImages")
+    raw_env = req.get("env")
+
+    if raw_return_files is not None and not isinstance(raw_return_files, list):
+        return {"id": rid, "ok": False, "error": "returnFiles must be string[]"}
+    if raw_return_images is not None and not isinstance(raw_return_images, list):
+        return {"id": rid, "ok": False, "error": "returnImages must be string[]"}
+    if raw_env is not None and not isinstance(raw_env, dict):
+        return {"id": rid, "ok": False, "error": "env must be object"}
+    if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+        return {"id": rid, "ok": False, "error": f"invalid cwd: {raw_cwd!r}"}
+    cwd = os.path.expanduser(raw_cwd)
+
+    return_files = list(raw_return_files or [])
+    for p in raw_return_images or []:
         if p not in return_files:
             return_files.append(p)
 
@@ -338,8 +354,8 @@ def handle_request(req: dict) -> dict:
         return {"id": rid, "ok": False, "error": "command required"}
     if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
         return {"id": rid, "ok": False, "error": "args must be string[]"}
-    if not isinstance(cwd, str) or not os.path.isdir(cwd):
-        return {"id": rid, "ok": False, "error": f"invalid cwd: {cwd!r}"}
+    if not os.path.isdir(cwd):
+        return {"id": rid, "ok": False, "error": f"invalid cwd: {raw_cwd!r}"}
     if stdin_text is not None and not isinstance(stdin_text, str):
         return {"id": rid, "ok": False, "error": "stdin must be string"}
     if any(not isinstance(p, str) for p in return_files):
@@ -347,7 +363,7 @@ def handle_request(req: dict) -> dict:
 
     env = dict(os.environ)
     env["PATH"] = config.default_path()
-    for k, v in (req.get("env") or {}).items():
+    for k, v in (raw_env or {}).items():
         if isinstance(k, str) and isinstance(v, str):
             env[k] = v
 
@@ -407,7 +423,7 @@ def handle_request(req: dict) -> dict:
                 result["stderrCaptureCapped"] = True
 
         if return_files:
-            staged, imgs, errs = stage_files(return_files)
+            staged, imgs, errs = stage_files(return_files, cwd=cwd)
             files.extend(staged)
             inline_images.extend(imgs)
             file_errors.extend(errs)
@@ -478,8 +494,9 @@ def main() -> int:
     finally:
         os.umask(old_umask)
     os.chmod(sock_path, 0o600)
+    sock_ino = os.lstat(sock_path).st_ino
     srv.listen(MAX_CONCURRENT_CONNS)
-    log(f"listening {sock_path} pid={os.getpid()}")
+    log(f"listening {sock_path} pid={os.getpid()} ino={sock_ino}")
 
     def _shutdown(signum, _frame):
         log(f"received signal {signum}, shutting down")
@@ -487,7 +504,8 @@ def main() -> int:
             srv.close()
         finally:
             try:
-                os.unlink(sock_path)
+                if os.lstat(sock_path).st_ino == sock_ino:
+                    os.unlink(sock_path)
             except OSError:
                 pass
         sys.exit(0)
