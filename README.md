@@ -1,6 +1,8 @@
 # gemini-shell-bridge
 
-让 **Gemini Mac App** 脱离本地 MCP 的 Seatbelt 沙盒限制，获得完整的本机控制能力。
+简体中文 | [English](README.en.md)
+
+依托 **Gemini Mac App 的任务模式**，让本地 MCP 脱离 Seatbelt 沙盒限制，获得完整的本机控制能力。
 
 ## 原理与能力
 
@@ -13,7 +15,7 @@
 
 ## 前置条件
 
-- **macOS 14+**（Apple Silicon / Intel 通用）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（至少打开过一次以初始化本地配置库）
+- **macOS 14+**（Apple Silicon / Intel 通用）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（需在**任务模式**下使用，且至少打开过一次以初始化本地配置库）
 - **完全访问模式 / 桌面控制需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`（`helper` 与 `approver` 共用此 App 身份，启用后桌面控制工具如 `cua-driver` 与自动审批均可使用）
 
 ## 使用
