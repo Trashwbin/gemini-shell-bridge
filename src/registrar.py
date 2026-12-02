@@ -93,7 +93,7 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
     sandbox_bytes = json.dumps(config.FULL_ACCESS_SANDBOX, separators=(",", ":")).encode("utf-8")
     ops_bytes = config.encode_supported_ops()
     args_bytes = config.encode_ns_string_array([])
-    env_bytes = b"{}"
+    env_bytes = json.dumps({"GSB_PYTHON": sys.executable}, separators=(",", ":")).encode("utf-8")
 
     summary = {
         "store": str(config.GEMINI_STORE),

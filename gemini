@@ -10,6 +10,7 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
 for py in \
+  "${GSB_PYTHON:-}" \
   /opt/homebrew/bin/python3 \
   /usr/local/bin/python3 \
   /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
