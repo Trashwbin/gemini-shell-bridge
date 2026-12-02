@@ -19,6 +19,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config  # noqa: E402
 
 STDOUT_LOCK = threading.Lock()
+ACTIVE_LOCK = threading.Lock()
+ACTIVE_SOCKS: set[socket.socket] = set()
+SHUTTING_DOWN = threading.Event()
 EXECUTOR = ThreadPoolExecutor(max_workers=8)
 
 
@@ -35,26 +38,48 @@ def log(msg: str) -> None:
 def call_helper(payload: dict, timeout: float = 930.0) -> dict:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
+    with ACTIVE_LOCK:
+        if SHUTTING_DOWN.is_set():
+            sock.close()
+            return {"ok": False, "error": "mcp server shutting down"}
+        ACTIVE_SOCKS.add(sock)
     try:
         sock.connect(str(config.SOCKET_PATH))
+        if SHUTTING_DOWN.is_set():
+            return {"ok": False, "error": "mcp server shutting down"}
         sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        buf = b""
-        while b"\n" not in buf:
+        chunks: list[bytes] = []
+        while True:
             chunk = sock.recv(65536)
             if not chunk:
                 break
-            buf += chunk
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        buf = b"".join(chunks)
     finally:
-        sock.close()
+        with ACTIVE_LOCK:
+            ACTIVE_SOCKS.discard(sock)
+        try:
+            sock.close()
+        except OSError:
+            pass
     line = buf.split(b"\n", 1)[0]
     return json.loads(line) if line else {"ok": False, "error": "empty reply from helper"}
 
 
 def send(obj: dict) -> None:
+    if SHUTTING_DOWN.is_set():
+        return
     encoded = json.dumps(obj, ensure_ascii=False) + "\n"
     with STDOUT_LOCK:
-        sys.stdout.write(encoded)
-        sys.stdout.flush()
+        if SHUTTING_DOWN.is_set():
+            return
+        try:
+            sys.stdout.write(encoded)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            SHUTTING_DOWN.set()
 
 
 def handle_tool_call(mid, params: dict) -> None:
@@ -126,6 +151,8 @@ def handle_tool_call(mid, params: dict) -> None:
             "result": {"content": content, "isError": False},
         })
     except Exception as e:
+        if SHUTTING_DOWN.is_set():
+            return
         log(f"tool error {name}: {type(e).__name__}: {e}")
         send({
             "jsonrpc": "2.0",
@@ -205,7 +232,15 @@ def main() -> int:
             except Exception as e:
                 log(f"handle error: {type(e).__name__}: {e}")
     finally:
-        EXECUTOR.shutdown(wait=True)
+        SHUTTING_DOWN.set()
+        with ACTIVE_LOCK:
+            socks = list(ACTIVE_SOCKS)
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        EXECUTOR.shutdown(wait=False, cancel_futures=True)
     return 0
 
 
