@@ -13,7 +13,8 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
-SERVER_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
+SERVER_VERSION = APP_VERSION
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
@@ -26,7 +27,9 @@ GEMINI_STORE = (
 REPO_DIR = Path(__file__).resolve().parent.parent
 BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
 APP_BUNDLE = REPO_DIR / "app" / APP_BUNDLE_NAME
+APP_INFO_PLIST = APP_BUNDLE / "Contents" / "Info.plist"
 APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "GeminiShellBridge"
+PREBUILT_BIN = REPO_DIR / "app" / "prebuilt" / "GeminiShellBridge"
 APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 
 DATA_DIR = Path.home() / "Library/Application Support" / APP_NAME

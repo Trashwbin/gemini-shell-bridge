@@ -131,7 +131,7 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
             if not ent_row:
                 raise RuntimeError("Z_PRIMARYKEY missing PersistentCustomLocalMcpServer")
             ent, max_pk = ent_row
-            pk = max_pk + 1
+            pk = (max_pk or 0) + 1
             cur.execute(
                 """insert into ZPERSISTENTCUSTOMLOCALMCPSERVER
                      (Z_PK, Z_ENT, Z_OPT, ZISBUNDLED, ZID, ZNAME, ZCOMMAND,

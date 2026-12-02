@@ -7,24 +7,32 @@ Usage:
   ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
-  ./gemini install [--rebuild]                 Install LaunchAgents & build GeminiShellBridge.app
+  ./gemini install [--rebuild]                 Install LaunchAgents & assemble/update GeminiShellBridge.app
   ./gemini uninstall                           Unload LaunchAgents, remove connector & socket
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import plistlib
+import re
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
 
 
 def uid() -> int:
@@ -35,8 +43,21 @@ def run(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
 
+def launchctl_print(label: str) -> subprocess.CompletedProcess:
+    return run(["launchctl", "print", f"gui/{uid()}/{label}"])
+
+
+def agent_loaded(label: str) -> bool:
+    return launchctl_print(label).returncode == 0
+
+
 def agent_running(label: str) -> bool:
-    return run(["launchctl", "print", f"gui/{uid()}/{label}"]).returncode == 0
+    """Return True only when the LaunchAgent is genuinely running (not merely loaded / not running)."""
+    res = launchctl_print(label)
+    if res.returncode != 0:
+        return False
+    out = res.stdout
+    return bool(re.search(r"\bstate\s*=\s*running\b", out) or re.search(r"\bpid\s*=\s*\d+", out))
 
 
 def bootstrap_agent(label: str, plist_path: Path) -> None:
@@ -44,12 +65,17 @@ def bootstrap_agent(label: str, plist_path: Path) -> None:
         raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
     if agent_running(label):
         return
-    res = run(["launchctl", "bootstrap", f"gui/{uid()}", str(plist_path)])
+    if agent_loaded(label):
+        res = run(["launchctl", "kickstart", "-k", f"gui/{uid()}/{label}"])
+    else:
+        res = run(["launchctl", "bootstrap", f"gui/{uid()}", str(plist_path)])
     if res.returncode != 0 and not agent_running(label):
         raise RuntimeError(f"failed to start {label}: {res.stderr.strip() or res.stdout.strip()}")
-    time.sleep(0.4)
-    if not agent_running(label):
-        raise RuntimeError(f"{label} failed to stay running")
+    for _ in range(10):
+        if agent_running(label):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f"{label} failed to stay running (check {config.LOG_DIR})")
 
 
 def bootout_agent(label: str) -> None:
@@ -59,17 +85,66 @@ def bootout_agent(label: str) -> None:
 def restart_agent(label: str, plist_path: Path) -> None:
     if not plist_path.exists():
         raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
-    if agent_running(label):
+    if agent_loaded(label):
         res = run(["launchctl", "kickstart", "-k", f"gui/{uid()}/{label}"])
         if res.returncode != 0:
             bootout_agent(label)
             bootstrap_agent(label, plist_path)
             return
-        time.sleep(0.4)
-        if not agent_running(label):
-            raise RuntimeError(f"{label} failed to stay running after restart")
+        for _ in range(10):
+            if agent_running(label):
+                return
+            time.sleep(0.2)
+        raise RuntimeError(f"{label} failed to stay running after restart")
     else:
         bootstrap_agent(label, plist_path)
+
+
+def file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def installed_app_meta() -> tuple[str | None, str | None]:
+    """Read (CFBundleShortVersionString, GSBPrebuiltSHA256) from installed GeminiShellBridge.app."""
+    if not config.APP_INFO_PLIST.is_file():
+        return None, None
+    try:
+        with open(config.APP_INFO_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+        return pl.get("CFBundleShortVersionString"), pl.get("GSBPrebuiltSHA256")
+    except Exception:
+        return None, None
+
+
+def app_update_reason() -> str | None:
+    """Return a human-readable reason if GeminiShellBridge.app needs re-assembly, or None if up to date."""
+    if not config.APP_BIN.exists():
+        return "missing"
+    inst_ver, inst_sha = installed_app_meta()
+    if inst_ver != config.APP_VERSION:
+        return f"version {inst_ver or 'unknown'} -> {config.APP_VERSION}"
+    prebuilt_sha = file_sha256(config.PREBUILT_BIN)
+    if prebuilt_sha and inst_sha != prebuilt_sha:
+        return "prebuilt binary updated"
+    return None
+
+
+def plist_matches_repo(plist_path: Path) -> bool:
+    if not plist_path.is_file():
+        return False
+    try:
+        with open(plist_path, "rb") as f:
+            pl = plistlib.load(f)
+        args = pl.get("ProgramArguments") or []
+        return bool(args and args[0] == str(config.APP_BIN))
+    except Exception:
+        return False
 
 
 def read_log_tail(path: Path, offset: int) -> tuple[str, int]:
@@ -128,7 +203,6 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
         "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
         file=sys.stderr,
     )
-    # Register GeminiShellBridge.app into System Settings -> Accessibility once via LaunchServices.
     run(["open", "-n", "-a", str(config.APP_BUNDLE), "--args", "prompt"])
     run(["open", AX_PREF_URL])
 
@@ -191,9 +265,17 @@ def ping_helper() -> dict | None:
         s.close()
 
 
-def render_template(template_name: str, dest: Path) -> None:
-    from xml.sax.saxutils import escape as xml_escape
+def wait_for_helper_socket(timeout: float = 5.0) -> dict | None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = ping_helper()
+        if res and res.get("ok"):
+            return res
+        time.sleep(0.2)
+    return None
 
+
+def render_template(template_name: str, dest: Path) -> None:
     tpl = (config.REPO_DIR / "templates" / template_name).read_text(encoding="utf-8")
     rendered = (
         tpl.replace("__REPO__", xml_escape(str(config.REPO_DIR)))
@@ -206,12 +288,6 @@ def render_template(template_name: str, dest: Path) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
-LSREGISTER = (
-    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-    "LaunchServices.framework/Support/lsregister"
-)
-
-
 def cmd_install(rebuild: bool = False) -> int:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -222,8 +298,8 @@ def cmd_install(rebuild: bool = False) -> int:
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
-    # Build GeminiShellBridge.app only if missing or --rebuild explicitly requested (preserves TCC grants)
-    if rebuild or not config.APP_BIN.exists():
+    reason = "forced --rebuild" if rebuild else app_update_reason()
+    if reason is not None:
         build_cmd = [str(config.APP_BUILD_SCRIPT)]
         if rebuild:
             build_cmd.append("--compile")
@@ -232,17 +308,21 @@ def cmd_install(rebuild: bool = False) -> int:
             print(f"error: app build failed:\n{res.stderr}", file=sys.stderr)
             return 1
         run([LSREGISTER, "-f", str(config.APP_BUNDLE)])
-        print(f"app      : built ({config.APP_BUNDLE})")
-        if rebuild:
+        print(f"app      : built ({config.APP_BUNDLE}, {reason})")
+        if reason != "missing":
             run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
             print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
     else:
-        print(f"app      : reused existing bundle ({config.APP_BUNDLE})")
+        print(f"app      : up to date v{config.APP_VERSION} ({config.APP_BUNDLE})")
 
     render_template(f"{config.HELPER_LABEL}.plist", config.HELPER_PLIST)
     render_template(f"{config.APPROVER_LABEL}.plist", config.APPROVER_PLIST)
 
     bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+    if not wait_for_helper_socket(timeout=5.0):
+        print(f"error: {config.HELPER_LABEL} started but socket is not responding ({config.SOCKET_PATH})", file=sys.stderr)
+        print(f"       check logs: {config.HELPER_LOG}", file=sys.stderr)
+        return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
     print("\nNext:")
@@ -269,41 +349,62 @@ def cmd_uninstall() -> int:
 
 
 def cmd_start(dangerous: bool = False) -> int:
-    print(f"{config.APP_NAME} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
+    print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
     if not config.HELPER_PLIST.exists():
         print("error: not installed. Run ./gemini install first.", file=sys.stderr)
         return 1
+    if not plist_matches_repo(config.HELPER_PLIST):
+        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+        return 1
+    if not config.GEMINI_STORE.exists():
+        print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
+        return 1
 
-    if dangerous:
-        if not config.APP_BIN.exists():
-            print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
-            return 1
-        if not require_approver_accessibility():
-            return 1
+    update_reason = app_update_reason()
+    if update_reason is not None:
+        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
 
-    bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
-    print(f"  helper   : running ({config.SOCKET_PATH})")
+    approver_started = False
+    try:
+        if dangerous:
+            if not config.APP_BIN.exists():
+                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
+                return 1
+            if not require_approver_accessibility():
+                return 1
+            approver_started = True
 
-    if dangerous:
-        print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
-    else:
-        if agent_running(config.APPROVER_LABEL):
-            bootout_agent(config.APPROVER_LABEL)
-            print("  approver : stopped (safe mode)")
+        bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        if not wait_for_helper_socket(timeout=5.0):
+            raise RuntimeError(f"helper socket unreachable ({config.SOCKET_PATH}); check {config.HELPER_LOG}")
+        print(f"  helper   : running ({config.SOCKET_PATH})")
+
+        if dangerous:
+            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
         else:
-            print("  approver : off")
+            if agent_loaded(config.APPROVER_LABEL):
+                bootout_agent(config.APPROVER_LABEL)
+                print("  approver : stopped (safe mode)")
+            else:
+                print("  approver : off")
 
-    quit_gemini()
-    res = registrar.register(force=True)
-    print(f"  mcp      : {res['name']} ({res['action']}, full access)")
+        quit_gemini()
+        res = registrar.register(force=True)
+        print(f"  mcp      : {res['name']} ({res['action']}, full access)")
 
-    run(["open", "-a", "Gemini"])
-    print("  gemini   : launched")
-    return 0
+        open_res = run(["open", "-a", "Gemini"])
+        if open_res.returncode != 0:
+            raise RuntimeError(f"failed to launch Gemini Mac App: {open_res.stderr.strip() or 'open -a Gemini failed'}")
+        print("  gemini   : launched")
+        return 0
+    except Exception:
+        if approver_started:
+            bootout_agent(config.APPROVER_LABEL)
+        raise
 
 
 def cmd_stop() -> int:
-    if agent_running(config.APPROVER_LABEL):
+    if agent_loaded(config.APPROVER_LABEL):
         bootout_agent(config.APPROVER_LABEL)
         print("approver : stopped")
     else:
@@ -315,7 +416,8 @@ def cmd_status() -> int:
     reg = registrar.inspect_registration()
     helper_ok = agent_running(config.HELPER_LABEL)
     approver_ok = agent_running(config.APPROVER_LABEL)
-    sock_ok = config.SOCKET_PATH.exists()
+    sock_ok = bool(ping_helper())
+    inst_ver, _ = installed_app_meta()
     trusted = latest_approver_log_trust()
     trust_text = (
         "not built"
@@ -328,9 +430,9 @@ def cmd_status() -> int:
     )
 
     print(f"repo      : {config.REPO_DIR}")
-    print(f"app       : {config.APP_BUNDLE if config.APP_BIN.exists() else 'not built'}")
+    print(f"app       : {f'v{inst_ver} ({config.APP_BUNDLE})' if config.APP_BIN.exists() else 'not built'}")
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
-    print(f"socket    : {'present' if sock_ok else 'missing'}")
+    print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
     print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
     print(f"ax trust  : {trust_text}")
     if reg:
@@ -343,7 +445,7 @@ def cmd_status() -> int:
 
 def cmd_doctor() -> int:
     issues = 0
-    print(f"{config.APP_NAME} doctor")
+    print(f"{config.APP_NAME} v{config.APP_VERSION} doctor")
 
     def check(label: str, ok: bool, detail: str) -> None:
         nonlocal issues
@@ -353,7 +455,13 @@ def cmd_doctor() -> int:
         print(f"  [{mark}] {label}: {detail}")
 
     check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
-    check("companion app", config.APP_BIN.exists(), str(config.APP_BUNDLE))
+    update_reason = app_update_reason()
+    check(
+        "companion app",
+        update_reason is None,
+        f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs ./gemini install ({update_reason})",
+    )
+    check("helper plist", plist_matches_repo(config.HELPER_PLIST), str(config.HELPER_PLIST))
     check("helper agent", agent_running(config.HELPER_LABEL), config.HELPER_LABEL)
     ping = ping_helper()
     check(
@@ -402,8 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
 
-    p_install = sub.add_parser("install", help=f"Install LaunchAgents and build {config.APP_BUNDLE_NAME}.")
-    p_install.add_argument("--rebuild", action="store_true", help=f"Force rebuild {config.APP_BUNDLE_NAME}.")
+    p_install = sub.add_parser("install", help=f"Install LaunchAgents and assemble/update {config.APP_BUNDLE_NAME}.")
+    p_install.add_argument("--rebuild", action="store_true", help=f"Compile {config.APP_BUNDLE_NAME} from source.")
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
     sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
