@@ -82,9 +82,13 @@ def handle_message(msg: dict) -> None:
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
+            content: list[dict] = []
             if name == "system.info":
                 res = call_helper({"id": str(mid or "1"), "op": "info"})
-                text = json.dumps(res.get("info", res), ensure_ascii=False)
+                content.append({
+                    "type": "text",
+                    "text": json.dumps(res.get("info", res), ensure_ascii=False),
+                })
             elif name == "shell.exec":
                 res = call_helper({
                     "id": str(mid or "1"),
@@ -93,19 +97,29 @@ def handle_message(msg: dict) -> None:
                     "args": args.get("args") or [],
                     "cwd": args.get("cwd"),
                     "env": args.get("env") or {},
+                    "stdin": args.get("stdin"),
+                    "returnFiles": args.get("returnFiles") or [],
+                    "returnImages": args.get("returnImages") or [],
                     "timeoutMs": args.get("timeoutMs"),
                 })
-                text = json.dumps(res, ensure_ascii=False)
+                inline_images = res.pop("inlineImages", None) or []
+                content.append({
+                    "type": "text",
+                    "text": json.dumps(res, ensure_ascii=False),
+                })
+                for img in inline_images:
+                    content.append({
+                        "type": "image",
+                        "data": img["data"],
+                        "mimeType": img["mimeType"],
+                    })
             else:
                 raise ValueError(f"unknown tool {name!r}")
 
             send({
                 "jsonrpc": "2.0",
                 "id": mid,
-                "result": {
-                    "content": [{"type": "text", "text": text}],
-                    "isError": False,
-                },
+                "result": {"content": content, "isError": False},
             })
         except Exception as e:
             log(f"tool error {name}: {type(e).__name__}: {e}")

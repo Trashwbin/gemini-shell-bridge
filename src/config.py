@@ -29,6 +29,7 @@ APPROVER_BUILD_SCRIPT = REPO_DIR / "approver" / "build.sh"
 DATA_DIR = Path.home() / "Library/Application Support" / APP_NAME
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = DATA_DIR / "exec.sock"
+MEDIA_TMP_DIR = Path("/tmp") / APP_NAME / "media"
 
 LOG_DIR = Path.home() / "Library/Logs" / APP_NAME
 HELPER_LOG = LOG_DIR / "helper.log"
@@ -66,7 +67,9 @@ TOOLS = [
         "name": "shell.exec",
         "description": (
             "Execute a local command outside the Gemini seatbelt sandbox without an implicit shell. "
-            "Stdout and stderr are returned unchanged."
+            "Stdout and stderr are returned unchanged. When returnFiles is provided (or stdout is binary/truncated), "
+            "files are staged under /tmp/gemini-mcp-kit/media/ and listed in files[].tmpPath so view_file can "
+            "inspect images, PDFs, or large outputs even if the MCP host drops image content blocks."
         ),
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -79,6 +82,15 @@ TOOLS = [
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                     "propertyNames": {"type": "string"},
+                },
+                "stdin": {"type": "string"},
+                "returnFiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional local file paths (images, PDFs, media, etc.) to mirror under "
+                        "/tmp/gemini-mcp-kit/media/ (for view_file) and also attach as MCP image blocks when applicable."
+                    ),
                 },
                 "timeoutMs": {
                     "type": "integer",
