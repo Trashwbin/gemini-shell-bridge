@@ -211,7 +211,10 @@ def cmd_install(rebuild: bool = False) -> int:
 
     # Build GeminiShellBridge.app only if missing or --rebuild explicitly requested (preserves TCC grants)
     if rebuild or not config.APP_BIN.exists():
-        res = run([str(config.APP_BUILD_SCRIPT)])
+        build_cmd = [str(config.APP_BUILD_SCRIPT)]
+        if rebuild:
+            build_cmd.append("--compile")
+        res = run(build_cmd)
         if res.returncode != 0:
             print(f"error: app build failed:\n{res.stderr}", file=sys.stderr)
             return 1
