@@ -126,7 +126,11 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
 
     print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
     print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-    print(f"  2. Enable: {config.APPROVER_APP}", file=sys.stderr)
+    print(f"  2. Add & enable: {config.APPROVER_APP}", file=sys.stderr)
+    print(
+        "  note: if GeminiApprover is already listed & ON, it is a stale build — select it, click '-', then add it again.",
+        file=sys.stderr,
+    )
     run(["open", AX_PREF_URL])
     run(["open", "-R", str(config.APPROVER_APP)])
 
@@ -223,7 +227,8 @@ def cmd_install(rebuild: bool = False) -> int:
             return 1
         print(f"approver : built ({config.APPROVER_APP})")
         if rebuild:
-            print("           note: rebuilt binary has a new cdhash; re-grant Accessibility if needed")
+            run(["tccutil", "reset", "Accessibility", config.APPROVER_LABEL])
+            print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
     else:
         print(f"approver : reused existing bundle ({config.APPROVER_APP})")
 
