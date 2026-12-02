@@ -181,6 +181,7 @@ let scanAttrs: CFArray = [
   kAXDescriptionAttribute as CFString,
   kAXTitleAttribute as CFString,
   kAXChildrenAttribute as CFString,
+  kAXVisibleChildrenAttribute as CFString,
 ] as CFArray
 
 let cardAttrs: CFArray = [
@@ -217,15 +218,20 @@ func fetchScanNode(_ element: AXUIElement) -> ScanNode? {
   let err = AXUIElementCopyMultipleAttributeValues(
     element, scanAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
   )
-  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 5 else {
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 6 else {
     return nil
   }
+  let allChildren = (arr[4] as? [AXUIElement]) ?? []
+  let visibleChildren = (arr[5] as? [AXUIElement]) ?? []
+  let effectiveChildren = (!visibleChildren.isEmpty && visibleChildren.count < allChildren.count)
+    ? visibleChildren
+    : allChildren
   return ScanNode(
     role: (arr[0] as? String) ?? "",
     identifier: (arr[1] as? String) ?? "",
     description: (arr[2] as? String) ?? "",
     title: (arr[3] as? String) ?? "",
-    children: (arr[4] as? [AXUIElement]) ?? []
+    children: effectiveChildren
   )
 }
 
@@ -252,8 +258,9 @@ func fetchCardNode(_ element: AXUIElement) -> CardNode? {
 
 func shouldPruneSubtree(_ node: ScanNode) -> Bool {
   if node.identifier.hasPrefix("sidebar.") { return true }
-  if node.description.hasPrefix("对话轮次导航") { return true }
-  if node.role == (kAXMenuBarRole as String)
+  if node.description.hasPrefix("对话轮次导航") || node.description == "边栏" { return true }
+  if node.role == (kAXOutlineRole as String)
+    || node.role == (kAXMenuBarRole as String)
     || node.role == (kAXToolbarRole as String)
     || node.role == (kAXScrollBarRole as String)
     || node.role == (kAXSplitterRole as String)
@@ -334,15 +341,19 @@ func isCancelButton(_ element: AXUIElement, role: String, texts: [String]) -> Bo
 }
 
 /// Verify that an Allow button belongs to a live tool-consent card (any built-in or custom MCP)
-/// by walking up at most 6 ancestor containers and requiring a paired Cancel/Deny button OR
-/// a consent prompt + detail block inside that same card subtree (using batched AX reads).
+/// by walking up at most 4 ancestor containers (stopping at scroll/split/window boundaries)
+/// and requiring a paired Cancel/Deny button OR a consent prompt + detail block inside that card.
 func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title: String, detail: Bool, cancel: Bool)? {
   var cursor: AXUIElement? = allowBtn
-  for _ in 0..<6 {
+  for _ in 0..<4 {
     heartbeat.beat()
     guard let parent = cursor.flatMap({ parentOf($0) }) else { break }
     let parentRole = attr(parent, kAXRoleAttribute)
-    if parentRole == (kAXWindowRole as String) || parentRole == (kAXApplicationRole as String) {
+    if parentRole == (kAXWindowRole as String)
+      || parentRole == (kAXApplicationRole as String)
+      || parentRole == (kAXScrollAreaRole as String)
+      || parentRole == (kAXSplitGroupRole as String)
+    {
       break
     }
 
@@ -352,7 +363,7 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
     var visited = 0
 
     func scanCard(_ el: AXUIElement, _ depth: Int) {
-      if visited >= 160 || depth > 10 { return }
+      if visited >= 80 || depth > 8 { return }
       visited += 1
       if visited % 20 == 0 { heartbeat.beat() }
       guard let node = fetchCardNode(el) else { return }
@@ -372,7 +383,7 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
       }
       if hasCancel && !title.isEmpty && hasDetail { return }
       for child in node.children.reversed() {
-        if visited >= 160 || (hasCancel && !title.isEmpty && hasDetail) { return }
+        if visited >= 80 || (hasCancel && !title.isEmpty && hasDetail) { return }
         scanCard(child, depth + 1)
       }
     }
@@ -417,8 +428,16 @@ func runApproverMode() -> Never {
   var approvedCount = 0
   var lastPendingLog = Date.distantPast
   var recentClicks: [String: Date] = [:]
+  var cycle = 0
 
   while true {
+    cycle += 1
+    // Fast shallow poll (<=150 nodes / <=0.5s) catches live bottom cards in ~0.25s without blocking
+    // behind 6-9s idle full-history scans; every 20th cycle runs a deeper 600-node fallback scan.
+    let deepCycle = (cycle % 20 == 0)
+    let nodeBudget = deepCycle ? 600 : 150
+    let timeBudget: TimeInterval = deepCycle ? 2.5 : 0.5
+
     autoreleasepool {
       RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
       heartbeat.beat()
@@ -448,10 +467,10 @@ func runApproverMode() -> Never {
 
           // Bottom-up walk with single-IPC batched attributes, pruning sidebars/turn-nav, and early exit on click.
           func scanWindow(_ el: AXUIElement, _ depth: Int) {
-            if clicked || visited >= 2500 || depth > 28 { return }
-            if visited > 0 && visited % 20 == 0 {
+            if clicked || visited >= nodeBudget || depth > 28 { return }
+            if visited > 0 && visited % 15 == 0 {
               heartbeat.beat()
-              if Date().timeIntervalSince(scanStart) > 12.0 { return }
+              if Date().timeIntervalSince(scanStart) > timeBudget { return }
             }
             visited += 1
             guard let node = fetchScanNode(el) else { return }
@@ -487,7 +506,7 @@ func runApproverMode() -> Never {
             }
 
             for child in node.children.reversed() {
-              if clicked || visited >= 2500 { return }
+              if clicked || visited >= nodeBudget { return }
               scanWindow(child, depth + 1)
             }
           }
@@ -507,7 +526,7 @@ func runApproverMode() -> Never {
     }
 
     heartbeat.beat()
-    usleep(250_000)
+    usleep(200_000)
   }
 }
 
