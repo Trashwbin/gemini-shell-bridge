@@ -13,7 +13,7 @@
 
 ## 前置条件
 
-- **macOS**（Apple Silicon；Intel Mac 首次需本地编译）+ **Gemini Mac App**（至少打开过一次以初始化本地配置库）
+- **macOS 14+**（Apple Silicon / Intel 通用）+ **Gemini Mac App**（至少打开过一次以初始化本地配置库）
 - **仅完全访问模式需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`
 
 ## 使用
