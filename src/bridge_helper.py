@@ -43,14 +43,18 @@ MIME_TO_EXT = {
 }
 
 CONN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+LOG_LOCK = threading.Lock()
+PGIDS_LOCK = threading.Lock()
+ACTIVE_PGIDS: set[int] = set()
 
 
 def log(msg: str) -> None:
     try:
-        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        config.rotate_log(config.HELPER_LOG)
-        with open(config.HELPER_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        with LOG_LOCK:
+            config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+            config.rotate_log(config.HELPER_LOG)
+            with open(config.HELPER_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:
         pass
 
@@ -101,9 +105,34 @@ def detect_mime(path: str | None, data: bytes) -> str:
     return "application/octet-stream"
 
 
-def is_in_tmp(path: str) -> bool:
-    real = os.path.realpath(path)
-    return real.startswith("/tmp/") or real.startswith("/private/tmp/")
+def is_owned_in_media_dir(path: str) -> str | None:
+    """Return resolved path if path already resolves to a user-owned regular file inside MEDIA_TMP_DIR."""
+    try:
+        real = os.path.realpath(path)
+        media_real = os.path.realpath(str(config.MEDIA_TMP_DIR))
+        if not real.startswith(media_real + os.sep):
+            return None
+        st = os.lstat(real)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            return real
+    except OSError:
+        return None
+    return None
+
+
+def copy_to_private_tmp(src: str, stem: str, ext: str) -> str:
+    dest = unique_tmp_path(stem, ext)
+    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as dst_f, open(src, "rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f, length=65536)
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return str(dest)
 
 
 def unique_tmp_path(stem: str, ext: str) -> Path:
@@ -137,20 +166,32 @@ def is_binary_payload(data: bytes) -> bool:
     return b"\x00" in data[:4096]
 
 
-def _read_bounded_stream(stream, limit: int, out_buf: bytearray, capped_flag: list[bool]) -> None:
+def _read_bounded_stream(
+    stream,
+    limit: int,
+    out_buf: bytearray,
+    capped_flag: list[bool],
+    buf_lock: threading.Lock,
+    stop_event: threading.Event,
+) -> None:
     """Drain a subprocess pipe without exceeding limit bytes in memory (prevents OOM)."""
     try:
         while True:
             chunk = stream.read(65536)
             if not chunk:
                 break
-            remaining = limit - len(out_buf)
-            if remaining > 0:
-                out_buf.extend(chunk[:remaining])
-                if len(chunk) > remaining:
+            if stop_event.is_set():
+                continue
+            with buf_lock:
+                if stop_event.is_set():
+                    continue
+                remaining = limit - len(out_buf)
+                if remaining > 0:
+                    out_buf.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        capped_flag[0] = True
+                else:
                     capped_flag[0] = True
-            else:
-                capped_flag[0] = True
     except Exception:
         pass
     finally:
@@ -188,17 +229,26 @@ def run_bounded_process(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    with PGIDS_LOCK:
+        ACTIVE_PGIDS.add(proc.pid)
 
     out_buf = bytearray()
     err_buf = bytearray()
     out_capped = [False]
     err_capped = [False]
+    out_lock = threading.Lock()
+    err_lock = threading.Lock()
+    stop_event = threading.Event()
 
     t_out = threading.Thread(
-        target=_read_bounded_stream, args=(proc.stdout, MAX_CAPTURE_BYTES, out_buf, out_capped), daemon=True
+        target=_read_bounded_stream,
+        args=(proc.stdout, MAX_CAPTURE_BYTES, out_buf, out_capped, out_lock, stop_event),
+        daemon=True,
     )
     t_err = threading.Thread(
-        target=_read_bounded_stream, args=(proc.stderr, MAX_CAPTURE_BYTES, err_buf, err_capped), daemon=True
+        target=_read_bounded_stream,
+        args=(proc.stderr, MAX_CAPTURE_BYTES, err_buf, err_capped, err_lock, stop_event),
+        daemon=True,
     )
     t_out.start()
     t_err.start()
@@ -216,23 +266,29 @@ def run_bounded_process(
             t_in.join(timeout=2.0)
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
-        return returncode, bytes(out_buf), bytes(err_buf), out_capped[0], err_capped[0]
+        stop_event.set()
+        with out_lock:
+            stdout_bytes = bytes(out_buf)
+            stdout_was_capped = out_capped[0]
+        with err_lock:
+            stderr_bytes = bytes(err_buf)
+            stderr_was_capped = err_capped[0]
+        return returncode, stdout_bytes, stderr_bytes, stdout_was_capped, stderr_was_capped
     except subprocess.TimeoutExpired:
+        stop_event.set()
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
         proc.wait()
         if t_in is not None:
             t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         raise
+    finally:
+        with PGIDS_LOCK:
+            ACTIVE_PGIDS.discard(proc.pid)
 
 
 def stage_files(paths: list[str], cwd: str | None = None) -> tuple[list[dict], list[dict], list[str]]:
@@ -257,15 +313,13 @@ def stage_files(paths: list[str], cwd: str | None = None) -> tuple[list[dict], l
                 head = f.read(32)
             mime = detect_mime(src, head)
 
-            if is_in_tmp(src):
-                tmp_path = src
+            existing_media = is_owned_in_media_dir(src)
+            if existing_media is not None:
+                tmp_path = existing_media
             else:
                 base = Path(src)
                 ext = base.suffix or MIME_TO_EXT.get(mime, "")
-                dest = unique_tmp_path(base.stem, ext)
-                shutil.copy2(src, dest)
-                os.chmod(dest, 0o600)
-                tmp_path = str(dest)
+                tmp_path = copy_to_private_tmp(src, base.stem, ext)
 
             files.append({
                 "source": raw_path,
@@ -344,8 +398,9 @@ def handle_request(req: dict) -> dict:
         if p not in return_files:
             return_files.append(p)
 
+    raw_timeout = req.get("timeoutMs")
     try:
-        timeout_ms = int(req.get("timeoutMs") or DEFAULT_TIMEOUT_MS)
+        timeout_ms = int(raw_timeout) if raw_timeout is not None else DEFAULT_TIMEOUT_MS
     except (TypeError, ValueError):
         timeout_ms = DEFAULT_TIMEOUT_MS
     timeout_ms = max(1000, min(timeout_ms, MAX_TIMEOUT_MS))
@@ -466,7 +521,10 @@ def serve_connection(conn: socket.socket) -> None:
                 except Exception as e:
                     reply = {"ok": False, "error": f"bad json: {e}"}
                 else:
-                    reply = handle_request(req)
+                    if not isinstance(req, dict):
+                        reply = {"ok": False, "error": "request must be a JSON object"}
+                    else:
+                        reply = handle_request(req)
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
     except Exception as e:
         log(f"conn error: {e}")
@@ -500,6 +558,20 @@ def main() -> int:
 
     def _shutdown(signum, _frame):
         log(f"received signal {signum}, shutting down")
+        with PGIDS_LOCK:
+            pgids = list(ACTIVE_PGIDS)
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+        if pgids:
+            time.sleep(0.2)
+            for pgid in pgids:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
         try:
             srv.close()
         finally:
