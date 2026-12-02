@@ -251,12 +251,13 @@ def quit_gemini() -> None:
     if not registrar.gemini_running():
         return
     print("  stopping Gemini...")
-    run(["pkill", "-TERM", "-f", config.GEMINI_PROC_PATTERN])
+    current_uid = str(uid())
+    run(["pkill", "-u", current_uid, "-TERM", "-f", config.GEMINI_PROC_PATTERN])
     for _ in range(20):
         if not registrar.gemini_running():
             return
         time.sleep(0.25)
-    run(["pkill", "-KILL", "-f", config.GEMINI_PROC_PATTERN])
+    run(["pkill", "-u", current_uid, "-KILL", "-f", config.GEMINI_PROC_PATTERN])
     time.sleep(0.5)
 
 

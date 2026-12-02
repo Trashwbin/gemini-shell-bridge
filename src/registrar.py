@@ -20,7 +20,7 @@ MAX_BACKUPS = 10
 
 def gemini_running() -> bool:
     proc = subprocess.run(
-        ["pgrep", "-f", config.GEMINI_PROC_PATTERN],
+        ["pgrep", "-u", str(os.getuid()), "-f", config.GEMINI_PROC_PATTERN],
         capture_output=True,
         text=True,
     )
