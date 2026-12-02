@@ -78,8 +78,13 @@ def bootstrap_agent(label: str, plist_path: Path) -> None:
     raise RuntimeError(f"{label} failed to stay running (check {config.LOG_DIR})")
 
 
-def bootout_agent(label: str) -> None:
+def bootout_agent(label: str, wait_timeout: float = 3.0) -> None:
     run(["launchctl", "bootout", f"gui/{uid()}/{label}"])
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if not agent_loaded(label):
+            return
+        time.sleep(0.1)
 
 
 def restart_agent(label: str, plist_path: Path) -> None:
@@ -175,12 +180,15 @@ def latest_approver_log_trust() -> bool | None:
 
 def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
     deadline = time.monotonic() + timeout
+    buf = ""
     while time.monotonic() < deadline:
         chunk, offset = read_log_tail(config.APPROVER_LOG, offset)
-        if "approver_trust=true" in chunk:
-            return True, offset
-        if "approver_trust=false" in chunk:
-            return False, offset
+        if chunk:
+            buf += chunk
+            if "approver_trust=true" in buf:
+                return True, offset
+            if "approver_trust=false" in buf:
+                return False, offset
         time.sleep(0.15)
     return None, offset
 
@@ -191,32 +199,32 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
 
-    restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
-    trusted, offset = wait_for_log_trust(offset, timeout=4.0)
-    if trusted is True:
-        return True
-
-    print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
-    print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-    print(f"  2. Enable '{config.APP_BUNDLE_NAME}' in the list (or click '+' to add {config.APP_BUNDLE})", file=sys.stderr)
-    print(
-        "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
-        file=sys.stderr,
-    )
-    run(["open", "-n", "-a", str(config.APP_BUNDLE), "--args", "prompt"])
-    run(["open", AX_PREF_URL])
-
-    if not sys.stdin.isatty():
-        bootout_agent(config.APPROVER_LABEL)
-        print("  refusing to enter full-access mode without Accessibility permission.", file=sys.stderr)
-        return False
-
-    print(
-        f"  waiting for Accessibility permission (checking every 2s, up to {wait_seconds}s, Ctrl+C to cancel)...",
-        flush=True,
-    )
-    deadline = time.monotonic() + wait_seconds
     try:
+        restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+        trusted, offset = wait_for_log_trust(offset, timeout=4.0)
+        if trusted is True:
+            return True
+
+        print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
+        print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
+        print(f"  2. Enable '{config.APP_BUNDLE_NAME}' in the list (or click '+' to add {config.APP_BUNDLE})", file=sys.stderr)
+        print(
+            "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
+            file=sys.stderr,
+        )
+        run(["open", "-n", "-a", str(config.APP_BUNDLE), "--args", "prompt"])
+        run(["open", AX_PREF_URL])
+
+        if not sys.stdin.isatty():
+            bootout_agent(config.APPROVER_LABEL)
+            print("  refusing to enter full-access mode without Accessibility permission.", file=sys.stderr)
+            return False
+
+        print(
+            f"  waiting for Accessibility permission (checking every 2s, up to {wait_seconds}s, Ctrl+C to cancel)...",
+            flush=True,
+        )
+        deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             time.sleep(2.0)
             offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
@@ -227,6 +235,9 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
                 return True
     except KeyboardInterrupt:
         print("", file=sys.stderr)
+    except Exception:
+        bootout_agent(config.APPROVER_LABEL)
+        raise
 
     bootout_agent(config.APPROVER_LABEL)
     print(
@@ -296,6 +307,7 @@ def cmd_install(rebuild: bool = False) -> int:
     os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
+    helper_was_running = agent_running(config.HELPER_LABEL)
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
@@ -307,11 +319,17 @@ def cmd_install(rebuild: bool = False) -> int:
         res = run(build_cmd)
         if res.returncode != 0:
             print(f"error: app build failed:\n{res.stderr}", file=sys.stderr)
+            if helper_was_running and config.HELPER_PLIST.exists():
+                try:
+                    bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+                except Exception:
+                    pass
             return 1
         run([LSREGISTER, "-f", str(config.APP_BUNDLE)])
         print(f"app      : built ({config.APP_BUNDLE}, {reason})")
         if reason != "missing":
             run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
+            config.APPROVER_LOG.unlink(missing_ok=True)
             print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
     else:
         print(f"app      : up to date v{config.APP_VERSION} ({config.APP_BUNDLE})")
@@ -356,6 +374,9 @@ def cmd_start(dangerous: bool = False) -> int:
         return 1
     if not plist_matches_repo(config.HELPER_PLIST):
         print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+        return 1
+    if dangerous and not plist_matches_repo(config.APPROVER_PLIST):
+        print("error: approver plist missing or points to a different repo path. Run ./gemini install first.", file=sys.stderr)
         return 1
     if not config.GEMINI_STORE.exists():
         print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
@@ -464,6 +485,7 @@ def cmd_doctor() -> int:
         f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs ./gemini install ({update_reason})",
     )
     check("helper plist", plist_matches_repo(config.HELPER_PLIST), str(config.HELPER_PLIST))
+    check("approver plist", plist_matches_repo(config.APPROVER_PLIST), str(config.APPROVER_PLIST))
     check("helper agent", agent_running(config.HELPER_LABEL), config.HELPER_LABEL)
     ping = ping_helper()
     check(
@@ -479,13 +501,16 @@ def cmd_doctor() -> int:
         f"{reg['name']} full_access={reg['full_access']}" if reg else "not registered",
     )
     trusted = latest_approver_log_trust()
-    check(
-        "accessibility",
-        trusted is True,
-        f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)"
-        if trusted is True
-        else f"not yet verified under launchd for {config.APP_BUNDLE} (only required for --dangerously-skip-permissions)",
-    )
+    approver_active = agent_running(config.APPROVER_LABEL)
+    if trusted is True:
+        check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
+    elif approver_active:
+        check("accessibility", False, f"approver is active but not trusted for {config.APP_BUNDLE}")
+    else:
+        print(
+            f"  [INFO] accessibility: not yet verified under launchd for {config.APP_BUNDLE} "
+            "(only required for --dangerously-skip-permissions or desktop control)"
+        )
     return 0 if issues == 0 else 1
 
 
