@@ -72,22 +72,66 @@ def restart_agent(label: str, plist_path: Path) -> None:
         bootstrap_agent(label, plist_path)
 
 
-def require_approver_accessibility(wait_seconds: int = 120) -> bool:
-    """Enforce Accessibility permission before entering --dangerously-skip-permissions mode."""
-    if check_approver_trust() is True:
-        return True
+def read_log_tail(path: Path, offset: int) -> tuple[str, int]:
+    if not path.exists():
+        return "", offset
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+        new_offset = f.tell()
+    return data.decode("utf-8", "replace"), new_offset
 
-    # Ensure no untrusted approver instance stays running in the background.
-    if agent_running(config.APPROVER_LABEL):
-        bootout_agent(config.APPROVER_LABEL)
+
+def latest_approver_log_trust() -> bool | None:
+    """Read the most recent real (launchd-side) trust line from approver.log."""
+    if not config.APPROVER_LOG.exists():
+        return None
+    try:
+        lines = config.APPROVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if "approver_trust=true" in line or "GeminiApprover started trusted=true" in line:
+            return True
+        if "approver_trust=false" in line or "GeminiApprover started trusted=false" in line:
+            return False
+    return None
+
+
+def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        chunk, offset = read_log_tail(config.APPROVER_LOG, offset)
+        if "approver_trust=true" in chunk:
+            return True, offset
+        if "approver_trust=false" in chunk:
+            return False, offset
+        time.sleep(0.15)
+    return None, offset
+
+
+def require_approver_accessibility(wait_seconds: int = 120) -> bool:
+    """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance).
+
+    Starts/restarts the LaunchAgent so macOS evaluates GeminiApprover.app's own TCC grant,
+    never the caller terminal's grant. Refuses to proceed unless trusted=true is observed.
+    """
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
+
+    restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+    trusted, offset = wait_for_log_trust(offset, timeout=4.0)
+    if trusted is True:
+        return True
 
     print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
     print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-    print(f"  2. Add & enable: {config.APPROVER_APP}", file=sys.stderr)
+    print(f"  2. Enable: {config.APPROVER_APP}", file=sys.stderr)
     run(["open", AX_PREF_URL])
     run(["open", "-R", str(config.APPROVER_APP)])
 
     if not sys.stdin.isatty():
+        bootout_agent(config.APPROVER_LABEL)
         print("  refusing to enter dangerous mode without Accessibility permission.", file=sys.stderr)
         return False
 
@@ -98,13 +142,17 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     deadline = time.monotonic() + wait_seconds
     try:
         while time.monotonic() < deadline:
-            time.sleep(1.0)
-            if check_approver_trust() is True:
+            chunk, offset = read_log_tail(config.APPROVER_LOG, offset)
+            if "approver_trust=true" in chunk:
                 print("  accessibility : granted")
+                # Restart once with a fresh process so the new TCC token is active immediately.
+                restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
                 return True
+            time.sleep(0.5)
     except KeyboardInterrupt:
         print("", file=sys.stderr)
 
+    bootout_agent(config.APPROVER_LABEL)
     print(
         "error: Accessibility permission still not granted; refusing to enter dangerous mode.",
         file=sys.stderr,
@@ -227,7 +275,6 @@ def cmd_start(dangerous: bool = False) -> int:
     print(f"  helper   : running ({config.SOCKET_PATH})")
 
     if dangerous:
-        restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
         print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
     else:
         if agent_running(config.APPROVER_LABEL):
@@ -259,13 +306,18 @@ def cmd_status() -> int:
     helper_ok = agent_running(config.HELPER_LABEL)
     approver_ok = agent_running(config.APPROVER_LABEL)
     sock_ok = config.SOCKET_PATH.exists()
-    trusted = check_approver_trust()
+    trusted = latest_approver_log_trust()
+    trust_text = (
+        "not built"
+        if not config.APPROVER_BIN.exists()
+        else ("trusted (launchd)" if trusted is True else ("untrusted (launchd)" if trusted is False else "unknown (not yet launched)"))
+    )
 
     print(f"repo      : {config.REPO_DIR}")
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'present' if sock_ok else 'missing'}")
     print(f"approver  : {'ACTIVE (dangerous mode)' if approver_ok else 'off (safe mode)'}")
-    print(f"ax trust  : {'trusted' if trusted is True else ('untrusted' if trusted is False else 'not built')}")
+    print(f"ax trust  : {trust_text}")
     if reg:
         print(f"connector : {reg['name']} ({reg['id']}) -> {reg['command']}")
         print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B)")
@@ -301,13 +353,13 @@ def cmd_doctor() -> int:
         f"{reg['name']} full_access={reg['full_access']}" if reg else "not registered",
     )
     check("approver app", config.APPROVER_BIN.exists(), str(config.APPROVER_APP))
-    trusted = check_approver_trust()
+    trusted = latest_approver_log_trust()
     check(
         "accessibility",
         trusted is True,
-        "granted (ready for --dangerously-skip-permissions)"
-        if trusted
-        else f"not granted to {config.APPROVER_APP} (only required for --dangerously-skip-permissions)",
+        "granted to GeminiApprover.app (verified via launchd)"
+        if trusted is True
+        else f"not yet verified under launchd for {config.APPROVER_APP} (only required for --dangerously-skip-permissions)",
     )
     return 0 if issues == 0 else 1
 

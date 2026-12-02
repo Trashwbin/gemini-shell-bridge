@@ -1,9 +1,12 @@
 import AppKit
 import ApplicationServices
+import Darwin
 
 // GeminiApprover: on-demand auto-approver for `--dangerously-skip-permissions` mode.
 // Watches Gemini Mac App windows for tool-consent dialogs and clicks Allow.
 // Strictly requires a recognized consent dialog prompt before pressing any Allow button.
+
+setbuf(stderr, nil)
 
 func ts() -> String {
   let f = DateFormatter()
@@ -48,28 +51,29 @@ func isAllowButton(_ text: String) -> Bool {
 }
 
 // `--check`: report Accessibility trust status and exit without polling.
+// Note: when run from a Terminal with Accessibility permission, macOS inherits the
+// terminal's TCC grant. For real launchd trust, inspect `approver_trust=` in approver.log.
 if CommandLine.arguments.contains("--check") {
   let trusted = AXIsProcessTrusted()
   print(trusted ? "trusted" : "untrusted")
   exit(trusted ? 0 : 1)
 }
 
-let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-var trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+var trusted = AXIsProcessTrusted()
+fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
+
 if !trusted {
-  for _ in 0..<30 {
-    usleep(1_000_000)
-    if AXIsProcessTrusted() {
-      trusted = true
-      break
-    }
+  // Prompt once so macOS registers GeminiApprover.app in System Settings -> Accessibility.
+  let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+  _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+  while !AXIsProcessTrusted() {
+    usleep(500_000)
   }
+  trusted = true
+  fputs("[\(ts())] approver_trust=true\n", stderr)
 }
 
 fputs("[\(ts())] GeminiApprover started trusted=\(trusted)\n", stderr)
-if !trusted {
-  fputs("[\(ts())] WARNING: Accessibility permission not granted to GeminiApprover.app\n", stderr)
-}
 
 // Watchdog: exit if Accessibility IPC stalls for >15s; launchd KeepAlive restarts it cleanly.
 var lastBeat = Date()
