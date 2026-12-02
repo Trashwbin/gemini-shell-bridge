@@ -1,12 +1,11 @@
 #!/bin/bash
 # Assemble GeminiShellBridge.app from prebuilt universal binary (default, no Xcode CLT needed)
 # or compile from app/main.swift when --compile is passed or host arch is missing from prebuilt.
+# Pass --update-prebuilt to also atomically update app/prebuilt/GeminiShellBridge (maintainer flow).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP="$DIR/GeminiShellBridge.app"
-MACOS="$APP/Contents/MacOS"
-RESOURCES="$APP/Contents/Resources"
 PREBUILT="$DIR/prebuilt/GeminiShellBridge"
 HOST_ARCH="$(uname -m)"
 
@@ -22,40 +21,72 @@ prebuilt_supports_host() {
 }
 
 COMPILE=0
-if [ "${1:-}" = "--compile" ] || ! prebuilt_supports_host; then
+UPDATE_PREBUILT=0
+for arg in "$@"; do
+  case "$arg" in
+    --compile) COMPILE=1 ;;
+    --update-prebuilt) COMPILE=1; UPDATE_PREBUILT=1 ;;
+    *)
+      echo "usage: $0 [--compile] [--update-prebuilt]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$COMPILE" = "0" ] && ! prebuilt_supports_host; then
   COMPILE=1
 fi
 
+TMP_DIR="$(mktemp -d /tmp/gsb_build.XXXXXX)"
+STAGE_APP="$DIR/.GeminiShellBridge.app.staging.$$"
+trap 'rm -rf "$TMP_DIR" "$STAGE_APP"' EXIT
+
+SRC_BIN="$PREBUILT"
 if [ "$COMPILE" = "1" ]; then
-  if ! command -v swiftc >/dev/null 2>&1; then
-    echo "error: swiftc not found; install Xcode Command Line Tools (xcode-select --install) to compile for $HOST_ARCH." >&2
+  if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
+    echo "error: Xcode Command Line Tools (swiftc) not found; run 'xcode-select --install' to compile for $HOST_ARCH." >&2
     exit 1
   fi
-  mkdir -p "$DIR/prebuilt"
-  tmp_arm64="$(mktemp /tmp/gsb_arm64.XXXXXX)"
-  tmp_x86_64="$(mktemp /tmp/gsb_x86_64.XXXXXX)"
-  trap 'rm -f "$tmp_arm64" "$tmp_x86_64"' EXIT
-  if swiftc -O -target arm64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_arm64" 2>/dev/null \
-     && swiftc -O -target x86_64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_x86_64" 2>/dev/null; then
-    lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$PREBUILT"
+  tmp_arm64="$TMP_DIR/arm64"
+  tmp_x86_64="$TMP_DIR/x86_64"
+  tmp_out="$TMP_DIR/GeminiShellBridge"
+  if swiftc -O -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_arm64" 2>/dev/null \
+     && swiftc -O -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_x86_64" 2>/dev/null; then
+    lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
   else
-    swiftc -O "$DIR/main.swift" -o "$PREBUILT"
+    swiftc -O -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "$DIR/main.swift" -o "$tmp_out"
   fi
-  chmod +x "$PREBUILT"
+  chmod +x "$tmp_out"
+  if [ "$UPDATE_PREBUILT" = "1" ]; then
+    mkdir -p "$DIR/prebuilt"
+    cp "$tmp_out" "$DIR/prebuilt/.GeminiShellBridge.tmp.$$"
+    chmod +x "$DIR/prebuilt/.GeminiShellBridge.tmp.$$"
+    mv -f "$DIR/prebuilt/.GeminiShellBridge.tmp.$$" "$PREBUILT"
+    SRC_BIN="$PREBUILT"
+  else
+    SRC_BIN="$tmp_out"
+  fi
 fi
 
-PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$PREBUILT" | awk '{print $1}')"
+if [ -f "$PREBUILT" ]; then
+  PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$PREBUILT" | awk '{print $1}')"
+else
+  PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$SRC_BIN" | awk '{print $1}')"
+fi
 
-rm -rf "$APP"
+MACOS="$STAGE_APP/Contents/MacOS"
+RESOURCES="$STAGE_APP/Contents/Resources"
 mkdir -p "$MACOS" "$RESOURCES"
-cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$APP/Contents/Info.plist"
-cp "$PREBUILT" "$MACOS/GeminiShellBridge"
+cp "$DIR/Info.plist" "$STAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$STAGE_APP/Contents/Info.plist"
+cp "$SRC_BIN" "$MACOS/GeminiShellBridge"
 chmod +x "$MACOS/GeminiShellBridge"
 if [ -f "$DIR/AppIcon.icns" ]; then
   cp "$DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
 
-/usr/bin/codesign -s - --force --deep "$APP" 2>/dev/null || true
+/usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
+rm -rf "$APP"
+mv "$STAGE_APP" "$APP"
 echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12})"
