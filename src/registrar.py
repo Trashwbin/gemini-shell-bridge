@@ -48,19 +48,31 @@ def backup_store(keep: int = MAX_BACKUPS) -> Path:
 def inspect_registration() -> dict | None:
     if not config.GEMINI_STORE.exists():
         return None
-    con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
     try:
-        row = con.execute(
-            """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, length(ZSUPPORTEDOPERATIONSDATA)
-                 from ZPERSISTENTCUSTOMLOCALMCPSERVER
-                where ZID=? or ZNAME=?""",
-            (config.SERVER_ID, config.SERVER_NAME),
-        ).fetchone()
-    finally:
-        con.close()
+        con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = con.execute(
+                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, length(ZSUPPORTEDOPERATIONSDATA)
+                     from ZPERSISTENTCUSTOMLOCALMCPSERVER
+                    where ZID=? or ZNAME=?
+                 order by case when ZID=? then 0 else 1 end
+                    limit 1""",
+                (config.SERVER_ID, config.SERVER_NAME, config.SERVER_ID),
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
     if not row:
         return None
-    sandbox = json.loads(row[3].decode("utf-8")) if row[3] else {}
+    sandbox: dict = {}
+    if row[3]:
+        try:
+            parsed = json.loads(row[3].decode("utf-8"))
+            if isinstance(parsed, dict):
+                sandbox = parsed
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            sandbox = {}
     return {
         "id": row[0],
         "name": row[1],
@@ -100,17 +112,22 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
     try:
         cur = con.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        row = cur.execute(
-            "select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER where ZID=? or ZNAME=?",
-            (config.SERVER_ID, config.SERVER_NAME),
-        ).fetchone()
+        rows = cur.execute(
+            """select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER
+                where ZID=? or ZNAME=?
+             order by case when ZID=? then 0 else 1 end, Z_PK asc""",
+            (config.SERVER_ID, config.SERVER_NAME, config.SERVER_ID),
+        ).fetchall()
 
-        if row:
-            pk = row[0]
+        if rows:
+            pk = rows[0][0]
+            # Remove duplicate same-name rows before updating so UNIQUE(ZID) never collides.
+            for (dup_pk,) in rows[1:]:
+                cur.execute("delete from ZPERSISTENTCUSTOMLOCALMCPSERVER where Z_PK=?", (dup_pk,))
             cur.execute(
                 """update ZPERSISTENTCUSTOMLOCALMCPSERVER
-                      set ZID=?, ZNAME=?, ZCOMMAND=?, ZARGUMENTS=?, ZENVIRONMENTVARIABLES=?,
-                          ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
+                      set Z_OPT=COALESCE(Z_OPT, 0) + 1, ZID=?, ZNAME=?, ZCOMMAND=?, ZARGUMENTS=?,
+                          ZENVIRONMENTVARIABLES=?, ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
                     where Z_PK=?""",
                 (
                     config.SERVER_ID,
