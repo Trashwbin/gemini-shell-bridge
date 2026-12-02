@@ -122,13 +122,14 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
 
     print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
     print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-    print(f"  2. Add & enable: {config.APP_BUNDLE}", file=sys.stderr)
+    print(f"  2. Enable '{config.APP_BUNDLE_NAME}' in the list (or click '+' to add {config.APP_BUNDLE})", file=sys.stderr)
     print(
-        "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then add it again.",
+        "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
         file=sys.stderr,
     )
+    # Register GeminiShellBridge.app into System Settings -> Accessibility once via LaunchServices.
+    run(["open", "-n", "-a", str(config.APP_BUNDLE), "--args", "prompt"])
     run(["open", AX_PREF_URL])
-    run(["open", "-R", str(config.APP_BUNDLE)])
 
     if not sys.stdin.isatty():
         bootout_agent(config.APPROVER_LABEL)

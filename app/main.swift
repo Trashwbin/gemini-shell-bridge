@@ -259,9 +259,15 @@ case "helper":
     exit(2)
   }
   runHelperMode(scriptPath: args[1])
+case "prompt":
+  // Trigger macOS once under GeminiShellBridge.app's own bundle identity so it appears in
+  // System Settings -> Privacy & Security -> Accessibility automatically.
+  let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+  let ok = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+  exit(ok ? 0 : 1)
 case "approver", nil:
   runApproverMode()
 default:
-  fputs("usage: GeminiShellBridge [helper <script.py> | approver | --check]\n", stderr)
+  fputs("usage: GeminiShellBridge [helper <script.py> | approver | prompt | --check]\n", stderr)
   exit(2)
 }
