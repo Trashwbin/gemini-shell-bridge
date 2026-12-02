@@ -428,6 +428,7 @@ def cmd_start(dangerous: bool = False) -> int:
 
 
 def cmd_stop() -> int:
+    config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
     if agent_loaded(config.APPROVER_LABEL):
         bootout_agent(config.APPROVER_LABEL)
         print("approver : stopped")
