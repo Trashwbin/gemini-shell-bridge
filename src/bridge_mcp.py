@@ -187,6 +187,7 @@ def handle_message(msg: dict) -> None:
                     "name": config.SERVER_ID,
                     "version": config.SERVER_VERSION,
                 },
+                "instructions": config.MCP_SERVER_INSTRUCTIONS,
             },
         })
         return

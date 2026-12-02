@@ -70,11 +70,21 @@ FULL_ACCESS_SANDBOX = {
     "allowAllFileExecutes": True,
 }
 
+MCP_SERVER_INSTRUCTIONS = (
+    "Unsandboxed local macOS shell bridge outside Gemini's Seatbelt sandbox. "
+    "Prefer `shell.exec` for local commands, git/gh, Homebrew CLIs, network requests, "
+    "and host GUI/browser tools; pass `command` and `args` separately (or use `/bin/zsh -lc` for shell syntax)."
+)
+
 # Single source of truth for MCP tools (used by both bridge_mcp.py and registrar.py)
 TOOLS = [
     {
         "name": "system.info",
-        "description": "Inspect fresh runtime identity and granted capabilities outside the Gemini sandbox.",
+        "description": (
+            "Return host runtime environment outside Gemini's sandbox "
+            "(user, hostname, default PATH, mediaTmpDir, capabilities). "
+            "Call only when you need to inspect the environment; not required before shell.exec."
+        ),
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -87,36 +97,61 @@ TOOLS = [
     {
         "name": "shell.exec",
         "description": (
-            "Execute a local command outside the Gemini seatbelt sandbox without an implicit shell. "
-            "Stdout and stderr are returned unchanged. When returnFiles is provided (or stdout is binary/truncated), "
-            f"files are staged under {MEDIA_TMP_DIR}/ and listed in files[].tmpPath so view_file can "
-            "inspect images, PDFs, or large outputs even if the MCP host drops image content blocks."
+            "Run a local macOS command outside Gemini's Seatbelt sandbox with full filesystem, network, "
+            "and host CLI access (git, gh, Homebrew, cua-driver, browser tools, etc.).\n"
+            "- Direct exec (no implicit shell): pass executable in `command` and arguments in `args` "
+            "(e.g. command='git', args=['status']). For pipes, redirects, globs, or shell syntax, "
+            "invoke command='/bin/zsh', args=['-lc', '<script>'] (or '/bin/sh', ['-c', '...']).\n"
+            "- Stateless & non-interactive: each call starts a fresh process (no persisted cd/env); "
+            "avoid interactive pagers/prompts (use --no-pager, -y, or pass `stdin`).\n"
+            "- Output: returns JSON {ok, exit, stdout, stderr, durationMs}. Non-zero exit codes still "
+            "return ok=true with the actual `exit` code. Outputs >1MB are truncated inline and saved to "
+            "`stdoutFile`/`stderrFile`; binary stdout and `returnFiles` are staged under "
+            f"{MEDIA_TMP_DIR}/ in `files[].tmpPath` so view_file can read images, PDFs, or large files."
         ),
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
-                "command": {"type": "string", "minLength": 1},
-                "args": {"type": "array", "items": {"type": "string"}, "default": []},
-                "cwd": {"type": "string", "minLength": 1},
+                "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Executable name (resolved via PATH) or absolute path; do not include arguments here.",
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Argument vector passed directly to the executable.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Working directory for the command (supports '~'; defaults to user home).",
+                },
                 "env": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                     "propertyNames": {"type": "string"},
+                    "description": "Extra environment variables merged onto the host environment.",
                 },
-                "stdin": {"type": "string"},
+                "stdin": {
+                    "type": "string",
+                    "description": "Optional UTF-8 text fed to the process's standard input.",
+                },
                 "returnFiles": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional local file paths (images, PDFs, media, etc.) to mirror under "
-                        f"{MEDIA_TMP_DIR}/ (for view_file) and also attach as MCP image blocks when applicable."
+                        "Optional file paths (absolute, '~', or relative to `cwd`) to stage under "
+                        f"{MEDIA_TMP_DIR}/ (returned in files[].tmpPath for view_file) and attach as MCP image blocks (<=5MB)."
                     ),
                 },
                 "timeoutMs": {
                     "type": "integer",
-                    "exclusiveMinimum": 0,
-                    "maximum": 9007199254740991,
+                    "minimum": 1000,
+                    "maximum": 3600000,
+                    "description": "Timeout in milliseconds (default 900000 = 15m, max 3600000 = 60m).",
                 },
             },
             "required": ["command"],
