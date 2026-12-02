@@ -113,6 +113,7 @@ def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
 def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance)."""
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
 
     restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
@@ -203,11 +204,21 @@ def render_template(template_name: str, dest: Path) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
+
+
 def cmd_install(rebuild: bool = False) -> int:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
+
+    # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
+    bootout_agent(config.APPROVER_LABEL)
+    bootout_agent(config.HELPER_LABEL)
 
     # Build GeminiShellBridge.app only if missing or --rebuild explicitly requested (preserves TCC grants)
     if rebuild or not config.APP_BIN.exists():
@@ -218,6 +229,7 @@ def cmd_install(rebuild: bool = False) -> int:
         if res.returncode != 0:
             print(f"error: app build failed:\n{res.stderr}", file=sys.stderr)
             return 1
+        run([LSREGISTER, "-f", str(config.APP_BUNDLE)])
         print(f"app      : built ({config.APP_BUNDLE})")
         if rebuild:
             run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
@@ -228,8 +240,6 @@ def cmd_install(rebuild: bool = False) -> int:
     render_template(f"{config.HELPER_LABEL}.plist", config.HELPER_PLIST)
     render_template(f"{config.APPROVER_LABEL}.plist", config.APPROVER_PLIST)
 
-    bootout_agent(config.APPROVER_LABEL)
-    bootout_agent(config.HELPER_LABEL)
     bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
