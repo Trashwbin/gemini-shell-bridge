@@ -12,10 +12,11 @@ HOST_ARCH="$(uname -m)"
 
 prebuilt_supports_host() {
   [ -x "$PREBUILT" ] || return 1
-  local archs
-  archs="$(lipo -archs "$PREBUILT" 2>/dev/null || true)"
-  case " $archs " in
-    *" $HOST_ARCH "*) return 0 ;;
+  # Use native /usr/bin/file (not /usr/bin/lipo, which is an xcrun shim requiring Xcode CLT).
+  local desc
+  desc="$(/usr/bin/file -b "$PREBUILT" 2>/dev/null || true)"
+  case "$desc" in
+    *"$HOST_ARCH"*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -43,14 +44,18 @@ if [ "$COMPILE" = "1" ]; then
   chmod +x "$PREBUILT"
 fi
 
+PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$PREBUILT" | awk '{print $1}')"
+
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$APP/Contents/Info.plist"
 cp "$PREBUILT" "$MACOS/GeminiShellBridge"
 chmod +x "$MACOS/GeminiShellBridge"
 if [ -f "$DIR/AppIcon.icns" ]; then
   cp "$DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
 
-codesign -s - --force --deep "$APP" 2>/dev/null || true
-echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ))"
+/usr/bin/codesign -s - --force --deep "$APP" 2>/dev/null || true
+echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12})"
