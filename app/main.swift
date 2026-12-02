@@ -112,21 +112,6 @@ func parentOf(_ element: AXUIElement) -> AXUIElement? {
   return (raw as! AXUIElement)
 }
 
-func elementTexts(_ element: AXUIElement) -> [String] {
-  var result: [String] = []
-  for key in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
-    let v = attr(element, key)
-    if !v.isEmpty && !result.contains(v) {
-      result.append(v)
-    }
-  }
-  return result
-}
-
-func elementText(_ element: AXUIElement) -> String {
-  return elementTexts(element).first ?? ""
-}
-
 func hasPressAction(_ element: AXUIElement) -> Bool {
   var actions: CFArray?
   guard AXUIElementCopyActionNames(element, &actions) == .success,
@@ -134,21 +119,6 @@ func hasPressAction(_ element: AXUIElement) -> Bool {
     return false
   }
   return list.contains(kAXPressAction as String)
-}
-
-func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement], _ limit: Int, _ maxDepth: Int = 28) {
-  if out.count >= limit { return }
-  out.append(element)
-  if depth >= maxDepth { return }
-  var children: CFTypeRef?
-  AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
-  if let list = children as? [AXUIElement] {
-    // Walk bottom-up so newest consent cards at the bottom of long chats are never truncated by limit.
-    for child in list.reversed() {
-      if out.count >= limit { return }
-      walk(child, depth + 1, &out, limit, maxDepth)
-    }
-  }
 }
 
 /// Discover live Gemini Mac App PIDs directly from WindowServer (never relies on stale NSWorkspace cache).
@@ -205,8 +175,96 @@ func isConsentDetail(_ text: String) -> Bool {
     || text.contains("正在等待输入") || text.contains("需要输入内容")
 }
 
-func isClickableButton(_ element: AXUIElement) -> Bool {
-  let role = attr(element, kAXRoleAttribute)
+let scanAttrs: CFArray = [
+  kAXRoleAttribute as CFString,
+  kAXIdentifierAttribute as CFString,
+  kAXDescriptionAttribute as CFString,
+  kAXTitleAttribute as CFString,
+  kAXChildrenAttribute as CFString,
+] as CFArray
+
+let cardAttrs: CFArray = [
+  kAXRoleAttribute as CFString,
+  kAXDescriptionAttribute as CFString,
+  kAXTitleAttribute as CFString,
+  kAXValueAttribute as CFString,
+  kAXChildrenAttribute as CFString,
+] as CFArray
+
+struct ScanNode {
+  let role: String
+  let identifier: String
+  let description: String
+  let title: String
+  let children: [AXUIElement]
+
+  var texts: [String] {
+    var out: [String] = []
+    if !description.isEmpty { out.append(description) }
+    if !title.isEmpty && title != description { out.append(title) }
+    return out
+  }
+}
+
+struct CardNode {
+  let role: String
+  let texts: [String]
+  let children: [AXUIElement]
+}
+
+func fetchScanNode(_ element: AXUIElement) -> ScanNode? {
+  var rawValues: CFArray?
+  let err = AXUIElementCopyMultipleAttributeValues(
+    element, scanAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
+  )
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 5 else {
+    return nil
+  }
+  return ScanNode(
+    role: (arr[0] as? String) ?? "",
+    identifier: (arr[1] as? String) ?? "",
+    description: (arr[2] as? String) ?? "",
+    title: (arr[3] as? String) ?? "",
+    children: (arr[4] as? [AXUIElement]) ?? []
+  )
+}
+
+func fetchCardNode(_ element: AXUIElement) -> CardNode? {
+  var rawValues: CFArray?
+  let err = AXUIElementCopyMultipleAttributeValues(
+    element, cardAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
+  )
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 5 else {
+    return nil
+  }
+  var texts: [String] = []
+  for idx in 1...3 {
+    if let s = arr[idx] as? String, !s.isEmpty, !texts.contains(s) {
+      texts.append(s)
+    }
+  }
+  return CardNode(
+    role: (arr[0] as? String) ?? "",
+    texts: texts,
+    children: (arr[4] as? [AXUIElement]) ?? []
+  )
+}
+
+func shouldPruneSubtree(_ node: ScanNode) -> Bool {
+  if node.identifier.hasPrefix("sidebar.") { return true }
+  if node.description.hasPrefix("对话轮次导航") { return true }
+  if node.role == (kAXMenuBarRole as String)
+    || node.role == (kAXToolbarRole as String)
+    || node.role == (kAXScrollBarRole as String)
+    || node.role == (kAXSplitterRole as String)
+    || node.role == (kAXMenuRole as String)
+  {
+    return true
+  }
+  return false
+}
+
+func isClickableRole(_ element: AXUIElement, role: String) -> Bool {
   if role == (kAXButtonRole as String) { return true }
   // Never treat settings toggles/checkboxes/menus as consent buttons.
   let excludedRoles: Set<String> = [
@@ -215,6 +273,10 @@ func isClickableButton(_ element: AXUIElement) -> Bool {
     kAXDisclosureTriangleRole as String,
     kAXPopUpButtonRole as String,
     kAXMenuItemRole as String,
+    kAXStaticTextRole as String,
+    kAXTextFieldRole as String,
+    kAXTextAreaRole as String,
+    kAXImageRole as String,
     "AXSwitch",
   ]
   if excludedRoles.contains(role) { return false }
@@ -259,54 +321,63 @@ func matchesCancelLabel(_ text: String) -> Bool {
     || norm.hasPrefix("don't allow,")
 }
 
-func matchedAllowLabel(_ element: AXUIElement, _ texts: [String]) -> String? {
-  guard let match = texts.first(where: matchesAllowLabel), isClickableButton(element) else {
+func matchedAllowLabel(_ element: AXUIElement, role: String, texts: [String]) -> String? {
+  guard let match = texts.first(where: matchesAllowLabel), isClickableRole(element, role: role) else {
     return nil
   }
   return match
 }
 
-func isCancelButton(_ element: AXUIElement, _ texts: [String]) -> Bool {
+func isCancelButton(_ element: AXUIElement, role: String, texts: [String]) -> Bool {
   guard texts.contains(where: matchesCancelLabel) else { return false }
-  return isClickableButton(element)
+  return isClickableRole(element, role: role)
 }
 
 /// Verify that an Allow button belongs to a live tool-consent card (any built-in or custom MCP)
 /// by walking up at most 6 ancestor containers and requiring a paired Cancel/Deny button OR
-/// a consent prompt + detail block inside that same card subtree.
-func matchConsentCard(for allowBtn: AXUIElement) -> (title: String, detail: Bool, cancel: Bool)? {
+/// a consent prompt + detail block inside that same card subtree (using batched AX reads).
+func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title: String, detail: Bool, cancel: Bool)? {
   var cursor: AXUIElement? = allowBtn
   for _ in 0..<6 {
+    heartbeat.beat()
     guard let parent = cursor.flatMap({ parentOf($0) }) else { break }
-    let role = attr(parent, kAXRoleAttribute)
-    if role == (kAXWindowRole as String) || role == (kAXApplicationRole as String) {
+    let parentRole = attr(parent, kAXRoleAttribute)
+    if parentRole == (kAXWindowRole as String) || parentRole == (kAXApplicationRole as String) {
       break
     }
-    var subElements: [AXUIElement] = []
-    walk(parent, 0, &subElements, 250, 10)
 
     var title = ""
     var hasDetail = false
     var hasCancel = false
-    for el in subElements {
-      let texts = elementTexts(el)
-      if texts.isEmpty { continue }
-      if !hasCancel && isCancelButton(el, texts) {
-        hasCancel = true
-        continue
-      }
-      if matchedAllowLabel(el, texts) != nil {
-        continue
-      }
-      for text in texts {
-        if title.isEmpty && isConsentPrompt(text) {
-          title = text
+    var visited = 0
+
+    func scanCard(_ el: AXUIElement, _ depth: Int) {
+      if visited >= 160 || depth > 10 { return }
+      visited += 1
+      if visited % 20 == 0 { heartbeat.beat() }
+      guard let node = fetchCardNode(el) else { return }
+      if !node.texts.isEmpty {
+        if !hasCancel && isCancelButton(el, role: node.role, texts: node.texts) {
+          hasCancel = true
+        } else if matchedAllowLabel(el, role: node.role, texts: node.texts) == nil {
+          for text in node.texts {
+            if title.isEmpty && isConsentPrompt(text) {
+              title = text
+            }
+            if !hasDetail && isConsentDetail(text) {
+              hasDetail = true
+            }
+          }
         }
-        if !hasDetail && isConsentDetail(text) {
-          hasDetail = true
-        }
+      }
+      if hasCancel && !title.isEmpty && hasDetail { return }
+      for child in node.children.reversed() {
+        if visited >= 160 || (hasCancel && !title.isEmpty && hasDetail) { return }
+        scanCard(child, depth + 1)
       }
     }
+
+    scanCard(parent, 0)
     // Any Gemini tool-consent card has a paired Cancel/Deny button alongside Allow, or prompt + detail.
     if hasCancel || (!title.isEmpty && hasDetail) {
       let label = title.isEmpty ? "<consent-card>" : title
@@ -330,7 +401,7 @@ func runApproverMode() -> Never {
 
   fputs("[\(ts())] GeminiShellBridge approver started trusted=true\n", stderr)
 
-  // Watchdog: exit if Accessibility IPC stalls for >15s; launchd KeepAlive restarts it cleanly.
+  // Watchdog: exit if Accessibility IPC genuinely deadlocks for >15s; launchd KeepAlive restarts cleanly.
   let heartbeat = Heartbeat()
   let watchdog = Thread {
     while true {
@@ -350,6 +421,7 @@ func runApproverMode() -> Never {
   while true {
     autoreleasepool {
       RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+      heartbeat.beat()
       if !AXIsProcessTrusted() {
         fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
         while true {
@@ -368,54 +440,65 @@ func runApproverMode() -> Never {
         AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
 
         for window in (rawWindows as? [AXUIElement]) ?? [] {
-          var elements: [AXUIElement] = []
-          walk(window, 0, &elements, 4000)
-
-          var candidates: [(AXUIElement, String)] = []
-          var anyActivePrompt = ""
-
-          for el in elements {
-            let texts = elementTexts(el)
-            if texts.isEmpty { continue }
-            if anyActivePrompt.isEmpty, let prompt = texts.first(where: isConsentPrompt) {
-              anyActivePrompt = prompt
-            }
-            if let label = matchedAllowLabel(el, texts) {
-              candidates.append((el, label))
-            }
-          }
-
-          // Candidates are already ordered newest-first from bottom-up walk; require same-card consent signals.
+          var visited = 0
+          var allowCandidates = 0
           var clicked = false
-          for (btn, allowLabel) in candidates {
-            guard let card = matchConsentCard(for: btn) else { continue }
-            let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
-            if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
-              clicked = true
-              continue
+          var skippedCooldown = false
+          let scanStart = Date()
+
+          // Bottom-up walk with single-IPC batched attributes, pruning sidebars/turn-nav, and early exit on click.
+          func scanWindow(_ el: AXUIElement, _ depth: Int) {
+            if clicked || visited >= 2500 || depth > 28 { return }
+            if visited > 0 && visited % 20 == 0 {
+              heartbeat.beat()
+              if Date().timeIntervalSince(scanStart) > 12.0 { return }
             }
-            let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-            if err == .success {
-              recentClicks[dedupeKey] = now
-              approvedCount += 1
-              clicked = true
-              fputs(
-                "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=0\n",
-                stderr
-              )
-              break
-            } else {
-              fputs(
-                "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
-                stderr
-              )
+            visited += 1
+            guard let node = fetchScanNode(el) else { return }
+            if depth > 0 && shouldPruneSubtree(node) { return }
+
+            let texts = node.texts
+            if !texts.isEmpty, let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts) {
+              allowCandidates += 1
+              if let card = matchConsentCard(for: el, heartbeat: heartbeat) {
+                let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
+                if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
+                  skippedCooldown = true
+                } else {
+                  let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+                  if err == .success {
+                    recentClicks[dedupeKey] = now
+                    approvedCount += 1
+                    clicked = true
+                    let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+                    fputs(
+                      "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                      stderr
+                    )
+                    return
+                  } else {
+                    fputs(
+                      "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
+                      stderr
+                    )
+                  }
+                }
+              }
+            }
+
+            for child in node.children.reversed() {
+              if clicked || visited >= 2500 { return }
+              scanWindow(child, depth + 1)
             }
           }
 
-          if !clicked && !anyActivePrompt.isEmpty && now.timeIntervalSince(lastPendingLog) > 5 {
+          scanWindow(window, 0)
+
+          if !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
             lastPendingLog = now
+            let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
             fputs(
-              "[\(ts())] [pending] pid=\(pid) title=[\(anyActivePrompt.prefix(80))] allowCandidates=\(candidates.count) nodes=\(elements.count)\n",
+              "[\(ts())] [pending] pid=\(pid) allowCandidates=\(allowCandidates) nodes=\(visited) ms=\(elapsedMs)\n",
               stderr
             )
           }
