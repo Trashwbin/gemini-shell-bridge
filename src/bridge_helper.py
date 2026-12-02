@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unsandboxed local command executor daemon for gemini-mcp-kit.
+"""Unsandboxed local command executor daemon for gemini-shell-bridge.
 
 Runs as a LaunchAgent outside Gemini's seatbelt sandbox and listens on a
 user-private Unix domain socket (0600) with newline-delimited JSON.
@@ -107,7 +107,7 @@ def is_binary_payload(data: bytes) -> bool:
 
 
 def stage_files(paths: list[str]) -> tuple[list[dict], list[dict], list[str]]:
-    """Mirror requested files into /tmp/gemini-mcp-kit/media/ and collect inline image payloads."""
+    """Mirror requested files into /tmp/gemini-shell-bridge/media/ and collect inline image payloads."""
     files: list[dict] = []
     inline_images: list[dict] = []
     errors: list[str] = []

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Unified CLI for gemini-mcp-kit.
+"""Unified CLI for gemini-shell-bridge.
 
 Usage:
-  ./gemini                                     Start Gemini with sandbox-free bridge (manual approval)
-  ./gemini --dangerously-skip-permissions      Start Gemini + auto-approver (dangerous mode)
-  ./gemini stop                                Stop auto-approver (keeps bridge helper running)
+  ./gemini                                     Start Gemini with unsandboxed shell bridge (manual approval)
+  ./gemini --dangerously-skip-permissions      Start Gemini in full-access auto-approve mode
+  ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
-  ./gemini install [--rebuild]                 Install LaunchAgents & build GeminiApprover.app
+  ./gemini install [--rebuild]                 Install LaunchAgents & build GeminiShellBridge.app
   ./gemini uninstall                           Unload LaunchAgents, remove connector & socket
 """
 from __future__ import annotations
@@ -91,9 +91,9 @@ def latest_approver_log_trust() -> bool | None:
     except OSError:
         return None
     for line in reversed(lines):
-        if "approver_trust=true" in line or "GeminiApprover started trusted=true" in line:
+        if "approver_trust=true" in line or "approver started trusted=true" in line:
             return True
-        if "approver_trust=false" in line or "GeminiApprover started trusted=false" in line:
+        if "approver_trust=false" in line or "approver started trusted=false" in line:
             return False
     return None
 
@@ -111,11 +111,7 @@ def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
 
 
 def require_approver_accessibility(wait_seconds: int = 120) -> bool:
-    """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance).
-
-    Starts/restarts the LaunchAgent so macOS evaluates GeminiApprover.app's own TCC grant,
-    never the caller terminal's grant. Refuses to proceed unless trusted=true is observed.
-    """
+    """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance)."""
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
 
@@ -126,17 +122,17 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
 
     print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
     print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-    print(f"  2. Add & enable: {config.APPROVER_APP}", file=sys.stderr)
+    print(f"  2. Add & enable: {config.APP_BUNDLE}", file=sys.stderr)
     print(
-        "  note: if GeminiApprover is already listed & ON, it is a stale build — select it, click '-', then add it again.",
+        "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then add it again.",
         file=sys.stderr,
     )
     run(["open", AX_PREF_URL])
-    run(["open", "-R", str(config.APPROVER_APP)])
+    run(["open", "-R", str(config.APP_BUNDLE)])
 
     if not sys.stdin.isatty():
         bootout_agent(config.APPROVER_LABEL)
-        print("  refusing to enter dangerous mode without Accessibility permission.", file=sys.stderr)
+        print("  refusing to enter full-access mode without Accessibility permission.", file=sys.stderr)
         return False
 
     print(
@@ -158,7 +154,7 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
 
     bootout_agent(config.APPROVER_LABEL)
     print(
-        "error: Accessibility permission still not granted; refusing to enter dangerous mode.",
+        "error: Accessibility permission still not granted; refusing to enter full-access mode.",
         file=sys.stderr,
     )
     return False
@@ -193,19 +189,12 @@ def ping_helper() -> dict | None:
         s.close()
 
 
-def check_approver_trust() -> bool | None:
-    if not config.APPROVER_BIN.exists():
-        return None
-    res = run([str(config.APPROVER_BIN), "--check"])
-    return res.returncode == 0
-
-
 def render_template(template_name: str, dest: Path) -> None:
     tpl = (config.REPO_DIR / "templates" / template_name).read_text(encoding="utf-8")
     rendered = (
         tpl.replace("__REPO__", str(config.REPO_DIR))
         .replace("__HOME__", str(Path.home()))
-        .replace("__APPROVER_BIN__", str(config.APPROVER_BIN))
+        .replace("__APP_BIN__", str(config.APP_BIN))
         .replace("__HELPER_LOG__", str(config.HELPER_LOG))
         .replace("__APPROVER_LOG__", str(config.APPROVER_LOG))
     )
@@ -219,18 +208,18 @@ def cmd_install(rebuild: bool = False) -> int:
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
 
-    # Build GeminiApprover.app only if missing or --rebuild explicitly requested (preserves TCC grant)
-    if rebuild or not config.APPROVER_BIN.exists():
-        res = run([str(config.APPROVER_BUILD_SCRIPT)])
+    # Build GeminiShellBridge.app only if missing or --rebuild explicitly requested (preserves TCC grants)
+    if rebuild or not config.APP_BIN.exists():
+        res = run([str(config.APP_BUILD_SCRIPT)])
         if res.returncode != 0:
-            print(f"error: approver build failed:\n{res.stderr}", file=sys.stderr)
+            print(f"error: app build failed:\n{res.stderr}", file=sys.stderr)
             return 1
-        print(f"approver : built ({config.APPROVER_APP})")
+        print(f"app      : built ({config.APP_BUNDLE})")
         if rebuild:
-            run(["tccutil", "reset", "Accessibility", config.APPROVER_LABEL])
+            run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
             print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
     else:
-        print(f"approver : reused existing bundle ({config.APPROVER_APP})")
+        print(f"app      : reused existing bundle ({config.APP_BUNDLE})")
 
     render_template(f"{config.HELPER_LABEL}.plist", config.HELPER_PLIST)
     render_template(f"{config.APPROVER_LABEL}.plist", config.APPROVER_PLIST)
@@ -241,8 +230,8 @@ def cmd_install(rebuild: bool = False) -> int:
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
     print("\nNext:")
-    print("  ./gemini                                  # normal mode (manual tool approval)")
-    print("  ./gemini --dangerously-skip-permissions   # auto-approve mode")
+    print("  ./gemini                                  # safe mode (manual tool approval)")
+    print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
     return 0
 
 
@@ -264,14 +253,14 @@ def cmd_uninstall() -> int:
 
 
 def cmd_start(dangerous: bool = False) -> int:
-    print(f"{config.APP_NAME} ({'DANGEROUS auto-approve' if dangerous else 'safe manual-approve'})")
+    print(f"{config.APP_NAME} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
     if not config.HELPER_PLIST.exists():
         print("error: not installed. Run ./gemini install first.", file=sys.stderr)
         return 1
 
     if dangerous:
-        if not config.APPROVER_BIN.exists():
-            print("error: GeminiApprover.app missing. Run ./gemini install.", file=sys.stderr)
+        if not config.APP_BIN.exists():
+            print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
             return 1
         if not require_approver_accessibility():
             return 1
@@ -314,14 +303,19 @@ def cmd_status() -> int:
     trusted = latest_approver_log_trust()
     trust_text = (
         "not built"
-        if not config.APPROVER_BIN.exists()
-        else ("trusted (launchd)" if trusted is True else ("untrusted (launchd)" if trusted is False else "unknown (not yet launched)"))
+        if not config.APP_BIN.exists()
+        else (
+            "trusted (launchd)"
+            if trusted is True
+            else ("untrusted (launchd)" if trusted is False else "unknown (not yet launched)")
+        )
     )
 
     print(f"repo      : {config.REPO_DIR}")
+    print(f"app       : {config.APP_BUNDLE if config.APP_BIN.exists() else 'not built'}")
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'present' if sock_ok else 'missing'}")
-    print(f"approver  : {'ACTIVE (dangerous mode)' if approver_ok else 'off (safe mode)'}")
+    print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
     print(f"ax trust  : {trust_text}")
     if reg:
         print(f"connector : {reg['name']} ({reg['id']}) -> {reg['command']}")
@@ -333,7 +327,7 @@ def cmd_status() -> int:
 
 def cmd_doctor() -> int:
     issues = 0
-    print("gemini-mcp-kit doctor")
+    print(f"{config.APP_NAME} doctor")
 
     def check(label: str, ok: bool, detail: str) -> None:
         nonlocal issues
@@ -343,6 +337,7 @@ def cmd_doctor() -> int:
         print(f"  [{mark}] {label}: {detail}")
 
     check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
+    check("companion app", config.APP_BIN.exists(), str(config.APP_BUNDLE))
     check("helper agent", agent_running(config.HELPER_LABEL), config.HELPER_LABEL)
     ping = ping_helper()
     check(
@@ -357,14 +352,13 @@ def cmd_doctor() -> int:
         bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
         f"{reg['name']} full_access={reg['full_access']}" if reg else "not registered",
     )
-    check("approver app", config.APPROVER_BIN.exists(), str(config.APPROVER_APP))
     trusted = latest_approver_log_trust()
     check(
         "accessibility",
         trusted is True,
-        "granted to GeminiApprover.app (verified via launchd)"
+        f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)"
         if trusted is True
-        else f"not yet verified under launchd for {config.APPROVER_APP} (only required for --dangerously-skip-permissions)",
+        else f"not yet verified under launchd for {config.APP_BUNDLE} (only required for --dangerously-skip-permissions)",
     )
     return 0 if issues == 0 else 1
 
@@ -372,14 +366,14 @@ def cmd_doctor() -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="./gemini",
-        description="Launch Gemini Mac App with an unsandboxed local MCP bridge.",
+        description="Launch Gemini Mac App with an unsandboxed local shell MCP bridge.",
     )
     p.add_argument(
         "--dangerously-skip-permissions",
         "--dangerous",
         dest="dangerous",
         action="store_true",
-        help="Enable auto-approver for Gemini tool consent dialogs (Claude Code style).",
+        help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
     sub = p.add_subparsers(dest="command")
 
@@ -389,14 +383,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--dangerous",
         dest="dangerous",
         action="store_true",
-        help="Enable auto-approver for Gemini tool consent dialogs.",
+        help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
 
-    p_install = sub.add_parser("install", help="Install LaunchAgents and build GeminiApprover.app.")
-    p_install.add_argument("--rebuild", action="store_true", help="Force rebuild GeminiApprover.app.")
+    p_install = sub.add_parser("install", help=f"Install LaunchAgents and build {config.APP_BUNDLE_NAME}.")
+    p_install.add_argument("--rebuild", action="store_true", help=f"Force rebuild {config.APP_BUNDLE_NAME}.")
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
-    sub.add_parser("stop", help="Stop the auto-approver (exit dangerous mode).")
+    sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
     sub.add_parser("status", help="Show current runtime status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
     return p

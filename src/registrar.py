@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Register or remove gemini-mcp-kit in Gemini Mac App's SwiftData MCP store."""
+"""Register or remove gemini-shell-bridge in Gemini Mac App's SwiftData MCP store."""
 from __future__ import annotations
 
 import argparse
@@ -176,7 +176,7 @@ def unregister(force: bool = False) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Manage gemini-mcp-kit entry in Gemini SwiftData store.")
+    ap = argparse.ArgumentParser(description="Manage gemini-shell-bridge entry in Gemini SwiftData store.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--remove", action="store_true")

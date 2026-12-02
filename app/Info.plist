@@ -5,13 +5,13 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>GeminiApprover</string>
+  <string>GeminiShellBridge</string>
   <key>CFBundleIdentifier</key>
-  <string>com.gemini-mcp-kit.approver</string>
+  <string>com.gemini-shell-bridge.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>GeminiApprover</string>
+  <string>GeminiShellBridge</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

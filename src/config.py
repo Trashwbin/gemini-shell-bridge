@@ -1,4 +1,4 @@
-"""Single source of truth for gemini-mcp-kit paths, identifiers, and MCP tool schemas."""
+"""Single source of truth for gemini-shell-bridge paths, identifiers, and MCP tool schemas."""
 from __future__ import annotations
 
 import base64
@@ -7,9 +7,12 @@ import os
 import plistlib
 from pathlib import Path
 
-APP_NAME = "gemini-mcp-kit"
-SERVER_ID = "gemini-mcp-kit"
-SERVER_NAME = "Gemini Bridge"
+APP_NAME = "gemini-shell-bridge"
+APP_BUNDLE_NAME = "GeminiShellBridge.app"
+APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
+
+SERVER_ID = "gemini-shell-bridge"
+SERVER_NAME = "Gemini Shell Bridge"
 SERVER_VERSION = "1.0.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -21,10 +24,10 @@ GEMINI_STORE = (
 )
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-bridge-mcp"
-APPROVER_APP = REPO_DIR / "approver" / "GeminiApprover.app"
-APPROVER_BIN = APPROVER_APP / "Contents" / "MacOS" / "GeminiApprover"
-APPROVER_BUILD_SCRIPT = REPO_DIR / "approver" / "build.sh"
+BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
+APP_BUNDLE = REPO_DIR / "app" / APP_BUNDLE_NAME
+APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "GeminiShellBridge"
+APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 
 DATA_DIR = Path.home() / "Library/Application Support" / APP_NAME
 BACKUP_DIR = DATA_DIR / "backups"
@@ -37,8 +40,8 @@ MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
 
 LAUNCH_AGENTS_DIR = Path.home() / "Library/LaunchAgents"
-HELPER_LABEL = "com.gemini-mcp-kit.helper"
-APPROVER_LABEL = "com.gemini-mcp-kit.approver"
+HELPER_LABEL = "com.gemini-shell-bridge.helper"
+APPROVER_LABEL = "com.gemini-shell-bridge.approver"
 HELPER_PLIST = LAUNCH_AGENTS_DIR / f"{HELPER_LABEL}.plist"
 APPROVER_PLIST = LAUNCH_AGENTS_DIR / f"{APPROVER_LABEL}.plist"
 
@@ -68,7 +71,7 @@ TOOLS = [
         "description": (
             "Execute a local command outside the Gemini seatbelt sandbox without an implicit shell. "
             "Stdout and stderr are returned unchanged. When returnFiles is provided (or stdout is binary/truncated), "
-            "files are staged under /tmp/gemini-mcp-kit/media/ and listed in files[].tmpPath so view_file can "
+            "files are staged under /tmp/gemini-shell-bridge/media/ and listed in files[].tmpPath so view_file can "
             "inspect images, PDFs, or large outputs even if the MCP host drops image content blocks."
         ),
         "inputSchema": {
@@ -89,7 +92,7 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": (
                         "Optional local file paths (images, PDFs, media, etc.) to mirror under "
-                        "/tmp/gemini-mcp-kit/media/ (for view_file) and also attach as MCP image blocks when applicable."
+                        "/tmp/gemini-shell-bridge/media/ (for view_file) and also attach as MCP image blocks when applicable."
                     ),
                 },
                 "timeoutMs": {

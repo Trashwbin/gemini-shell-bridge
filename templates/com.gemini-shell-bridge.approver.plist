@@ -3,22 +3,21 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.gemini-mcp-kit.helper</string>
+  <string>com.gemini-shell-bridge.approver</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
-    <string>-I</string>
-    <string>__REPO__/src/bridge_helper.py</string>
+    <string>__APP_BIN__</string>
+    <string>approver</string>
   </array>
   <key>RunAtLoad</key>
-  <true/>
+  <false/>
   <key>KeepAlive</key>
   <true/>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
-  <string>__HELPER_LOG__</string>
+  <string>__APPROVER_LOG__</string>
   <key>StandardErrorPath</key>
-  <string>__HELPER_LOG__</string>
+  <string>__APPROVER_LOG__</string>
 </dict>
 </plist>

@@ -2,4 +2,4 @@ __pycache__/
 *.pyc
 *.orig
 .DS_Store
-approver/GeminiApprover.app/
+app/GeminiShellBridge.app/

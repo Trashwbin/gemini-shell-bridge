@@ -1,1 +1,1 @@
-"""gemini-mcp-kit core package."""
+"""gemini-shell-bridge core package."""
