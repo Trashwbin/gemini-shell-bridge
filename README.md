@@ -9,7 +9,7 @@
 | **沙盒外桥接**（stdio MCP → Unix Socket → LaunchAgent） | 官方本地 MCP 缺少 `mach-lookup`，无法连 LaunchServices / Mach 服务 | 无沙盒本机 Shell，可直接驱动桌面控制（`cua-driver`）、浏览器（`ego-browser`）、读写 `Desktop`/`Documents`/`Downloads` |
 | **SwiftData 注入**（`registrar.py`） | 免手工改 UI 配置 | 自动注册 `Gemini Shell Bridge` 并开启文件与网络 Full Access |
 | **按需自动审批**（Accessibility API） | 工具调用每次都需人工点允许 | 支持 `--dangerously-skip-permissions` 完全访问模式，全程自动执行（默认安全模式关闭） |
-| **`/tmp` 双写兜底**（`stdin` + `returnFiles`） | 宿主会丢弃 MCP 返回的 `image` block、大输出截断 | 图片/PDF/二进制输出自动落盘 `/tmp/gemini-shell-bridge/media/`，配合 `view_file` 直接看图操作 |
+| **`/tmp` 双写兜底**（`stdin` + `returnFiles`） | 宿主会丢弃 MCP 返回的 `image` block、大输出截断 | 图片/PDF/二进制输出自动落盘 `/tmp/gemini-shell-bridge-<uid>/media/`，配合 `view_file` 直接看图操作 |
 
 ## 前置条件
 

@@ -192,13 +192,15 @@ def ping_helper() -> dict | None:
 
 
 def render_template(template_name: str, dest: Path) -> None:
+    from xml.sax.saxutils import escape as xml_escape
+
     tpl = (config.REPO_DIR / "templates" / template_name).read_text(encoding="utf-8")
     rendered = (
-        tpl.replace("__REPO__", str(config.REPO_DIR))
-        .replace("__HOME__", str(Path.home()))
-        .replace("__APP_BIN__", str(config.APP_BIN))
-        .replace("__HELPER_LOG__", str(config.HELPER_LOG))
-        .replace("__APPROVER_LOG__", str(config.APPROVER_LOG))
+        tpl.replace("__REPO__", xml_escape(str(config.REPO_DIR)))
+        .replace("__HOME__", xml_escape(str(Path.home())))
+        .replace("__APP_BIN__", xml_escape(str(config.APP_BIN)))
+        .replace("__HELPER_LOG__", xml_escape(str(config.HELPER_LOG)))
+        .replace("__APPROVER_LOG__", xml_escape(str(config.APPROVER_LOG)))
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(rendered, encoding="utf-8")

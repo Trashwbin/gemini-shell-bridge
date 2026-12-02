@@ -91,18 +91,26 @@ def handle_message(msg: dict) -> None:
                     "text": json.dumps(res.get("info", res), ensure_ascii=False),
                 })
             elif name == "shell.exec":
-                res = call_helper({
-                    "id": str(mid or "1"),
-                    "op": "exec",
-                    "command": args.get("command"),
-                    "args": args.get("args") or [],
-                    "cwd": args.get("cwd"),
-                    "env": args.get("env") or {},
-                    "stdin": args.get("stdin"),
-                    "returnFiles": args.get("returnFiles") or [],
-                    "returnImages": args.get("returnImages") or [],
-                    "timeoutMs": args.get("timeoutMs"),
-                })
+                timeout_ms = args.get("timeoutMs")
+                try:
+                    sock_timeout = min(max(int(timeout_ms), 1000), 3_600_000) / 1000.0 + 30.0 if timeout_ms else 930.0
+                except (TypeError, ValueError):
+                    sock_timeout = 930.0
+                res = call_helper(
+                    {
+                        "id": str(mid or "1"),
+                        "op": "exec",
+                        "command": args.get("command"),
+                        "args": args.get("args") or [],
+                        "cwd": args.get("cwd"),
+                        "env": args.get("env") or {},
+                        "stdin": args.get("stdin"),
+                        "returnFiles": args.get("returnFiles") or [],
+                        "returnImages": args.get("returnImages") or [],
+                        "timeoutMs": timeout_ms,
+                    },
+                    timeout=sock_timeout,
+                )
                 inline_images = res.pop("inlineImages", None) or []
                 content.append({
                     "type": "text",

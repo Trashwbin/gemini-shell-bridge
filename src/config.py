@@ -83,7 +83,7 @@ TOOLS = [
         "description": (
             "Execute a local command outside the Gemini seatbelt sandbox without an implicit shell. "
             "Stdout and stderr are returned unchanged. When returnFiles is provided (or stdout is binary/truncated), "
-            "files are staged under /tmp/gemini-shell-bridge/media/ and listed in files[].tmpPath so view_file can "
+            f"files are staged under {MEDIA_TMP_DIR}/ and listed in files[].tmpPath so view_file can "
             "inspect images, PDFs, or large outputs even if the MCP host drops image content blocks."
         ),
         "inputSchema": {
@@ -104,7 +104,7 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": (
                         "Optional local file paths (images, PDFs, media, etc.) to mirror under "
-                        "/tmp/gemini-shell-bridge/media/ (for view_file) and also attach as MCP image blocks when applicable."
+                        f"{MEDIA_TMP_DIR}/ (for view_file) and also attach as MCP image blocks when applicable."
                     ),
                 },
                 "timeoutMs": {

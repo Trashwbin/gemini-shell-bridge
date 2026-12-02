@@ -79,7 +79,8 @@ func attr(_ element: AXUIElement, _ key: String) -> String {
 func parentOf(_ element: AXUIElement) -> AXUIElement? {
   var value: CFTypeRef?
   guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &value) == .success,
-        let raw = value else {
+        let raw = value,
+        CFGetTypeID(raw) == AXUIElementGetTypeID() else {
     return nil
   }
   return (raw as! AXUIElement)

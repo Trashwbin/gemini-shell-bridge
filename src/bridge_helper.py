@@ -26,6 +26,7 @@ from src import config  # noqa: E402
 
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_CAPTURE_BYTES = 50 * 1024 * 1024
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024
 MAX_CONCURRENT_CONNS = 32
@@ -159,6 +160,18 @@ def _read_bounded_stream(stream, limit: int, out_buf: bytearray, capped_flag: li
             pass
 
 
+def _write_stdin(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def run_bounded_process(
     cmd: list[str],
     cwd: str,
@@ -190,14 +203,17 @@ def run_bounded_process(
     t_out.start()
     t_err.start()
 
+    t_in = None
+    if stdin_text is not None and proc.stdin is not None:
+        t_in = threading.Thread(
+            target=_write_stdin, args=(proc.stdin, stdin_text.encode("utf-8")), daemon=True
+        )
+        t_in.start()
+
     try:
-        if stdin_text is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_text.encode("utf-8"))
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
         returncode = proc.wait(timeout=timeout_sec)
+        if t_in is not None:
+            t_in.join(timeout=2.0)
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
         return returncode, bytes(out_buf), bytes(err_buf), out_capped[0], err_capped[0]
@@ -206,7 +222,14 @@ def run_bounded_process(
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         proc.wait()
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         raise
@@ -415,6 +438,9 @@ def serve_connection(conn: socket.socket) -> None:
             if not chunk:
                 break
             buf += chunk
+            if len(buf) > MAX_REQUEST_BYTES and b"\n" not in buf:
+                conn.sendall((json.dumps({"ok": False, "error": f"request exceeds {MAX_REQUEST_BYTES} bytes"}) + "\n").encode("utf-8"))
+                break
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 if not line.strip():
