@@ -340,10 +340,54 @@ func isCancelButton(_ element: AXUIElement, role: String, texts: [String]) -> Bo
   return isClickableRole(element, role: role)
 }
 
+func hasShortcutHint(_ text: String) -> Bool {
+  let lower = text.lowercased()
+  return text.contains("键盘快捷键")
+    || text.contains("，")
+    || lower.contains("keyboard shortcut")
+    || lower.contains(",")
+}
+
+/// If a matched Allow node sits inside an outer AXButton (common in SwiftUI button subtrees),
+/// promote the click target to the outermost matching AXButton so AXPress actually triggers it.
+func promoteOuterAllowButton(_ el: AXUIElement, _ label: String) -> (AXUIElement, String) {
+  var target = el
+  var targetLabel = label
+  var cursor = el
+  for _ in 0..<3 {
+    guard let parent = parentOf(cursor) else { break }
+    let parentRole = attr(parent, kAXRoleAttribute)
+    if parentRole == (kAXWindowRole as String)
+      || parentRole == (kAXApplicationRole as String)
+      || parentRole == (kAXScrollAreaRole as String)
+    {
+      break
+    }
+    if parentRole == (kAXButtonRole as String) {
+      let desc = attr(parent, kAXDescriptionAttribute)
+      let title = attr(parent, kAXTitleAttribute)
+      let pTexts = [desc, title].filter { !$0.isEmpty }
+      if let pLabel = pTexts.first(where: matchesAllowLabel) {
+        target = parent
+        targetLabel = pLabel
+      } else {
+        target = parent
+      }
+    }
+    cursor = parent
+  }
+  return (target, targetLabel)
+}
+
 /// Verify that an Allow button belongs to a live tool-consent card (any built-in or custom MCP)
 /// by walking up at most 4 ancestor containers (stopping at scroll/split/window boundaries)
 /// and requiring a paired Cancel/Deny button OR a consent prompt + detail block inside that card.
-func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title: String, detail: Bool, cancel: Bool)? {
+/// Also returns any shortcut-annotated Allow AXButton found in the same card so bare inner labels
+/// automatically defer to the real outer trigger button.
+func matchConsentCard(
+  for allowBtn: AXUIElement,
+  heartbeat: Heartbeat
+) -> (title: String, detail: Bool, cancel: Bool, preferredBtn: (AXUIElement, String)?)? {
   var cursor: AXUIElement? = allowBtn
   for _ in 0..<4 {
     heartbeat.beat()
@@ -360,6 +404,7 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
     var title = ""
     var hasDetail = false
     var hasCancel = false
+    var shortcutAllowBtn: (AXUIElement, String)? = nil
     var visited = 0
 
     func scanCard(_ el: AXUIElement, _ depth: Int) {
@@ -370,7 +415,11 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
       if !node.texts.isEmpty {
         if !hasCancel && isCancelButton(el, role: node.role, texts: node.texts) {
           hasCancel = true
-        } else if matchedAllowLabel(el, role: node.role, texts: node.texts) == nil {
+        } else if let aLabel = matchedAllowLabel(el, role: node.role, texts: node.texts) {
+          if shortcutAllowBtn == nil && node.role == (kAXButtonRole as String) && hasShortcutHint(aLabel) {
+            shortcutAllowBtn = (el, aLabel)
+          }
+        } else {
           for text in node.texts {
             if title.isEmpty && isConsentPrompt(text) {
               title = text
@@ -381,9 +430,9 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
           }
         }
       }
-      if hasCancel && !title.isEmpty && hasDetail { return }
+      if hasCancel && !title.isEmpty && hasDetail && shortcutAllowBtn != nil { return }
       for child in node.children.reversed() {
-        if visited >= 80 || (hasCancel && !title.isEmpty && hasDetail) { return }
+        if visited >= 80 || (hasCancel && !title.isEmpty && hasDetail && shortcutAllowBtn != nil) { return }
         scanCard(child, depth + 1)
       }
     }
@@ -392,7 +441,7 @@ func matchConsentCard(for allowBtn: AXUIElement, heartbeat: Heartbeat) -> (title
     // Any Gemini tool-consent card has a paired Cancel/Deny button alongside Allow, or prompt + detail.
     if hasCancel || (!title.isEmpty && hasDetail) {
       let label = title.isEmpty ? "<consent-card>" : title
-      return (label, hasDetail, hasCancel)
+      return (label, hasDetail, hasCancel, shortcutAllowBtn)
     }
     cursor = parent
   }
@@ -479,19 +528,24 @@ func runApproverMode() -> Never {
             let texts = node.texts
             if !texts.isEmpty, let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts) {
               allowCandidates += 1
-              if let card = matchConsentCard(for: el, heartbeat: heartbeat) {
-                let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
+              var (targetBtn, targetLabel) = promoteOuterAllowButton(el, allowLabel)
+              if let card = matchConsentCard(for: targetBtn, heartbeat: heartbeat) {
+                if !hasShortcutHint(targetLabel), let preferred = card.preferredBtn {
+                  targetBtn = preferred.0
+                  targetLabel = preferred.1
+                }
+                let dedupeKey = "\(pid)|\(card.title)|\(targetLabel)"
                 if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
                   skippedCooldown = true
                 } else {
-                  let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+                  let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
                   if err == .success {
                     recentClicks[dedupeKey] = now
                     approvedCount += 1
                     clicked = true
                     let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
                     fputs(
-                      "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                      "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
                       stderr
                     )
                     return
@@ -503,6 +557,8 @@ func runApproverMode() -> Never {
                   }
                 }
               }
+              // Never descend into inner child labels of an already-matched Allow button.
+              return
             }
 
             for child in node.children.reversed() {
