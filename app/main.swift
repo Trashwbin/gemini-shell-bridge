@@ -224,28 +224,39 @@ func isClickableButton(_ element: AXUIElement) -> Bool {
 func matchesAllowLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
   let lower = text.lowercased()
-  return text.contains("允许，键盘快捷键")
-    || text == "允许"
+  return text == "允许"
+    || text.hasPrefix("允许，")
+    || text == "允许一次"
+    || text.hasPrefix("允许一次，")
     || text == "仅允许一次"
+    || text.hasPrefix("仅允许一次，")
     || text == "始终允许"
-    || text == "Allow"
+    || text.hasPrefix("始终允许，")
+    || lower == "allow"
     || lower.hasPrefix("allow,")
     || lower == "allow once"
-    || lower == "allow always"
     || lower.hasPrefix("allow once,")
+    || lower == "always allow"
+    || lower.hasPrefix("always allow,")
+    || lower == "allow always"
     || lower.hasPrefix("allow always,")
 }
 
 func matchesCancelLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  let lower = text.lowercased()
-  return text.contains("取消，键盘快捷键")
-    || text == "取消"
+  let norm = text.lowercased().replacingOccurrences(of: "’", with: "'")
+  return text == "取消"
+    || text.hasPrefix("取消，")
     || text == "拒绝"
-    || text == "Cancel"
-    || lower.hasPrefix("cancel,")
-    || text == "Deny"
-    || lower.hasPrefix("deny,")
+    || text.hasPrefix("拒绝，")
+    || text == "不允许"
+    || text.hasPrefix("不允许，")
+    || norm == "cancel"
+    || norm.hasPrefix("cancel,")
+    || norm == "deny"
+    || norm.hasPrefix("deny,")
+    || norm == "don't allow"
+    || norm.hasPrefix("don't allow,")
 }
 
 func matchedAllowLabel(_ element: AXUIElement, _ texts: [String]) -> String? {
