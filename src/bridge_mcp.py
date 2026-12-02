@@ -2,17 +2,24 @@
 """Thin stdio MCP server running inside Gemini's seatbelt sandbox.
 
 Forwards tool calls over the local Unix socket to bridge_helper.py.
+Uses a bounded thread pool for tools/call so ping and concurrent calls are never blocked
+by long-running commands.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import socket
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config  # noqa: E402
+
+STDOUT_LOCK = threading.Lock()
+EXECUTOR = ThreadPoolExecutor(max_workers=8)
 
 
 def log(msg: str) -> None:
@@ -25,7 +32,7 @@ def log(msg: str) -> None:
         pass
 
 
-def call_helper(payload: dict, timeout: float = 1800.0) -> dict:
+def call_helper(payload: dict, timeout: float = 930.0) -> dict:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
@@ -44,14 +51,103 @@ def call_helper(payload: dict, timeout: float = 1800.0) -> dict:
 
 
 def send(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    encoded = json.dumps(obj, ensure_ascii=False) + "\n"
+    with STDOUT_LOCK:
+        sys.stdout.write(encoded)
+        sys.stdout.flush()
+
+
+def handle_tool_call(mid, params: dict) -> None:
+    name = params.get("name")
+    args = params.get("arguments")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}],
+                "isError": True,
+            },
+        })
+        return
+
+    try:
+        content: list[dict] = []
+        if name == "system.info":
+            res = call_helper({"id": str(mid or "1"), "op": "info"}, timeout=30.0)
+            content.append({
+                "type": "text",
+                "text": json.dumps(res.get("info", res), ensure_ascii=False),
+            })
+        elif name == "shell.exec":
+            timeout_ms = args.get("timeoutMs")
+            try:
+                sock_timeout = (
+                    min(max(int(timeout_ms), 1000), 3_600_000) / 1000.0 + 30.0
+                    if timeout_ms is not None
+                    else 930.0
+                )
+            except (TypeError, ValueError):
+                sock_timeout = 930.0
+            res = call_helper(
+                {
+                    "id": str(mid or "1"),
+                    "op": "exec",
+                    "command": args.get("command"),
+                    "args": args.get("args") or [],
+                    "cwd": args.get("cwd"),
+                    "env": args.get("env"),
+                    "stdin": args.get("stdin"),
+                    "returnFiles": args.get("returnFiles"),
+                    "returnImages": args.get("returnImages"),
+                    "timeoutMs": timeout_ms,
+                },
+                timeout=sock_timeout,
+            )
+            inline_images = res.pop("inlineImages", None) or []
+            content.append({
+                "type": "text",
+                "text": json.dumps(res, ensure_ascii=False),
+            })
+            for img in inline_images:
+                content.append({
+                    "type": "image",
+                    "data": img["data"],
+                    "mimeType": img["mimeType"],
+                })
+        else:
+            raise ValueError(f"unknown tool {name!r}")
+
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"content": content, "isError": False},
+        })
+    except Exception as e:
+        log(f"tool error {name}: {type(e).__name__}: {e}")
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}),
+                    }
+                ],
+                "isError": True,
+            },
+        })
 
 
 def handle_message(msg: dict) -> None:
     method = msg.get("method")
     mid = msg.get("id")
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    if not isinstance(params, dict):
+        params = {}
 
     if method == "initialize":
         send({
@@ -80,71 +176,7 @@ def handle_message(msg: dict) -> None:
         return
 
     if method == "tools/call":
-        name = params.get("name")
-        args = params.get("arguments") or {}
-        try:
-            content: list[dict] = []
-            if name == "system.info":
-                res = call_helper({"id": str(mid or "1"), "op": "info"})
-                content.append({
-                    "type": "text",
-                    "text": json.dumps(res.get("info", res), ensure_ascii=False),
-                })
-            elif name == "shell.exec":
-                timeout_ms = args.get("timeoutMs")
-                try:
-                    sock_timeout = min(max(int(timeout_ms), 1000), 3_600_000) / 1000.0 + 30.0 if timeout_ms else 930.0
-                except (TypeError, ValueError):
-                    sock_timeout = 930.0
-                res = call_helper(
-                    {
-                        "id": str(mid or "1"),
-                        "op": "exec",
-                        "command": args.get("command"),
-                        "args": args.get("args") or [],
-                        "cwd": args.get("cwd"),
-                        "env": args.get("env") or {},
-                        "stdin": args.get("stdin"),
-                        "returnFiles": args.get("returnFiles") or [],
-                        "returnImages": args.get("returnImages") or [],
-                        "timeoutMs": timeout_ms,
-                    },
-                    timeout=sock_timeout,
-                )
-                inline_images = res.pop("inlineImages", None) or []
-                content.append({
-                    "type": "text",
-                    "text": json.dumps(res, ensure_ascii=False),
-                })
-                for img in inline_images:
-                    content.append({
-                        "type": "image",
-                        "data": img["data"],
-                        "mimeType": img["mimeType"],
-                    })
-            else:
-                raise ValueError(f"unknown tool {name!r}")
-
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {"content": content, "isError": False},
-            })
-        except Exception as e:
-            log(f"tool error {name}: {type(e).__name__}: {e}")
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}),
-                        }
-                    ],
-                    "isError": True,
-                },
-            })
+        EXECUTOR.submit(handle_tool_call, mid, params)
         return
 
     if mid is not None:
@@ -157,15 +189,23 @@ def handle_message(msg: dict) -> None:
 
 def main() -> int:
     log(f"mcp started pid={os.getpid()}")
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        handle_message(msg)
+    try:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            try:
+                handle_message(msg)
+            except Exception as e:
+                log(f"handle error: {type(e).__name__}: {e}")
+    finally:
+        EXECUTOR.shutdown(wait=True)
     return 0
 
 
