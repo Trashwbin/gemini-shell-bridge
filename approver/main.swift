@@ -4,7 +4,7 @@ import Darwin
 
 // GeminiApprover: on-demand auto-approver for `--dangerously-skip-permissions` mode.
 // Watches Gemini Mac App windows for tool-consent dialogs and clicks Allow.
-// Strictly requires a recognized consent dialog prompt before pressing any Allow button.
+// Strictly requires both a recognized consent prompt and a real AXButton Allow control.
 
 setbuf(stderr, nil)
 
@@ -33,7 +33,7 @@ func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement]) {
 }
 
 func isConsentPrompt(_ text: String) -> Bool {
-  if text.isEmpty { return false }
+  if text.isEmpty || text.count > 200 { return false }
   let lower = text.lowercased()
   return text.hasPrefix("Run exec?")
     || text.hasPrefix("Run shell.exec?")
@@ -46,34 +46,31 @@ func isConsentPrompt(_ text: String) -> Bool {
     || text.contains("允许运行")
 }
 
-func isAllowButton(_ text: String) -> Bool {
-  text.contains("允许，键盘快捷键") || text == "允许" || text.hasPrefix("Allow")
+func isAllowButton(_ element: AXUIElement, _ text: String) -> Bool {
+  if text.isEmpty || text.count > 80 { return false }
+  let role = attr(element, kAXRoleAttribute)
+  guard role == (kAXButtonRole as String) else { return false }
+  return text.contains("允许，键盘快捷键") || text == "允许" || text.hasPrefix("Allow")
 }
 
 // `--check`: report Accessibility trust status and exit without polling.
-// Note: when run from a Terminal with Accessibility permission, macOS inherits the
-// terminal's TCC grant. For real launchd trust, inspect `approver_trust=` in approver.log.
 if CommandLine.arguments.contains("--check") {
   let trusted = AXIsProcessTrusted()
   print(trusted ? "trusted" : "untrusted")
   exit(trusted ? 0 : 1)
 }
 
-var trusted = AXIsProcessTrusted()
+let trusted = AXIsProcessTrusted()
 fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
 
 if !trusted {
-  // Prompt once so macOS registers GeminiApprover.app in System Settings -> Accessibility.
-  let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-  _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-  while !AXIsProcessTrusted() {
-    usleep(500_000)
+  // Stay idle without spamming prompts; cli.py restarts us every 2s to pick up a fresh TCC token.
+  while true {
+    sleep(60)
   }
-  trusted = true
-  fputs("[\(ts())] approver_trust=true\n", stderr)
 }
 
-fputs("[\(ts())] GeminiApprover started trusted=\(trusted)\n", stderr)
+fputs("[\(ts())] GeminiApprover started trusted=true\n", stderr)
 
 // Watchdog: exit if Accessibility IPC stalls for >15s; launchd KeepAlive restarts it cleanly.
 var lastBeat = Date()
@@ -111,7 +108,7 @@ while true {
         if consentTitle.isEmpty && isConsentPrompt(desc) {
           consentTitle = desc
         }
-        if allowButton == nil && isAllowButton(desc) {
+        if allowButton == nil && isAllowButton(el, desc) {
           allowButton = el
           allowLabel = desc
         }

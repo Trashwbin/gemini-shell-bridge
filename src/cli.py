@@ -136,19 +136,19 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
         return False
 
     print(
-        f"  waiting for Accessibility permission (up to {wait_seconds}s, Ctrl+C to cancel)...",
+        f"  waiting for Accessibility permission (checking every 2s, up to {wait_seconds}s, Ctrl+C to cancel)...",
         flush=True,
     )
     deadline = time.monotonic() + wait_seconds
     try:
         while time.monotonic() < deadline:
-            chunk, offset = read_log_tail(config.APPROVER_LOG, offset)
-            if "approver_trust=true" in chunk:
+            time.sleep(2.0)
+            offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
+            restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+            trusted, offset = wait_for_log_trust(offset, timeout=3.0)
+            if trusted is True:
                 print("  accessibility : granted")
-                # Restart once with a fresh process so the new TCC token is active immediately.
-                restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
                 return True
-            time.sleep(0.5)
     except KeyboardInterrupt:
         print("", file=sys.stderr)
 
