@@ -56,6 +56,62 @@ def bootout_agent(label: str) -> None:
     run(["launchctl", "bootout", f"gui/{uid()}/{label}"])
 
 
+def restart_agent(label: str, plist_path: Path) -> None:
+    if not plist_path.exists():
+        raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
+    if agent_running(label):
+        res = run(["launchctl", "kickstart", "-k", f"gui/{uid()}/{label}"])
+        if res.returncode != 0:
+            bootout_agent(label)
+            bootstrap_agent(label, plist_path)
+            return
+        time.sleep(0.4)
+        if not agent_running(label):
+            raise RuntimeError(f"{label} failed to stay running after restart")
+    else:
+        bootstrap_agent(label, plist_path)
+
+
+def require_approver_accessibility(wait_seconds: int = 120) -> bool:
+    """Enforce Accessibility permission before entering --dangerously-skip-permissions mode."""
+    if check_approver_trust() is True:
+        return True
+
+    # Ensure no untrusted approver instance stays running in the background.
+    if agent_running(config.APPROVER_LABEL):
+        bootout_agent(config.APPROVER_LABEL)
+
+    print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
+    print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
+    print(f"  2. Add & enable: {config.APPROVER_APP}", file=sys.stderr)
+    run(["open", AX_PREF_URL])
+    run(["open", "-R", str(config.APPROVER_APP)])
+
+    if not sys.stdin.isatty():
+        print("  refusing to enter dangerous mode without Accessibility permission.", file=sys.stderr)
+        return False
+
+    print(
+        f"  waiting for Accessibility permission (up to {wait_seconds}s, Ctrl+C to cancel)...",
+        flush=True,
+    )
+    deadline = time.monotonic() + wait_seconds
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            if check_approver_trust() is True:
+                print("  accessibility : granted")
+                return True
+    except KeyboardInterrupt:
+        print("", file=sys.stderr)
+
+    print(
+        "error: Accessibility permission still not granted; refusing to enter dangerous mode.",
+        file=sys.stderr,
+    )
+    return False
+
+
 def quit_gemini() -> None:
     if not registrar.gemini_running():
         return
@@ -160,22 +216,19 @@ def cmd_start(dangerous: bool = False) -> int:
         print("error: not installed. Run ./gemini install first.", file=sys.stderr)
         return 1
 
-    bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
-    print(f"  helper   : running ({config.SOCKET_PATH})")
-
     if dangerous:
         if not config.APPROVER_BIN.exists():
             print("error: GeminiApprover.app missing. Run ./gemini install.", file=sys.stderr)
             return 1
-        bootstrap_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
-        time.sleep(0.6)
-        trusted = check_approver_trust()
-        if trusted:
-            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
-        else:
-            print("  approver : started, but Accessibility permission is NOT granted yet")
-            print(f"             add {config.APPROVER_APP} in System Settings -> Privacy & Security -> Accessibility")
-            run(["open", AX_PREF_URL])
+        if not require_approver_accessibility():
+            return 1
+
+    bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+    print(f"  helper   : running ({config.SOCKET_PATH})")
+
+    if dangerous:
+        restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+        print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
     else:
         if agent_running(config.APPROVER_LABEL):
             bootout_agent(config.APPROVER_LABEL)

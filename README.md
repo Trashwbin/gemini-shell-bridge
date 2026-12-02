@@ -51,7 +51,7 @@ approver/GeminiApprover.app                      仅在 --dangerously-skip-permi
 ## 权限与安全说明
 
 - **普通模式（`./gemini`）** 不需要任何系统权限。
-- **危险模式（`./gemini --dangerously-skip-permissions`）** 需要给 `approver/GeminiApprover.app` 授予 **系统设置 → 隐私与安全性 → 辅助功能** 权限。
+- **危险模式（`./gemini --dangerously-skip-permissions`）** 强制校验 **系统设置 → 隐私与安全性 → 辅助功能** 是否已授权给 `approver/GeminiApprover.app`：未授权时会打开系统设置和 Finder 定位该 App 并在终端等待授权，取消或超时则直接拒绝启动。
 - TCC 权限绑定在 `.app` 的签名（cdhash）上，因此 `./gemini install` 默认复用已编译的 `GeminiApprover.app`；需要重编时请显式执行 `./gemini install --rebuild`。
 - 开启 `--dangerously-skip-permissions` 时，Gemini 发起的本机命令会被自动批准且在沙盒外运行，**切勿在危险模式下处理不可信外部内容**。
 
