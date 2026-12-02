@@ -416,9 +416,15 @@ def cmd_start(dangerous: bool = False) -> int:
         res = registrar.register(force=True)
         print(f"  mcp      : {res['name']} ({res['action']}, full access)")
 
-        open_res = run(["open", "-a", "Gemini"])
-        if open_res.returncode != 0:
-            raise RuntimeError(f"failed to launch Gemini Mac App: {open_res.stderr.strip() or 'open -a Gemini failed'}")
+        open_res = None
+        for _ in range(4):
+            open_res = run(["open", "-a", "Gemini"])
+            if open_res.returncode == 0:
+                break
+            time.sleep(0.5)
+        if open_res is None or open_res.returncode != 0:
+            err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
+            raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
         print("  gemini   : launched")
         return 0
     except Exception:
