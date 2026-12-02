@@ -7,6 +7,7 @@ import Darwin
 // Modes:
 //   GeminiShellBridge helper <script.py>  Run and supervise bridge_helper.py under this app's TCC identity
 //   GeminiShellBridge approver            Watch Gemini Mac App for tool-consent cards and click Allow
+//   GeminiShellBridge prompt              Trigger macOS Accessibility registration once and exit
 //   GeminiShellBridge --check             Report Accessibility trust status and exit
 
 setbuf(stderr, nil)
@@ -17,7 +18,7 @@ func ts() -> String {
   return f.string(from: Date())
 }
 
-// MARK: - Helper supervisor mode (inherits GeminiShellBridge.app Full Disk Access TCC grant)
+// MARK: - Helper supervisor mode (inherits GeminiShellBridge.app TCC identity)
 
 func runHelperMode(scriptPath: String) -> Never {
   let proc = Process()
@@ -51,10 +52,37 @@ func runHelperMode(scriptPath: String) -> Never {
 
 // MARK: - Approver mode (uses GeminiShellBridge.app Accessibility TCC grant)
 
+final class Heartbeat {
+  private let lock = NSLock()
+  private var last = Date()
+
+  func beat() {
+    lock.lock()
+    last = Date()
+    lock.unlock()
+  }
+
+  func age() -> TimeInterval {
+    lock.lock()
+    let delta = Date().timeIntervalSince(last)
+    lock.unlock()
+    return delta
+  }
+}
+
 func attr(_ element: AXUIElement, _ key: String) -> String {
   var value: CFTypeRef?
   AXUIElementCopyAttributeValue(element, key as CFString, &value)
   return (value as? String) ?? ""
+}
+
+func parentOf(_ element: AXUIElement) -> AXUIElement? {
+  var value: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &value) == .success,
+        let raw = value else {
+    return nil
+  }
+  return (raw as! AXUIElement)
 }
 
 func elementText(_ element: AXUIElement) -> String {
@@ -74,16 +102,16 @@ func hasPressAction(_ element: AXUIElement) -> Bool {
   return list.contains(kAXPressAction as String)
 }
 
-func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement], _ limit: Int) {
+func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement], _ limit: Int, _ maxDepth: Int = 28) {
   if out.count >= limit { return }
   out.append(element)
-  if depth >= 28 { return }
+  if depth >= maxDepth { return }
   var children: CFTypeRef?
   AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
   if let list = children as? [AXUIElement] {
     for child in list {
       if out.count >= limit { return }
-      walk(child, depth + 1, &out, limit)
+      walk(child, depth + 1, &out, limit, maxDepth)
     }
   }
 }
@@ -119,6 +147,8 @@ func findGeminiPIDs() -> [pid_t] {
 
 func isConsentPrompt(_ text: String) -> Bool {
   if text.isEmpty || text.count > 220 { return false }
+  // Ignore already-resolved history rows such as "Run shell.exec? · 允许".
+  if text.contains(" · ") { return false }
   let lower = text.lowercased()
   return text.hasPrefix("Run exec?")
     || text.hasPrefix("Run shell.exec?")
@@ -155,6 +185,43 @@ func isCancelButton(_ element: AXUIElement, _ text: String) -> Bool {
   return text.contains("取消，键盘快捷键") || text == "取消" || text == "Cancel" || text.hasPrefix("Cancel")
 }
 
+/// Verify that an Allow button actually belongs to a live tool-consent card by walking up
+/// at most 6 ancestor containers and requiring the prompt + (detail or Cancel button) inside that same subtree.
+func matchConsentCard(for allowBtn: AXUIElement) -> (title: String, detail: Bool, cancel: Bool)? {
+  var cursor: AXUIElement? = allowBtn
+  for _ in 0..<6 {
+    guard let parent = cursor.flatMap({ parentOf($0) }) else { break }
+    let role = attr(parent, kAXRoleAttribute)
+    if role == (kAXWindowRole as String) || role == (kAXApplicationRole as String) {
+      break
+    }
+    var subElements: [AXUIElement] = []
+    walk(parent, 0, &subElements, 250, 10)
+
+    var title = ""
+    var hasDetail = false
+    var hasCancel = false
+    for el in subElements {
+      let text = elementText(el)
+      if text.isEmpty { continue }
+      if title.isEmpty && isConsentPrompt(text) {
+        title = text
+      }
+      if !hasDetail && isConsentDetail(text) {
+        hasDetail = true
+      }
+      if !hasCancel && isCancelButton(el, text) {
+        hasCancel = true
+      }
+    }
+    if !title.isEmpty && (hasDetail || hasCancel) {
+      return (title, hasDetail, hasCancel)
+    }
+    cursor = parent
+  }
+  return nil
+}
+
 func runApproverMode() -> Never {
   let trusted = AXIsProcessTrusted()
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
@@ -169,11 +236,11 @@ func runApproverMode() -> Never {
   fputs("[\(ts())] GeminiShellBridge approver started trusted=true\n", stderr)
 
   // Watchdog: exit if Accessibility IPC stalls for >15s; launchd KeepAlive restarts it cleanly.
-  var lastBeat = Date()
+  let heartbeat = Heartbeat()
   let watchdog = Thread {
     while true {
       sleep(2)
-      if Date().timeIntervalSince(lastBeat) > 15 {
+      if heartbeat.age() > 15 {
         fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
         exit(3)
       }
@@ -183,9 +250,12 @@ func runApproverMode() -> Never {
 
   var approvedCount = 0
   var lastPendingLog = Date.distantPast
+  var recentClicks: [String: Date] = [:]
 
   while true {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+    let now = Date()
+    recentClicks = recentClicks.filter { now.timeIntervalSince($0.value) < 5.0 }
 
     for pid in findGeminiPIDs() {
       let axApp = AXUIElementCreateApplication(pid)
@@ -196,48 +266,51 @@ func runApproverMode() -> Never {
         var elements: [AXUIElement] = []
         walk(window, 0, &elements, 4000)
 
-        var consentTitle = ""
-        var hasDetail = false
-        var hasCancel = false
-        var allowButton: AXUIElement?
-        var allowLabel = ""
+        var candidates: [(AXUIElement, String)] = []
+        var anyActivePrompt = ""
 
         for el in elements {
           let text = elementText(el)
           if text.isEmpty { continue }
-          if consentTitle.isEmpty && isConsentPrompt(text) {
-            consentTitle = text
-          }
-          if !hasDetail && isConsentDetail(text) {
-            hasDetail = true
-          }
-          if !hasCancel && isCancelButton(el, text) {
-            hasCancel = true
+          if anyActivePrompt.isEmpty && isConsentPrompt(text) {
+            anyActivePrompt = text
           }
           if isAllowButton(el, text) {
-            allowButton = el
-            allowLabel = text
+            candidates.append((el, text))
           }
         }
 
-        if !consentTitle.isEmpty && (hasDetail || hasCancel), let btn = allowButton {
+        // Check from bottom-most (newest) Allow button first; require same-card consent signals.
+        var clicked = false
+        for (btn, allowLabel) in candidates.reversed() {
+          guard let card = matchConsentCard(for: btn) else { continue }
+          let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
+          if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
+            clicked = true
+            break
+          }
           let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+          recentClicks[dedupeKey] = now
           approvedCount += 1
+          clicked = true
           fputs(
-            "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(consentTitle.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(hasDetail) cancel=\(hasCancel) err=\(err.rawValue)\n",
+            "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=\(err.rawValue)\n",
             stderr
           )
-        } else if !consentTitle.isEmpty && Date().timeIntervalSince(lastPendingLog) > 5 {
-          lastPendingLog = Date()
+          break
+        }
+
+        if !clicked && !anyActivePrompt.isEmpty && now.timeIntervalSince(lastPendingLog) > 5 {
+          lastPendingLog = now
           fputs(
-            "[\(ts())] [pending] pid=\(pid) title=[\(consentTitle.prefix(80))] detail=\(hasDetail) cancel=\(hasCancel) hasAllow=\(allowButton != nil) nodes=\(elements.count)\n",
+            "[\(ts())] [pending] pid=\(pid) title=[\(anyActivePrompt.prefix(80))] allowCandidates=\(candidates.count) nodes=\(elements.count)\n",
             stderr
           )
         }
       }
     }
 
-    lastBeat = Date()
+    heartbeat.beat()
     usleep(250_000)
   }
 }
@@ -260,8 +333,6 @@ case "helper":
   }
   runHelperMode(scriptPath: args[1])
 case "prompt":
-  // Trigger macOS once under GeminiShellBridge.app's own bundle identity so it appears in
-  // System Settings -> Privacy & Security -> Accessibility automatically.
   let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
   let ok = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
   exit(ok ? 0 : 1)
