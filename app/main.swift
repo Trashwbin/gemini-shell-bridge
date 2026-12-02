@@ -12,10 +12,17 @@ import Darwin
 
 setbuf(stderr, nil)
 
-func ts() -> String {
+let tsLock = NSLock()
+let tsFormatter: DateFormatter = {
   let f = DateFormatter()
   f.dateFormat = "HH:mm:ss"
-  return f.string(from: Date())
+  return f
+}()
+
+func ts() -> String {
+  tsLock.lock()
+  defer { tsLock.unlock() }
+  return tsFormatter.string(from: Date())
 }
 
 // MARK: - Helper supervisor mode (inherits GeminiShellBridge.app TCC identity)
@@ -52,12 +59,12 @@ func runHelperMode(scriptPath: String) -> Never {
     src.resume()
     return src
   }
-  _ = sigSources
-
   do {
     try proc.run()
     fputs("[\(ts())] GeminiShellBridge helper started child_pid=\(proc.processIdentifier)\n", stderr)
-    proc.waitUntilExit()
+    withExtendedLifetime(sigSources) {
+      proc.waitUntilExit()
+    }
     exit(proc.terminationStatus)
   } catch {
     fputs("[\(ts())] ERROR: failed to launch helper script (\(scriptPath)): \(error)\n", stderr)
@@ -101,12 +108,19 @@ func parentOf(_ element: AXUIElement) -> AXUIElement? {
   return (raw as! AXUIElement)
 }
 
-func elementText(_ element: AXUIElement) -> String {
+func elementTexts(_ element: AXUIElement) -> [String] {
+  var result: [String] = []
   for key in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
     let v = attr(element, key)
-    if !v.isEmpty { return v }
+    if !v.isEmpty && !result.contains(v) {
+      result.append(v)
+    }
   }
-  return ""
+  return result
+}
+
+func elementText(_ element: AXUIElement) -> String {
+  return elementTexts(element).first ?? ""
 }
 
 func hasPressAction(_ element: AXUIElement) -> Bool {
@@ -187,23 +201,59 @@ func isConsentDetail(_ text: String) -> Bool {
     || text.contains("正在等待输入") || text.contains("需要输入内容")
 }
 
-func isClickableControl(_ element: AXUIElement) -> Bool {
+func isClickableButton(_ element: AXUIElement) -> Bool {
   let role = attr(element, kAXRoleAttribute)
   if role == (kAXButtonRole as String) { return true }
+  // Never treat settings toggles/checkboxes/menus as consent buttons.
+  let excludedRoles: Set<String> = [
+    kAXCheckBoxRole as String,
+    kAXRadioButtonRole as String,
+    kAXDisclosureTriangleRole as String,
+    kAXPopUpButtonRole as String,
+    kAXMenuItemRole as String,
+    "AXSwitch",
+  ]
+  if excludedRoles.contains(role) { return false }
   return hasPressAction(element)
 }
 
-func isAllowButton(_ element: AXUIElement, _ text: String) -> Bool {
+func matchesAllowLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  guard isClickableControl(element) else { return false }
-  return text.contains("允许，键盘快捷键") || text == "允许" || text == "Allow" || text.hasPrefix("Allow")
+  let lower = text.lowercased()
+  return text.contains("允许，键盘快捷键")
+    || text == "允许"
+    || text == "仅允许一次"
+    || text == "始终允许"
+    || text == "Allow"
+    || lower.hasPrefix("allow,")
+    || lower == "allow once"
+    || lower == "allow always"
+    || lower.hasPrefix("allow once,")
+    || lower.hasPrefix("allow always,")
 }
 
-func isCancelButton(_ element: AXUIElement, _ text: String) -> Bool {
+func matchesCancelLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  guard isClickableControl(element) else { return false }
-  return text.contains("取消，键盘快捷键") || text == "取消" || text == "Cancel" || text.hasPrefix("Cancel")
-    || text == "拒绝" || text == "Deny" || text.hasPrefix("Deny")
+  let lower = text.lowercased()
+  return text.contains("取消，键盘快捷键")
+    || text == "取消"
+    || text == "拒绝"
+    || text == "Cancel"
+    || lower.hasPrefix("cancel,")
+    || text == "Deny"
+    || lower.hasPrefix("deny,")
+}
+
+func matchedAllowLabel(_ element: AXUIElement, _ texts: [String]) -> String? {
+  guard let match = texts.first(where: matchesAllowLabel), isClickableButton(element) else {
+    return nil
+  }
+  return match
+}
+
+func isCancelButton(_ element: AXUIElement, _ texts: [String]) -> Bool {
+  guard texts.contains(where: matchesCancelLabel) else { return false }
+  return isClickableButton(element)
 }
 
 /// Verify that an Allow button belongs to a live tool-consent card (any built-in or custom MCP)
@@ -224,20 +274,22 @@ func matchConsentCard(for allowBtn: AXUIElement) -> (title: String, detail: Bool
     var hasDetail = false
     var hasCancel = false
     for el in subElements {
-      let text = elementText(el)
-      if text.isEmpty { continue }
-      if !hasCancel && isCancelButton(el, text) {
+      let texts = elementTexts(el)
+      if texts.isEmpty { continue }
+      if !hasCancel && isCancelButton(el, texts) {
         hasCancel = true
         continue
       }
-      if isAllowButton(el, text) {
+      if matchedAllowLabel(el, texts) != nil {
         continue
       }
-      if title.isEmpty && isConsentPrompt(text) {
-        title = text
-      }
-      if !hasDetail && isConsentDetail(text) {
-        hasDetail = true
+      for text in texts {
+        if title.isEmpty && isConsentPrompt(text) {
+          title = text
+        }
+        if !hasDetail && isConsentDetail(text) {
+          hasDetail = true
+        }
       }
     }
     // Any Gemini tool-consent card has a paired Cancel/Deny button alongside Allow, or prompt + detail.
@@ -270,7 +322,7 @@ func runApproverMode() -> Never {
       sleep(2)
       if heartbeat.age() > 15 {
         fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
-        exit(3)
+        Darwin._exit(3)
       }
     }
   }
@@ -281,66 +333,77 @@ func runApproverMode() -> Never {
   var recentClicks: [String: Date] = [:]
 
   while true {
-    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-    let now = Date()
-    recentClicks = recentClicks.filter { now.timeIntervalSince($0.value) < 5.0 }
-
-    for pid in findGeminiPIDs() {
-      let axApp = AXUIElementCreateApplication(pid)
-      var rawWindows: CFTypeRef?
-      AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
-
-      for window in (rawWindows as? [AXUIElement]) ?? [] {
-        var elements: [AXUIElement] = []
-        walk(window, 0, &elements, 4000)
-
-        var candidates: [(AXUIElement, String)] = []
-        var anyActivePrompt = ""
-
-        for el in elements {
-          let text = elementText(el)
-          if text.isEmpty { continue }
-          if anyActivePrompt.isEmpty && isConsentPrompt(text) {
-            anyActivePrompt = text
-          }
-          if isAllowButton(el, text) {
-            candidates.append((el, text))
-          }
+    autoreleasepool {
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+      if !AXIsProcessTrusted() {
+        fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
+        while true {
+          heartbeat.beat()
+          sleep(5)
         }
+      }
 
-        // Candidates are already ordered newest-first from bottom-up walk; require same-card consent signals.
-        var clicked = false
-        for (btn, allowLabel) in candidates {
-          guard let card = matchConsentCard(for: btn) else { continue }
-          let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
-          if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
-            clicked = true
-            break
+      let now = Date()
+      recentClicks = recentClicks.filter { now.timeIntervalSince($0.value) < 5.0 }
+
+      for pid in findGeminiPIDs() {
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 1.5)
+        var rawWindows: CFTypeRef?
+        AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
+
+        for window in (rawWindows as? [AXUIElement]) ?? [] {
+          var elements: [AXUIElement] = []
+          walk(window, 0, &elements, 4000)
+
+          var candidates: [(AXUIElement, String)] = []
+          var anyActivePrompt = ""
+
+          for el in elements {
+            let texts = elementTexts(el)
+            if texts.isEmpty { continue }
+            if anyActivePrompt.isEmpty, let prompt = texts.first(where: isConsentPrompt) {
+              anyActivePrompt = prompt
+            }
+            if let label = matchedAllowLabel(el, texts) {
+              candidates.append((el, label))
+            }
           }
-          let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-          if err == .success {
-            recentClicks[dedupeKey] = now
-            approvedCount += 1
-            clicked = true
+
+          // Candidates are already ordered newest-first from bottom-up walk; require same-card consent signals.
+          var clicked = false
+          for (btn, allowLabel) in candidates {
+            guard let card = matchConsentCard(for: btn) else { continue }
+            let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
+            if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
+              clicked = true
+              continue
+            }
+            let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+            if err == .success {
+              recentClicks[dedupeKey] = now
+              approvedCount += 1
+              clicked = true
+              fputs(
+                "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=0\n",
+                stderr
+              )
+              break
+            } else {
+              fputs(
+                "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
+                stderr
+              )
+            }
+          }
+
+          if !clicked && !anyActivePrompt.isEmpty && now.timeIntervalSince(lastPendingLog) > 5 {
+            lastPendingLog = now
             fputs(
-              "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=0\n",
+              "[\(ts())] [pending] pid=\(pid) title=[\(anyActivePrompt.prefix(80))] allowCandidates=\(candidates.count) nodes=\(elements.count)\n",
               stderr
             )
-            break
-          } else {
-            fputs(
-              "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
-              stderr
-            )
           }
-        }
-
-        if !clicked && !anyActivePrompt.isEmpty && now.timeIntervalSince(lastPendingLog) > 5 {
-          lastPendingLog = now
-          fputs(
-            "[\(ts())] [pending] pid=\(pid) title=[\(anyActivePrompt.prefix(80))] allowCandidates=\(candidates.count) nodes=\(elements.count)\n",
-            stderr
-          )
         }
       }
     }
