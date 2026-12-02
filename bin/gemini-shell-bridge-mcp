@@ -1,4 +1,10 @@
 #!/bin/sh
 set -eu
 REPO="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-exec /usr/bin/python3 -I "$REPO/src/bridge_mcp.py"
+for py in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)" /usr/bin/python3; do
+  if [ -n "$py" ] && [ -x "$py" ]; then
+    exec "$py" -I "$REPO/src/bridge_mcp.py"
+  fi
+done
+echo "error: python3 not found" >&2
+exit 1

@@ -20,9 +20,24 @@ func ts() -> String {
 
 // MARK: - Helper supervisor mode (inherits GeminiShellBridge.app TCC identity)
 
+func resolvePython3() -> String {
+  let candidates = [
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    "/usr/bin/python3",
+  ]
+  for path in candidates {
+    if FileManager.default.isExecutableFile(atPath: path) {
+      return path
+    }
+  }
+  return "/usr/bin/python3"
+}
+
 func runHelperMode(scriptPath: String) -> Never {
   let proc = Process()
-  proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+  proc.executableURL = URL(fileURLWithPath: resolvePython3())
   proc.arguments = ["-I", scriptPath]
 
   // Forward SIGTERM / SIGINT to the child python helper for clean socket teardown.
@@ -110,7 +125,8 @@ func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement], _ li
   var children: CFTypeRef?
   AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
   if let list = children as? [AXUIElement] {
-    for child in list {
+    // Walk bottom-up so newest consent cards at the bottom of long chats are never truncated by limit.
+    for child in list.reversed() {
       if out.count >= limit { return }
       walk(child, depth + 1, &out, limit, maxDepth)
     }
@@ -147,24 +163,27 @@ func findGeminiPIDs() -> [pid_t] {
 }
 
 func isConsentPrompt(_ text: String) -> Bool {
-  if text.isEmpty || text.count > 220 { return false }
+  if text.isEmpty || text.count > 260 { return false }
   // Ignore already-resolved history rows such as "Run shell.exec? · 允许".
   if text.contains(" · ") { return false }
   let lower = text.lowercased()
-  return text.hasPrefix("Run exec?")
-    || text.hasPrefix("Run shell.exec?")
-    || (text.hasPrefix("Run ") && text.hasSuffix("?"))
-    || lower.contains("run shell.exec")
-    || lower.contains("run shell.")
-    || lower.contains("run exec")
-    || (lower.hasPrefix("allow ") && lower.contains("on your machine"))
-    || text.contains("需要运行一个需要网络访问权限")
-    || text.contains("允许运行")
+  return text.hasSuffix("?")
+    || text.hasSuffix("？")
+    || lower.hasPrefix("run ")
+    || lower.hasPrefix("allow ")
+    || lower.hasPrefix("use ")
+    || lower.hasPrefix("execute ")
+    || lower.contains("on your machine")
+    || text.contains("运行")
+    || text.contains("执行")
+    || text.contains("允许")
+    || text.contains("权限")
 }
 
 func isConsentDetail(_ text: String) -> Bool {
   if text.isEmpty || text.count > 400 { return false }
   return text.contains("Command:") || text.contains("Args:") || text == "Details"
+    || text == "详情" || text.contains("参数") || text.contains("命令")
     || text.contains("正在等待输入") || text.contains("需要输入内容")
 }
 
@@ -184,10 +203,12 @@ func isCancelButton(_ element: AXUIElement, _ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
   guard isClickableControl(element) else { return false }
   return text.contains("取消，键盘快捷键") || text == "取消" || text == "Cancel" || text.hasPrefix("Cancel")
+    || text == "拒绝" || text == "Deny" || text.hasPrefix("Deny")
 }
 
-/// Verify that an Allow button actually belongs to a live tool-consent card by walking up
-/// at most 6 ancestor containers and requiring the prompt + (detail or Cancel button) inside that same subtree.
+/// Verify that an Allow button belongs to a live tool-consent card (any built-in or custom MCP)
+/// by walking up at most 6 ancestor containers and requiring a paired Cancel/Deny button OR
+/// a consent prompt + detail block inside that same card subtree.
 func matchConsentCard(for allowBtn: AXUIElement) -> (title: String, detail: Bool, cancel: Bool)? {
   var cursor: AXUIElement? = allowBtn
   for _ in 0..<6 {
@@ -205,18 +226,24 @@ func matchConsentCard(for allowBtn: AXUIElement) -> (title: String, detail: Bool
     for el in subElements {
       let text = elementText(el)
       if text.isEmpty { continue }
+      if !hasCancel && isCancelButton(el, text) {
+        hasCancel = true
+        continue
+      }
+      if isAllowButton(el, text) {
+        continue
+      }
       if title.isEmpty && isConsentPrompt(text) {
         title = text
       }
       if !hasDetail && isConsentDetail(text) {
         hasDetail = true
       }
-      if !hasCancel && isCancelButton(el, text) {
-        hasCancel = true
-      }
     }
-    if !title.isEmpty && (hasDetail || hasCancel) {
-      return (title, hasDetail, hasCancel)
+    // Any Gemini tool-consent card has a paired Cancel/Deny button alongside Allow, or prompt + detail.
+    if hasCancel || (!title.isEmpty && hasDetail) {
+      let label = title.isEmpty ? "<consent-card>" : title
+      return (label, hasDetail, hasCancel)
     }
     cursor = parent
   }
@@ -281,9 +308,9 @@ func runApproverMode() -> Never {
           }
         }
 
-        // Check from bottom-most (newest) Allow button first; require same-card consent signals.
+        // Candidates are already ordered newest-first from bottom-up walk; require same-card consent signals.
         var clicked = false
-        for (btn, allowLabel) in candidates.reversed() {
+        for (btn, allowLabel) in candidates {
           guard let card = matchConsentCard(for: btn) else { continue }
           let dedupeKey = "\(pid)|\(card.title)|\(allowLabel)"
           if let lastClick = recentClicks[dedupeKey], now.timeIntervalSince(lastClick) < 1.5 {
@@ -291,14 +318,21 @@ func runApproverMode() -> Never {
             break
           }
           let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-          recentClicks[dedupeKey] = now
-          approvedCount += 1
-          clicked = true
-          fputs(
-            "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=\(err.rawValue)\n",
-            stderr
-          )
-          break
+          if err == .success {
+            recentClicks[dedupeKey] = now
+            approvedCount += 1
+            clicked = true
+            fputs(
+              "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) err=0\n",
+              stderr
+            )
+            break
+          } else {
+            fputs(
+              "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
+              stderr
+            )
+          }
         }
 
         if !clicked && !anyActivePrompt.isEmpty && now.timeIntervalSince(lastPendingLog) > 5 {
