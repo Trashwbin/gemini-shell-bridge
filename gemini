@@ -1,10 +1,23 @@
 #!/bin/sh
 set -eu
-REPO="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-for py in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)" /usr/bin/python3; do
+SELF="$0"
+while [ -L "$SELF" ]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *) SELF="$(dirname -- "$SELF")/$LINK" ;;
+  esac
+done
+REPO="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
+for py in \
+  /opt/homebrew/bin/python3 \
+  /usr/local/bin/python3 \
+  /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+  "$(command -v python3 2>/dev/null || true)" \
+  /usr/bin/python3; do
   if [ -n "$py" ] && [ -x "$py" ]; then
     exec "$py" -I "$REPO/src/cli.py" "$@"
   fi
 done
-echo "error: python3 not found" >&2
+echo "error: python3 not found; install Python 3.9+ (e.g. brew install python or xcode-select --install)" >&2
 exit 1

@@ -13,8 +13,8 @@
 
 ## 前置条件
 
-- **macOS 14+**（Apple Silicon / Intel 通用）+ **Gemini Mac App**（至少打开过一次以初始化本地配置库）
-- **仅完全访问模式需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`
+- **macOS 14+**（Apple Silicon / Intel 通用）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（至少打开过一次以初始化本地配置库）
+- **完全访问模式 / 桌面控制需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`（`helper` 与 `approver` 共用此 App 身份，启用后桌面控制工具如 `cua-driver` 与自动审批均可使用）
 
 ## 使用
 
@@ -27,4 +27,4 @@
 ./gemini uninstall                            # 卸载服务、socket 与配置记录
 ```
 
-> 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。
+> 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。启动或卸载时会优雅关闭/重启 Gemini Mac App 以安全同步本地配置库；卸载默认保留历史备份与日志目录。

@@ -28,12 +28,16 @@ func ts() -> String {
 // MARK: - Helper supervisor mode (inherits GeminiShellBridge.app TCC identity)
 
 func resolvePython3() -> String {
-  let candidates = [
+  var candidates: [String] = []
+  if let envPy = ProcessInfo.processInfo.environment["GSB_PYTHON"], !envPy.isEmpty {
+    candidates.append(envPy)
+  }
+  candidates.append(contentsOf: [
     "/opt/homebrew/bin/python3",
     "/usr/local/bin/python3",
     "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
     "/usr/bin/python3",
-  ]
+  ])
   for path in candidates {
     if FileManager.default.isExecutableFile(atPath: path) {
       return path

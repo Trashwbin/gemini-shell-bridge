@@ -10,6 +10,11 @@
     <string>helper</string>
     <string>__REPO__/src/bridge_helper.py</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GSB_PYTHON</key>
+    <string>__PYTHON__</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
