@@ -1,10 +1,10 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Darwin
 
 // GeminiApprover: on-demand auto-approver for `--dangerously-skip-permissions` mode.
-// Watches Gemini Mac App windows for tool-consent dialogs and clicks Allow.
-// Strictly requires both a recognized consent prompt and a real AXButton Allow control.
+// Watches Gemini Mac App windows for tool-consent cards and clicks Allow.
 
 setbuf(stderr, nil)
 
@@ -20,20 +20,70 @@ func attr(_ element: AXUIElement, _ key: String) -> String {
   return (value as? String) ?? ""
 }
 
-func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement]) {
+func elementText(_ element: AXUIElement) -> String {
+  for key in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
+    let v = attr(element, key)
+    if !v.isEmpty { return v }
+  }
+  return ""
+}
+
+func hasPressAction(_ element: AXUIElement) -> Bool {
+  var actions: CFArray?
+  guard AXUIElementCopyActionNames(element, &actions) == .success,
+        let list = actions as? [String] else {
+    return false
+  }
+  return list.contains(kAXPressAction as String)
+}
+
+func walk(_ element: AXUIElement, _ depth: Int, _ out: inout [AXUIElement], _ limit: Int) {
+  if out.count >= limit { return }
   out.append(element)
-  if depth > 16 { return }
+  if depth >= 28 { return }
   var children: CFTypeRef?
   AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
   if let list = children as? [AXUIElement] {
     for child in list {
-      walk(child, depth + 1, &out)
+      if out.count >= limit { return }
+      walk(child, depth + 1, &out, limit)
     }
   }
 }
 
+/// Discover live Gemini Mac App PIDs directly from WindowServer (never relies on stale NSWorkspace cache).
+func findGeminiPIDs() -> [pid_t] {
+  var pids = Set<pid_t>()
+
+  // Primary: live window list from CoreGraphics (always reflects restarted apps without a RunLoop).
+  if let infoList = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] {
+    for info in infoList {
+      guard let owner = info[kCGWindowOwnerName as String] as? String,
+            owner == "Gemini",
+            let pid = info[kCGWindowOwnerPID as String] as? Int32 else {
+        continue
+      }
+      if let app = NSRunningApplication(processIdentifier: pid),
+         app.bundleIdentifier == "com.google.GeminiMacOS",
+         !app.isTerminated {
+        pids.insert(pid)
+      }
+    }
+  }
+
+  // Fallback: direct bundle lookup.
+  for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS") {
+    if !app.isTerminated {
+      pids.insert(app.processIdentifier)
+    }
+  }
+
+  return Array(pids)
+}
+
 func isConsentPrompt(_ text: String) -> Bool {
-  if text.isEmpty || text.count > 200 { return false }
+  if text.isEmpty || text.count > 220 { return false }
   let lower = text.lowercased()
   return text.hasPrefix("Run exec?")
     || text.hasPrefix("Run shell.exec?")
@@ -46,11 +96,28 @@ func isConsentPrompt(_ text: String) -> Bool {
     || text.contains("允许运行")
 }
 
+func isConsentDetail(_ text: String) -> Bool {
+  if text.isEmpty || text.count > 400 { return false }
+  return text.contains("Command:") || text.contains("Args:") || text == "Details"
+    || text.contains("正在等待输入") || text.contains("需要输入内容")
+}
+
+func isClickableControl(_ element: AXUIElement) -> Bool {
+  let role = attr(element, kAXRoleAttribute)
+  if role == (kAXButtonRole as String) { return true }
+  return hasPressAction(element)
+}
+
 func isAllowButton(_ element: AXUIElement, _ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  let role = attr(element, kAXRoleAttribute)
-  guard role == (kAXButtonRole as String) else { return false }
-  return text.contains("允许，键盘快捷键") || text == "允许" || text.hasPrefix("Allow")
+  guard isClickableControl(element) else { return false }
+  return text.contains("允许，键盘快捷键") || text == "允许" || text == "Allow" || text.hasPrefix("Allow")
+}
+
+func isCancelButton(_ element: AXUIElement, _ text: String) -> Bool {
+  if text.isEmpty || text.count > 80 { return false }
+  guard isClickableControl(element) else { return false }
+  return text.contains("取消，键盘快捷键") || text == "取消" || text == "Cancel" || text.hasPrefix("Cancel")
 }
 
 // `--check`: report Accessibility trust status and exit without polling.
@@ -86,39 +153,58 @@ let watchdog = Thread {
 watchdog.start()
 
 var approvedCount = 0
+var lastPendingLog = Date.distantPast
 
 while true {
-  if let app = NSWorkspace.shared.runningApplications.first(where: {
-    $0.bundleIdentifier == "com.google.GeminiMacOS" && !$0.isTerminated
-  }) {
-    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+  // Pump RunLoop briefly so AppKit/Cocoa state stays fresh.
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+
+  for pid in findGeminiPIDs() {
+    let axApp = AXUIElementCreateApplication(pid)
     var rawWindows: CFTypeRef?
     AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
 
     for window in (rawWindows as? [AXUIElement]) ?? [] {
       var elements: [AXUIElement] = []
-      walk(window, 0, &elements)
+      walk(window, 0, &elements, 4000)
 
       var consentTitle = ""
+      var hasDetail = false
+      var hasCancel = false
       var allowButton: AXUIElement?
       var allowLabel = ""
 
       for el in elements {
-        let desc = attr(el, kAXDescriptionAttribute)
-        if consentTitle.isEmpty && isConsentPrompt(desc) {
-          consentTitle = desc
+        let text = elementText(el)
+        if text.isEmpty { continue }
+        if consentTitle.isEmpty && isConsentPrompt(text) {
+          consentTitle = text
         }
-        if allowButton == nil && isAllowButton(el, desc) {
+        if !hasDetail && isConsentDetail(text) {
+          hasDetail = true
+        }
+        if !hasCancel && isCancelButton(el, text) {
+          hasCancel = true
+        }
+        // Prefer the last matching Allow button in the window (newest consent card at bottom of chat).
+        if isAllowButton(el, text) {
           allowButton = el
-          allowLabel = desc
+          allowLabel = text
         }
       }
 
-      if !consentTitle.isEmpty, let btn = allowButton {
+      // Require multiple signals: recognized prompt + (detail metadata OR paired Cancel button) + Allow control.
+      if !consentTitle.isEmpty && (hasDetail || hasCancel), let btn = allowButton {
         let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
         approvedCount += 1
         fputs(
-          "[\(ts())] [\(approvedCount)] approved title=[\(consentTitle.prefix(80))] btn=[\(allowLabel.prefix(40))] err=\(err.rawValue)\n",
+          "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(consentTitle.prefix(80))] btn=[\(allowLabel.prefix(40))] detail=\(hasDetail) cancel=\(hasCancel) err=\(err.rawValue)\n",
+          stderr
+        )
+      } else if !consentTitle.isEmpty && Date().timeIntervalSince(lastPendingLog) > 5 {
+        lastPendingLog = Date()
+        fputs(
+          "[\(ts())] [pending] pid=\(pid) title=[\(consentTitle.prefix(80))] detail=\(hasDetail) cancel=\(hasCancel) hasAllow=\(allowButton != nil) nodes=\(elements.count)\n",
           stderr
         )
       }
@@ -126,5 +212,5 @@ while true {
   }
 
   lastBeat = Date()
-  usleep(300_000)
+  usleep(250_000)
 }
