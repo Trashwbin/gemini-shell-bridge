@@ -30,3 +30,7 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 ```
 
 > `--dangerously-skip-permissions` executes local commands automatically under your user account. Do not use it with untrusted external content. Starting or uninstalling gracefully restarts/closes Gemini Mac App to safely update its local store; uninstalling preserves historical backups and logs by default.
+
+## Community
+
+Published in and recognizing the [LINUX DO](https://linux.do) community.

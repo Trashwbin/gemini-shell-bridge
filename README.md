@@ -30,3 +30,7 @@
 ```
 
 > 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。启动或卸载时会优雅关闭/重启 Gemini Mac App 以安全同步本地配置库；卸载默认保留历史备份与日志目录。
+
+## 社区
+
+本项目发布于并认可 [LINUX DO](https://linux.do) 社区。
