@@ -4,6 +4,7 @@
 Usage:
   ./gemini                                     Start Gemini with unsandboxed shell bridge (manual approval)
   ./gemini --dangerously-skip-permissions      Start Gemini in full-access auto-approve mode
+  ./gemini new [--dangerously-skip-permissions] Open an additional Gemini window without restarting existing ones
   ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
@@ -433,6 +434,64 @@ def cmd_start(dangerous: bool = False) -> int:
         raise
 
 
+def cmd_new(dangerous: bool = False) -> int:
+    print(
+        f"{config.APP_NAME} v{config.APP_VERSION} new window "
+        f"({'FULL-ACCESS auto-approve' if dangerous else 'inherit/safe'})"
+    )
+    if not config.HELPER_PLIST.exists():
+        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
+        return 1
+    if not plist_matches_repo(config.HELPER_PLIST):
+        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+        return 1
+
+    update_reason = app_update_reason()
+    if update_reason is not None:
+        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
+
+    approver_was_loaded = agent_loaded(config.APPROVER_LABEL)
+    approver_started_here = False
+    try:
+        if dangerous:
+            if not config.APP_BIN.exists():
+                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
+                return 1
+            if not plist_matches_repo(config.APPROVER_PLIST):
+                print("error: installed approver LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+                return 1
+            if not require_approver_accessibility():
+                return 1
+            approver_started_here = not approver_was_loaded
+
+        bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        if not wait_for_helper_socket(timeout=5.0):
+            raise RuntimeError(f"helper socket unreachable ({config.SOCKET_PATH}); check {config.HELPER_LOG}")
+        print(f"  helper   : running ({config.SOCKET_PATH})")
+
+        if dangerous:
+            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+        elif agent_running(config.APPROVER_LABEL):
+            print(
+                f"  approver : ACTIVE (global full-access mode applies to all Gemini windows; "
+                "run ./gemini stop to turn off)"
+            )
+        else:
+            print("  approver : off")
+
+        open_res = run(["open", "-n", "-a", "Gemini"])
+        if open_res.returncode != 0:
+            raise RuntimeError(
+                f"failed to open new Gemini window: {open_res.stderr.strip() or 'open -n -a Gemini failed'}"
+            )
+        print("  gemini   : opened new window (existing windows untouched)")
+        return 0
+    except Exception:
+        if approver_started_here:
+            bootout_agent(config.APPROVER_LABEL)
+        raise
+
+
 def cmd_stop() -> int:
     config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
     if agent_loaded(config.APPROVER_LABEL):
@@ -545,6 +604,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
 
+    p_new = sub.add_parser("new", help="Open an additional Gemini window without restarting existing windows.")
+    p_new.add_argument(
+        "--dangerously-skip-permissions",
+        "--dangerous",
+        dest="dangerous",
+        action="store_true",
+        help="Ensure global full-access auto-approver is active when opening the new window.",
+    )
+
     p_install = sub.add_parser("install", help=f"Install LaunchAgents and assemble/update {config.APP_BUNDLE_NAME}.")
     p_install.add_argument("--rebuild", action="store_true", help=f"Compile {config.APP_BUNDLE_NAME} from source.")
 
@@ -563,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if cmd == "start":
             return cmd_start(dangerous=bool(getattr(args, "dangerous", False)))
+        if cmd == "new":
+            return cmd_new(dangerous=bool(getattr(args, "dangerous", False)))
         if cmd == "stop":
             return cmd_stop()
         if cmd == "status":
