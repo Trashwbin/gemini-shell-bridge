@@ -24,6 +24,7 @@
 ./gemini install                              # 组装并签名 GeminiShellBridge.app，安装后台服务
 ./gemini                                      # 安全模式启动（无沙盒 Shell，手动点允许）
 ./gemini --dangerously-skip-permissions       # 完全访问模式启动（自动批准所有工具调用）
+./gemini new [--dangerously-skip-permissions] # 多开一个新窗口（不重启现有窗口）
 ./gemini stop                                 # 关闭自动审批，退回安全模式
 ./gemini doctor                               # 检查运行状态与权限
 ./gemini uninstall                            # 卸载服务、socket 与配置记录

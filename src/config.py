@@ -13,7 +13,7 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 SERVER_VERSION = APP_VERSION
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
