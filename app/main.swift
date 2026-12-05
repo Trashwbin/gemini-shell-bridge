@@ -452,6 +452,295 @@ func matchConsentCard(
   return nil
 }
 
+final class ApproverEngine {
+  private let heartbeat: Heartbeat
+  private var observers: [pid_t: AXObserver] = [:]
+  private var pendingScans: [pid_t: DispatchWorkItem] = [:]
+  private var approvedCount = 0
+  private var lastPendingLog = Date.distantPast
+  // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
+  private var recentClicks: [String: (date: Date, streak: Int)] = [:]
+  private var workspaceTokens: [NSObjectProtocol] = []
+  private var fallbackTimer: Timer?
+
+  init(heartbeat: Heartbeat) {
+    self.heartbeat = heartbeat
+  }
+
+  func start() {
+    let nc = NSWorkspace.shared.notificationCenter
+    let launchToken = nc.addObserver(
+      forName: NSWorkspace.didLaunchApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
+      let pid = app.processIdentifier
+      self?.attachObserver(for: pid)
+      self?.scheduleScan(pid: pid, delay: 0.3)
+    }
+    let termToken = nc.addObserver(
+      forName: NSWorkspace.didTerminateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
+      self?.detachObserver(for: app.processIdentifier)
+    }
+    workspaceTokens = [launchToken, termToken]
+
+    syncObservers()
+    for pid in Array(observers.keys) {
+      scanPid(pid)
+    }
+
+    // Low-frequency 2.5s fallback timer: reconciles PIDs, beats watchdog, and catches silent SwiftUI updates.
+    let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
+      self?.fallbackTick()
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    fallbackTimer = timer
+  }
+
+  private func fallbackTick() {
+    heartbeat.beat()
+    if !AXIsProcessTrusted() {
+      fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
+      for pid in Array(observers.keys) {
+        detachObserver(for: pid)
+      }
+      return
+    }
+    syncObservers()
+    for pid in Array(observers.keys) {
+      scanPid(pid)
+    }
+  }
+
+  private func syncObservers() {
+    let livePids = Set(findGeminiPIDs())
+    for pid in Array(observers.keys) where !livePids.contains(pid) {
+      detachObserver(for: pid)
+    }
+    for pid in livePids where observers[pid] == nil {
+      attachObserver(for: pid)
+    }
+  }
+
+  private func attachObserver(for pid: pid_t) {
+    if observers[pid] != nil { return }
+    var observer: AXObserver?
+    let err = AXObserverCreate(pid, axObserverCallback, &observer)
+    guard err == .success, let obs = observer else {
+      fputs("[\(ts())] [observer] attach failed pid=\(pid) err=\(err.rawValue)\n", stderr)
+      return
+    }
+    let axApp = AXUIElementCreateApplication(pid)
+    let refcon = Unmanaged.passUnretained(self).toOpaque()
+    let notifications = [
+      kAXLayoutChangedNotification as CFString,
+      kAXCreatedNotification as CFString,
+      kAXFocusedUIElementChangedNotification as CFString,
+      kAXWindowCreatedNotification as CFString,
+    ]
+    for notif in notifications {
+      AXObserverAddNotification(obs, axApp, notif, refcon)
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+    observers[pid] = obs
+    fputs("[\(ts())] [observer] attached pid=\(pid) total=\(observers.count)\n", stderr)
+  }
+
+  private func detachObserver(for pid: pid_t) {
+    pendingScans.removeValue(forKey: pid)?.cancel()
+    if let obs = observers.removeValue(forKey: pid) {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+      fputs("[\(ts())] [observer] detached pid=\(pid) total=\(observers.count)\n", stderr)
+    }
+  }
+
+  func scheduleScan(pid: pid_t, delay: TimeInterval = 0.12) {
+    // Coalesce bursty SwiftUI AX events into at most one scan per 120ms window per PID.
+    if pendingScans[pid] != nil { return }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      self.pendingScans.removeValue(forKey: pid)
+      self.scanPid(pid)
+    }
+    pendingScans[pid] = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+  }
+
+  func scanPid(_ pid: pid_t) {
+    // Live consent cards sit near the bottom (~25 nodes); keep every scan shallow and fast (<=120 nodes / <=0.4s)
+    // so we never waste seconds deep-scanning collapsed/expanded thinking history.
+    let nodeBudget = 120
+    let timeBudget: TimeInterval = 0.4
+
+    autoreleasepool {
+      heartbeat.beat()
+      let now = Date()
+      recentClicks = recentClicks.filter { _, entry in
+        let ttl: TimeInterval = entry.streak >= 2 ? 65.0 : 8.0
+        return now.timeIntervalSince(entry.date) < ttl
+      }
+
+      let axApp = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(axApp, 1.5)
+      var rawWindows: CFTypeRef?
+      AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
+
+      for window in (rawWindows as? [AXUIElement]) ?? [] {
+        var visited = 0
+        var allowCandidates = 0
+        var clicked = false
+        var skippedCooldown = false
+        let scanStart = Date()
+
+        struct FallbackCandidate {
+          let btn: AXUIElement
+          let label: String
+          let title: String
+          let detail: Bool
+          let cancel: Bool
+          let nodes: Int
+        }
+        var fallback: FallbackCandidate? = nil
+
+        func isInCooldown(_ key: String, bareLabel: Bool) -> Bool {
+          guard let entry = recentClicks[key] else { return false }
+          let cooldown: TimeInterval = (bareLabel && entry.streak >= 2) ? 60.0 : 1.5
+          return now.timeIntervalSince(entry.date) < cooldown
+        }
+
+        func recordClick(_ key: String) {
+          if let prev = recentClicks[key], now.timeIntervalSince(prev.date) < 6.0 {
+            recentClicks[key] = (now, prev.streak + 1)
+          } else {
+            recentClicks[key] = (now, 1)
+          }
+        }
+
+        // Bottom-up walk with single-IPC batched attributes, pruning sidebars/turn-nav,
+        // immediately clicking shortcut-annotated buttons and deferring bare labels as fallback.
+        func scanWindow(_ el: AXUIElement, _ depth: Int) {
+          if clicked || visited >= nodeBudget || depth > 28 { return }
+          if visited > 0 && visited % 15 == 0 {
+            heartbeat.beat()
+            if Date().timeIntervalSince(scanStart) > timeBudget { return }
+          }
+          visited += 1
+          guard let node = fetchScanNode(el) else { return }
+          if depth > 0 && shouldPruneSubtree(node) { return }
+
+          let texts = node.texts
+          if node.enabled, !texts.isEmpty, let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts) {
+            allowCandidates += 1
+            var (targetBtn, targetLabel) = promoteOuterAllowButton(el, allowLabel)
+            if let card = matchConsentCard(for: targetBtn, heartbeat: heartbeat) {
+              if !hasShortcutHint(targetLabel), let preferred = card.preferredBtn {
+                targetBtn = preferred.0
+                targetLabel = preferred.1
+              }
+              let isShortcut = hasShortcutHint(targetLabel)
+              let dedupeKey = "\(pid)|\(card.title)|\(targetLabel)"
+              if isInCooldown(dedupeKey, bareLabel: !isShortcut) {
+                skippedCooldown = true
+              } else if isShortcut {
+                let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
+                if err == .success {
+                  recordClick(dedupeKey)
+                  approvedCount += 1
+                  clicked = true
+                  let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+                  fputs(
+                    "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                    stderr
+                  )
+                  return
+                } else {
+                  fputs(
+                    "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
+                    stderr
+                  )
+                }
+              } else if fallback == nil {
+                fallback = FallbackCandidate(
+                  btn: targetBtn,
+                  label: targetLabel,
+                  title: card.title,
+                  detail: card.detail,
+                  cancel: card.cancel,
+                  nodes: visited
+                )
+              }
+            }
+            // Never descend into inner child labels of an already-matched Allow button.
+            return
+          }
+
+          for child in node.children.reversed() {
+            if clicked || visited >= nodeBudget { return }
+            scanWindow(child, depth + 1)
+          }
+        }
+
+        scanWindow(window, 0)
+
+        if !clicked, let fb = fallback {
+          let dedupeKey = "\(pid)|\(fb.title)|\(fb.label)"
+          if !isInCooldown(dedupeKey, bareLabel: true) {
+            let err = AXUIElementPerformAction(fb.btn, kAXPressAction as CFString)
+            if err == .success {
+              recordClick(dedupeKey)
+              approvedCount += 1
+              clicked = true
+              let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+              let streak = recentClicks[dedupeKey]?.streak ?? 1
+              let backoffNote = streak >= 2 ? " backoff=60s" : ""
+              fputs(
+                "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(fb.title.prefix(80))] btn=[\(fb.label.prefix(40))] detail=\(fb.detail) cancel=\(fb.cancel) nodes=\(fb.nodes) ms=\(elapsedMs) err=0\(backoffNote)\n",
+                stderr
+              )
+            } else {
+              fputs(
+                "[\(ts())] [retry] press failed pid=\(pid) title=[\(fb.title.prefix(80))] err=\(err.rawValue)\n",
+                stderr
+              )
+            }
+          }
+        }
+
+        if !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
+          lastPendingLog = now
+          let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+          fputs(
+            "[\(ts())] [pending] pid=\(pid) allowCandidates=\(allowCandidates) nodes=\(visited) ms=\(elapsedMs)\n",
+            stderr
+          )
+        }
+      }
+    }
+    heartbeat.beat()
+  }
+}
+
+func axObserverCallback(
+  _ observer: AXObserver,
+  _ element: AXUIElement,
+  _ notification: CFString,
+  _ refcon: UnsafeMutableRawPointer?
+) {
+  guard let refcon = refcon else { return }
+  let engine = Unmanaged<ApproverEngine>.fromOpaque(refcon).takeUnretainedValue()
+  var pid: pid_t = 0
+  if AXUIElementGetPid(element, &pid) == .success, pid > 0 {
+    engine.scheduleScan(pid: pid)
+  }
+}
+
 func runApproverMode() -> Never {
   let trusted = AXIsProcessTrusted()
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
@@ -463,7 +752,7 @@ func runApproverMode() -> Never {
     }
   }
 
-  fputs("[\(ts())] GeminiShellBridge approver started trusted=true\n", stderr)
+  fputs("[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver\n", stderr)
 
   // Watchdog: exit if Accessibility IPC genuinely deadlocks for >15s; launchd KeepAlive restarts cleanly.
   let heartbeat = Heartbeat()
@@ -478,176 +767,12 @@ func runApproverMode() -> Never {
   }
   watchdog.start()
 
-  var approvedCount = 0
-  var lastPendingLog = Date.distantPast
-  // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
-  var recentClicks: [String: (date: Date, streak: Int)] = [:]
-
-  while true {
-    // Live consent cards sit near the bottom (~25 nodes); keep every poll shallow and fast (<=120 nodes / <=0.4s)
-    // so we never waste seconds deep-scanning collapsed/expanded thinking history.
-    let nodeBudget = 120
-    let timeBudget: TimeInterval = 0.4
-
-    autoreleasepool {
-      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
-      heartbeat.beat()
-      if !AXIsProcessTrusted() {
-        fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
-        while true {
-          heartbeat.beat()
-          sleep(5)
-        }
-      }
-
-      let now = Date()
-      recentClicks = recentClicks.filter { _, entry in
-        let ttl: TimeInterval = entry.streak >= 2 ? 65.0 : 8.0
-        return now.timeIntervalSince(entry.date) < ttl
-      }
-
-      for pid in findGeminiPIDs() {
-        let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, 1.5)
-        var rawWindows: CFTypeRef?
-        AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
-
-        for window in (rawWindows as? [AXUIElement]) ?? [] {
-          var visited = 0
-          var allowCandidates = 0
-          var clicked = false
-          var skippedCooldown = false
-          let scanStart = Date()
-
-          struct FallbackCandidate {
-            let btn: AXUIElement
-            let label: String
-            let title: String
-            let detail: Bool
-            let cancel: Bool
-            let nodes: Int
-          }
-          var fallback: FallbackCandidate? = nil
-
-          func isInCooldown(_ key: String, bareLabel: Bool) -> Bool {
-            guard let entry = recentClicks[key] else { return false }
-            let cooldown: TimeInterval = (bareLabel && entry.streak >= 2) ? 60.0 : 1.5
-            return now.timeIntervalSince(entry.date) < cooldown
-          }
-
-          func recordClick(_ key: String) {
-            if let prev = recentClicks[key], now.timeIntervalSince(prev.date) < 6.0 {
-              recentClicks[key] = (now, prev.streak + 1)
-            } else {
-              recentClicks[key] = (now, 1)
-            }
-          }
-
-          // Bottom-up walk with single-IPC batched attributes, pruning sidebars/turn-nav,
-          // immediately clicking shortcut-annotated buttons and deferring bare labels as fallback.
-          func scanWindow(_ el: AXUIElement, _ depth: Int) {
-            if clicked || visited >= nodeBudget || depth > 28 { return }
-            if visited > 0 && visited % 15 == 0 {
-              heartbeat.beat()
-              if Date().timeIntervalSince(scanStart) > timeBudget { return }
-            }
-            visited += 1
-            guard let node = fetchScanNode(el) else { return }
-            if depth > 0 && shouldPruneSubtree(node) { return }
-
-            let texts = node.texts
-            if node.enabled, !texts.isEmpty, let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts) {
-              allowCandidates += 1
-              var (targetBtn, targetLabel) = promoteOuterAllowButton(el, allowLabel)
-              if let card = matchConsentCard(for: targetBtn, heartbeat: heartbeat) {
-                if !hasShortcutHint(targetLabel), let preferred = card.preferredBtn {
-                  targetBtn = preferred.0
-                  targetLabel = preferred.1
-                }
-                let isShortcut = hasShortcutHint(targetLabel)
-                let dedupeKey = "\(pid)|\(card.title)|\(targetLabel)"
-                if isInCooldown(dedupeKey, bareLabel: !isShortcut) {
-                  skippedCooldown = true
-                } else if isShortcut {
-                  let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
-                  if err == .success {
-                    recordClick(dedupeKey)
-                    approvedCount += 1
-                    clicked = true
-                    let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
-                    fputs(
-                      "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
-                      stderr
-                    )
-                    return
-                  } else {
-                    fputs(
-                      "[\(ts())] [retry] press failed pid=\(pid) title=[\(card.title.prefix(80))] err=\(err.rawValue)\n",
-                      stderr
-                    )
-                  }
-                } else if fallback == nil {
-                  fallback = FallbackCandidate(
-                    btn: targetBtn,
-                    label: targetLabel,
-                    title: card.title,
-                    detail: card.detail,
-                    cancel: card.cancel,
-                    nodes: visited
-                  )
-                }
-              }
-              // Never descend into inner child labels of an already-matched Allow button.
-              return
-            }
-
-            for child in node.children.reversed() {
-              if clicked || visited >= nodeBudget { return }
-              scanWindow(child, depth + 1)
-            }
-          }
-
-          scanWindow(window, 0)
-
-          if !clicked, let fb = fallback {
-            let dedupeKey = "\(pid)|\(fb.title)|\(fb.label)"
-            if !isInCooldown(dedupeKey, bareLabel: true) {
-              let err = AXUIElementPerformAction(fb.btn, kAXPressAction as CFString)
-              if err == .success {
-                recordClick(dedupeKey)
-                approvedCount += 1
-                clicked = true
-                let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
-                let streak = recentClicks[dedupeKey]?.streak ?? 1
-                let backoffNote = streak >= 2 ? " backoff=60s" : ""
-                fputs(
-                  "[\(ts())] [\(approvedCount)] approved pid=\(pid) title=[\(fb.title.prefix(80))] btn=[\(fb.label.prefix(40))] detail=\(fb.detail) cancel=\(fb.cancel) nodes=\(fb.nodes) ms=\(elapsedMs) err=0\(backoffNote)\n",
-                  stderr
-                )
-              } else {
-                fputs(
-                  "[\(ts())] [retry] press failed pid=\(pid) title=[\(fb.title.prefix(80))] err=\(err.rawValue)\n",
-                  stderr
-                )
-              }
-            }
-          }
-
-          if !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
-            lastPendingLog = now
-            let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
-            fputs(
-              "[\(ts())] [pending] pid=\(pid) allowCandidates=\(allowCandidates) nodes=\(visited) ms=\(elapsedMs)\n",
-              stderr
-            )
-          }
-        }
-      }
-    }
-
-    heartbeat.beat()
-    usleep(200_000)
+  let engine = ApproverEngine(heartbeat: heartbeat)
+  engine.start()
+  withExtendedLifetime(engine) {
+    RunLoop.main.run()
   }
+  exit(0)
 }
 
 // MARK: - Entrypoint dispatch
