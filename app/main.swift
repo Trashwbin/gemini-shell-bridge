@@ -493,8 +493,8 @@ final class ApproverEngine {
     }
     workspaceTokens = [launchToken, termToken]
 
-    syncObservers()
-    for pid in Array(observers.keys) {
+    let livePids = syncObservers()
+    for pid in livePids {
       scanPid(pid)
     }
 
@@ -519,20 +519,23 @@ final class ApproverEngine {
       return
     }
     trustRevokedLogged = false
-    syncObservers()
-    for pid in Array(observers.keys) {
+    let livePids = syncObservers()
+    for pid in livePids {
       scanPid(pid)
     }
   }
 
-  private func syncObservers() {
-    let livePids = Set(findGeminiPIDs())
+  @discardableResult
+  private func syncObservers() -> [pid_t] {
+    let liveList = findGeminiPIDs()
+    let livePids = Set(liveList)
     for pid in Array(observers.keys) where !livePids.contains(pid) {
       detachObserver(for: pid)
     }
-    for pid in livePids where observers[pid] == nil {
+    for pid in liveList where observers[pid] == nil {
       attachObserver(for: pid)
     }
+    return liveList
   }
 
   private func attachObserver(for pid: pid_t) {
@@ -551,12 +554,20 @@ final class ApproverEngine {
       kAXFocusedUIElementChangedNotification as CFString,
       kAXWindowCreatedNotification as CFString,
     ]
+    var addedCount = 0
     for notif in notifications {
-      AXObserverAddNotification(obs, axApp, notif, refcon)
+      let addErr = AXObserverAddNotification(obs, axApp, notif, refcon)
+      if addErr == .success || addErr == .notificationAlreadyRegistered {
+        addedCount += 1
+      }
+    }
+    guard addedCount > 0 else {
+      fputs("[\(ts())] [observer] addNotification failed for pid=\(pid) (will retry)\n", stderr)
+      return
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
     observers[pid] = obs
-    fputs("[\(ts())] [observer] attached pid=\(pid) total=\(observers.count)\n", stderr)
+    fputs("[\(ts())] [observer] attached pid=\(pid) notifs=\(addedCount) total=\(observers.count)\n", stderr)
   }
 
   private func detachObserver(for pid: pid_t) {

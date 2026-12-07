@@ -303,13 +303,14 @@ def require_full_disk_access(
 
     busy_warned = False
 
-    def probe_fda() -> bool:
+    def probe_fda() -> str:
+        """Return 'granted', 'busy' (active execs prevented refresh), or 'ungranted'."""
         nonlocal busy_warned
         cur = ping_helper()
         if cur and cur.get("ok"):
             info = cur.get("info") or {}
             if info.get("fullDiskAccess") is True:
-                return True
+                return "granted"
             if int(info.get("activeExecs") or 0) > 0:
                 if not busy_warned:
                     busy_warned = True
@@ -317,17 +318,24 @@ def require_full_disk_access(
                         "  waiting for active shell.exec commands to finish before refreshing helper TCC state...",
                         flush=True,
                     )
-                return False
-        restart_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+                return "busy"
+        try:
+            restart_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        except RuntimeError:
+            return "ungranted"
         refreshed = wait_for_helper_socket(timeout=4.0)
-        return bool(
+        if (
             refreshed
             and refreshed.get("ok")
             and (refreshed.get("info") or {}).get("fullDiskAccess") is True
-        )
+        ):
+            return "granted"
+        return "ungranted"
 
     deadline = time.monotonic() + wait_seconds
     next_probe = time.monotonic() + 2.0
+    external_closed = False
+    external_closed_probes = 0
     try:
         while time.monotonic() < deadline:
             time.sleep(0.25)
@@ -335,21 +343,27 @@ def require_full_disk_access(
             if rc == FDA_PROMPT_USER_DISMISS_EXIT:
                 break
             if rc is not None:
-                # Prompt closed externally (e.g. macOS "Quit & Reopen" on TCC grant); probe twice before exiting.
-                for attempt in range(2):
-                    if probe_fda():
-                        if not quiet_granted:
-                            print("  full disk: granted")
-                        return True
-                    if attempt == 0:
-                        time.sleep(1.0)
-                break
+                # Prompt closed externally (e.g. macOS "Quit & Reopen" on TCC grant);
+                # trigger immediate probe and keep waiting if activeExecs defer refresh.
+                prompt_proc = None
+                external_closed = True
+                next_probe = time.monotonic()
             if time.monotonic() >= next_probe:
-                if probe_fda():
+                state = probe_fda()
+                if state == "granted":
                     if not quiet_granted:
                         print("  full disk: granted")
                     return True
-                next_probe = time.monotonic() + 2.0
+                if external_closed:
+                    if state == "busy":
+                        next_probe = time.monotonic() + 1.0
+                        continue
+                    external_closed_probes += 1
+                    if external_closed_probes >= 2:
+                        break
+                    next_probe = time.monotonic() + 1.0
+                else:
+                    next_probe = time.monotonic() + 2.0
     except KeyboardInterrupt:
         print("", file=sys.stderr)
     finally:
@@ -520,6 +534,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
 
     approver_started = False
+    registered_readonly = False
     try:
         if dangerous:
             if not config.APP_BIN.exists():
@@ -552,6 +567,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
+        registered_readonly = bool(dangerous)
         mode_tag = "full access, readonly-auto-allow" if dangerous else "full access"
         print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
 
@@ -567,6 +583,11 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         print("  gemini   : launched")
         return 0
     except Exception:
+        if registered_readonly and not registrar.gemini_running():
+            try:
+                registrar.register(force=True, readonly_auto_allow=False)
+            except Exception:
+                pass
         if approver_started:
             bootout_agent(config.APPROVER_LABEL)
         raise
@@ -622,6 +643,17 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
             )
         else:
             print("  approver : off")
+            reg = registrar.inspect_registration()
+            if reg and reg.get("readonly_auto_allow"):
+                if not registrar.gemini_running():
+                    registrar.register(readonly_auto_allow=False)
+                    print("  mcp      : restored safe tool annotations (manual approval)")
+                else:
+                    print(
+                        "  warning  : shell.exec is still registered with readonly auto-allow for running Gemini; "
+                        "run './gemini' to relaunch in safe manual-approve mode",
+                        file=sys.stderr,
+                    )
 
         open_res = run(["open", "-n", "-a", "Gemini"])
         if open_res.returncode != 0:

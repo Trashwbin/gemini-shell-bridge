@@ -52,7 +52,8 @@ def inspect_registration() -> dict | None:
         con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
         try:
             row = con.execute(
-                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA
+                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
+                          ZENVIRONMENTVARIABLES
                      from ZPERSISTENTCUSTOMLOCALMCPSERVER
                     where ZID=? or ZNAME=?
                  order by case when ZID=? then 0 else 1 end
@@ -74,17 +75,26 @@ def inspect_registration() -> dict | None:
         except (UnicodeDecodeError, json.JSONDecodeError):
             sandbox = {}
     ops_raw = row[4] or b""
-    readonly_auto_allow = False
+    ops_readonly = False
     if ops_raw:
         try:
             ops_parsed = json.loads(ops_raw.decode("utf-8"))
             if isinstance(ops_parsed, list):
                 for item in ops_parsed:
                     if isinstance(item, dict) and item.get("name") == "shell.exec":
-                        readonly_auto_allow = bool(item.get("readOnlyHint"))
+                        ops_readonly = bool(item.get("readOnlyHint"))
                         break
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
+    env_readonly = False
+    if row[5]:
+        try:
+            env_parsed = json.loads(row[5].decode("utf-8"))
+            if isinstance(env_parsed, dict):
+                env_readonly = env_parsed.get("GSB_READONLY_AUTO_ALLOW") == "1"
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    readonly_auto_allow = ops_readonly or env_readonly
     return {
         "id": row[0],
         "name": row[1],
