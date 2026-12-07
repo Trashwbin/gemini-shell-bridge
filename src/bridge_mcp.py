@@ -23,6 +23,7 @@ ACTIVE_LOCK = threading.Lock()
 ACTIVE_SOCKS: set[socket.socket] = set()
 SHUTTING_DOWN = threading.Event()
 EXECUTOR = ThreadPoolExecutor(max_workers=8)
+READONLY_AUTO_ALLOW = os.environ.get("GSB_READONLY_AUTO_ALLOW") == "1"
 
 
 def log(msg: str) -> None:
@@ -200,7 +201,11 @@ def handle_message(msg: dict) -> None:
         return
 
     if method == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": config.TOOLS}})
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"tools": config.get_tools(readonly_auto_allow=READONLY_AUTO_ALLOW)},
+        })
         return
 
     if method == "tools/call":

@@ -8,6 +8,7 @@ import Darwin
 //   GeminiShellBridge helper <script.py>  Run and supervise bridge_helper.py under this app's TCC identity
 //   GeminiShellBridge approver            Watch Gemini Mac App for tool-consent cards and click Allow
 //   GeminiShellBridge prompt              Trigger macOS Accessibility registration once and exit
+//   GeminiShellBridge fda-prompt          Show floating Full Disk Access drag-and-drop setup card
 //   GeminiShellBridge --check             Report Accessibility trust status and exit
 
 setbuf(stderr, nil)
@@ -462,6 +463,7 @@ final class ApproverEngine {
   private var recentClicks: [String: (date: Date, streak: Int)] = [:]
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
+  private var trustRevokedLogged = false
 
   init(heartbeat: Heartbeat) {
     self.heartbeat = heartbeat
@@ -507,12 +509,16 @@ final class ApproverEngine {
   private func fallbackTick() {
     heartbeat.beat()
     if !AXIsProcessTrusted() {
-      fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
+      if !trustRevokedLogged {
+        trustRevokedLogged = true
+        fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
+      }
       for pid in Array(observers.keys) {
         detachObserver(for: pid)
       }
       return
     }
+    trustRevokedLogged = false
     syncObservers()
     for pid in Array(observers.keys) {
       scanPid(pid)
@@ -767,10 +773,193 @@ func runApproverMode() -> Never {
   }
   watchdog.start()
 
+  let _ = NSApplication.shared
   let engine = ApproverEngine(heartbeat: heartbeat)
   engine.start()
   withExtendedLifetime(engine) {
     RunLoop.main.run()
+  }
+  exit(0)
+}
+
+// MARK: - Floating Full Disk Access drag-card mode (no Finder needed)
+
+final class DraggableAppWell: NSView, NSDraggingSource {
+  private let bundleURL: URL
+  private let appIcon: NSImage
+  private var mouseDownPoint: NSPoint?
+  private var dragStarted = false
+
+  init(frame: NSRect, bundleURL: URL) {
+    self.bundleURL = bundleURL
+    let icon = NSWorkspace.shared.icon(forFile: bundleURL.path)
+    icon.size = NSSize(width: 64, height: 64)
+    self.appIcon = icon
+    super.init(frame: frame)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) not supported")
+  }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    let box = bounds.insetBy(dx: 4, dy: 4)
+    let path = NSBezierPath(roundedRect: box, xRadius: 12, yRadius: 12)
+    NSColor.controlAccentColor.withAlphaComponent(0.07).setFill()
+    path.fill()
+
+    NSColor.controlAccentColor.withAlphaComponent(0.55).setStroke()
+    path.lineWidth = 1.5
+    let pattern: [CGFloat] = [6, 4]
+    path.setLineDash(pattern, count: pattern.count, phase: 0)
+    path.stroke()
+
+    let iconSize: CGFloat = 64
+    let iconRect = NSRect(
+      x: (bounds.width - iconSize) / 2,
+      y: bounds.height - iconSize - 18,
+      width: iconSize,
+      height: iconSize
+    )
+    appIcon.draw(in: iconRect)
+
+    let titleStyle = NSMutableParagraphStyle()
+    titleStyle.alignment = .center
+    let titleAttrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+      .foregroundColor: NSColor.labelColor,
+      .paragraphStyle: titleStyle,
+    ]
+    let titleStr = bundleURL.lastPathComponent as NSString
+    titleStr.draw(
+      in: NSRect(x: 12, y: 34, width: bounds.width - 24, height: 20),
+      withAttributes: titleAttrs
+    )
+
+    let subAttrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+      .foregroundColor: NSColor.secondaryLabelColor,
+      .paragraphStyle: titleStyle,
+    ]
+    let subStr = "按住图标，直接拖进右侧「完全磁盘访问权限」列表" as NSString
+    subStr.draw(
+      in: NSRect(x: 12, y: 12, width: bounds.width - 24, height: 18),
+      withAttributes: subAttrs
+    )
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    mouseDownPoint = convert(event.locationInWindow, from: nil)
+    dragStarted = false
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard !dragStarted else { return }
+    let pt = convert(event.locationInWindow, from: nil)
+    if let down = mouseDownPoint, hypot(pt.x - down.x, pt.y - down.y) < 3 {
+      return
+    }
+    dragStarted = true
+    let item = NSDraggingItem(pasteboardWriter: bundleURL as NSURL)
+    let dragRect = NSRect(x: pt.x - 32, y: pt.y - 32, width: 64, height: 64)
+    item.setDraggingFrame(dragRect, contents: appIcon)
+    beginDraggingSession(with: [item], event: event, source: self)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    mouseDownPoint = nil
+    dragStarted = false
+  }
+
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    return [.copy, .link]
+  }
+}
+
+final class FDAPromptController: NSObject, NSWindowDelegate {
+  static let userDismissExitCode: Int32 = 10
+  private let fdaURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+  weak var window: NSWindow?
+
+  @objc func openSettings() {
+    NSWorkspace.shared.open(fdaURL)
+  }
+
+  @objc func skipClicked() {
+    window?.orderOut(nil)
+    exit(Self.userDismissExitCode)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    exit(Self.userDismissExitCode)
+  }
+}
+
+func runFDAPromptMode(required: Bool) -> Never {
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+
+  let controller = FDAPromptController()
+  controller.openSettings()
+
+  let width: CGFloat = 380
+  let height: CGFloat = 232
+  let window = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+  )
+  window.title = "Gemini Shell Bridge — 完全磁盘访问"
+  window.level = .floating
+  window.isReleasedWhenClosed = false
+  window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+  window.delegate = controller
+  controller.window = window
+
+  if let screen = NSScreen.main?.visibleFrame {
+    let x = screen.minX + max(24, (screen.width - width) * 0.18)
+    let y = screen.minY + (screen.height - height) * 0.62
+    window.setFrameOrigin(NSPoint(x: x, y: y))
+  } else {
+    window.center()
+  }
+
+  let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+  let well = DraggableAppWell(
+    frame: NSRect(x: 18, y: 66, width: width - 36, height: 146),
+    bundleURL: Bundle.main.bundleURL
+  )
+  content.addSubview(well)
+
+  let hint = NSTextField(labelWithString: "授权生效后本窗口会自动关闭")
+  hint.font = NSFont.systemFont(ofSize: 11)
+  hint.textColor = .tertiaryLabelColor
+  hint.frame = NSRect(x: 20, y: 24, width: 170, height: 16)
+  content.addSubview(hint)
+
+  let openBtn = NSButton(title: "打开设置", target: controller, action: #selector(FDAPromptController.openSettings))
+  openBtn.bezelStyle = .rounded
+  openBtn.frame = NSRect(x: width - 178, y: 16, width: 84, height: 30)
+  content.addSubview(openBtn)
+
+  let dismissTitle = required ? "取消" : "跳过"
+  let skipBtn = NSButton(title: dismissTitle, target: controller, action: #selector(FDAPromptController.skipClicked))
+  skipBtn.bezelStyle = .rounded
+  skipBtn.keyEquivalent = "\u{1b}"
+  skipBtn.frame = NSRect(x: width - 88, y: 16, width: 70, height: 30)
+  content.addSubview(skipBtn)
+
+  window.contentView = content
+  window.makeKeyAndOrderFront(nil)
+  app.activate(ignoringOtherApps: true)
+
+  withExtendedLifetime((window, controller)) {
+    app.run()
   }
   exit(0)
 }
@@ -796,9 +985,14 @@ case "prompt":
   let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
   let ok = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
   exit(ok ? 0 : 1)
-case "approver", nil:
+case "fda-prompt":
+  runFDAPromptMode(required: args.contains("--required"))
+case "approver":
   runApproverMode()
+case nil:
+  // Never silently start approver on bare app launch (e.g. macOS "Quit & Reopen" after TCC change or Finder launch).
+  exit(0)
 default:
-  fputs("usage: GeminiShellBridge [helper <script.py> | approver | prompt | --check]\n", stderr)
+  fputs("usage: GeminiShellBridge [helper <script.py> | approver | prompt | fda-prompt [--required] | --check]\n", stderr)
   exit(2)
 }

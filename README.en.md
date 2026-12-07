@@ -21,9 +21,10 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 ## Usage
 
 ```sh
-./gemini install                              # Assemble & sign GeminiShellBridge.app and install background services
+./gemini install [--full-disk-access]         # Assemble & sign GeminiShellBridge.app, install services (optional Full Disk Access card)
 ./gemini                                      # Safe mode (unsandboxed shell, manual approval)
 ./gemini --dangerously-skip-permissions       # Full-access mode (auto-approve all MCP tool calls)
+./gemini --full-disk-access                   # Require macOS Full Disk Access before launch (for Desktop/Documents/Mail)
 ./gemini new [--dangerously-skip-permissions] # Open an additional Gemini window without restarting existing ones
 ./gemini stop                                 # Stop auto-approver and return to safe mode
 ./gemini doctor                               # Verify services, socket, store, and permissions
