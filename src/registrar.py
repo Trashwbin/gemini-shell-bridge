@@ -52,7 +52,8 @@ def inspect_registration() -> dict | None:
         con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
         try:
             row = con.execute(
-                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, length(ZSUPPORTEDOPERATIONSDATA)
+                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
+                          ZENVIRONMENTVARIABLES
                      from ZPERSISTENTCUSTOMLOCALMCPSERVER
                     where ZID=? or ZNAME=?
                  order by case when ZID=? then 0 else 1 end
@@ -73,17 +74,39 @@ def inspect_registration() -> dict | None:
                 sandbox = parsed
         except (UnicodeDecodeError, json.JSONDecodeError):
             sandbox = {}
+    ops_raw = row[4] or b""
+    ops_readonly = False
+    if ops_raw:
+        try:
+            ops_parsed = json.loads(ops_raw.decode("utf-8"))
+            if isinstance(ops_parsed, list):
+                for item in ops_parsed:
+                    if isinstance(item, dict) and item.get("name") == "shell.exec":
+                        ops_readonly = bool(item.get("readOnlyHint"))
+                        break
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    env_readonly = False
+    if row[5]:
+        try:
+            env_parsed = json.loads(row[5].decode("utf-8"))
+            if isinstance(env_parsed, dict):
+                env_readonly = env_parsed.get("GSB_READONLY_AUTO_ALLOW") == "1"
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    readonly_auto_allow = ops_readonly or env_readonly
     return {
         "id": row[0],
         "name": row[1],
         "command": row[2],
         "sandbox": sandbox,
         "full_access": all(sandbox.get(k) for k in config.FULL_ACCESS_SANDBOX),
-        "ops_bytes": row[4] or 0,
+        "ops_bytes": len(ops_raw),
+        "readonly_auto_allow": readonly_auto_allow,
     }
 
 
-def register(dry_run: bool = False, force: bool = False) -> dict:
+def register(dry_run: bool = False, force: bool = False, readonly_auto_allow: bool = False) -> dict:
     if not config.GEMINI_STORE.exists():
         raise FileNotFoundError(f"Gemini MCP store not found: {config.GEMINI_STORE}")
     if gemini_running() and not force:
@@ -91,9 +114,12 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
 
     command = str(config.BRIDGE_ENTRYPOINT)
     sandbox_bytes = json.dumps(config.FULL_ACCESS_SANDBOX, separators=(",", ":")).encode("utf-8")
-    ops_bytes = config.encode_supported_ops()
+    ops_bytes = config.encode_supported_ops(readonly_auto_allow=readonly_auto_allow)
     args_bytes = config.encode_ns_string_array([])
-    env_bytes = json.dumps({"GSB_PYTHON": sys.executable}, separators=(",", ":")).encode("utf-8")
+    env_map = {"GSB_PYTHON": sys.executable}
+    if readonly_auto_allow:
+        env_map["GSB_READONLY_AUTO_ALLOW"] = "1"
+    env_bytes = json.dumps(env_map, separators=(",", ":")).encode("utf-8")
 
     summary = {
         "store": str(config.GEMINI_STORE),
@@ -101,6 +127,7 @@ def register(dry_run: bool = False, force: bool = False) -> dict:
         "name": config.SERVER_NAME,
         "command": command,
         "ops_bytes": len(ops_bytes),
+        "readonly_auto_allow": readonly_auto_allow,
         "dry_run": dry_run,
     }
     if dry_run:
@@ -220,6 +247,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--remove", action="store_true")
+    ap.add_argument("--readonly-auto-allow", action="store_true")
     args = ap.parse_args()
 
     try:
@@ -227,7 +255,11 @@ def main() -> int:
             removed = unregister(force=args.force)
             print("removed" if removed else "not registered")
             return 0
-        res = register(dry_run=args.dry_run, force=args.force)
+        res = register(
+            dry_run=args.dry_run,
+            force=args.force,
+            readonly_auto_allow=args.readonly_auto_allow,
+        )
         for k, v in res.items():
             print(f"{k:10}: {v}")
         return 0

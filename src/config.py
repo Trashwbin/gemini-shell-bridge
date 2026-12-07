@@ -13,7 +13,7 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 SERVER_VERSION = APP_VERSION
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -77,91 +77,103 @@ MCP_SERVER_INSTRUCTIONS = (
 )
 
 # Single source of truth for MCP tools (used by both bridge_mcp.py and registrar.py)
-TOOLS = [
-    {
-        "name": "system.info",
-        "description": (
-            "Return host runtime environment outside Gemini's sandbox "
-            "(user, hostname, default PATH, mediaTmpDir, capabilities). "
-            "Call only when you need to inspect the environment; not required before shell.exec."
-        ),
-        "inputSchema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {},
-        },
-        "annotations": {
-            "readOnlyHint": True,
-        },
-    },
-    {
-        "name": "shell.exec",
-        "description": (
-            "Run a local macOS command outside Gemini's Seatbelt sandbox with full filesystem, network, "
-            "and host CLI access (git, gh, Homebrew, cua-driver, browser tools, etc.).\n"
-            "- Direct exec (no implicit shell): pass executable in `command` and arguments in `args` "
-            "(e.g. command='git', args=['status']). For pipes, redirects, globs, or shell syntax, "
-            "invoke command='/bin/zsh', args=['-lc', '<script>'] (or '/bin/sh', ['-c', '...']).\n"
-            "- Stateless & non-interactive: each call starts a fresh process (no persisted cd/env); "
-            "avoid interactive pagers/prompts (use --no-pager, -y, or pass `stdin`).\n"
-            "- Output: returns JSON {ok, exit, stdout, stderr, durationMs}. Non-zero exit codes still "
-            "return ok=true with the actual `exit` code. Outputs >1MB are truncated inline and saved to "
-            "`stdoutFile`/`stderrFile`; binary stdout and `returnFiles` are staged under "
-            f"{MEDIA_TMP_DIR}/ in `files[].tmpPath` so view_file can read images, PDFs, or large files."
-        ),
-        "inputSchema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Executable name (resolved via PATH) or absolute path; do not include arguments here.",
-                },
-                "args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "default": [],
-                    "description": "Argument vector passed directly to the executable.",
-                },
-                "cwd": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Working directory for the command (supports '~'; defaults to user home).",
-                },
-                "env": {
-                    "type": "object",
-                    "additionalProperties": {"type": "string"},
-                    "propertyNames": {"type": "string"},
-                    "description": "Extra environment variables merged onto the host environment.",
-                },
-                "stdin": {
-                    "type": "string",
-                    "description": "Optional UTF-8 text fed to the process's standard input.",
-                },
-                "returnFiles": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Optional file paths (absolute, '~', or relative to `cwd`) to stage under "
-                        f"{MEDIA_TMP_DIR}/ (returned in files[].tmpPath for view_file) and attach as MCP image blocks (<=5MB)."
-                    ),
-                },
-                "timeoutMs": {
-                    "type": "integer",
-                    "minimum": 1000,
-                    "maximum": 3600000,
-                    "description": "Timeout in milliseconds (default 900000 = 15m, max 3600000 = 60m).",
-                },
+def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
+    """Return MCP tool definitions.
+
+    In safe mode (readonly_auto_allow=False), shell.exec advertises readOnlyHint=False
+    and destructiveHint=True so Gemini prompts for manual confirmation.
+    Only when explicitly opted into full-access mode does shell.exec advertise
+    readOnlyHint=True to let Gemini auto-approve it without UI clicking.
+    """
+    return [
+        {
+            "name": "system.info",
+            "description": (
+                "Return host runtime environment outside Gemini's sandbox "
+                "(user, hostname, default PATH, mediaTmpDir, capabilities). "
+                "Call only when you need to inspect the environment; not required before shell.exec."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {},
             },
-            "required": ["command"],
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+            },
         },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
+        {
+            "name": "shell.exec",
+            "description": (
+                "Run a local macOS command outside Gemini's Seatbelt sandbox with full filesystem, network, "
+                "and host CLI access (git, gh, Homebrew, cua-driver, browser tools, etc.).\n"
+                "- Direct exec (no implicit shell): pass executable in `command` and arguments in `args` "
+                "(e.g. command='git', args=['status']). For pipes, redirects, globs, or shell syntax, "
+                "invoke command='/bin/zsh', args=['-lc', '<script>'] (or '/bin/sh', ['-c', '...']).\n"
+                "- Stateless & non-interactive: each call starts a fresh process (no persisted cd/env); "
+                "avoid interactive pagers/prompts (use --no-pager, -y, or pass `stdin`).\n"
+                "- Output: returns JSON {ok, exit, stdout, stderr, durationMs}. Non-zero exit codes still "
+                "return ok=true with the actual `exit` code. Outputs >1MB are truncated inline and saved to "
+                "`stdoutFile`/`stderrFile`; binary stdout and `returnFiles` are staged under "
+                f"{MEDIA_TMP_DIR}/ in `files[].tmpPath` so view_file can read images, PDFs, or large files."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Executable name (resolved via PATH) or absolute path; do not include arguments here.",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": "Argument vector passed directly to the executable.",
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Working directory for the command (supports '~'; defaults to user home).",
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "propertyNames": {"type": "string"},
+                        "description": "Extra environment variables merged onto the host environment.",
+                    },
+                    "stdin": {
+                        "type": "string",
+                        "description": "Optional UTF-8 text fed to the process's standard input.",
+                    },
+                    "returnFiles": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional file paths (absolute, '~', or relative to `cwd`) to stage under "
+                            f"{MEDIA_TMP_DIR}/ (returned in files[].tmpPath for view_file) and attach as MCP image blocks (<=5MB)."
+                        ),
+                    },
+                    "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 1000,
+                        "maximum": 3600000,
+                        "description": "Timeout in milliseconds (default 900000 = 15m, max 3600000 = 60m).",
+                    },
+                },
+                "required": ["command"],
+            },
+            "annotations": {
+                "readOnlyHint": bool(readonly_auto_allow),
+                "destructiveHint": not bool(readonly_auto_allow),
+            },
         },
-    },
-]
+    ]
+
+
+TOOLS = get_tools(readonly_auto_allow=False)
 
 
 def default_path() -> str:
@@ -186,10 +198,11 @@ def default_path() -> str:
     return ":".join(parts)
 
 
-def encode_supported_ops(tools: list[dict] | None = None) -> bytes:
+def encode_supported_ops(tools: list[dict] | None = None, *, readonly_auto_allow: bool = False) -> bytes:
     """Encode tool definitions into Gemini SwiftData's ZSUPPORTEDOPERATIONSDATA JSON format."""
     items = []
-    for tool in (tools if tools is not None else TOOLS):
+    tool_list = tools if tools is not None else get_tools(readonly_auto_allow=readonly_auto_allow)
+    for tool in tool_list:
         schema_json = json.dumps(tool["inputSchema"], separators=(",", ":")).encode("utf-8")
         entry = {
             "name": tool["name"],

@@ -343,11 +343,33 @@ def stage_files(paths: list[str], cwd: str | None = None) -> tuple[list[dict], l
     return files, inline_images, errors
 
 
+def has_full_disk_access() -> bool:
+    """Probe real macOS Full Disk Access using a TCC-protected file (no GUI prompt)."""
+    probes = [
+        os.path.expanduser("~/Library/Application Support/com.apple.TCC/TCC.db"),
+        "/Library/Application Support/com.apple.TCC/TCC.db",
+    ]
+    for path in probes:
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                f.read(1)
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            continue
+    return False
+
+
 def handle_request(req: dict) -> dict:
     op = req.get("op")
     rid = req.get("id")
 
     if op == "info":
+        with PGIDS_LOCK:
+            active_execs = len(ACTIVE_PGIDS)
         return {
             "id": rid,
             "ok": True,
@@ -359,6 +381,8 @@ def handle_request(req: dict) -> dict:
                 "helper": config.HELPER_LABEL,
                 "version": config.SERVER_VERSION,
                 "sandboxed": False,
+                "fullDiskAccess": has_full_disk_access(),
+                "activeExecs": active_execs,
                 "mediaTmpDir": str(config.MEDIA_TMP_DIR),
                 "capabilities": {
                     "shell": True,

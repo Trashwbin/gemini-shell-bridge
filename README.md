@@ -21,9 +21,11 @@
 ## 使用
 
 ```sh
-./gemini install                              # 组装并签名 GeminiShellBridge.app，安装后台服务
+./gemini install [--full-disk-access]         # 组装并签名 GeminiShellBridge.app，安装后台服务（可选引导完全磁盘访问权限）
 ./gemini                                      # 安全模式启动（无沙盒 Shell，手动点允许）
 ./gemini --dangerously-skip-permissions       # 完全访问模式启动（自动批准所有工具调用）
+./gemini --full-disk-access                   # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
+./gemini new [--dangerously-skip-permissions] # 多开一个新窗口（不重启现有窗口）
 ./gemini stop                                 # 关闭自动审批，退回安全模式
 ./gemini doctor                               # 检查运行状态与权限
 ./gemini uninstall                            # 卸载服务、socket 与配置记录

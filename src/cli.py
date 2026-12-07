@@ -4,10 +4,14 @@
 Usage:
   ./gemini                                     Start Gemini with unsandboxed shell bridge (manual approval)
   ./gemini --dangerously-skip-permissions      Start Gemini in full-access auto-approve mode
+  ./gemini --full-disk-access                  Require macOS Full Disk Access before launching Gemini
+  ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
+                                               Open an additional Gemini window without restarting existing ones
   ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
-  ./gemini install [--rebuild]                 Install LaunchAgents & assemble/update GeminiShellBridge.app
+  ./gemini install [--rebuild] [--full-disk-access]
+                                               Install LaunchAgents & assemble/update GeminiShellBridge.app
   ./gemini uninstall                           Unload LaunchAgents, remove connector & socket
 """
 from __future__ import annotations
@@ -29,6 +33,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+FDA_PROMPT_USER_DISMISS_EXIT = 10
 LSREGISTER = (
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
     "LaunchServices.framework/Support/lsregister"
@@ -247,6 +253,138 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     return False
 
 
+def require_full_disk_access(
+    wait_seconds: int = 120,
+    required: bool = True,
+    quiet_granted: bool = False,
+) -> bool:
+    """Verify real Full Disk Access under launchd (via helper ping, avoiding terminal TCC inheritance)."""
+    bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+    ping = wait_for_helper_socket(timeout=5.0)
+    if ping and ping.get("ok") and (ping.get("info") or {}).get("fullDiskAccess") is True:
+        return True
+
+    if not sys.stdin.isatty():
+        if required:
+            print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
+            print("  refusing to proceed without Full Disk Access permission.", file=sys.stderr)
+            return False
+        print("  full disk: skipped (non-interactive; run ./gemini install --full-disk-access to configure)")
+        return True
+
+    if required:
+        print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
+    else:
+        print("full disk : not granted (recommended for Desktop/Documents/Mail)")
+    dismiss_hint = "close card or click 取消 to cancel" if required else "close card or click 跳过 to skip"
+    print(
+        f"  drag GeminiShellBridge.app from the floating card into 'Full Disk Access' "
+        f"(auto-detecting every 2s; {dismiss_hint})...",
+        flush=True,
+    )
+    print(
+        "  note: if GeminiShellBridge is already listed & ON, it is a stale build — "
+        "select it, click '-', then drag it in again.",
+        flush=True,
+    )
+
+    prompt_proc = None
+    if config.APP_BIN.exists():
+        prompt_cmd = [str(config.APP_BIN), "fda-prompt"]
+        if required:
+            prompt_cmd.append("--required")
+        prompt_proc = subprocess.Popen(
+            prompt_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        run(["open", FDA_PREF_URL])
+
+    busy_warned = False
+
+    def probe_fda() -> str:
+        """Return 'granted', 'busy' (active execs prevented refresh), or 'ungranted'."""
+        nonlocal busy_warned
+        cur = ping_helper()
+        if cur and cur.get("ok"):
+            info = cur.get("info") or {}
+            if info.get("fullDiskAccess") is True:
+                return "granted"
+            if int(info.get("activeExecs") or 0) > 0:
+                if not busy_warned:
+                    busy_warned = True
+                    print(
+                        "  waiting for active shell.exec commands to finish before refreshing helper TCC state...",
+                        flush=True,
+                    )
+                return "busy"
+        try:
+            restart_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        except RuntimeError:
+            return "ungranted"
+        refreshed = wait_for_helper_socket(timeout=4.0)
+        if (
+            refreshed
+            and refreshed.get("ok")
+            and (refreshed.get("info") or {}).get("fullDiskAccess") is True
+        ):
+            return "granted"
+        return "ungranted"
+
+    deadline = time.monotonic() + wait_seconds
+    next_probe = time.monotonic() + 2.0
+    external_closed = False
+    external_closed_probes = 0
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            rc = prompt_proc.poll() if prompt_proc is not None else None
+            if rc == FDA_PROMPT_USER_DISMISS_EXIT:
+                break
+            if rc is not None:
+                # Prompt closed externally (e.g. macOS "Quit & Reopen" on TCC grant);
+                # trigger immediate probe and keep waiting if activeExecs defer refresh.
+                prompt_proc = None
+                external_closed = True
+                next_probe = time.monotonic()
+            if time.monotonic() >= next_probe:
+                state = probe_fda()
+                if state == "granted":
+                    if not quiet_granted:
+                        print("  full disk: granted")
+                    return True
+                if external_closed:
+                    if state == "busy":
+                        next_probe = time.monotonic() + 1.0
+                        continue
+                    external_closed_probes += 1
+                    if external_closed_probes >= 2:
+                        break
+                    next_probe = time.monotonic() + 1.0
+                else:
+                    next_probe = time.monotonic() + 2.0
+    except KeyboardInterrupt:
+        print("", file=sys.stderr)
+    finally:
+        if prompt_proc is not None and prompt_proc.poll() is None:
+            prompt_proc.terminate()
+            try:
+                prompt_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                prompt_proc.kill()
+
+    if not required:
+        print("  full disk: skipped (run ./gemini install --full-disk-access anytime to enable)")
+        return True
+
+    print(
+        "error: Full Disk Access permission still not granted.",
+        file=sys.stderr,
+    )
+    return False
+
+
 def quit_gemini() -> None:
     if not registrar.gemini_running():
         return
@@ -301,7 +439,10 @@ def render_template(template_name: str, dest: Path) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
-def cmd_install(rebuild: bool = False) -> int:
+def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda: bool = False) -> int:
+    if full_disk_access and skip_fda:
+        print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
+        return 2
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -332,6 +473,7 @@ def cmd_install(rebuild: bool = False) -> int:
             run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
             config.APPROVER_LOG.unlink(missing_ok=True)
             print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
+            print("           note: if Full Disk Access was previously granted, remove the old entry with '-' and re-add")
     else:
         print(f"app      : up to date v{config.APP_VERSION} ({config.APP_BUNDLE})")
 
@@ -344,11 +486,15 @@ def cmd_install(rebuild: bool = False) -> int:
         print(f"error: {config.HELPER_LABEL} started but socket is not responding ({config.SOCKET_PATH})", file=sys.stderr)
         print(f"       check logs: {config.HELPER_LOG}", file=sys.stderr)
         return 1
+    if not skip_fda:
+        if not require_full_disk_access(required=full_disk_access):
+            return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
     print("\nNext:")
     print("  ./gemini                                  # safe mode (manual tool approval)")
     print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
+    print("  ./gemini --full-disk-access               # require macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
 
 
@@ -368,7 +514,7 @@ def cmd_uninstall() -> int:
     return 0
 
 
-def cmd_start(dangerous: bool = False) -> int:
+def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
     print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
     if not config.HELPER_PLIST.exists():
         print("error: not installed. Run ./gemini install first.", file=sys.stderr)
@@ -388,6 +534,7 @@ def cmd_start(dangerous: bool = False) -> int:
         print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
 
     approver_started = False
+    registered_readonly = False
     try:
         if dangerous:
             if not config.APP_BIN.exists():
@@ -401,6 +548,12 @@ def cmd_start(dangerous: bool = False) -> int:
         if not wait_for_helper_socket(timeout=5.0):
             raise RuntimeError(f"helper socket unreachable ({config.SOCKET_PATH}); check {config.HELPER_LOG}")
         print(f"  helper   : running ({config.SOCKET_PATH})")
+        if full_disk_access:
+            if not require_full_disk_access(quiet_granted=True):
+                if approver_started:
+                    bootout_agent(config.APPROVER_LABEL)
+                return 1
+            print("  full disk: granted")
 
         if dangerous:
             print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
@@ -413,8 +566,10 @@ def cmd_start(dangerous: bool = False) -> int:
                 print("  approver : off")
 
         quit_gemini()
-        res = registrar.register(force=True)
-        print(f"  mcp      : {res['name']} ({res['action']}, full access)")
+        res = registrar.register(force=True, readonly_auto_allow=dangerous)
+        registered_readonly = bool(dangerous)
+        mode_tag = "full access, readonly-auto-allow" if dangerous else "full access"
+        print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
 
         open_res = None
         for _ in range(4):
@@ -428,7 +583,87 @@ def cmd_start(dangerous: bool = False) -> int:
         print("  gemini   : launched")
         return 0
     except Exception:
+        if registered_readonly and not registrar.gemini_running():
+            try:
+                registrar.register(force=True, readonly_auto_allow=False)
+            except Exception:
+                pass
         if approver_started:
+            bootout_agent(config.APPROVER_LABEL)
+        raise
+
+
+def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
+    print(
+        f"{config.APP_NAME} v{config.APP_VERSION} new window "
+        f"({'FULL-ACCESS auto-approve' if dangerous else 'inherit/safe'})"
+    )
+    if not config.HELPER_PLIST.exists():
+        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
+        return 1
+    if not plist_matches_repo(config.HELPER_PLIST):
+        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+        return 1
+
+    update_reason = app_update_reason()
+    if update_reason is not None:
+        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
+
+    approver_was_loaded = agent_loaded(config.APPROVER_LABEL)
+    approver_started_here = False
+    try:
+        if dangerous:
+            if not config.APP_BIN.exists():
+                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
+                return 1
+            if not plist_matches_repo(config.APPROVER_PLIST):
+                print("error: installed approver LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+                return 1
+            if not require_approver_accessibility():
+                return 1
+            approver_started_here = not approver_was_loaded
+
+        bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        if not wait_for_helper_socket(timeout=5.0):
+            raise RuntimeError(f"helper socket unreachable ({config.SOCKET_PATH}); check {config.HELPER_LOG}")
+        print(f"  helper   : running ({config.SOCKET_PATH})")
+        if full_disk_access:
+            if not require_full_disk_access(quiet_granted=True):
+                if approver_started_here:
+                    bootout_agent(config.APPROVER_LABEL)
+                return 1
+            print("  full disk: granted")
+
+        if dangerous:
+            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+        elif agent_running(config.APPROVER_LABEL):
+            print(
+                f"  approver : ACTIVE (global full-access mode applies to all Gemini windows; "
+                "run ./gemini stop to turn off)"
+            )
+        else:
+            print("  approver : off")
+            reg = registrar.inspect_registration()
+            if reg and reg.get("readonly_auto_allow"):
+                if not registrar.gemini_running():
+                    registrar.register(readonly_auto_allow=False)
+                    print("  mcp      : restored safe tool annotations (manual approval)")
+                else:
+                    print(
+                        "  warning  : shell.exec is still registered with readonly auto-allow for running Gemini; "
+                        "run './gemini' to relaunch in safe manual-approve mode",
+                        file=sys.stderr,
+                    )
+
+        open_res = run(["open", "-n", "-a", "Gemini"])
+        if open_res.returncode != 0:
+            raise RuntimeError(
+                f"failed to open new Gemini window: {open_res.stderr.strip() or 'open -n -a Gemini failed'}"
+            )
+        print("  gemini   : opened new window (existing windows untouched)")
+        return 0
+    except Exception:
+        if approver_started_here:
             bootout_agent(config.APPROVER_LABEL)
         raise
 
@@ -440,6 +675,16 @@ def cmd_stop() -> int:
         print("approver : stopped")
     else:
         print("approver : already stopped")
+    reg = registrar.inspect_registration()
+    if reg and reg.get("readonly_auto_allow"):
+        if not registrar.gemini_running():
+            registrar.register(readonly_auto_allow=False)
+            print("mcp      : restored safe tool annotations (manual approval)")
+        else:
+            print(
+                "note     : shell.exec is still registered with readonly auto-allow for the running Gemini session; "
+                "run './gemini' to relaunch in safe manual-approve mode"
+            )
     return 0
 
 
@@ -447,7 +692,10 @@ def cmd_status() -> int:
     reg = registrar.inspect_registration()
     helper_ok = agent_running(config.HELPER_LABEL)
     approver_ok = agent_running(config.APPROVER_LABEL)
-    sock_ok = bool(ping_helper())
+    ping = ping_helper()
+    sock_ok = bool(ping and ping.get("ok"))
+    fda = (ping.get("info") or {}).get("fullDiskAccess") if sock_ok else None
+    fda_text = "granted" if fda is True else ("not granted" if fda is False else "unknown")
     inst_ver, _ = installed_app_meta()
     trusted = latest_approver_log_trust()
     trust_text = (
@@ -464,11 +712,13 @@ def cmd_status() -> int:
     print(f"app       : {f'v{inst_ver} ({config.APP_BUNDLE})' if config.APP_BIN.exists() else 'not built'}")
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
+    print(f"full disk : {fda_text}")
     print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
     print(f"ax trust  : {trust_text}")
     if reg:
+        mode_note = "readonly-auto-allow" if reg.get("readonly_auto_allow") else "manual-approve"
         print(f"connector : {reg['name']} ({reg['id']}) -> {reg['command']}")
-        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B)")
+        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, shell.exec={mode_note})")
     else:
         print("connector : not registered")
     return 0
@@ -501,12 +751,26 @@ def cmd_doctor() -> int:
         bool(ping and ping.get("ok")),
         f"sandboxed={ping['info']['sandboxed']}" if ping and ping.get("ok") else f"unreachable ({config.SOCKET_PATH})",
     )
+    if ping and ping.get("ok"):
+        fda = (ping.get("info") or {}).get("fullDiskAccess")
+        if fda is True:
+            check("full disk", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
+        else:
+            print(
+                f"  [INFO] full disk: not granted to {config.APP_BUNDLE} "
+                "(optional; run ./gemini install --full-disk-access for Desktop/Documents/Mail)"
+            )
     check("gemini store", config.GEMINI_STORE.exists(), str(config.GEMINI_STORE))
     reg = registrar.inspect_registration()
     check(
         "connector",
         bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
-        f"{reg['name']} full_access={reg['full_access']}" if reg else "not registered",
+        (
+            f"{reg['name']} full_access={reg['full_access']} "
+            f"shell.exec={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
+            if reg
+            else "not registered"
+        ),
     )
     trusted = latest_approver_log_trust()
     approver_active = agent_running(config.APPROVER_LABEL)
@@ -534,6 +798,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
+    p.add_argument(
+        "--full-disk-access",
+        "--fda",
+        dest="full_disk_access",
+        action="store_true",
+        help="Require macOS Full Disk Access for GeminiShellBridge.app before proceeding.",
+    )
     sub = p.add_subparsers(dest="command")
 
     p_start = sub.add_parser("start", help="Ensure bridge is running, register MCP, and launch Gemini.")
@@ -542,11 +813,52 @@ def build_parser() -> argparse.ArgumentParser:
         "--dangerous",
         dest="dangerous",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
+    )
+    p_start.add_argument(
+        "--full-disk-access",
+        "--fda",
+        dest="full_disk_access",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Require macOS Full Disk Access for GeminiShellBridge.app before launching Gemini.",
+    )
+
+    p_new = sub.add_parser("new", help="Open an additional Gemini window without restarting existing windows.")
+    p_new.add_argument(
+        "--dangerously-skip-permissions",
+        "--dangerous",
+        dest="dangerous",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Ensure global full-access auto-approver is active when opening the new window.",
+    )
+    p_new.add_argument(
+        "--full-disk-access",
+        "--fda",
+        dest="full_disk_access",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Require macOS Full Disk Access for GeminiShellBridge.app before opening the new window.",
     )
 
     p_install = sub.add_parser("install", help=f"Install LaunchAgents and assemble/update {config.APP_BUNDLE_NAME}.")
     p_install.add_argument("--rebuild", action="store_true", help=f"Compile {config.APP_BUNDLE_NAME} from source.")
+    p_install.add_argument(
+        "--full-disk-access",
+        "--fda",
+        dest="full_disk_access",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Require macOS Full Disk Access for GeminiShellBridge.app during install (fail if skipped).",
+    )
+    p_install.add_argument(
+        "--skip-fda",
+        dest="skip_fda",
+        action="store_true",
+        help="Skip the interactive Full Disk Access setup card during install.",
+    )
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
     sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
@@ -562,7 +874,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if cmd == "start":
-            return cmd_start(dangerous=bool(getattr(args, "dangerous", False)))
+            return cmd_start(
+                dangerous=bool(getattr(args, "dangerous", False)),
+                full_disk_access=bool(getattr(args, "full_disk_access", False)),
+            )
+        if cmd == "new":
+            return cmd_new(
+                dangerous=bool(getattr(args, "dangerous", False)),
+                full_disk_access=bool(getattr(args, "full_disk_access", False)),
+            )
         if cmd == "stop":
             return cmd_stop()
         if cmd == "status":
@@ -570,7 +890,11 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "doctor":
             return cmd_doctor()
         if cmd == "install":
-            return cmd_install(rebuild=bool(getattr(args, "rebuild", False)))
+            return cmd_install(
+                rebuild=bool(getattr(args, "rebuild", False)),
+                full_disk_access=bool(getattr(args, "full_disk_access", False)),
+                skip_fda=bool(getattr(args, "skip_fda", False)),
+            )
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:
