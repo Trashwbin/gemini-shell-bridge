@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Thin stdio MCP server running inside Gemini's seatbelt sandbox.
+"""Thin stateless stdio MCP server running inside Gemini's seatbelt sandbox.
 
 Forwards tool calls over the local Unix socket to bridge_helper.py.
-Uses a bounded thread pool for tools/call so ping and concurrent calls are never blocked
-by long-running commands.
+Uses separate thread pools for normal exec/write waits and fast control/info requests
+so concurrent polling can never starve session termination or system.info.
 """
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ STDOUT_LOCK = threading.Lock()
 ACTIVE_LOCK = threading.Lock()
 ACTIVE_SOCKS: set[socket.socket] = set()
 SHUTTING_DOWN = threading.Event()
-EXECUTOR = ThreadPoolExecutor(max_workers=8)
+EXECUTOR = ThreadPoolExecutor(max_workers=32)
+CONTROL_EXECUTOR = ThreadPoolExecutor(max_workers=8)
 READONLY_AUTO_ALLOW = os.environ.get("GSB_READONLY_AUTO_ALLOW") == "1"
 
 
@@ -36,7 +37,8 @@ def log(msg: str) -> None:
         pass
 
 
-def call_helper(payload: dict, timeout: float = 930.0) -> dict:
+def call_helper(payload: dict, timeout: float = 45.0) -> dict:
+    payload = {"bridgeProtocol": config.HELPER_PROTOCOL_VERSION, **payload}
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     with ACTIVE_LOCK:
@@ -83,6 +85,26 @@ def send(obj: dict) -> None:
             SHUTTING_DOWN.set()
 
 
+def _calc_socket_timeout(yield_ms: object, default_yield_ms: int = 10_000) -> float:
+    try:
+        y = int(yield_ms) if yield_ms is not None else default_yield_ms
+    except (TypeError, ValueError):
+        y = default_yield_ms
+    y = max(0, min(y, 30_000))
+    return (y / 1000.0) + 15.0
+
+
+def _is_fast_control_call(params: dict) -> bool:
+    name = params.get("name")
+    if name == "system.info":
+        return True
+    if name == "shell.write":
+        args = params.get("arguments")
+        if isinstance(args, dict) and (args.get("signal") or args.get("resize")):
+            return True
+    return False
+
+
 def handle_tool_call(mid, params: dict) -> None:
     name = params.get("name")
     args = params.get("arguments")
@@ -102,33 +124,61 @@ def handle_tool_call(mid, params: dict) -> None:
     try:
         content: list[dict] = []
         if name == "system.info":
-            res = call_helper({"id": str(mid or "1"), "op": "info"}, timeout=30.0)
+            res = call_helper({"id": str(mid or "1"), "op": "info"}, timeout=15.0)
             content.append({
                 "type": "text",
                 "text": json.dumps(res.get("info", res), ensure_ascii=False),
             })
         elif name == "shell.exec":
-            timeout_ms = args.get("timeoutMs")
-            try:
-                sock_timeout = (
-                    min(max(int(timeout_ms), 1000), 3_600_000) / 1000.0 + 30.0
-                    if timeout_ms is not None
-                    else 930.0
-                )
-            except (TypeError, ValueError):
-                sock_timeout = 930.0
+            yield_ms = args.get("yieldMs")
+            sock_timeout = _calc_socket_timeout(yield_ms, default_yield_ms=10_000)
             res = call_helper(
                 {
                     "id": str(mid or "1"),
                     "op": "exec",
                     "command": args.get("command"),
                     "args": args.get("args") or [],
+                    "encodedUrls": args.get("encodedUrls"),
                     "cwd": args.get("cwd"),
                     "env": args.get("env"),
                     "stdin": args.get("stdin"),
                     "returnFiles": args.get("returnFiles"),
                     "returnImages": args.get("returnImages"),
-                    "timeoutMs": timeout_ms,
+                    "yieldMs": yield_ms,
+                    "timeoutMs": args.get("timeoutMs"),
+                    "cols": args.get("cols"),
+                    "rows": args.get("rows"),
+                    "maxOutputChars": args.get("maxOutputChars"),
+                },
+                timeout=sock_timeout,
+            )
+            inline_images = res.pop("inlineImages", None) or []
+            content.append({
+                "type": "text",
+                "text": json.dumps(res, ensure_ascii=False),
+            })
+            for img in inline_images:
+                content.append({
+                    "type": "image",
+                    "data": img["data"],
+                    "mimeType": img["mimeType"],
+                })
+        elif name == "shell.write":
+            yield_ms = args.get("yieldMs")
+            default_y = 300 if args.get("chars") else 10_000
+            sock_timeout = _calc_socket_timeout(yield_ms, default_yield_ms=default_y)
+            res = call_helper(
+                {
+                    "id": str(mid or "1"),
+                    "op": "write",
+                    "sessionId": args.get("sessionId"),
+                    "chars": args.get("chars"),
+                    "encodedUrls": args.get("encodedUrls"),
+                    "yieldMs": yield_ms,
+                    "cursor": args.get("cursor"),
+                    "maxOutputChars": args.get("maxOutputChars"),
+                    "signal": args.get("signal"),
+                    "resize": args.get("resize"),
                 },
                 timeout=sock_timeout,
             )
@@ -209,7 +259,8 @@ def handle_message(msg: dict) -> None:
         return
 
     if method == "tools/call":
-        EXECUTOR.submit(handle_tool_call, mid, params)
+        pool = CONTROL_EXECUTOR if _is_fast_control_call(params) else EXECUTOR
+        pool.submit(handle_tool_call, mid, params)
         return
 
     if mid is not None:
@@ -247,6 +298,7 @@ def main() -> int:
             except OSError:
                 pass
         EXECUTOR.shutdown(wait=False, cancel_futures=True)
+        CONTROL_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     return 0
 
 

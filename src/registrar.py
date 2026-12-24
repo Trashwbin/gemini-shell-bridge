@@ -27,17 +27,24 @@ def gemini_running() -> bool:
     return bool(proc.stdout.strip())
 
 
-def backup_store(keep: int = MAX_BACKUPS) -> Path:
+def backup_store(
+    keep: int = MAX_BACKUPS,
+    *,
+    store_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> Path:
+    store = store_path or config.GEMINI_STORE
+    bdir = backup_dir or config.BACKUP_DIR
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = config.BACKUP_DIR / stamp
+    dest = bdir / stamp
     dest.mkdir(parents=True, exist_ok=True)
     for suffix in ("", "-wal", "-shm"):
-        src = Path(str(config.GEMINI_STORE) + suffix)
+        src = Path(str(store) + suffix)
         if src.exists():
             shutil.copy2(src, dest / src.name)
     # Prune old backups so disk usage stays bounded.
     try:
-        entries = sorted(p for p in config.BACKUP_DIR.iterdir() if p.is_dir())
+        entries = sorted(p for p in bdir.iterdir() if p.is_dir())
         for stale in entries[:-keep]:
             shutil.rmtree(stale, ignore_errors=True)
     except OSError:
@@ -45,11 +52,12 @@ def backup_store(keep: int = MAX_BACKUPS) -> Path:
     return dest
 
 
-def inspect_registration() -> dict | None:
-    if not config.GEMINI_STORE.exists():
+def inspect_registration(store_path: Path | None = None) -> dict | None:
+    store = store_path or config.GEMINI_STORE
+    if not store.exists():
         return None
     try:
-        con = sqlite3.connect(f"file:{config.GEMINI_STORE}?mode=ro", uri=True, timeout=5.0)
+        con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5.0)
         try:
             row = con.execute(
                 """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
@@ -75,17 +83,23 @@ def inspect_registration() -> dict | None:
         except (UnicodeDecodeError, json.JSONDecodeError):
             sandbox = {}
     ops_raw = row[4] or b""
-    ops_readonly = False
+    ops_tools: list[str] = []
+    shell_readonly_flags: dict[str, bool] = {}
     if ops_raw:
         try:
             ops_parsed = json.loads(ops_raw.decode("utf-8"))
             if isinstance(ops_parsed, list):
                 for item in ops_parsed:
-                    if isinstance(item, dict) and item.get("name") == "shell.exec":
-                        ops_readonly = bool(item.get("readOnlyHint"))
-                        break
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        tname = item["name"]
+                        ops_tools.append(tname)
+                        if tname in config.SHELL_TOOL_NAMES:
+                            shell_readonly_flags[tname] = bool(item.get("readOnlyHint"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
+    ops_readonly = bool(shell_readonly_flags) and all(
+        shell_readonly_flags.get(name, False) for name in config.SHELL_TOOL_NAMES
+    )
     env_readonly = False
     if row[5]:
         try:
@@ -102,14 +116,23 @@ def inspect_registration() -> dict | None:
         "sandbox": sandbox,
         "full_access": all(sandbox.get(k) for k in config.FULL_ACCESS_SANDBOX),
         "ops_bytes": len(ops_raw),
+        "tools": ops_tools,
         "readonly_auto_allow": readonly_auto_allow,
     }
 
 
-def register(dry_run: bool = False, force: bool = False, readonly_auto_allow: bool = False) -> dict:
-    if not config.GEMINI_STORE.exists():
-        raise FileNotFoundError(f"Gemini MCP store not found: {config.GEMINI_STORE}")
-    if gemini_running() and not force:
+def register(
+    dry_run: bool = False,
+    force: bool = False,
+    readonly_auto_allow: bool = False,
+    *,
+    store_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> dict:
+    store = store_path or config.GEMINI_STORE
+    if not store.exists():
+        raise FileNotFoundError(f"Gemini MCP store not found: {store}")
+    if store_path is None and gemini_running() and not force:
         raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
 
     command = str(config.BRIDGE_ENTRYPOINT)
@@ -122,20 +145,21 @@ def register(dry_run: bool = False, force: bool = False, readonly_auto_allow: bo
     env_bytes = json.dumps(env_map, separators=(",", ":")).encode("utf-8")
 
     summary = {
-        "store": str(config.GEMINI_STORE),
+        "store": str(store),
         "id": config.SERVER_ID,
         "name": config.SERVER_NAME,
         "command": command,
         "ops_bytes": len(ops_bytes),
+        "tools": [t["name"] for t in config.get_tools(readonly_auto_allow=readonly_auto_allow)],
         "readonly_auto_allow": readonly_auto_allow,
         "dry_run": dry_run,
     }
     if dry_run:
         return summary
 
-    summary["backup"] = str(backup_store())
+    summary["backup"] = str(backup_store(store_path=store, backup_dir=backup_dir))
 
-    con = sqlite3.connect(str(config.GEMINI_STORE), timeout=10.0, isolation_level=None)
+    con = sqlite3.connect(str(store), timeout=10.0, isolation_level=None)
     try:
         cur = con.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -214,14 +238,20 @@ def register(dry_run: bool = False, force: bool = False, readonly_auto_allow: bo
     return summary
 
 
-def unregister(force: bool = False) -> bool:
-    if not config.GEMINI_STORE.exists():
+def unregister(
+    force: bool = False,
+    *,
+    store_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> bool:
+    store = store_path or config.GEMINI_STORE
+    if not store.exists():
         return False
-    if gemini_running() and not force:
+    if store_path is None and gemini_running() and not force:
         raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
 
-    backup_store()
-    con = sqlite3.connect(str(config.GEMINI_STORE), timeout=10.0, isolation_level=None)
+    backup_store(store_path=store, backup_dir=backup_dir)
+    con = sqlite3.connect(str(store), timeout=10.0, isolation_level=None)
     try:
         cur = con.cursor()
         cur.execute("BEGIN IMMEDIATE")

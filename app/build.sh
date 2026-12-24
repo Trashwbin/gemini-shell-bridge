@@ -7,13 +7,16 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP="$DIR/GeminiShellBridge.app"
 PREBUILT="$DIR/prebuilt/GeminiShellBridge"
+LAUNCHER_SRC="$DIR/pty_launcher.c"
+LAUNCHER_PREBUILT="$DIR/prebuilt/gsb-pty-launcher"
 HOST_ARCH="$(uname -m)"
 
-prebuilt_supports_host() {
-  [ -x "$PREBUILT" ] || return 1
+binary_supports_host() {
+  local bin_path="$1"
+  [ -x "$bin_path" ] || return 1
   # Use native /usr/bin/file (not /usr/bin/lipo, which is an xcrun shim requiring Xcode CLT).
   local desc
-  desc="$(/usr/bin/file -b "$PREBUILT" 2>/dev/null || true)"
+  desc="$(/usr/bin/file -b "$bin_path" 2>/dev/null || true)"
   case "$desc" in
     *"$HOST_ARCH"*) return 0 ;;
     *) return 1 ;;
@@ -33,8 +36,13 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$COMPILE" = "0" ] && ! prebuilt_supports_host; then
+if [ "$COMPILE" = "0" ] && ! binary_supports_host "$PREBUILT"; then
   COMPILE=1
+fi
+
+LAUNCHER_COMPILE="$COMPILE"
+if [ "$LAUNCHER_COMPILE" = "0" ] && ! binary_supports_host "$LAUNCHER_PREBUILT"; then
+  LAUNCHER_COMPILE=1
 fi
 
 TMP_DIR="$(mktemp -d /tmp/gsb_build.XXXXXX)"
@@ -68,6 +76,30 @@ if [ "$COMPILE" = "1" ]; then
   fi
 fi
 
+SRC_LAUNCHER="$LAUNCHER_PREBUILT"
+if [ "$LAUNCHER_COMPILE" = "1" ]; then
+  if ! command -v clang >/dev/null 2>&1; then
+    echo "error: clang not found; run 'xcode-select --install' to compile gsb-pty-launcher." >&2
+    exit 1
+  fi
+  tmp_launcher="$TMP_DIR/gsb-pty-launcher"
+  if clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher" 2>/dev/null; then
+    :
+  else
+    clang -O2 -Wall -Wextra "$LAUNCHER_SRC" -o "$tmp_launcher"
+  fi
+  chmod +x "$tmp_launcher"
+  if [ "$UPDATE_PREBUILT" = "1" ]; then
+    mkdir -p "$DIR/prebuilt"
+    cp "$tmp_launcher" "$DIR/prebuilt/.gsb-pty-launcher.tmp.$$"
+    chmod +x "$DIR/prebuilt/.gsb-pty-launcher.tmp.$$"
+    mv -f "$DIR/prebuilt/.gsb-pty-launcher.tmp.$$" "$LAUNCHER_PREBUILT"
+    SRC_LAUNCHER="$LAUNCHER_PREBUILT"
+  else
+    SRC_LAUNCHER="$tmp_launcher"
+  fi
+fi
+
 if [ -f "$PREBUILT" ]; then
   PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$PREBUILT" | awk '{print $1}')"
 else
@@ -82,6 +114,8 @@ cp "$DIR/Info.plist" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$STAGE_APP/Contents/Info.plist"
 cp "$SRC_BIN" "$MACOS/GeminiShellBridge"
 chmod +x "$MACOS/GeminiShellBridge"
+cp "$SRC_LAUNCHER" "$MACOS/gsb-pty-launcher"
+chmod +x "$MACOS/gsb-pty-launcher"
 if [ -f "$DIR/AppIcon.icns" ]; then
   cp "$DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi

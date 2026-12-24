@@ -302,23 +302,36 @@ def require_full_disk_access(
         run(["open", FDA_PREF_URL])
 
     busy_warned = False
+    bg_warned = False
+    busy_started: float | None = None
 
     def probe_fda() -> str:
-        """Return 'granted', 'busy' (active execs prevented refresh), or 'ungranted'."""
-        nonlocal busy_warned
+        """Return 'granted', 'busy' (active foreground ops deferred refresh), or 'ungranted'."""
+        nonlocal busy_warned, bg_warned, busy_started
         cur = ping_helper()
         if cur and cur.get("ok"):
             info = cur.get("info") or {}
             if info.get("fullDiskAccess") is True:
                 return "granted"
-            if int(info.get("activeExecs") or 0) > 0:
-                if not busy_warned:
-                    busy_warned = True
-                    print(
-                        "  waiting for active shell.exec commands to finish before refreshing helper TCC state...",
-                        flush=True,
-                    )
-                return "busy"
+            fg_ops = int(info.get("activeForegroundOps", info.get("activeExecs")) or 0)
+            bg_sessions = int(info.get("activeSessions") or 0)
+            if fg_ops > 0:
+                if busy_started is None:
+                    busy_started = time.monotonic()
+                if time.monotonic() - busy_started < 15.0:
+                    if not busy_warned:
+                        busy_warned = True
+                        print(
+                            "  waiting for active terminal requests to finish before refreshing helper TCC state...",
+                            flush=True,
+                        )
+                    return "busy"
+            if bg_sessions > 0 and not bg_warned:
+                bg_warned = True
+                print(
+                    f"  note: restarting helper to refresh TCC state will close {bg_sessions} active background terminal session(s)...",
+                    flush=True,
+                )
         try:
             restart_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         except RuntimeError:
@@ -650,7 +663,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
                     print("  mcp      : restored safe tool annotations (manual approval)")
                 else:
                     print(
-                        "  warning  : shell.exec is still registered with readonly auto-allow for running Gemini; "
+                        "  warning  : shell.exec/shell.write are still registered with readonly auto-allow for running Gemini; "
                         "run './gemini' to relaunch in safe manual-approve mode",
                         file=sys.stderr,
                     )
@@ -682,7 +695,7 @@ def cmd_stop() -> int:
             print("mcp      : restored safe tool annotations (manual approval)")
         else:
             print(
-                "note     : shell.exec is still registered with readonly auto-allow for the running Gemini session; "
+                "note     : shell.exec/shell.write are still registered with readonly auto-allow for the running Gemini session; "
                 "run './gemini' to relaunch in safe manual-approve mode"
             )
     return 0
@@ -715,10 +728,14 @@ def cmd_status() -> int:
     print(f"full disk : {fda_text}")
     print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
     print(f"ax trust  : {trust_text}")
+    if sock_ok:
+        info = ping.get("info") or {}
+        print(f"sessions  : {info.get('activeSessions', 0)} active / {info.get('maxSessions', 32)} max")
     if reg:
         mode_note = "readonly-auto-allow" if reg.get("readonly_auto_allow") else "manual-approve"
+        tools_text = ",".join(reg.get("tools") or []) or "none"
         print(f"connector : {reg['name']} ({reg['id']}) -> {reg['command']}")
-        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, shell.exec={mode_note})")
+        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, tools={tools_text}, mode={mode_note})")
     else:
         print("connector : not registered")
     return 0
@@ -736,6 +753,8 @@ def cmd_doctor() -> int:
         print(f"  [{mark}] {label}: {detail}")
 
     check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
+    launcher = config.resolve_pty_launcher()
+    check("pty launcher", launcher is not None, str(launcher) if launcher else "missing gsb-pty-launcher (run ./app/build.sh --compile)")
     update_reason = app_update_reason()
     check(
         "companion app",
@@ -749,7 +768,7 @@ def cmd_doctor() -> int:
     check(
         "helper socket",
         bool(ping and ping.get("ok")),
-        f"sandboxed={ping['info']['sandboxed']}" if ping and ping.get("ok") else f"unreachable ({config.SOCKET_PATH})",
+        f"sandboxed={ping['info']['sandboxed']} sessions={ping['info'].get('activeSessions', 0)}" if ping and ping.get("ok") else f"unreachable ({config.SOCKET_PATH})",
     )
     if ping and ping.get("ok"):
         fda = (ping.get("info") or {}).get("fullDiskAccess")
@@ -767,7 +786,8 @@ def cmd_doctor() -> int:
         bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
         (
             f"{reg['name']} full_access={reg['full_access']} "
-            f"shell.exec={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
+            f"tools={','.join(reg.get('tools') or [])} "
+            f"mode={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
             if reg
             else "not registered"
         ),

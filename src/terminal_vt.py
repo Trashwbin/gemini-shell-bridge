@@ -1,0 +1,460 @@
+"""Streaming UTF-8 + ANSI/VT terminal emulator and clean text renderer.
+
+Zero third-party dependencies (Python stdlib only).
+Handles:
+- Incremental UTF-8 decoding across arbitrary read() chunk boundaries.
+- Streaming ANSI/VT escape parsing (CSI, OSC, DCS/APC/PM, 2-byte ESC) without tearing.
+- Alternate screen buffer detection (?1049h/l, ?1047h/l, ?47h/l) and 2D screen grid rendering.
+- Clean incremental text rendering for normal CLI output (strips control sequences,
+  normalizes CRLF, folds carriage-return progress overwrites, handles backspace).
+"""
+from __future__ import annotations
+
+import codecs
+
+
+class _ScreenBuffer:
+    """2D character cell grid for VT screen snapshots."""
+
+    def __init__(self, cols: int, rows: int) -> None:
+        self.cols = max(1, cols)
+        self.rows = max(1, rows)
+        self.grid: list[list[str]] = [[" "] * self.cols for _ in range(self.rows)]
+        self.row = 0
+        self.col = 0
+        self.saved_row = 0
+        self.saved_col = 0
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self._wrap_pending = False
+
+    def clear(self) -> None:
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+        self.row = 0
+        self.col = 0
+        self._wrap_pending = False
+
+    def resize(self, cols: int, rows: int) -> None:
+        new_cols = max(1, cols)
+        new_rows = max(1, rows)
+        new_grid: list[list[str]] = [[" "] * new_cols for _ in range(new_rows)]
+        copy_rows = min(self.rows, new_rows)
+        copy_cols = min(self.cols, new_cols)
+        for r in range(copy_rows):
+            new_grid[r][:copy_cols] = self.grid[r][:copy_cols]
+        self.cols = new_cols
+        self.rows = new_rows
+        self.grid = new_grid
+        self.row = min(self.row, self.rows - 1)
+        self.col = min(self.col, self.cols - 1)
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self._wrap_pending = False
+
+    def _scroll_up(self, count: int = 1) -> None:
+        top, bot = self.scroll_top, self.scroll_bottom
+        for _ in range(max(1, count)):
+            del self.grid[top]
+            self.grid.insert(bot, [" "] * self.cols)
+
+    def _scroll_down(self, count: int = 1) -> None:
+        top, bot = self.scroll_top, self.scroll_bottom
+        for _ in range(max(1, count)):
+            del self.grid[bot]
+            self.grid.insert(top, [" "] * self.cols)
+
+    def linefeed(self) -> None:
+        self._wrap_pending = False
+        if self.row == self.scroll_bottom:
+            self._scroll_up(1)
+        elif self.row < self.rows - 1:
+            self.row += 1
+
+    def reverse_index(self) -> None:
+        self._wrap_pending = False
+        if self.row == self.scroll_top:
+            self._scroll_down(1)
+        elif self.row > 0:
+            self.row -= 1
+
+    def put_char(self, ch: str) -> None:
+        if self._wrap_pending:
+            self.col = 0
+            self.linefeed()
+        self.grid[self.row][self.col] = ch
+        if self.col >= self.cols - 1:
+            self._wrap_pending = True
+        else:
+            self.col += 1
+
+    def erase_in_display(self, mode: int) -> None:
+        self._wrap_pending = False
+        if mode == 0:
+            for c in range(self.col, self.cols):
+                self.grid[self.row][c] = " "
+            for r in range(self.row + 1, self.rows):
+                self.grid[r] = [" "] * self.cols
+        elif mode == 1:
+            for r in range(0, self.row):
+                self.grid[r] = [" "] * self.cols
+            for c in range(0, self.col + 1):
+                self.grid[self.row][c] = " "
+        elif mode in (2, 3):
+            for r in range(self.rows):
+                self.grid[r] = [" "] * self.cols
+
+    def erase_in_line(self, mode: int) -> None:
+        self._wrap_pending = False
+        if mode == 0:
+            for c in range(self.col, self.cols):
+                self.grid[self.row][c] = " "
+        elif mode == 1:
+            for c in range(0, self.col + 1):
+                self.grid[self.row][c] = " "
+        elif mode == 2:
+            self.grid[self.row] = [" "] * self.cols
+
+    def render(self) -> str:
+        lines = ["".join(r).rstrip() for r in self.grid]
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines)
+
+
+class _VTStateMachine:
+    """Streaming VT100/xterm escape sequence parser."""
+
+    ST_GROUND = 0
+    ST_ESC = 1
+    ST_CSI = 2
+    ST_OSC = 3
+    ST_OSC_ESC = 4
+    ST_DCS = 5
+    ST_DCS_ESC = 6
+    ST_CHARSET = 7
+
+    def __init__(self, on_char, on_csi, on_esc) -> None:
+        self._on_char = on_char
+        self._on_csi = on_csi
+        self._on_esc = on_esc
+        self._state = self.ST_GROUND
+        self._buf: list[str] = []
+
+    def feed(self, text: str) -> None:
+        st = self._state
+        buf = self._buf
+        on_char = self._on_char
+        on_csi = self._on_csi
+        on_esc = self._on_esc
+
+        for ch in text:
+            if st == self.ST_GROUND:
+                if ch == "\x1b":
+                    st = self.ST_ESC
+                    buf.clear()
+                else:
+                    on_char(ch)
+            elif st == self.ST_ESC:
+                if ch == "[":
+                    st = self.ST_CSI
+                    buf.clear()
+                elif ch == "]":
+                    st = self.ST_OSC
+                    buf.clear()
+                elif ch in ("P", "_", "^", "X"):
+                    st = self.ST_DCS
+                    buf.clear()
+                elif ch in ("(", ")", "*", "+"):
+                    st = self.ST_CHARSET
+                else:
+                    on_esc(ch)
+                    st = self.ST_GROUND
+            elif st == self.ST_CHARSET:
+                st = self.ST_GROUND
+            elif st == self.ST_CSI:
+                code = ord(ch)
+                if 0x40 <= code <= 0x7E:
+                    on_csi("".join(buf), ch)
+                    buf.clear()
+                    st = self.ST_GROUND
+                elif len(buf) < 64:
+                    buf.append(ch)
+            elif st == self.ST_OSC:
+                if ch == "\x07":
+                    st = self.ST_GROUND
+                    buf.clear()
+                elif ch == "\x1b":
+                    st = self.ST_OSC_ESC
+            elif st == self.ST_OSC_ESC:
+                st = self.ST_GROUND if ch == "\\" else self.ST_OSC
+            elif st == self.ST_DCS:
+                if ch == "\x1b":
+                    st = self.ST_DCS_ESC
+            elif st == self.ST_DCS_ESC:
+                st = self.ST_GROUND if ch == "\\" else self.ST_DCS
+
+        self._state = st
+
+
+class TerminalEmulator:
+    """Tracks live VT screen state (main + alternate screen) from streaming PTY bytes."""
+
+    def __init__(self, cols: int = 120, rows: int = 36) -> None:
+        self.cols = max(1, cols)
+        self.rows = max(1, rows)
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._main = _ScreenBuffer(self.cols, self.rows)
+        self._alt = _ScreenBuffer(self.cols, self.rows)
+        self.alternate_screen = False
+        self._parser = _VTStateMachine(self._handle_char, self._handle_csi, self._handle_esc)
+
+    @property
+    def active_screen(self) -> _ScreenBuffer:
+        return self._alt if self.alternate_screen else self._main
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        text = self._decoder.decode(data, final=False)
+        if text:
+            self._parser.feed(text)
+
+    def flush(self) -> None:
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self._parser.feed(tail)
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols = max(1, cols)
+        self.rows = max(1, rows)
+        self._main.resize(self.cols, self.rows)
+        self._alt.resize(self.cols, self.rows)
+
+    def snapshot(self) -> dict:
+        scr = self.active_screen
+        return {
+            "screen": scr.render(),
+            "cursorPos": {"row": scr.row + 1, "col": scr.col + 1},
+            "cols": self.cols,
+            "rows": self.rows,
+            "alternateScreen": self.alternate_screen,
+        }
+
+    def _handle_char(self, ch: str) -> None:
+        scr = self.active_screen
+        if ch == "\r":
+            scr.col = 0
+            scr._wrap_pending = False
+        elif ch in ("\n", "\x0b", "\x0c"):
+            scr.linefeed()
+        elif ch == "\b":
+            scr._wrap_pending = False
+            if scr.col > 0:
+                scr.col -= 1
+        elif ch == "\t":
+            scr._wrap_pending = False
+            scr.col = min(scr.cols - 1, ((scr.col // 8) + 1) * 8)
+        elif ch >= " " and ch != "\x7f":
+            scr.put_char(ch)
+
+    def _handle_esc(self, ch: str) -> None:
+        scr = self.active_screen
+        if ch == "7":
+            scr.saved_row, scr.saved_col = scr.row, scr.col
+        elif ch == "8":
+            scr.row = min(scr.rows - 1, scr.saved_row)
+            scr.col = min(scr.cols - 1, scr.saved_col)
+            scr._wrap_pending = False
+        elif ch == "M":
+            scr.reverse_index()
+        elif ch == "c":
+            self.alternate_screen = False
+            self._main.clear()
+            self._alt.clear()
+
+    def _handle_csi(self, params_raw: str, cmd: str) -> None:
+        scr = self.active_screen
+        private = params_raw.startswith("?")
+        clean = params_raw[1:] if private else params_raw
+        if clean and clean[0] in (">", "<", "="):
+            return
+
+        def _ints(default: int = 1) -> list[int]:
+            if not clean:
+                return [default]
+            out: list[int] = []
+            for part in clean.split(";"):
+                if not part:
+                    out.append(default)
+                else:
+                    try:
+                        out.append(int(part))
+                    except ValueError:
+                        out.append(default)
+            return out
+
+        if private:
+            if cmd in ("h", "l"):
+                enable = cmd == "h"
+                for code in _ints(0):
+                    if code in (47, 1047, 1049):
+                        if enable:
+                            if code == 1049:
+                                self._main.saved_row, self._main.saved_col = self._main.row, self._main.col
+                            self.alternate_screen = True
+                            self._alt.clear()
+                        else:
+                            self.alternate_screen = False
+                            if code == 1049:
+                                self._main.row = min(self._main.rows - 1, self._main.saved_row)
+                                self._main.col = min(self._main.cols - 1, self._main.saved_col)
+                                self._main._wrap_pending = False
+            return
+
+        if cmd in ("H", "f"):
+            vals = _ints(1)
+            r = (vals[0] if len(vals) >= 1 else 1) - 1
+            c = (vals[1] if len(vals) >= 2 else 1) - 1
+            scr.row = max(0, min(scr.rows - 1, r))
+            scr.col = max(0, min(scr.cols - 1, c))
+            scr._wrap_pending = False
+        elif cmd == "A":
+            scr.row = max(0, scr.row - max(1, _ints(1)[0]))
+            scr._wrap_pending = False
+        elif cmd == "B":
+            scr.row = min(scr.rows - 1, scr.row + max(1, _ints(1)[0]))
+            scr._wrap_pending = False
+        elif cmd == "C":
+            scr.col = min(scr.cols - 1, scr.col + max(1, _ints(1)[0]))
+            scr._wrap_pending = False
+        elif cmd == "D":
+            scr.col = max(0, scr.col - max(1, _ints(1)[0]))
+            scr._wrap_pending = False
+        elif cmd == "E":
+            scr.row = min(scr.rows - 1, scr.row + max(1, _ints(1)[0]))
+            scr.col = 0
+            scr._wrap_pending = False
+        elif cmd == "F":
+            scr.row = max(0, scr.row - max(1, _ints(1)[0]))
+            scr.col = 0
+            scr._wrap_pending = False
+        elif cmd == "G":
+            scr.col = max(0, min(scr.cols - 1, _ints(1)[0] - 1))
+            scr._wrap_pending = False
+        elif cmd == "d":
+            scr.row = max(0, min(scr.rows - 1, _ints(1)[0] - 1))
+            scr._wrap_pending = False
+        elif cmd == "J":
+            scr.erase_in_display(_ints(0)[0])
+        elif cmd == "K":
+            scr.erase_in_line(_ints(0)[0])
+        elif cmd == "X":
+            n = max(1, _ints(1)[0])
+            for c in range(scr.col, min(scr.cols, scr.col + n)):
+                scr.grid[scr.row][c] = " "
+        elif cmd == "L":
+            n = max(1, _ints(1)[0])
+            if scr.scroll_top <= scr.row <= scr.scroll_bottom:
+                for _ in range(min(n, scr.scroll_bottom - scr.row + 1)):
+                    del scr.grid[scr.scroll_bottom]
+                    scr.grid.insert(scr.row, [" "] * scr.cols)
+        elif cmd == "M":
+            n = max(1, _ints(1)[0])
+            if scr.scroll_top <= scr.row <= scr.scroll_bottom:
+                for _ in range(min(n, scr.scroll_bottom - scr.row + 1)):
+                    del scr.grid[scr.row]
+                    scr.grid.insert(scr.scroll_bottom, [" "] * scr.cols)
+        elif cmd == "r":
+            vals = _ints(0)
+            top = (vals[0] - 1) if len(vals) >= 1 and vals[0] > 0 else 0
+            bot = (vals[1] - 1) if len(vals) >= 2 and vals[1] > 0 else (scr.rows - 1)
+            if 0 <= top < bot < scr.rows:
+                scr.scroll_top = top
+                scr.scroll_bottom = bot
+            else:
+                scr.scroll_top = 0
+                scr.scroll_bottom = scr.rows - 1
+            scr.row = 0
+            scr.col = 0
+            scr._wrap_pending = False
+        elif cmd == "s":
+            scr.saved_row, scr.saved_col = scr.row, scr.col
+        elif cmd == "u":
+            scr.row = min(scr.rows - 1, scr.saved_row)
+            scr.col = min(scr.cols - 1, scr.saved_col)
+            scr._wrap_pending = False
+
+
+def render_clean_text(raw: bytes) -> str:
+    """Convert raw PTY output bytes into clean readable text for normal CLI output.
+
+    Strips ANSI/VT escape sequences, normalizes CRLF to LF, folds bare CR progress
+    overwrites within the current line, and handles backspace characters.
+    """
+    if not raw:
+        return ""
+    decoded = raw.decode("utf-8", errors="replace")
+    lines: list[str] = []
+    cur: list[str] = []
+    pos = 0
+
+    def _on_char(ch: str) -> None:
+        nonlocal pos
+        if ch == "\r":
+            pos = 0
+        elif ch == "\n":
+            lines.append("".join(cur))
+            cur.clear()
+            pos = 0
+        elif ch == "\b":
+            if pos > 0:
+                pos -= 1
+        elif ch == "\t":
+            if pos < len(cur):
+                cur[pos] = "\t"
+            else:
+                cur.append("\t")
+            pos += 1
+        elif ch >= " " and ch != "\x7f":
+            if pos < len(cur):
+                cur[pos] = ch
+            else:
+                cur.append(ch)
+            pos += 1
+
+    def _on_csi(_params: str, _cmd: str) -> None:
+        return
+
+    def _on_esc(_ch: str) -> None:
+        return
+
+    parser = _VTStateMachine(_on_char, _on_csi, _on_esc)
+    parser.feed(decoded)
+    if cur:
+        lines.append("".join(cur))
+    elif decoded.endswith("\n"):
+        lines.append("")
+    return "\n".join(lines)
+
+
+def find_safe_utf8_end(buf: bytes, max_bytes: int) -> int:
+    """Return an end index <= max_bytes that does not split a UTF-8 sequence or CSI/OSC tail."""
+    if len(buf) <= max_bytes:
+        return len(buf)
+    end = max_bytes
+    # Back up over UTF-8 continuation bytes (10xxxxxx) and incomplete lead byte.
+    while end > 0 and (buf[end - 1] & 0xC0) == 0x80:
+        end -= 1
+    if end > 0 and (buf[end - 1] & 0x80) != 0:
+        lead = buf[end - 1]
+        expected = 2 if (lead & 0xE0) == 0xC0 else (3 if (lead & 0xF0) == 0xE0 else 4)
+        if end - 1 + expected > max_bytes:
+            end -= 1
+    # Avoid slicing mid-escape sequence near the tail (look back up to 32 bytes for ESC).
+    esc_pos = buf.rfind(b"\x1b", max(0, end - 32), end)
+    if esc_pos != -1:
+        tail = buf[esc_pos:end]
+        if len(tail) == 1 or (tail.startswith(b"\x1b[") and not any(0x40 <= b <= 0x7E for b in tail[2:])):
+            if esc_pos > 0:
+                end = esc_pos
+    return max(1, end) if max_bytes > 0 and len(buf) > 0 else end

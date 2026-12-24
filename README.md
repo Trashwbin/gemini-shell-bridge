@@ -33,6 +33,29 @@
 
 > 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。启动或卸载时会优雅关闭/重启 Gemini Mac App 以安全同步本地配置库；卸载默认保留历史备份与日志目录。
 
+## 终端会话模型
+
+对外提供两个核心终端工具（以及用于查看环境与活跃会话摘要的 `system.info`）：
+
+- `shell.exec`：启动一个新本机终端会话（保留 `command` + `args` 直接执行、`cwd`、`env`、`stdin`、`returnFiles`），支持 `yieldMs`（单次等待上限，默认 10s、上限 30s，到期不杀进程并返回 `running` + `sessionId`）与可选 `timeoutMs`（硬超时）。
+- `shell.write`：继续已有会话（`sessionId` 必填）：传入非空 `chars` 写入输入（Ctrl-C 为 `\u0003`），省略或传空字符串 `""` 仅等待/读取新输出；同时支持可选 `signal`（`interrupt`/`terminate`/`kill`）与 `resize`（`{cols, rows}`）。
+
+## URL 编码引用
+
+`shell.exec` 与 `shell.write` 支持按调用传递编码 URL，无需维护持久化 URL 表。把 URL 的 UTF-8 字节编码为无填充 base64url，加上 `gsb1:` 前缀放进 `encodedUrls`，然后引用 `{{GSB_URL.<id>}}`（原始替换，用于 `args`/`env`/`stdin`/`chars`）或 `{{GSB_URL_SH.<id>}}`（POSIX 单引号转义，用于 shell 源码内联且不要再加外层引号）：
+
+```json
+{
+  "command": "/usr/bin/curl",
+  "args": ["-fsSL", "{{GSB_URL.u1}}"],
+  "encodedUrls": {"u1": "gsb1:aHR0cHM6Ly9saW51eC5kby8"}
+}
+```
+
+- **编码职责**：请在 Gemini 远端沙盒（如 `execute_bash`）或纯字符串计算中完成 base64url 编码；**严禁**为了编码 URL 而调用 `shell.exec`、`shell.write` 或任何本机工具，也不要把明文 URL 放进工具参数。
+- **长 URL 与复杂 URL**：单个 URL 上限 16 KiB（编码后约 21.8 KiB），单次最多 128 个映射，仅接受 `http` 与 `https`。长 URL 或含 `&`、`?`、`$()` 等特殊字符的 URL 请优先通过 `shell.exec` 的 `args` 或 `env` 传入，避免通过 `shell.write` 敲进交互式行缓冲终端。
+- **校验与日志**：请求到达 helper 后才在本地解码并展开，任何未知 `GSB_URL` 占位符都会在执行前立即报错（不会误伤普通 `{{...}}` 模板）。映射仅在本次调用有效，不写盘、不进会话状态；helper 元数据日志只记录原始占位符，不记录解码后的 URL。交互式终端的正常回显可能出现在终端输出/私有日志中，不在此机制遮蔽范围内。
+
 ## 社区
 
 本项目发布于并认可 [LINUX DO](https://linux.do) 社区。
