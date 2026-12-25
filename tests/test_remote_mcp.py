@@ -98,6 +98,31 @@ class TestRemoteHelpers(unittest.TestCase):
         self.assertEqual(a2.command, "remotemcp")
         self.assertEqual(a2.remote_action, "status")
 
+    def test_restore_remote_after_install_behavior(self) -> None:
+        # 1) quick tunnel should NOT auto-restart (URL would change anyway)
+        with mock.patch.object(cli, "_start_remote_gateway") as m_start:
+            cli._restore_remote_after_install({"mode": "quick", "mcp_url": "https://a.trycloudflare.com/sec/mcp"})
+            m_start.assert_not_called()
+
+        # 2) no-tunnel / fixed mode SHOULD auto-restart preserving secret, port, origin, readonly
+        with mock.patch.object(bridge_http, "load_remote_config", return_value={"secret": "keep_sec", "port": 18765, "url": "https://mcp.example.com"}), \
+             mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
+            cli._restore_remote_after_install({
+                "mode": "no-tunnel",
+                "port": 18765,
+                "public_origin": "https://mcp.example.com",
+                "mcp_url": "https://mcp.example.com/keep_sec/mcp",
+                "readonly_only": True,
+            })
+            m_start.assert_called_once()
+            kwargs = m_start.call_args.kwargs
+            self.assertEqual(kwargs["mode"], "no-tunnel")
+            self.assertEqual(kwargs["secret"], "keep_sec")
+            self.assertEqual(kwargs["port"], 18765)
+            self.assertEqual(kwargs["public_origin"], "https://mcp.example.com")
+            self.assertTrue(kwargs["readonly_only"])
+            self.assertFalse(kwargs["copy_url"])
+
 
 class TestRemoteHttpGatewayIntegration(unittest.TestCase):
     def setUp(self) -> None:

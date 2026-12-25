@@ -468,6 +468,9 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
     helper_was_running = agent_running(config.HELPER_LABEL)
+    prev_remote = bridge_http.get_running_remote_state()
+    if prev_remote:
+        bridge_http.stop_remote_daemon()
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
@@ -509,11 +512,71 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
             return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"assistant: installed ({config.APPROVER_LABEL})")
+    _restore_remote_after_install(prev_remote)
     print("\nNext:")
     print("  ./gemini                                  # auto-update, menubar assistant + safe mode")
     print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
+    print("  ./gemini remote                           # start remote HTTP MCP over Cloudflare Tunnel")
     print("  ./gemini --full-disk-access               # enable macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
+
+
+def _restore_remote_after_install(prev_remote: dict | None) -> None:
+    """Prevent stale bridge_http.py processes from surviving an upgrade.
+
+    - Fixed / no-tunnel modes keep a stable URL & secret, so restart automatically in place.
+    - Quick Tunnel has an ephemeral trycloudflare.com URL, so leave it stopped and prompt the user.
+    """
+    if not prev_remote:
+        return
+    mode = str(prev_remote.get("mode") or "quick")
+    if mode not in {"fixed", "no-tunnel"}:
+        print("remote   : stopped old quick tunnel during update (run './gemini remote' to start updated gateway)")
+        return
+
+    expires_epoch = prev_remote.get("expires_epoch")
+    remaining_ttl: int | None = None
+    if isinstance(expires_epoch, (int, float)):
+        rem = int(expires_epoch - time.time())
+        if rem <= 5:
+            print("remote   : previous session TTL expired during update; left stopped")
+            return
+        remaining_ttl = rem
+
+    cfg = bridge_http.load_remote_config()
+    secret = str(cfg.get("secret") or "")
+    if not secret:
+        # Recover secret segment from previous /<secret>/mcp URL if config lacked it.
+        prev_url = str(prev_remote.get("mcp_url") or "")
+        parts = [p for p in prev_url.split("/") if p]
+        if len(parts) >= 2 and parts[-1] == "mcp":
+            secret = parts[-2]
+    if not secret:
+        print("remote   : stopped old remote gateway (run './gemini remote --fixed' to restart)")
+        return
+
+    origin = str(prev_remote.get("public_origin") or cfg.get("url") or "")
+    port = int(prev_remote.get("port") or cfg.get("port") or bridge_http.DEFAULT_FIXED_PORT)
+    token = (cfg.get("token") or None) if mode == "fixed" else None
+    tunnel_name = (cfg.get("tunnel") or None) if (mode == "fixed" and not token) else None
+    if mode == "fixed" and not token and not tunnel_name:
+        print("remote   : stopped old fixed gateway (credentials not saved; run './gemini remote --fixed ...' to restart)")
+        return
+
+    rc = _start_remote_gateway(
+        mode=mode,
+        port=port,
+        secret=secret,
+        public_origin=origin,
+        token=token,
+        tunnel_name=tunnel_name,
+        ttl_seconds=remaining_ttl,
+        readonly_only=bool(prev_remote.get("readonly_only")),
+        foreground=False,
+        copy_url=False,
+    )
+    if rc != 0:
+        print("remote   : failed to auto-restart after update (run './gemini remote --fixed' manually)")
 
 
 def cmd_uninstall() -> int:
