@@ -10,25 +10,29 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 |---|---|---|
 | **Unsandboxed Bridge** (stdio MCP → Unix Socket → LaunchAgent) | Official local MCP lacks `mach-lookup`, blocking LaunchServices and Mach services | Unsandboxed local shell capable of driving desktop automation (`cua-driver`), browsers (`ego-browser`), and reading `Desktop`/`Documents`/`Downloads` |
 | **SwiftData Injection** (`registrar.py`) | Eliminates manual UI configuration | Automatically registers `Gemini Shell Bridge` with Full Access for files and network |
-| **On-Demand Auto-Approver** (Accessibility API) | Every tool call requires clicking Allow manually | `--dangerously-skip-permissions` full-access mode auto-approves all built-in and custom MCP consent cards (off by default in safe mode) |
+| **On-Demand Auto-Approver & Menu Bar Assistant** (Accessibility API + `NSStatusBar`) | Every tool call requires clicking Allow manually; no quick toggle | Menu bar icon lets you toggle auto-prefill, auto-approval, and remote MCP anytime; stays available for remote MCP even before Accessibility is granted, with 1-click native permission prompt |
+| **Remote HTTP MCP** (`bridge_http.py` + Cloudflare Tunnel) | Cloud clients like Gemini Web cannot connect to local stdio MCP | Exposes `Gemini Shell Bridge Remote` over `/<256-bit-secret>/mcp` via outbound `cloudflared`, sharing the exact same host `TerminalManager` and session pool |
 | **`/tmp` Dual-Write Fallback** (`stdin` + `returnFiles`) | MCP host drops returned `image` blocks and truncates large outputs | Stages images, PDFs, and binary/large outputs under `/tmp/gemini-shell-bridge-<uid>/media/` for direct inspection via `view_file` |
 
 ## Prerequisites
 
 - **macOS 14+** (Universal binary for Apple Silicon & Intel) + **Python 3.9+** (Homebrew Python, python.org, or Xcode Command Line Tools) + **Gemini Mac App** (requires **Task Mode**, opened at least once to initialize its local store)
 - **Required for Full-Access Mode / Desktop Automation**: enable the auto-registered `GeminiShellBridge.app` in **System Settings → Privacy & Security → Accessibility** (`helper` and `approver` share this bundle identity, enabling both auto-approval and desktop tools like `cua-driver`)
+- **Optional for Remote MCP**: install `cloudflared` (`brew install cloudflared`), or pass `--no-tunnel` behind your own reverse proxy
 
 ## Usage
 
 ```sh
 ./gemini install [--full-disk-access]         # Assemble & sign GeminiShellBridge.app, install services (optional Full Disk Access card)
-./gemini                                      # Safe mode (unsandboxed shell, manual approval)
+./gemini                                      # Safe mode (unsandboxed shell + menu bar assistant, manual approval)
 ./gemini --dangerously-skip-permissions       # Full-access mode (auto-approve all MCP tool calls)
 ./gemini --full-disk-access                   # Require macOS Full Disk Access before launch (for Desktop/Documents/Mail)
 ./gemini new [--dangerously-skip-permissions] # Open an additional Gemini window without restarting existing ones
-./gemini stop                                 # Stop auto-approver and return to safe mode
+./gemini remote                               # Start remote HTTP MCP in background (Quick Tunnel + pbcopy; alias: remotemcp)
+./gemini status                               # Show compact local, connector, and remote MCP status
+./gemini stop                                 # Stop menu bar assistant / auto-approver and return to safe mode
 ./gemini doctor                               # Verify services, socket, store, and permissions
-./gemini uninstall                            # Unload services and remove socket & connector entry
+./gemini uninstall                            # Unload services, stop remote gateway, and remove socket & connector entry
 ```
 
 > `--dangerously-skip-permissions` executes local commands automatically under your user account. Do not use it with untrusted external content. Starting or uninstalling gracefully restarts/closes Gemini Mac App to safely update its local store; uninstalling preserves historical backups and logs by default.
@@ -55,6 +59,34 @@ Two terminal tools are exposed to the model (alongside `system.info` for host en
 - **No encoding tool needed**: uniform character escaping requires zero arithmetic and works without a remote VM; keep raw URLs out of tool arguments. When passing URLs via `env`, prefer a `GSB_*` prefix (e.g. `GSB_URL_TARGET`) to avoid colliding with host environment variables.
 - **Long & complex URLs**: up to 128 entries per call and 16 KiB decoded per URL (21851 encoded chars max), restricted to `http` and `https`. Prefer passing long or special-character URLs via `shell.exec` `args` or `env` rather than typing them into interactive line-buffered prompts via `shell.write`.
 - **Validation & logging**: helper decodes locally right before exec/write and fails fast on unescaped `:`/`/`/`.`, invalid `^` escapes, or any unknown `GSB_URL` placeholder (leaving ordinary `{{...}}` templates untouched). Mappings are call-scoped, never persisted, and helper metadata logs retain original placeholders. Natural echo inside interactive terminal sessions may appear in terminal output/private session logs and is not redacted by this mechanism.
+
+## Remote MCP (Gemini Web / Cloudflare Tunnel)
+
+`./gemini remote` (alias `./gemini remotemcp`) exposes a Streamable HTTP MCP gateway (`Gemini Shell Bridge Remote`, with app icon metadata and `"transport": "remote"` response tagging) over an outbound `cloudflared` tunnel. It shares `mcp_core.py` and the single host `bridge_helper.py` / `TerminalManager` with the local stdio bridge.
+
+```sh
+./gemini remote                               # Background Quick Tunnel, copies https://<host>/<secret>/mcp via pbcopy
+./gemini remote status                        # Show runtime status and URL (also shown in ./gemini status)
+./gemini remote logs                          # View redacted audit log (~/Library/Logs/gemini-shell-bridge/remote.log)
+./gemini remote rotate                        # Rotate the 256-bit secret path (immediately invalidates the old URL)
+./gemini remote stop                          # Stop both cloudflared and the local HTTP MCP gateway
+
+# Fixed domain (Cloudflare Named Tunnel; save once with --save, then just ./gemini remote --fixed)
+./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
+./gemini remote --fixed
+
+# Extra flags: --tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
+```
+
+- **Off by default & secret-path isolation**: requests must hit `/<256-bit-secret>/mcp` (constant-time verified); all other paths including `/` and `/mcp` return `404`. Proxy environment variables are stripped for `cloudflared` (preventing Clash/Mihomo loopback hijacking), and responses `>= 4 KiB` are gzip-compressed automatically.
+- **Upgrade hygiene**: `./gemini install` stops any stale remote gateway before updating; `--fixed` / `--no-tunnel` gateways automatically restart in place keeping the same URL, while ephemeral Quick Tunnels stay stopped for manual restart.
+
+## Menu Bar Assistant
+
+Running `./gemini` keeps the **Gemini Shell Bridge** icon available in the macOS menu bar:
+
+- **Remote MCP controls (no Accessibility required)**: toggle remote MCP on/off (automatically uses `--fixed` if saved, otherwise Quick Tunnel), copy URL, rotate secret path, or open `remote.log`—fully synced with CLI state.
+- **Auto-prefill & auto-approval**: when Accessibility is not yet granted, the menu shows a one-click item to trigger the native macOS Accessibility prompt (which auto-registers the app so you only flip the switch—no drag-and-drop needed) and activates in place once granted; once trusted, toggle `@Gemini Shell Bridge` auto-prefill and consent card auto-approval anytime.
 
 ## Community
 
