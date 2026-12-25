@@ -2,12 +2,12 @@
 """Unified CLI for gemini-shell-bridge.
 
 Usage:
-  ./gemini                                     Start Gemini with unsandboxed shell bridge (manual approval)
-  ./gemini --dangerously-skip-permissions      Start Gemini in full-access auto-approve mode
+  ./gemini                                     Auto-install/update, start menubar assistant, and launch Gemini
+  ./gemini --dangerously-skip-permissions      Start Gemini with full-access auto-approve enabled
   ./gemini --full-disk-access                  Require macOS Full Disk Access before launching Gemini
   ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
-  ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
+  ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
   ./gemini install [--rebuild] [--full-disk-access]
@@ -503,11 +503,11 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
         if not require_full_disk_access(required=full_disk_access):
             return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
-    print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
+    print(f"assistant: installed ({config.APPROVER_LABEL})")
     print("\nNext:")
-    print("  ./gemini                                  # safe mode (manual tool approval)")
+    print("  ./gemini                                  # auto-update, menubar assistant + safe mode")
     print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
-    print("  ./gemini --full-disk-access               # require macOS Full Disk Access for Desktop/Documents/Mail")
+    print("  ./gemini --full-disk-access               # enable macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
 
 
@@ -527,35 +527,65 @@ def cmd_uninstall() -> int:
     return 0
 
 
+def set_assistant_pref(key: str, value: bool) -> None:
+    run(["defaults", "write", config.APP_BUNDLE_ID, key, "-bool", "true" if value else "false"])
+
+
+def ensure_installed_for_launch() -> bool:
+    """Auto-install or update GeminiShellBridge.app & LaunchAgents whenever missing or outdated."""
+    reasons: list[str] = []
+    if not config.HELPER_PLIST.exists():
+        reasons.append("helper plist missing")
+    elif not plist_matches_repo(config.HELPER_PLIST):
+        reasons.append("helper plist path changed")
+    if not plist_matches_repo(config.APPROVER_PLIST):
+        reasons.append("assistant plist missing/changed")
+    app_reason = app_update_reason()
+    if app_reason is not None:
+        reasons.append(f"app {app_reason}")
+    if not reasons:
+        return True
+    print(f"  setup    : auto-installing/updating ({', '.join(reasons)})...")
+    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True) == 0
+
+
+def try_start_menubar_assistant() -> bool:
+    """Best-effort start of the unified menubar assistant without blocking launch if Accessibility is not yet granted."""
+    if not config.APP_BIN.exists() or not config.APPROVER_PLIST.exists():
+        return False
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    config.rotate_log(config.APPROVER_LOG)
+    offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
+    try:
+        restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+    except Exception:
+        return False
+    trusted, _ = wait_for_log_trust(offset, timeout=3.0)
+    if trusted is True:
+        return True
+    bootout_agent(config.APPROVER_LABEL)
+    return False
+
+
 def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
     print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
-    if not config.HELPER_PLIST.exists():
-        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
-        return 1
-    if not plist_matches_repo(config.HELPER_PLIST):
-        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-        return 1
-    if dangerous and not plist_matches_repo(config.APPROVER_PLIST):
-        print("error: approver plist missing or points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+    if not ensure_installed_for_launch():
         return 1
     if not config.GEMINI_STORE.exists():
         print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
         return 1
 
-    update_reason = app_update_reason()
-    if update_reason is not None:
-        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
-
     approver_started = False
     registered_readonly = False
     try:
+        config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
+        set_assistant_pref("GSBAutoApproveEnabled", bool(dangerous))
         if dangerous:
-            if not config.APP_BIN.exists():
-                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
-                return 1
             if not require_approver_accessibility():
                 return 1
             approver_started = True
+        else:
+            approver_started = try_start_menubar_assistant()
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -569,14 +599,11 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
             print("  full disk: granted")
 
         if dangerous:
-            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+            print(f"  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
+        elif approver_started:
+            print(f"  assistant: ACTIVE in menu bar (auto-prefill ON, auto-approve OFF — toggle anytime in menu bar)")
         else:
-            config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
-            if agent_loaded(config.APPROVER_LABEL):
-                bootout_agent(config.APPROVER_LABEL)
-                print("  approver : stopped (safe mode)")
-            else:
-                print("  approver : off")
+            print("  assistant: off (grant Accessibility to GeminiShellBridge.app for menu bar auto-prefill/auto-approve)")
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
@@ -611,30 +638,20 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
         f"{config.APP_NAME} v{config.APP_VERSION} new window "
         f"({'FULL-ACCESS auto-approve' if dangerous else 'inherit/safe'})"
     )
-    if not config.HELPER_PLIST.exists():
-        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
+    if not ensure_installed_for_launch():
         return 1
-    if not plist_matches_repo(config.HELPER_PLIST):
-        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-        return 1
-
-    update_reason = app_update_reason()
-    if update_reason is not None:
-        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
 
     approver_was_loaded = agent_loaded(config.APPROVER_LABEL)
     approver_started_here = False
     try:
         if dangerous:
-            if not config.APP_BIN.exists():
-                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
-                return 1
-            if not plist_matches_repo(config.APPROVER_PLIST):
-                print("error: installed approver LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-                return 1
+            set_assistant_pref("GSBAutoApproveEnabled", True)
             if not require_approver_accessibility():
                 return 1
             approver_started_here = not approver_was_loaded
+        elif not agent_running(config.APPROVER_LABEL):
+            set_assistant_pref("GSBAutoApproveEnabled", False)
+            approver_started_here = try_start_menubar_assistant()
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -648,14 +665,11 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
             print("  full disk: granted")
 
         if dangerous:
-            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+            print("  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
         elif agent_running(config.APPROVER_LABEL):
-            print(
-                f"  approver : ACTIVE (global full-access mode applies to all Gemini windows; "
-                "run ./gemini stop to turn off)"
-            )
+            print("  assistant: ACTIVE in menu bar (toggle auto-prefill / auto-approve anytime)")
         else:
-            print("  approver : off")
+            print("  assistant: off (grant Accessibility to GeminiShellBridge.app for menu bar auto-prefill/auto-approve)")
             reg = registrar.inspect_registration()
             if reg and reg.get("readonly_auto_allow"):
                 if not registrar.gemini_running():

@@ -453,20 +453,56 @@ func matchConsentCard(
   return nil
 }
 
+func isComposerDescription(_ desc: String) -> Bool {
+  let low = desc.lowercased()
+  return desc.contains("分配任务")
+    || desc.contains("接下来做什么")
+    || desc.contains("下一步做什么")
+    || desc.contains("问问")
+    || low.contains("assign")
+    || low.contains("ask")
+    || low.contains("what's next")
+}
+
+func isNewTaskComposerDescription(_ desc: String) -> Bool {
+  let low = desc.lowercased()
+  if desc.contains("接下来做什么") || desc.contains("下一步做什么") || low.contains("what's next") {
+    return false
+  }
+  return desc.contains("分配任务")
+    || low.contains("assign")
+    || low.contains("task")
+}
+
 final class ApproverEngine {
   private let heartbeat: Heartbeat
   private var observers: [pid_t: AXObserver] = [:]
   private var pendingScans: [pid_t: DispatchWorkItem] = [:]
   private var approvedCount = 0
+  private var prefillCount = 0
   private var lastPendingLog = Date.distantPast
   // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
   private var recentClicks: [String: (date: Date, streak: Int)] = [:]
+  // Tracks windows already prefilled on their current new-chat visit so we never fight the user if they delete it.
+  private var prefilledNewChatWindows: Set<String> = []
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
   private var trustRevokedLogged = false
 
-  init(heartbeat: Heartbeat) {
+  var autoApproveEnabled: Bool
+  var autoPrefillEnabled: Bool
+  var prefillText: String
+
+  init(
+    heartbeat: Heartbeat,
+    autoApproveEnabled: Bool = true,
+    autoPrefillEnabled: Bool = true,
+    prefillText: String = "@Gemini Shell Bridge "
+  ) {
     self.heartbeat = heartbeat
+    self.autoApproveEnabled = autoApproveEnabled
+    self.autoPrefillEnabled = autoPrefillEnabled
+    self.prefillText = prefillText
   }
 
   func start() {
@@ -504,6 +540,13 @@ final class ApproverEngine {
     }
     RunLoop.main.add(timer, forMode: .common)
     fallbackTimer = timer
+  }
+
+  func scanAllNow() {
+    let livePids = syncObservers()
+    for pid in livePids {
+      scanPid(pid)
+    }
   }
 
   private func fallbackTick() {
@@ -572,6 +615,7 @@ final class ApproverEngine {
 
   private func detachObserver(for pid: pid_t) {
     pendingScans.removeValue(forKey: pid)?.cancel()
+    prefilledNewChatWindows = prefilledNewChatWindows.filter { !$0.hasPrefix("\(pid)|") }
     if let obs = observers.removeValue(forKey: pid) {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
       fputs("[\(ts())] [observer] detached pid=\(pid) total=\(observers.count)\n", stderr)
@@ -590,9 +634,51 @@ final class ApproverEngine {
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
+  private func maybePrefillComposer(pid: pid_t, winIdx: Int, composer: AXUIElement, desc: String) {
+    let winKey = "\(pid)|\(winIdx)"
+    if !isNewTaskComposerDescription(desc) {
+      prefilledNewChatWindows.remove(winKey)
+      return
+    }
+    guard autoPrefillEnabled, !prefillText.isEmpty else { return }
+    if prefilledNewChatWindows.contains(winKey) { return }
+
+    let currentVal = attr(composer, kAXValueAttribute)
+    if currentVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let setErr = AXUIElementSetAttributeValue(
+        composer,
+        kAXValueAttribute as CFString,
+        prefillText as CFTypeRef
+      )
+      if setErr == .success {
+        var endRange = CFRange(location: prefillText.utf16.count, length: 0)
+        if let rangeVal = AXValueCreate(.cfRange, &endRange) {
+          _ = AXUIElementSetAttributeValue(
+            composer,
+            kAXSelectedTextRangeAttribute as CFString,
+            rangeVal
+          )
+        }
+        prefilledNewChatWindows.insert(winKey)
+        prefillCount += 1
+        fputs(
+          "[\(ts())] [prefill #\(prefillCount)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(prefillText)]\n",
+          stderr
+        )
+      }
+    } else {
+      // User already typed something in this new chat; mark visited so we never overwrite or fight them.
+      prefilledNewChatWindows.insert(winKey)
+    }
+  }
+
   func scanPid(_ pid: pid_t) {
-    // Live consent cards sit near the bottom (~25 nodes); keep every scan shallow and fast (<=120 nodes / <=0.4s)
-    // so we never waste seconds deep-scanning collapsed/expanded thinking history.
+    if !autoApproveEnabled && !autoPrefillEnabled {
+      heartbeat.beat()
+      return
+    }
+
+    // Live consent cards & composer sit near the bottom (~25 nodes); keep every scan shallow and fast (<=120 nodes / <=0.4s).
     let nodeBudget = 120
     let timeBudget: TimeInterval = 0.4
 
@@ -609,11 +695,13 @@ final class ApproverEngine {
       var rawWindows: CFTypeRef?
       AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
 
-      for window in (rawWindows as? [AXUIElement]) ?? [] {
+      let windows = (rawWindows as? [AXUIElement]) ?? []
+      for (winIdx, window) in windows.enumerated() {
         var visited = 0
         var allowCandidates = 0
         var clicked = false
         var skippedCooldown = false
+        var foundComposer: (el: AXUIElement, desc: String)? = nil
         let scanStart = Date()
 
         struct FallbackCandidate {
@@ -641,9 +729,11 @@ final class ApproverEngine {
         }
 
         // Bottom-up walk with single-IPC batched attributes, pruning sidebars/turn-nav,
-        // immediately clicking shortcut-annotated buttons and deferring bare labels as fallback.
+        // capturing composer for new-chat auto-prefill and approving consent cards when enabled.
         func scanWindow(_ el: AXUIElement, _ depth: Int) {
-          if clicked || visited >= nodeBudget || depth > 28 { return }
+          if visited >= nodeBudget || depth > 28 { return }
+          if !autoApproveEnabled && foundComposer != nil { return }
+          if clicked && (!autoPrefillEnabled || foundComposer != nil) { return }
           if visited > 0 && visited % 15 == 0 {
             heartbeat.beat()
             if Date().timeIntervalSince(scanStart) > timeBudget { return }
@@ -652,8 +742,15 @@ final class ApproverEngine {
           guard let node = fetchScanNode(el) else { return }
           if depth > 0 && shouldPruneSubtree(node) { return }
 
+          if foundComposer == nil, node.role == (kAXTextAreaRole as String), isComposerDescription(node.description) {
+            foundComposer = (el, node.description)
+            if !autoApproveEnabled { return }
+          }
+
           let texts = node.texts
-          if node.enabled, !texts.isEmpty, let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts) {
+          if autoApproveEnabled, !clicked, node.enabled, !texts.isEmpty,
+             let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts)
+          {
             allowCandidates += 1
             var (targetBtn, targetLabel) = promoteOuterAllowButton(el, allowLabel)
             if let card = matchConsentCard(for: targetBtn, heartbeat: heartbeat) {
@@ -699,14 +796,20 @@ final class ApproverEngine {
           }
 
           for child in node.children.reversed() {
-            if clicked || visited >= nodeBudget { return }
+            if visited >= nodeBudget { return }
+            if !autoApproveEnabled && foundComposer != nil { return }
+            if clicked && (!autoPrefillEnabled || foundComposer != nil) { return }
             scanWindow(child, depth + 1)
           }
         }
 
         scanWindow(window, 0)
 
-        if !clicked, let fb = fallback {
+        if let comp = foundComposer {
+          maybePrefillComposer(pid: pid, winIdx: winIdx, composer: comp.el, desc: comp.desc)
+        }
+
+        if autoApproveEnabled, !clicked, let fb = fallback {
           let dedupeKey = "\(pid)|\(fb.title)|\(fb.label)"
           if !isInCooldown(dedupeKey, bareLabel: true) {
             let err = AXUIElementPerformAction(fb.btn, kAXPressAction as CFString)
@@ -730,7 +833,7 @@ final class ApproverEngine {
           }
         }
 
-        if !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
+        if autoApproveEnabled && !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
           lastPendingLog = now
           let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
           fputs(
@@ -741,6 +844,126 @@ final class ApproverEngine {
       }
     }
     heartbeat.beat()
+  }
+}
+
+final class StatusBarController: NSObject {
+  private let engine: ApproverEngine
+  private let statusItem: NSStatusItem
+  private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
+  private let prefillItem = NSMenuItem(
+    title: "新任务自动预填 @Gemini Shell Bridge",
+    action: #selector(togglePrefill),
+    keyEquivalent: ""
+  )
+  private let approveItem = NSMenuItem(
+    title: "自动审批确认卡片（Full-Access）",
+    action: #selector(toggleApprove),
+    keyEquivalent: ""
+  )
+
+  init(engine: ApproverEngine) {
+    self.engine = engine
+    self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    super.init()
+    setupMenu()
+    refreshUI()
+  }
+
+  private func setupMenu() {
+    if let btn = statusItem.button {
+      if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Gemini Shell Bridge") {
+        img.isTemplate = true
+        btn.image = img
+      } else {
+        btn.title = "GSB"
+      }
+    }
+
+    let menu = NSMenu()
+    headerItem.isEnabled = false
+    menu.addItem(headerItem)
+    menu.addItem(.separator())
+
+    prefillItem.target = self
+    approveItem.target = self
+    menu.addItem(prefillItem)
+    menu.addItem(approveItem)
+    menu.addItem(.separator())
+
+    let scanItem = NSMenuItem(title: "立即扫描当前窗口", action: #selector(scanNow), keyEquivalent: "")
+    scanItem.target = self
+    menu.addItem(scanItem)
+
+    let logItem = NSMenuItem(title: "查看助手日志", action: #selector(openLog), keyEquivalent: "")
+    logItem.target = self
+    menu.addItem(logItem)
+    menu.addItem(.separator())
+
+    let quitItem = NSMenuItem(title: "停止后台助手", action: #selector(stopAssistant), keyEquivalent: "")
+    quitItem.target = self
+    menu.addItem(quitItem)
+
+    statusItem.menu = menu
+  }
+
+  private func refreshUI() {
+    prefillItem.state = engine.autoPrefillEnabled ? .on : .off
+    approveItem.state = engine.autoApproveEnabled ? .on : .off
+
+    var modes: [String] = []
+    if engine.autoPrefillEnabled { modes.append("自动预填") }
+    if engine.autoApproveEnabled { modes.append("自动审批") }
+    let summary = modes.isEmpty ? "已暂停" : modes.joined(separator: " + ")
+    headerItem.title = "Gemini Shell Bridge · \(summary)"
+    statusItem.button?.toolTip = "Gemini Shell Bridge (\(summary))"
+    if let btn = statusItem.button {
+      let sym = modes.isEmpty ? "terminal" : "terminal.fill"
+      if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Gemini Shell Bridge") {
+        img.isTemplate = true
+        btn.image = img
+      }
+    }
+  }
+
+  @objc private func togglePrefill() {
+    engine.autoPrefillEnabled.toggle()
+    UserDefaults.standard.set(engine.autoPrefillEnabled, forKey: "GSBAutoPrefillEnabled")
+    fputs("[\(ts())] [menu] autoPrefill=\(engine.autoPrefillEnabled)\n", stderr)
+    refreshUI()
+    if engine.autoPrefillEnabled {
+      engine.scanAllNow()
+    }
+  }
+
+  @objc private func toggleApprove() {
+    engine.autoApproveEnabled.toggle()
+    UserDefaults.standard.set(engine.autoApproveEnabled, forKey: "GSBAutoApproveEnabled")
+    fputs("[\(ts())] [menu] autoApprove=\(engine.autoApproveEnabled)\n", stderr)
+    refreshUI()
+    if engine.autoApproveEnabled {
+      engine.scanAllNow()
+    }
+  }
+
+  @objc private func scanNow() {
+    engine.scanAllNow()
+  }
+
+  @objc private func openLog() {
+    let logPath = NSHomeDirectory() + "/Library/Logs/gemini-shell-bridge/approver.log"
+    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+  }
+
+  @objc private func stopAssistant() {
+    fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    proc.arguments = ["bootout", "gui/\(getuid())/com.gemini-shell-bridge.approver"]
+    try? proc.run()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+      NSApp.terminate(nil)
+    }
   }
 }
 
@@ -769,7 +992,17 @@ func runApproverMode() -> Never {
     }
   }
 
-  fputs("[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver\n", stderr)
+  let defaults = UserDefaults.standard
+  let autoPrefill = defaults.object(forKey: "GSBAutoPrefillEnabled") as? Bool ?? true
+  let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? true
+  let prefix = ProcessInfo.processInfo.environment["GSB_AUTO_PREFIX"]
+    ?? defaults.string(forKey: "GSBAutoPrefillText")
+    ?? "@Gemini Shell Bridge "
+
+  fputs(
+    "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver autoPrefill=\(autoPrefill) autoApprove=\(autoApprove)\n",
+    stderr
+  )
 
   // Watchdog: exit if Accessibility IPC genuinely deadlocks for >15s; launchd KeepAlive restarts cleanly.
   let heartbeat = Heartbeat()
@@ -784,11 +1017,20 @@ func runApproverMode() -> Never {
   }
   watchdog.start()
 
-  let _ = NSApplication.shared
-  let engine = ApproverEngine(heartbeat: heartbeat)
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+
+  let engine = ApproverEngine(
+    heartbeat: heartbeat,
+    autoApproveEnabled: autoApprove,
+    autoPrefillEnabled: autoPrefill,
+    prefillText: prefix
+  )
+  let statusBar = StatusBarController(engine: engine)
   engine.start()
-  withExtendedLifetime(engine) {
-    RunLoop.main.run()
+
+  withExtendedLifetime((engine, statusBar)) {
+    app.run()
   }
   exit(0)
 }

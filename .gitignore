@@ -3,3 +3,4 @@ __pycache__/
 *.orig
 .DS_Store
 app/GeminiShellBridge.app/
+.gemini-task/
