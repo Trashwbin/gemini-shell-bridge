@@ -8,6 +8,7 @@ Usage:
   ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
   ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
+  ./gemini remote [status|stop|rotate|logs]    Start/manage remote HTTP MCP over Cloudflare Tunnel (alias: remotemcp)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
   ./gemini install [--rebuild] [--full-disk-access]
@@ -30,7 +31,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config, registrar  # noqa: E402
+from src import bridge_http, config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -512,6 +513,7 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
 
 
 def cmd_uninstall() -> int:
+    bridge_http.stop_remote_daemon()
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
     for p in (config.HELPER_PLIST, config.APPROVER_PLIST, config.LEGACY_APPROVER_PLIST, config.SOCKET_PATH):
@@ -752,7 +754,289 @@ def cmd_status() -> int:
         print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, tools={tools_text}, mode={mode_note})")
     else:
         print("connector : not registered")
+    rem = bridge_http.get_running_remote_state()
+    if rem:
+        ro = ", readonly" if rem.get("readonly_only") else ""
+        print(f"remote    : running ({rem.get('mode')}{ro}) -> {rem.get('mcp_url')}")
+    else:
+        print("remote    : off")
     return 0
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    try:
+        proc = subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, capture_output=True, timeout=3.0)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _print_remote_card(state: dict, *, copied: bool = False) -> None:
+    print(f"remote    : running ({config.REMOTE_SERVER_NAME})")
+    print(f"mode      : {state.get('mode')}{' (readonly)' if state.get('readonly_only') else ''}")
+    print(f"pid       : {state.get('pid')} (tunnel_pid={state.get('tunnel_pid') or '-'})")
+    print(f"local     : http://127.0.0.1:{state.get('port')}")
+    print(f"mcp url   : {state.get('mcp_url')}")
+    if state.get("expires_at"):
+        print(f"expires   : {state.get('expires_at')}")
+    print(f"log       : {config.REMOTE_LOG}")
+    if copied:
+        print("clipboard : copied MCP URL via pbcopy")
+
+
+def _ensure_helper_for_remote() -> bool:
+    ping = ping_helper()
+    if ping and ping.get("ok"):
+        return True
+    if config.HELPER_PLIST.exists():
+        bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        if wait_for_helper_socket(timeout=5.0):
+            return True
+    if not ensure_installed_for_launch():
+        return False
+    return bool(wait_for_helper_socket(timeout=5.0))
+
+
+def _start_remote_gateway(
+    *,
+    mode: str,
+    port: int,
+    secret: str,
+    public_origin: str,
+    token: str | None,
+    tunnel_name: str | None,
+    ttl_seconds: int | None,
+    readonly_only: bool,
+    foreground: bool,
+    copy_url: bool,
+) -> int:
+    if not _ensure_helper_for_remote():
+        print(
+            f"error: helper socket unreachable ({config.SOCKET_PATH}); run './gemini install' or check {config.HELPER_LOG}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if mode in {"quick", "fixed"} and not bridge_http.find_cloudflared():
+        print("error: cloudflared not found; install it with `brew install cloudflared`", file=sys.stderr)
+        return 1
+
+    if foreground:
+        print(f"starting {config.REMOTE_SERVER_NAME} in foreground (mode={mode}, Ctrl-C to stop)...", flush=True)
+        return bridge_http.run_gateway(
+            mode=mode,
+            port=port,
+            secret=secret,
+            public_origin=public_origin,
+            token=token,
+            tunnel_name=tunnel_name,
+            ttl_seconds=ttl_seconds,
+            readonly_only=readonly_only,
+            verbose_stdout=True,
+        )
+
+    cmd = [
+        sys.executable,
+        str(config.REPO_DIR / "src" / "bridge_http.py"),
+        "--mode",
+        mode,
+        "--port",
+        str(port),
+        "--secret",
+        secret,
+    ]
+    if public_origin:
+        cmd.extend(["--url", public_origin])
+    if token:
+        cmd.extend(["--token", token])
+    if tunnel_name:
+        cmd.extend(["--tunnel", tunnel_name])
+    if ttl_seconds:
+        cmd.extend(["--ttl-seconds", str(ttl_seconds)])
+    if readonly_only:
+        cmd.append("--readonly")
+
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    config.rotate_log(config.REMOTE_LOG)
+    boot_log = config.LOG_DIR / "remote-boot.log"
+    with open(boot_log, "w", encoding="utf-8") as bf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=bf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + (30.0 if mode == "quick" else 15.0)
+    state: dict | None = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err_out = ""
+            try:
+                err_out = boot_log.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            print(f"error: remote gateway failed to start (rc={proc.returncode}): {err_out}", file=sys.stderr)
+            return 1
+        st = bridge_http.load_remote_state()
+        if st and st.get("pid") == proc.pid and st.get("mcp_url"):
+            state = st
+            break
+        time.sleep(0.15)
+
+    if state is None:
+        bridge_http.stop_remote_daemon()
+        if proc.poll() is None:
+            proc.terminate()
+        err_out = ""
+        try:
+            err_out = boot_log.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        print(f"error: timed out waiting for remote gateway URL: {err_out}", file=sys.stderr)
+        return 1
+
+    copied = _copy_to_clipboard(str(state["mcp_url"])) if copy_url else False
+    _print_remote_card(state, copied=copied)
+    return 0
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    action = getattr(args, "remote_action", None) or "start"
+
+    if action == "status":
+        st = bridge_http.get_running_remote_state()
+        if not st:
+            print("remote    : off")
+            cfg = bridge_http.load_remote_config()
+            if cfg.get("url"):
+                print(f"saved url : {cfg['url']} (mode={cfg.get('mode', 'fixed')}, port={cfg.get('port', bridge_http.DEFAULT_FIXED_PORT)})")
+            return 0
+        _print_remote_card(st, copied=False)
+        return 0
+
+    if action == "stop":
+        stopped = bridge_http.stop_remote_daemon()
+        print("remote    : stopped" if stopped else "remote    : already stopped")
+        return 0
+
+    if action == "logs":
+        if not config.REMOTE_LOG.exists():
+            print(f"no remote log yet ({config.REMOTE_LOG})")
+            return 0
+        lines = config.REMOTE_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-40:]:
+            print(line)
+        return 0
+
+    saved_cfg = bridge_http.load_remote_config()
+    rotate = bool(getattr(args, "rotate", False)) or action == "rotate"
+    fixed = bool(getattr(args, "fixed", False))
+    no_tunnel = bool(getattr(args, "no_tunnel", False))
+    raw_token = (getattr(args, "token", None) or "").strip()
+    raw_tunnel = (getattr(args, "tunnel", None) or "").strip()
+    raw_url = (getattr(args, "url", None) or "").strip()
+    raw_port = getattr(args, "port", None)
+    save_flag = bool(getattr(args, "save", False))
+    readonly_only = bool(getattr(args, "readonly", False))
+    foreground = bool(getattr(args, "foreground", False))
+    copy_url = not bool(getattr(args, "no_copy", False))
+    ttl_seconds = bridge_http.parse_ttl_seconds(getattr(args, "ttl", None))
+
+    running = bridge_http.get_running_remote_state()
+
+    if action == "rotate" and not running:
+        new_secret = bridge_http.generate_secret()
+        saved_cfg["secret"] = new_secret
+        bridge_http.save_remote_config(saved_cfg)
+        print("remote    : rotated saved secret (not currently running; next --fixed/--no-tunnel start will use the new path)")
+        return 0
+
+    # Determine mode
+    if no_tunnel:
+        mode = "no-tunnel"
+    elif fixed or raw_token or raw_tunnel:
+        mode = "fixed"
+    elif action == "rotate" and running:
+        mode = str(running.get("mode") or "quick")
+    else:
+        mode = "quick"
+
+    # If already running and user simply ran `./gemini remote` with no override flags, return existing card.
+    explicit_override = any([
+        rotate,
+        fixed,
+        no_tunnel,
+        bool(raw_token),
+        bool(raw_tunnel),
+        bool(raw_url),
+        raw_port is not None,
+        save_flag,
+        readonly_only,
+        foreground,
+        ttl_seconds is not None,
+    ])
+    if running and not explicit_override:
+        copied = _copy_to_clipboard(str(running["mcp_url"])) if copy_url else False
+        _print_remote_card(running, copied=copied)
+        return 0
+
+    token = raw_token or (saved_cfg.get("token") if mode == "fixed" else None) or None
+    tunnel_name = raw_tunnel or (saved_cfg.get("tunnel") if mode == "fixed" and not token else None) or None
+    origin = bridge_http.normalize_public_origin(raw_url or (saved_cfg.get("url") if mode != "quick" else ""))
+    if raw_port is not None:
+        port = int(raw_port)
+    elif mode == "quick":
+        port = 0
+    else:
+        port = int(saved_cfg.get("port") or bridge_http.DEFAULT_FIXED_PORT)
+
+    if mode == "fixed":
+        if not token and not tunnel_name:
+            print(
+                "error: --fixed requires --token <CF_TUNNEL_TOKEN> or --tunnel <name> (or save once with --save)",
+                file=sys.stderr,
+            )
+            return 2
+        if not origin:
+            print("error: --fixed requires --url https://<your-domain> (or save once with --save)", file=sys.stderr)
+            return 2
+
+    if mode == "quick":
+        secret = bridge_http.generate_secret()
+    else:
+        secret = bridge_http.generate_secret() if (rotate or not saved_cfg.get("secret")) else str(saved_cfg["secret"])
+        updated_cfg = dict(saved_cfg)
+        updated_cfg["secret"] = secret
+        if save_flag:
+            updated_cfg["mode"] = mode
+            updated_cfg["port"] = port
+            if origin:
+                updated_cfg["url"] = origin
+            if token:
+                updated_cfg["token"] = token
+                updated_cfg.pop("tunnel", None)
+            elif tunnel_name:
+                updated_cfg["tunnel"] = tunnel_name
+                updated_cfg.pop("token", None)
+        bridge_http.save_remote_config(updated_cfg)
+
+    if running:
+        bridge_http.stop_remote_daemon()
+
+    return _start_remote_gateway(
+        mode=mode,
+        port=port,
+        secret=secret,
+        public_origin=origin,
+        token=token,
+        tunnel_name=tunnel_name,
+        ttl_seconds=ttl_seconds,
+        readonly_only=readonly_only,
+        foreground=foreground,
+        copy_url=copy_url,
+    )
 
 
 def cmd_doctor() -> int:
@@ -898,6 +1182,31 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
     sub.add_parser("status", help="Show current runtime status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
+
+    p_remote = sub.add_parser(
+        "remote",
+        aliases=["remotemcp"],
+        help="Start or manage remote Streamable HTTP MCP over Cloudflare Tunnel (background by default).",
+    )
+    p_remote.add_argument(
+        "remote_action",
+        nargs="?",
+        choices=["start", "status", "stop", "rotate", "logs"],
+        default="start",
+        help="Action: start (default), status, stop, rotate secret path, or logs.",
+    )
+    p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
+    p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
+    p_remote.add_argument("--tunnel", default="", help="Local cloudflared Named Tunnel name (implies --fixed).")
+    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help="Run local HTTP MCP only without spawning cloudflared.")
+    p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
+    p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
+    p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
+    p_remote.add_argument("--rotate", action="store_true", help="Rotate the 256-bit random path secret (invalidates old URL immediately).")
+    p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
+    p_remote.add_argument("--readonly", action="store_true", help="Expose only read-only system.info tool.")
+    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in foreground instead of background.")
+    p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
     return p
 
 
@@ -929,6 +1238,8 @@ def main(argv: list[str] | None = None) -> int:
                 full_disk_access=bool(getattr(args, "full_disk_access", False)),
                 skip_fda=bool(getattr(args, "skip_fda", False)),
             )
+        if cmd in ("remote", "remotemcp"):
+            return cmd_remote(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:

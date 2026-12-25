@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Thin stateless stdio MCP server running inside Gemini's seatbelt sandbox.
 
-Forwards tool calls over the local Unix socket to bridge_helper.py.
-Uses separate thread pools for normal exec/write waits and fast control/info requests
-so concurrent polling can never starve session termination or system.info.
+Forwards tool calls through the shared `mcp_core` dispatcher over the local Unix socket
+to `bridge_helper.py`. Uses separate thread pools for normal exec/write waits and fast
+control/info requests so concurrent polling can never starve session termination or system.info.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config  # noqa: E402
+from src import config, mcp_core  # noqa: E402
 
 STDOUT_LOCK = threading.Lock()
 ACTIVE_LOCK = threading.Lock()
@@ -38,37 +38,13 @@ def log(msg: str) -> None:
 
 
 def call_helper(payload: dict, timeout: float = 45.0) -> dict:
-    payload = {"bridgeProtocol": config.HELPER_PROTOCOL_VERSION, **payload}
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    with ACTIVE_LOCK:
-        if SHUTTING_DOWN.is_set():
-            sock.close()
-            return {"ok": False, "error": "mcp server shutting down"}
-        ACTIVE_SOCKS.add(sock)
-    try:
-        sock.connect(str(config.SOCKET_PATH))
-        if SHUTTING_DOWN.is_set():
-            return {"ok": False, "error": "mcp server shutting down"}
-        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        chunks: list[bytes] = []
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            if b"\n" in chunk:
-                break
-        buf = b"".join(chunks)
-    finally:
-        with ACTIVE_LOCK:
-            ACTIVE_SOCKS.discard(sock)
-        try:
-            sock.close()
-        except OSError:
-            pass
-    line = buf.split(b"\n", 1)[0]
-    return json.loads(line) if line else {"ok": False, "error": "empty reply from helper"}
+    return mcp_core.call_helper(
+        payload,
+        timeout=timeout,
+        shutdown_event=SHUTTING_DOWN,
+        active_socks=ACTIVE_SOCKS,
+        active_lock=ACTIVE_LOCK,
+    )
 
 
 def send(obj: dict) -> None:
@@ -85,122 +61,17 @@ def send(obj: dict) -> None:
             SHUTTING_DOWN.set()
 
 
-def _calc_socket_timeout(yield_ms: object, default_yield_ms: int = 10_000) -> float:
-    try:
-        y = int(yield_ms) if yield_ms is not None else default_yield_ms
-    except (TypeError, ValueError):
-        y = default_yield_ms
-    y = max(0, min(y, 30_000))
-    return (y / 1000.0) + 15.0
-
-
-def _is_fast_control_call(params: dict) -> bool:
-    name = params.get("name")
-    if name == "system.info":
-        return True
-    if name == "shell.write":
-        args = params.get("arguments")
-        if isinstance(args, dict) and (args.get("signal") or args.get("resize")):
-            return True
-    return False
-
-
 def handle_tool_call(mid, params: dict) -> None:
     name = params.get("name")
-    args = params.get("arguments")
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        send({
-            "jsonrpc": "2.0",
-            "id": mid,
-            "result": {
-                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}],
-                "isError": True,
-            },
-        })
-        return
-
     try:
-        content: list[dict] = []
-        if name == "system.info":
-            res = call_helper({"id": str(mid or "1"), "op": "info"}, timeout=15.0)
-            content.append({
-                "type": "text",
-                "text": json.dumps(res.get("info", res), ensure_ascii=False),
-            })
-        elif name == "shell.exec":
-            yield_ms = args.get("yieldMs")
-            sock_timeout = _calc_socket_timeout(yield_ms, default_yield_ms=10_000)
-            res = call_helper(
-                {
-                    "id": str(mid or "1"),
-                    "op": "exec",
-                    "command": args.get("command"),
-                    "args": args.get("args") or [],
-                    "encodedUrls": args.get("encodedUrls"),
-                    "cwd": args.get("cwd"),
-                    "env": args.get("env"),
-                    "stdin": args.get("stdin"),
-                    "returnFiles": args.get("returnFiles"),
-                    "returnImages": args.get("returnImages"),
-                    "yieldMs": yield_ms,
-                    "timeoutMs": args.get("timeoutMs"),
-                    "cols": args.get("cols"),
-                    "rows": args.get("rows"),
-                    "maxOutputChars": args.get("maxOutputChars"),
-                },
-                timeout=sock_timeout,
-            )
-            inline_images = res.pop("inlineImages", None) or []
-            content.append({
-                "type": "text",
-                "text": json.dumps(res, ensure_ascii=False),
-            })
-            for img in inline_images:
-                content.append({
-                    "type": "image",
-                    "data": img["data"],
-                    "mimeType": img["mimeType"],
-                })
-        elif name == "shell.write":
-            yield_ms = args.get("yieldMs")
-            default_y = 300 if args.get("chars") else 10_000
-            sock_timeout = _calc_socket_timeout(yield_ms, default_yield_ms=default_y)
-            res = call_helper(
-                {
-                    "id": str(mid or "1"),
-                    "op": "write",
-                    "sessionId": args.get("sessionId"),
-                    "chars": args.get("chars"),
-                    "encodedUrls": args.get("encodedUrls"),
-                    "yieldMs": yield_ms,
-                    "cursor": args.get("cursor"),
-                    "maxOutputChars": args.get("maxOutputChars"),
-                    "signal": args.get("signal"),
-                    "resize": args.get("resize"),
-                },
-                timeout=sock_timeout,
-            )
-            inline_images = res.pop("inlineImages", None) or []
-            content.append({
-                "type": "text",
-                "text": json.dumps(res, ensure_ascii=False),
-            })
-            for img in inline_images:
-                content.append({
-                    "type": "image",
-                    "data": img["data"],
-                    "mimeType": img["mimeType"],
-                })
-        else:
-            raise ValueError(f"unknown tool {name!r}")
-
-        send({
-            "jsonrpc": "2.0",
-            "id": mid,
-            "result": {"content": content, "isError": False},
-        })
+        result = mcp_core.execute_tool_call(
+            mid,
+            params,
+            transport="local",
+            call_fn=call_helper,
+            readonly_only=False,
+        )
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
     except Exception as e:
         if SHUTTING_DOWN.is_set():
             return
@@ -212,7 +83,10 @@ def handle_tool_call(mid, params: dict) -> None:
                 "content": [
                     {
                         "type": "text",
-                        "text": json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}),
+                        "text": json.dumps(
+                            {"ok": False, "error": f"{type(e).__name__}: {e}", "transport": "local"},
+                            ensure_ascii=False,
+                        ),
                     }
                 ],
                 "isError": True,
@@ -231,15 +105,7 @@ def handle_message(msg: dict) -> None:
         send({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {
-                "protocolVersion": config.MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {
-                    "name": config.SERVER_ID,
-                    "version": config.SERVER_VERSION,
-                },
-                "instructions": config.MCP_SERVER_INSTRUCTIONS,
-            },
+            "result": mcp_core.build_initialize_result(transport="local"),
         })
         return
 
@@ -259,7 +125,7 @@ def handle_message(msg: dict) -> None:
         return
 
     if method == "tools/call":
-        pool = CONTROL_EXECUTOR if _is_fast_control_call(params) else EXECUTOR
+        pool = CONTROL_EXECUTOR if mcp_core.is_fast_control_call(params) else EXECUTOR
         pool.submit(handle_tool_call, mid, params)
         return
 

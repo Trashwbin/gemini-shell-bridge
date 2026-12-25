@@ -1,98 +1,88 @@
-# Gemini Web 远程 MCP：OAuth 认证与短期出站转发（提案）
+# Gemini Web 远程 MCP：Cloudflare Tunnel 与随机路径接入设计
 
-> **状态声明：提案，尚未实现，尚未与真实 Gemini Web 完成授权或远程调用联调。** 本文协议边界已对齐 [gemini-app-mcp-reverse-analysis.md](./gemini-app-mcp-reverse-analysis.md) 中已查明的 Gemini Cloud MCP 事实，但具体公网部署、Web 端回调行为与长连接策略仍属设计参考，不代表当前 Gemini Shell Bridge（v1.3.0）已提供远程 MCP、公网 relay 或 OAuth 服务。
+> **状态声明：已定稿并进入实施（基于 2026-12-25 Gemini Web 真实联调抓包验证）。** 本设计通过本机 `cloudflared` 主动出站隧道暴露轻量 Streamable HTTP MCP 网关，与本地 Gemini Mac App（stdio MCP）共用同一个 `mcp_core` 分发层及本机唯一 `bridge_helper.py` / `TerminalManager`。
 
-## 1. 目标与非目标
+## 1. 目标、实测结论与设计边界
 
-本提案探索**与本机 URL 编码方案正交的独立演进方向**：让 Gemini Web（浏览器/云端模型）通过一条经过 OAuth 认证的公网远程 MCP 通道，调用用户本机 Mac 上运行的真实 Gemini Shell Bridge（GSB）。
+### 1.1 2026-12-25 Gemini Web 实测抓包结论
+通过本机只读 Streamable HTTP 探针 + Cloudflare Quick Tunnel，已与真实 Gemini Web 完成端到端联调（`User-Agent: Google`，`clientInfo: {"name": "Gemini", "version": "1.0.0"}`）：
+- **免 OAuth 直连可用**：Gemini Web 先探测 `/.well-known/oauth-protected-resource/<path>` 与 `/.well-known/oauth-protected-resource`，收到 `404`（未要求 `401` OAuth）后直接完成标准 Streamable HTTP 握手（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`）；
+- **协议与超时参数**：请求头携带 `Mcp-Protocol-Version: 2025-11-25`、`Accept-Encoding: gzip`、`Streamtimeoutms: 300000`（5 分钟）；支持 `GET` 返回 `405 Method Not Allowed`（无需服务端主动 SSE）；
+- **每次调用均轻量重握**：实测 Gemini Web 在执行 `tools/call` 前会发起一次轻量 `initialize`，因此网关应保持轻量无状态并稳定回显 `Mcp-Session-Id`。
 
-### 1.1 核心目标与已知前提
-- **目标**：使 Gemini Web 能够按需调用本机 GSB 终端；Mac 端不开放任何公网入站端口；公网入口受 OAuth 保护并由本机短租约开关显式控制。
-- **已知前置事实**：
-  1. 在 Gemini Web 自定义 MCP 弹窗中可见“MCP 服务器网址”以及展开后的可选 `OAuth 客户端 ID` / `OAuth 客户端密钥` 字段；
-  2. 根据对 Gemini Mac App 客户端的逆向分析（见 [gemini-app-mcp-reverse-analysis.md](./gemini-app-mcp-reverse-analysis.md) 第 4.1 节），Gemini 侧 Cloud MCP 客户端已内置对 **Streamable HTTP**、**OAuth 2.1 + PKCE + DCR（动态客户端注册）** 以及协议版本 **`2024-11-05` 至 `2025-11-25`** 的支持，重定向前缀为 `https://oauth-redirect.googleusercontent.com/r/`，并明确拒绝 Legacy SSE 与非 OAuth 认证。
-  3. **仍待 Web 端实测确认**：Gemini Web 后端是否与 Mac App 共享完全一致的 OAuth/DCR 行为、实际回调路径，以及 Gemini Web 是否对远程 MCP 入参执行相同的 `URL_POLICY_ENFORCEMENT` 策略。
+### 1.2 核心设计原则
+- **共用同一本机终端**：本地 stdio（`src/bridge_mcp.py`）与远程 HTTP（`src/bridge_http.py`）共用 `src/mcp_core.py` 分发层，直连同一个 `exec.sock` 与唯一的 `TerminalManager`，不引入第二个会话 owner；
+- **默认关闭、后台托管、随开随关**：仅在用户显式运行 `./gemini remote`（别名 `./gemini remotemcp`）时后台开启，随时可 `./gemini remote stop` 关门，零离线队列；
+- **随机路径防扫描（免 CT 日志暴露风险）**：公网入口固定采用 `https://<host>/<256-bit-secret>/mcp` 格式；根路径 `/`、`/mcp` 及任意未知路径均返回 `404`，密钥比对使用 `hmac.compare_digest` 恒定时间比较，并支持 `--rotate` 一键轮换作废旧链接；
+- **本地与远程明确区分**：
+  - Server 名称：本地为 `Gemini Shell Bridge`，远程为 `Gemini Shell Bridge Remote`；
+  - 图标：复用项目 [AppIcon.icns](../app/AppIcon.icns) 导出 PNG/ICO，通过 MCP `2025-11-25` 的 `serverInfo.icons` 及 `/favicon.png`、`/favicon.ico` 提供；
+  - 响应标识：工具名保持 `system.info` / `shell.exec` / `shell.write` 一致，响应 JSON 附带 `"transport": "remote"`（本地为 `"local"`）以便区分与排障；
+- **保留 OAuth 扩展位**：首版聚焦极简免 OAuth 随机路径方案；未来若需接入强制 OAuth 的客户端，可在同一 HTTP 网关上按 RFC 9728 增量扩展 `/.well-known/oauth-*`。
 
-### 1.2 明确非目标与边界
-- 本方案**不替代或删除**现有的 `encodedUrls`（零特例 `^` 转义）；
-- 不与 [proposed-share-link-url-map.md](./proposed-share-link-url-map.md)（面向 Gemini App 远端 VM 的临时链接 URL 映射）混为一谈，两者各自独立；
-- 不是把 Gemini 临时沙箱当作中转站，且不属于本轮实现范围。
-
-## 2. 角色划分与文本架构图
-
-### 2.1 核心角色
-- **Gemini Web 后端**：作为 HTTPS 远程 MCP 客户端，向公网 relay 发起 OAuth 授权与 Streamable HTTP MCP 请求；
-- **自托管公网 Relay**：固定域名 + 可信 TLS，终止 HTTPS、承担 OAuth 资源服务器与远程 MCP 入口职责，**自身绝不执行任何 shell 命令**；
-- **Mac Connector**：运行在用户 Mac 侧的出站客户端，主动向 relay 建立出站 WSS 长连接；持有独立的 device 凭据，与 Web 侧 OAuth 凭据严格隔离；
-- **本地 MCP Dispatcher / Helper / TerminalManager**：本机既有终端会话管理与执行核心。
-
-核心边界：**OAuth 只是门锁，relay 网址只是入口，二者都不是网络隧道本身**；只有当 Mac Connector 主动建立的出站长连接在线时，relay 才有目标可转发。
-
-### 2.2 架构链路图
+## 2. 架构链路图
 
 ```mermaid
 flowchart TD
-    Web["Gemini Web 后端 (HTTPS MCP 客户端)"]
-    Relay["自托管公网 Relay (固定域名 / TLS / OAuth 资源服务器, 不执行 shell)"]
-    Connector["Mac Connector (默认关闭, 短租约开启)"]
-    Dispatcher["共享 MCP Dispatcher (与本地 stdio MCP 共用)"]
-    Helper["Helper / TerminalManager (唯一会话 Owner)"]
+    Web["Gemini Web 后端 (Streamable HTTP / 2025-11-25)"]
+    Edge["Cloudflare Edge (自动 TLS / Quick 或 Named Tunnel)"]
+    CF["cloudflared (本机后台进程, 主动出站无入站端口, 清洗代理环境)"]
+    HTTP["bridge_http.py (127.0.0.1:PORT / /<secret>/mcp / gzip / icon)"]
+    Stdio["bridge_mcp.py (本地 Gemini Mac App stdio)"]
+    Core["共享 mcp_core.py (JSON-RPC 分发 / 工具 schema / 响应封装)"]
+    Helper["bridge_helper.py + TerminalManager (唯一本机终端 Owner / exec.sock)"]
 
-    Web -->|"HTTPS + OAuth Bearer (Streamable HTTP /mcp)"| Relay
-    Connector -->|"主动出站 WSS 长连接 (独立 device 凭据, Mac 无入站端口)"| Relay
-    Relay -.->|"经已建立 WSS 通道转发 MCP 请求"| Connector
-    Connector -->|"本地 IPC"| Dispatcher
-    Dispatcher --> Helper
+    Web -->|"HTTPS POST /<secret>/mcp (Accept-Encoding: gzip)"| Edge
+    CF -->|"主动出站 QUIC/HTTP2 隧道"| Edge
+    Edge -.->|"转发请求"| CF
+    CF -->|"localhost HTTP"| HTTP
+    HTTP --> Core
+    Stdio --> Core
+    Core -->|"本地 Unix Socket"| Helper
 ```
 
-## 3. MCP / HTTP 交换边界
+## 3. 协议、安全与工程细节
 
-### 3.1 共享分发层与单一会话 Owner
-将当前 stdio MCP（`src/bridge_mcp.py`）的请求分发抽离为共享的 **MCP Dispatcher**，使本地 stdio 适配器与远端 WSS 适配器共用同一 `Helper / TerminalManager` 实例，避免出现第二个会话 owner 导致 PTY 生命周期或资源配额分裂。
+1. **端点与路由**：
+   - `POST /<secret>/mcp`：处理 MCP JSON-RPC（`initialize`、`notifications/*`、`ping`、`tools/list`、`tools/call`），动态回显客户端协商的 `protocolVersion` 与 `Mcp-Session-Id`；
+   - `GET /<secret>/mcp`：返回 `405 Method Not Allowed`（`Allow: POST, DELETE, OPTIONS`）；
+   - `DELETE /<secret>/mcp`：返回 `200 OK`；
+   - `GET /favicon.png`、`GET /favicon.ico`：返回项目品牌图标（带 `ETag` 与缓存头）；
+   - 其他一切路径（含 `/`、`/mcp`、`/.well-known/*`）：一律 `404`。
+2. **传输优化**：
+   - 响应体 `>= 4 KiB` 且请求携带 `Accept-Encoding: gzip` 时自动 gzip 压缩；
+   - 拉起 `cloudflared` 时自动清理 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，强制合并 `NO_PROXY=127.0.0.1,localhost,::1`，避免本机 Clash / Mihomo / sing-box 代理或 TUN 模式劫持回环流量。
+3. **审计日志与状态持久化**：
+   - 配置文件保存于 `~/Library/Application Support/gemini-shell-bridge/remote-config.json`（权限 `0600`），运行时状态（PID、端口、公网 URL、到期时间）保存于 `remote-state.json`（权限 `0600`）；
+   - 审计日志写入 `~/Library/Logs/gemini-shell-bridge/remote.log`（受 `rotate_log` 5 MiB 轮转约束），仅记录时间戳、方法、工具名与脱敏命令摘要，**绝不记录完整 `<secret>` 路径、解码后 URL 或命令敏感输出**。
+4. **生命周期与租约**：
+   - 默认后台启动并常驻直至用户执行 `./gemini remote stop`；
+   - 支持可选 `--ttl <duration>`（如 `2h`、`30m`），到期后由本机进程自动关闭 `cloudflared` 与 HTTP 服务；
+   - 进程异常退出或停止时自动清理 `cloudflared` 子进程与状态文件，绝不向已断开的会话保留离线队列。
 
-### 3.2 传输层与工具暴露策略
-- **传输协议**：relay 面向 Web 暴露 **Streamable HTTP** 单入口（例如 `/mcp`，按请求返回 JSON 或请求级 SSE，兼容 `MCP-Session-Id` / `Last-Event-ID`），不实现已被客户端拒绝的 Legacy SSE。协议版本在 `initialize` 阶段动态协商（覆盖 `2024-11-05` 至 `2025-11-25`）。
-- **渐进暴露工具**：保持工具列表稳定，初期仅暴露只读探针（`system.info`）；端到端验证通过后再接入 `shell.exec` / `shell.write`。
-- **离线即拒与并发模型**：Mac 离线时 relay 必须立即返回明确错误，**不排离线队列，绝不把 Mac 离线伪装成“稍后执行”**。每个 MCP 请求通过 `request id` 映射到出站 WSS 通道，支持多请求并发 pending；命令执行沿用既有 `running` + `sessionId` 返回合同。大图与无界 base64 负载不作为远程通道默认能力，应显式限制体积。
+## 4. CLI 交互契约（`./gemini remote` / `./gemini remotemcp`）
 
-## 4. OAuth 认证参考设计
+```bash
+# 默认：后台启动 Quick Tunnel（临时公网域名 + 256-bit 随机路径），打印状态并自动 pbcopy
+./gemini remote
+./gemini remotemcp              # 等价别名
 
-基于 MCP OAuth 规范与已观察到的 Gemini Cloud MCP 特征，relay 侧需提供：
+# 状态、日志、轮换密钥、关停
+./gemini remote status          # 查看运行状态与链接（同步展示在 ./gemini status 总览）
+./gemini remote stop            # 立即关停隧道与本地 HTTP 服务
+./gemini remote rotate          # 轮换 /<secret>/mcp 随机路径密钥，旧链接立即 404
+./gemini remote logs            # 查看 remote.log 审计日志
 
-- **标准端点**：
-  - 受保护资源元数据：`GET /.well-known/oauth-protected-resource`
-  - 授权服务器元数据：`GET /.well-known/oauth-authorization-server`
-  - 授权端点：`GET /oauth/authorize`（强制授权码模式 + PKCE `S256`）
-  - 令牌端点：`POST /oauth/token`（签发短期 access token 与可轮换、可撤销的 refresh token，受众严格绑定当前 relay）
-  - 动态客户端注册与撤销：`POST /oauth/register`（DCR）与 `POST /oauth/revoke`
-- **双路径兼容与首次抓包重点**：同时支持“DCR 自动注册”与“手动预注册 `client_id`/`client_secret`”。首次 Web 联调抓包重点核实：实际 `redirect_uri`（验证是否同为 `https://oauth-redirect.googleusercontent.com/r/...`）、`resource`/scope 字段及令牌端点的客户端认证方式（Basic 还是 body）。
-- **单所有者与最小权限**：授权服务器仅服务本机唯一所有者，严禁向任意第三方开放注册；scope 至少拆分只读探针（`mcp:probe`）与终端执行（`mcp:shell`），默认最小权限。
+# 固定域名模式（Named Tunnel，支持 --save 持久化后免重复传参）
+./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.yourdomain.com --port 18765 --save
+./gemini remote --fixed         # 复用已保存的固定域名配置
+./gemini remote --fixed --tunnel <tunnel-name> --url https://mcp.yourdomain.com --port 18765
 
-## 5. 本地开关与租约生命周期
+# 自备反代 / Tailscale Funnel / frp（仅启动本地 HTTP MCP，不拉 cloudflared）
+./gemini remote --no-tunnel --port 18765 --url https://mcp.yourdomain.com
 
-**relay 常驻在线绝不等于本机 shell 常开。**
-
-- **默认关闭 + 短租约开门**：Mac Connector 默认关闭，仅在用户本机显式开启时建立出站 WSS，并绑定短租约（示例 5–15 分钟）。租约到期后立即停止接收新请求，并按既定策略回收该租约期间启动的活跃会话。
-- **固定配置与双生命周期解耦**：用户在 Gemini Web 中配置好的远程 MCP URL 可长期保留，下次需要时只需在本机重新开门即可恢复连通。OAuth access/refresh token 生命周期与本机租约解耦——OAuth 令牌可随时撤销，但命令能否到达本机始终受本地开关约束。
-
-## 6. 失败、重放与安全边界
-
-### 6.1 认证刷新与非幂等防重放
-严格区分 **OAuth 自动 refresh** 与 **工具调用重放**：access token 过期时只允许刷新令牌并重新鉴权，**严禁对已派发到本机的非幂等 `shell.exec` / `shell.write` 做自动重发**。
-- **派发前失败**（Mac 离线或未送达出站连接）：返回明确未执行错误；
-- **派发后断线**（请求已送达但响应丢失）：结果只能标记为 `unknown`，不允许跨断线重放或自动重试，不设离线队列。
-
-### 6.2 信任边界、审批与运维防护
-- **明文边界与日志最小化**：公网 relay 作为 HTTPS/WSS 终止点属于可信明文边界；日志严禁落盘 OAuth secret、明文 bearer token、命令敏感参数或输出内容。
-- **本地审批隔离**：来自远程 Web 的调用默认需要本机人工确认，除非用户显式授予本次租约全权；**现有 App 侧的 auto-approver 绝不能因开启 relay 而自动演变为 Web 全权放行**。
-- **基础安全要点**：全链路可信 TLS、按 IP/令牌限速、一键撤销与密钥轮换、服务端仅以单向 hash 存储令牌与密钥。
-
-## 7. 实测顺序与未决项
-
-建议按以下顺序推进联调：
-
-1. **公网与 OAuth 联调**：部署带可信 TLS 的 relay 与 OAuth 元数据/授权端点，在 Gemini Web 弹窗填入服务器网址；抓包确认 DCR 与回调细节；
-2. **只读 Smoke 验证**：先仅暴露 `system.info`，验证端到端 `tools/list` 与 `tools/call`；
-3. **Web 端 URL 策略判别实验**：在 Web 端分别以明文 URL 与现行 `^` 转义 `encodedUrls` 调用一次只读探针，确认 Web 端是否执行与 Mac App 相同的 TLP URL 检查；
-4. **异常与边界验证**：依次验证 Mac 离线拒单、中途断线、租约过期回收、令牌撤销、access token 刷新与多请求并发；
-5. **启用 Shell 验收**：接入 `shell.exec` / `shell.write`，验证短命令、交互式 `write`、输出截断、`unknown` 结果语义及无非幂等自动重放。
+# 可选开关
+./gemini remote --ttl 2h        # 2 小时后自动关闭
+./gemini remote --fg            # 前台运行（便于调试）
+./gemini remote --readonly      # 仅暴露 system.info 只读探针
+```

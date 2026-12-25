@@ -847,7 +847,14 @@ final class ApproverEngine {
   }
 }
 
-final class StatusBarController: NSObject {
+final class StatusBarController: NSObject, NSMenuDelegate {
+  private struct RemoteState {
+    let pid: pid_t
+    let mode: String
+    let mcpUrl: String
+    let readonlyOnly: Bool
+  }
+
   private let engine: ApproverEngine
   private let statusItem: NSStatusItem
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
@@ -861,13 +868,49 @@ final class StatusBarController: NSObject {
     action: #selector(toggleApprove),
     keyEquivalent: ""
   )
+  private let remoteToggleItem = NSMenuItem(
+    title: "远程 MCP（Cloudflare Tunnel）",
+    action: #selector(toggleRemoteMcp),
+    keyEquivalent: ""
+  )
+  private let remoteCopyItem = NSMenuItem(
+    title: "复制远程 MCP 链接",
+    action: #selector(copyRemoteUrl),
+    keyEquivalent: ""
+  )
+  private let remoteRotateItem = NSMenuItem(
+    title: "轮换远程 MCP 链接",
+    action: #selector(rotateRemoteUrl),
+    keyEquivalent: ""
+  )
+  private let remoteLogItem = NSMenuItem(
+    title: "查看远程 MCP 日志",
+    action: #selector(openRemoteLog),
+    keyEquivalent: ""
+  )
+
+  private var remoteBusy = false
+  private var remoteBusyLabel = ""
+  private var remoteLastError: String?
+  private var remoteState: RemoteState?
+  private var refreshTimer: Timer?
 
   init(engine: ApproverEngine) {
     self.engine = engine
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
     setupMenu()
+    reloadRemoteState()
     refreshUI()
+    refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+      guard let self = self, !self.remoteBusy else { return }
+      self.reloadRemoteState()
+      self.refreshUI()
+    }
+  }
+
+  deinit {
+    refreshTimer?.invalidate()
   }
 
   private func setupMenu() {
@@ -881,6 +924,7 @@ final class StatusBarController: NSObject {
     }
 
     let menu = NSMenu()
+    menu.delegate = self
     headerItem.isEnabled = false
     menu.addItem(headerItem)
     menu.addItem(.separator())
@@ -889,6 +933,16 @@ final class StatusBarController: NSObject {
     approveItem.target = self
     menu.addItem(prefillItem)
     menu.addItem(approveItem)
+    menu.addItem(.separator())
+
+    remoteToggleItem.target = self
+    remoteCopyItem.target = self
+    remoteRotateItem.target = self
+    remoteLogItem.target = self
+    menu.addItem(remoteToggleItem)
+    menu.addItem(remoteCopyItem)
+    menu.addItem(remoteRotateItem)
+    menu.addItem(remoteLogItem)
     menu.addItem(.separator())
 
     let scanItem = NSMenuItem(title: "立即扫描当前窗口", action: #selector(scanNow), keyEquivalent: "")
@@ -907,13 +961,124 @@ final class StatusBarController: NSObject {
     statusItem.menu = menu
   }
 
+  func menuWillOpen(_ menu: NSMenu) {
+    if !remoteBusy {
+      reloadRemoteState()
+    }
+    refreshUI()
+  }
+
+  private func dataDirURL() -> URL {
+    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+      return URL(fileURLWithPath: custom)
+    }
+    return URL(fileURLWithPath: NSHomeDirectory())
+      .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
+  }
+
+  private func logDirURL() -> URL {
+    if let custom = ProcessInfo.processInfo.environment["GSB_LOG_DIR"], !custom.isEmpty {
+      return URL(fileURLWithPath: custom)
+    }
+    return URL(fileURLWithPath: NSHomeDirectory())
+      .appendingPathComponent("Library/Logs/gemini-shell-bridge")
+  }
+
+  private func resolveRepoDir() -> URL? {
+    let fm = FileManager.default
+    if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
+      let u = URL(fileURLWithPath: custom)
+      if fm.isExecutableFile(atPath: u.appendingPathComponent("gemini").path) {
+        return u
+      }
+    }
+    // <repo>/app/GeminiShellBridge.app -> climb two levels to <repo>
+    let fromBundle = Bundle.main.bundleURL
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    if fm.isExecutableFile(atPath: fromBundle.appendingPathComponent("gemini").path) {
+      return fromBundle
+    }
+    // Fallback from executable path: <repo>/app/GeminiShellBridge.app/Contents/MacOS/GeminiShellBridge
+    let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    var cur = execURL.deletingLastPathComponent()
+    for _ in 0..<6 {
+      if fm.isExecutableFile(atPath: cur.appendingPathComponent("gemini").path) {
+        return cur
+      }
+      cur = cur.deletingLastPathComponent()
+    }
+    return nil
+  }
+
+  private func hasSavedFixedRemoteConfig() -> Bool {
+    let cfgURL = dataDirURL().appendingPathComponent("remote-config.json")
+    guard let data = try? Data(contentsOf: cfgURL),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return false
+    }
+    let url = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let tunnel = (obj["tunnel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return !url.isEmpty && (!token.isEmpty || !tunnel.isEmpty)
+  }
+
+  private func reloadRemoteState() {
+    let stateURL = dataDirURL().appendingPathComponent("remote-state.json")
+    guard let data = try? Data(contentsOf: stateURL),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let pidNum = obj["pid"] as? Int,
+          pidNum > 1,
+          let mcpUrl = obj["mcp_url"] as? String,
+          !mcpUrl.isEmpty else {
+      remoteState = nil
+      return
+    }
+    let pid = pid_t(pidNum)
+    if kill(pid, 0) == 0 || errno == EPERM {
+      let mode = (obj["mode"] as? String) ?? "quick"
+      let ro = (obj["readonly_only"] as? Bool) ?? false
+      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, readonlyOnly: ro)
+      remoteLastError = nil
+    } else {
+      remoteState = nil
+    }
+  }
+
   private func refreshUI() {
     prefillItem.state = engine.autoPrefillEnabled ? .on : .off
     approveItem.state = engine.autoApproveEnabled ? .on : .off
 
+    if remoteBusy {
+      remoteToggleItem.state = .mixed
+      remoteToggleItem.isEnabled = false
+      remoteToggleItem.title = remoteBusyLabel.isEmpty ? "远程 MCP（处理中…）" : remoteBusyLabel
+      remoteCopyItem.isEnabled = false
+      remoteRotateItem.isEnabled = false
+    } else if let st = remoteState {
+      remoteToggleItem.state = .on
+      remoteToggleItem.isEnabled = true
+      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "Quick Tunnel")
+      remoteToggleItem.title = "远程 MCP（运行中 · \(modeText)）"
+      remoteCopyItem.isEnabled = true
+      remoteRotateItem.isEnabled = true
+    } else {
+      remoteToggleItem.state = .off
+      remoteToggleItem.isEnabled = true
+      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "Quick Tunnel"
+      if let err = remoteLastError {
+        remoteToggleItem.title = "远程 MCP（\(modeHint) · 上次失败：\(err)）"
+      } else {
+        remoteToggleItem.title = "远程 MCP（\(modeHint)）"
+      }
+      remoteCopyItem.isEnabled = false
+      remoteRotateItem.isEnabled = false
+    }
+
     var modes: [String] = []
     if engine.autoPrefillEnabled { modes.append("自动预填") }
     if engine.autoApproveEnabled { modes.append("自动审批") }
+    if remoteState != nil { modes.append("远程 MCP") }
     let summary = modes.isEmpty ? "已暂停" : modes.joined(separator: " + ")
     headerItem.title = "Gemini Shell Bridge · \(summary)"
     statusItem.button?.toolTip = "Gemini Shell Bridge (\(summary))"
@@ -922,6 +1087,73 @@ final class StatusBarController: NSObject {
       if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Gemini Shell Bridge") {
         img.isTemplate = true
         btn.image = img
+      }
+    }
+  }
+
+  private func runRemoteCli(args: [String], busyLabel: String) {
+    guard !remoteBusy else { return }
+    guard let repoDir = resolveRepoDir() else {
+      remoteLastError = "未找到 gemini 脚本"
+      fputs("[\(ts())] [menu] remote CLI failed: repo dir not found\n", stderr)
+      refreshUI()
+      return
+    }
+    remoteBusy = true
+    remoteBusyLabel = busyLabel
+    remoteLastError = nil
+    refreshUI()
+
+    let cliPath = repoDir.appendingPathComponent("gemini").path
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: cliPath)
+      proc.arguments = args
+      proc.currentDirectoryURL = repoDir
+
+      var env = ProcessInfo.processInfo.environment
+      let home = NSHomeDirectory()
+      let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      if let existing = env["PATH"], !existing.isEmpty {
+        env["PATH"] = "\(defaultPath):\(existing)"
+      } else {
+        env["PATH"] = defaultPath
+      }
+      proc.environment = env
+
+      let pipe = Pipe()
+      proc.standardOutput = pipe
+      proc.standardError = pipe
+
+      var exitCode: Int32 = -1
+      var outputText = ""
+      do {
+        try proc.run()
+        let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        exitCode = proc.terminationStatus
+        outputText = String(data: outData, encoding: .utf8) ?? ""
+      } catch {
+        outputText = error.localizedDescription
+      }
+
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        self.remoteBusy = false
+        self.remoteBusyLabel = ""
+        self.reloadRemoteState()
+        if exitCode != 0 {
+          let firstErr = outputText
+            .split(separator: "\n")
+            .last
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "rc=\(exitCode)"
+          self.remoteLastError = String(firstErr.prefix(36))
+          fputs("[\(ts())] [menu] remote \(args.joined(separator: " ")) failed rc=\(exitCode): \(firstErr)\n", stderr)
+        } else {
+          self.remoteLastError = nil
+          fputs("[\(ts())] [menu] remote \(args.joined(separator: " ")) ok\n", stderr)
+        }
+        self.refreshUI()
       }
     }
   }
@@ -946,12 +1178,47 @@ final class StatusBarController: NSObject {
     }
   }
 
+  @objc private func toggleRemoteMcp() {
+    reloadRemoteState()
+    if remoteState != nil {
+      runRemoteCli(args: ["remote", "stop"], busyLabel: "远程 MCP（正在停止…）")
+    } else if hasSavedFixedRemoteConfig() {
+      runRemoteCli(args: ["remote", "--fixed"], busyLabel: "远程 MCP（正在启动固定域名…）")
+    } else {
+      runRemoteCli(args: ["remote"], busyLabel: "远程 MCP（正在启动隧道…）")
+    }
+  }
+
+  @objc private func copyRemoteUrl() {
+    reloadRemoteState()
+    guard let url = remoteState?.mcpUrl else {
+      refreshUI()
+      return
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(url, forType: .string)
+    fputs("[\(ts())] [menu] copied remote MCP URL to clipboard\n", stderr)
+  }
+
+  @objc private func rotateRemoteUrl() {
+    runRemoteCli(args: ["remote", "rotate"], busyLabel: "远程 MCP（正在轮换链接…）")
+  }
+
+  @objc private func openRemoteLog() {
+    let logPath = logDirURL().appendingPathComponent("remote.log").path
+    if !FileManager.default.fileExists(atPath: logPath) {
+      FileManager.default.createFile(atPath: logPath, contents: Data())
+    }
+    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+  }
+
   @objc private func scanNow() {
     engine.scanAllNow()
   }
 
   @objc private func openLog() {
-    let logPath = NSHomeDirectory() + "/Library/Logs/gemini-shell-bridge/approver.log"
+    let logPath = logDirURL().appendingPathComponent("approver.log").path
     NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
   }
 

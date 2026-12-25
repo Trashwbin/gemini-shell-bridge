@@ -13,9 +13,17 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
+REMOTE_SERVER_ID = "gemini-shell-bridge-remote"
+REMOTE_SERVER_NAME = "Gemini Shell Bridge Remote"
 APP_VERSION = "1.3.0"
 SERVER_VERSION = APP_VERSION
 MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
 # Private MCP-forwarder <-> helper wire version. Bumped independently of MCP:
 # an older forwarder would otherwise interpret a yielded terminal result as final.
 HELPER_PROTOCOL_VERSION = 2
@@ -44,6 +52,9 @@ BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = Path(os.environ.get("GSB_SOCKET_PATH") or (DATA_DIR / "exec.sock"))
 HELPER_STATE_FILE = DATA_DIR / "helper-state.json"
 HELPER_LOCK_FILE = DATA_DIR / "helper.lock"
+REMOTE_CONFIG_FILE = DATA_DIR / "remote-config.json"
+REMOTE_STATE_FILE = DATA_DIR / "remote-state.json"
+REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
 MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
 SESSION_LOG_DIR = MEDIA_TMP_ROOT / "sessions"
@@ -52,6 +63,7 @@ LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / 
 HELPER_LOG = LOG_DIR / "helper.log"
 MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
+REMOTE_LOG = LOG_DIR / "remote.log"
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 SHELL_TOOL_NAMES = ("shell.exec", "shell.write")
@@ -111,6 +123,12 @@ MCP_SERVER_INSTRUCTIONS = (
     f"URL literals: {_ENCODED_URL_RULE}"
 )
 
+REMOTE_MCP_INSTRUCTIONS = (
+    f"Remote HTTP gateway ({REMOTE_SERVER_NAME}) connected to the user's local macOS terminal "
+    "(shares the exact same host TerminalManager and session pool as the local Gemini Shell Bridge). "
+    + MCP_SERVER_INSTRUCTIONS
+)
+
 _ENCODED_URLS_SCHEMA = {
     "type": "object",
     "maxProperties": 128,
@@ -130,8 +148,8 @@ _ENCODED_URLS_SCHEMA = {
 }
 
 
-# Single source of truth for MCP tools (used by both bridge_mcp.py and registrar.py)
-def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
+# Single source of truth for MCP tools (used by bridge_mcp.py, bridge_http.py, and registrar.py)
+def get_tools(readonly_auto_allow: bool = False, *, readonly_only: bool = False) -> list[dict]:
     """Return MCP tool definitions.
 
     In safe mode (readonly_auto_allow=False), `shell.exec` and `shell.write` advertise
@@ -143,7 +161,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
         "readOnlyHint": bool(readonly_auto_allow),
         "destructiveHint": not bool(readonly_auto_allow),
     }
-    return [
+    tools = [
         {
             "name": "system.info",
             "description": (
@@ -321,6 +339,9 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "annotations": shell_annotations,
         },
     ]
+    if readonly_only:
+        return [t for t in tools if t["name"] == "system.info"]
+    return tools
 
 
 TOOLS = get_tools(readonly_auto_allow=False)
