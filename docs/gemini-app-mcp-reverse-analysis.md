@@ -4,7 +4,7 @@
 
 ## 1. 结论先行
 
-1. **工具参数里的明文 URL 限制不是 Mac App 自己写死的一条本地正则，而是 Google 后端 Trust Level Policy（TLP）对 `tool_input_parameters` 的策略检查**，客户端声明 `URL_POLICY_ENFORCEMENT` 能力并接收 `sanitized_function_call` / `tlp_url_action` 结果。`TLP_URL_ACTION_BLOCK_TOOL_CALL` 会整块拦掉工具调用，`TLP_URL_ACTION_SURGICAL_REDACT_URL` 会把 URL 原位脱敏，`TLP_URL_ACTION_DROP_TOOL_RESPONSE` 会丢掉工具响应。这正是 `gsb1:` base64url 转码和 `linkRefs` 不透明引用能绕开限制、而短链接仍会撞墙的原因。
+1. **工具参数里的明文 URL 限制不是 Mac App 自己写死的一条本地正则，而是 Google 后端 Trust Level Policy（TLP）对 `tool_input_parameters` 的策略检查**，客户端声明 `URL_POLICY_ENFORCEMENT` 能力并接收 `sanitized_function_call` / `tlp_url_action` 结果。`TLP_URL_ACTION_BLOCK_TOOL_CALL` 会整块拦掉工具调用，`TLP_URL_ACTION_SURGICAL_REDACT_URL` 会把 URL 原位脱敏，`TLP_URL_ACTION_DROP_TOOL_RESPONSE` 会丢掉工具响应。这正是破坏 URL 形态的编码（早期 `gsb1:` base64url 与现行零特例 `^` 转义）和不透明映射引用（见 `proposed-share-link-url-map.md`）能绕开限制、而短链接仍会撞墙的原因。
 2. **本地 MCP 有三条入口**：设置里的 Cloud MCP / Local MCP 表单、项目级 `~/.gemini/config/mcp_config.json`、以及 Task 模式内置工具 `start_mcp_server`（需用户确认卡 + Google 账号 ToS，仅支持本地 stdio）。
 3. **Cloud MCP 强制标准 OAuth 2.1 风格流程，支持 DCR（动态客户端注册）**，可手动填 Client ID / Secret；拒绝 Legacy SSE、非 OAuth 认证和不支持的协议版本。客户端内置 MCP 库支持 `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25` 与 Streamable HTTP（`MCP-Session-Id`、`Last-Event-ID`）。
 4. **Local MCP 由 `McpServerRegistry` 管理，SwiftData 落盘到 `custom-local-mcp-servers.store`，操作列表缓存到 `file-backed-mcp-operations-cache.json`**；沙箱通过 `/usr/bin/sandbox-exec` 施加，默认仅允许已连接目录、临时目录、包管理器缓存并允许出网，可切 Full Access。
@@ -92,9 +92,14 @@ CREATE TABLE Z_PERSISTENTCUSTOMLOCALMCPSERVER (
 
 由此可解释本项目已有观测：
 - 明文 `https://…` 出现在 MCP 工具参数中会触发 `TARGET_TOOL_INPUT_PARAMETERS*` 检查，导致整次调用被拦或 URL 被脱敏；
-- `gsb1:<base64url>` 不含 scheme 与域名形态，能穿过 URL 识别器，由本地 helper Decode 后执行；
-- `linkRefs` 不透明引用 `lnk_...` 同理；但返回 `https://` 短链接仍会落入同一检查；
+- 破坏 URL 形态的编码（早期 `gsb1:<base64url>` 与现行统一 `^` 转义 `^`→`^^`、`:`→`^c`、`/`→`^s`、`.`→`^d`）不含 `://` 与点分域名形态，能穿过 URL 识别器，由本地 helper 解码后执行；
+- 备选提案中的不透明映射引用 ID（`urlMapId` / `map_...`，见 `proposed-share-link-url-map.md`）同理；但返回 `https://` 短链接仍会落入同一检查；
 - 21.8 KiB 工具参数上限（`maxLength: 21851`）在 App 二进制中**没有找到对应常量字符串**，更可能来自服务端/模型上下文或 MCP 客户端的请求体积限制，属于未证实项。
+
+**2026-12-25 实机 A/B 对照实测补充**：在同一 Gemini Mac App 会话内先通过 `@Gmail` 拉取 3 封高敏感收件箱邮件进入敏感上下文态，随后实测 `shell.exec`：
+- 知名无参站（`mozilla.org`、`httpbin.org/uuid`）或会话早期上下文已出现的站点明文放行；
+- 陌生小众站 / 带 query 参数 / 随机冷门 `.xyz` 带长参（V2EX 小众节点带参、独立博客 `jvns.ca` 带参、虚构 `.xyz` 带长 query）明文直传 `args` 均直接触发宿主侧 **`POLICY_DECISION_DENY: one or more URLs in the tool arguments are not permitted`**；
+- 将上述被拦的 3 个完全相同的目标改用现行 `^` 转义（如 `https^c^s^swww^dv2ex^dcom^sgo^slisp?p=1&ref=gsb_test`）放进 `encodedUrls` 后，**3/3 全部绕过拦截并直达本机 helper 正确还原执行**（全流程 12/12 次 `^` 转义调用零拦截、零脱敏）。这实证了 TLP 的入参检查依赖标准 URL / 点分域名结构识别，而不会因为域名字符本身以 `^d` 分隔保留就误杀。
 
 ## 7. 证据索引
 

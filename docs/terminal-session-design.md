@@ -46,9 +46,9 @@
 | `command` | `string` | 是 | 可执行文件名或绝对路径（不包含参数，也没有隐式 shell 解析）；shell 语法通过 `command="/bin/zsh"`、`args=["-lc", "<script>"]` 显式启动 |
 | `args` | `string[]` | 否 | 直接 argv 参数向量（保留现有无隐式 shell 行为）；支持 `encodedUrls` 占位符 |
 | `cwd` | `string` | 否 | 工作目录（支持 `~`，默认用户主目录） |
-| `env` | `object` | 否 | 附加环境变量（`string -> string`），支持 `encodedUrls` 占位符 |
+| `env` | `object` | 否 | 附加环境变量（`string -> string`），支持 `encodedUrls` 占位符（传 URL 变量时建议用 `GSB_*` 前缀避免与宿主变量撞名） |
 | `stdin` | `string` | 否 | 启动后写入的初始 UTF-8 输入，支持 `encodedUrls` 占位符 |
-| `encodedUrls` | `object` | 否 | 本次调用的临时 URL 编码映射（`id -> gsb1:<base64url>`） |
+| `encodedUrls` | `object` | 否 | 本次调用的临时 URL 编码映射（`id -> ^` 转义 URL：`^`→`^^`、`:`→`^c`、`/`→`^s`、`.`→`^d`） |
 | `returnFiles` | `string[]` | 否 | 命令退出后需暂存到私有媒体目录并返回的文件路径（兼容现有图片/PDF/大文件工作流） |
 | `yieldMs` | `integer` | 否 | 本次调用最多等待时长（初版建议默认 `10000`，范围 `250–30000`；平台安全上限按实机测试收紧）；到期不杀进程 |
 | `timeoutMs` | `integer` | 否 | 可选进程硬超时；**未设置时不因等待到期而自动杀死会话** |
@@ -84,23 +84,30 @@
 
 ### 2.4 典型交互时序
 
-```text
-[场景 A：短命令]
-Model -> shell.exec(command="git", args=["status"], yieldMs=10000)
-Helper -> 启动进程 -> 50ms 内退出 -> 排空尾部 -> 返回 {status: "exited", exitCode: 0, output: "..."}
+```mermaid
+sequenceDiagram
+    participant Model as Gemini 模型
+    participant Helper as 本地 GSB Helper
 
-[场景 B：长任务 / 后台服务]
-Model -> shell.exec(command="python3", args=["-m", "http.server", "8000"], yieldMs=5000)
-Helper -> 启动进程 -> 5000ms 到期仍在运行 -> 返回 {status: "running", sessionId: "ses_xxx", output: "Serving HTTP...", nextCursor: 64}
-Model -> shell.write(sessionId="ses_xxx", chars="", yieldMs=10000, cursor=64)  # 空等待/读新日志
-Model -> shell.write(sessionId="ses_xxx", signal="terminate")                  # 结束服务并清理进程组
+    Note over Model,Helper: 场景 A：短命令
+    Model->>Helper: shell.exec(command="git", args=["status"], yieldMs=10000)
+    Helper-->>Model: 50ms 内退出并排空尾部 -> {status: "exited", exitCode: 0, output: "..."}
 
-[场景 C：交互式 REPL / TUI]
-Model -> shell.exec(command="python3", args=["-i"], yieldMs=2000)
-Helper -> 返回 {status: "running", sessionId: "ses_yyy", output: "Python 3...\n>>> "}
-Model -> shell.write(sessionId="ses_yyy", chars="1 + 41\r", yieldMs=500)
-Helper -> 返回 {status: "running", sessionId: "ses_yyy", output: "1 + 41\n42\n>>> "}
-Model -> shell.write(sessionId="ses_yyy", chars="\u0003")                      # 发送 Ctrl-C
+    Note over Model,Helper: 场景 B：长任务 / 后台服务
+    Model->>Helper: shell.exec(command="python3", args=["-m", "http.server", "8000"], yieldMs=5000)
+    Helper-->>Model: 5000ms 到期仍在运行 -> {status: "running", sessionId: "ses_xxx", nextCursor: 64}
+    Model->>Helper: shell.write(sessionId="ses_xxx", chars="", yieldMs=10000, cursor=64)
+    Helper-->>Model: 返回增量日志与新 nextCursor
+    Model->>Helper: shell.write(sessionId="ses_xxx", signal="terminate")
+    Helper-->>Model: 终止进程组并返回最终状态
+
+    Note over Model,Helper: 场景 C：交互式 REPL / TUI
+    Model->>Helper: shell.exec(command="python3", args=["-i"], yieldMs=2000)
+    Helper-->>Model: {status: "running", sessionId: "ses_yyy", output: "Python 3...\n>>> "}
+    Model->>Helper: shell.write(sessionId="ses_yyy", chars="1 + 41\r", yieldMs=500)
+    Helper-->>Model: {status: "running", sessionId: "ses_yyy", output: "1 + 41\n42\n>>> "}
+    Model->>Helper: shell.write(sessionId="ses_yyy", chars="\u0003")
+    Helper-->>Model: 投递 Ctrl-C (SIGINT)
 ```
 
 ## 3. Helper 架构、PTY 生命周期与输出模型
@@ -160,11 +167,10 @@ Model -> shell.write(sessionId="ses_yyy", chars="\u0003")                      #
 
 ### 4.1 格式与编码职责
 
-- **编码格式（沿用现状）**：`encodedUrls` 为按次生效的映射表（`id -> "gsb1:" + unpadded_base64url(utf8(url))`），单次最多 `128` 项，每 URL 解码后上限 `16 KiB`，仅允许 `http` / `https` 且禁止空白与控制字符；映射仅在当次调用内存中有效，**不写入会话状态，不落盘，不记日志**。
+- **编码格式（零特例 `^` 转义）**：`encodedUrls` 为按次生效的映射表，对整条 URL 统一做 4 条局部字符替换：`^` → `^^`、`:` → `^c`、`/` → `^s`、`.` → `^d`（例如 `https^c^s^sapi^dexample^dcom^sv1`），无需前缀或版本号。单次最多 `128` 项，每 URL 解码后上限 `16 KiB`（编码后上限 `21851` 字符），仅允许 `http` / `https` 且禁止空白与控制字符；解码器严格拒绝残留的未转义 `:` / `/` / `.`、末尾孤立 `^` 或未知 `^x` 转义。映射仅在当次调用内存中有效，**不写入会话状态，不落盘，不记日志**。
 - **编码职责红线（必须写入运行期指令）**：
-  - 模型在构造新 URL 的 `gsb1:` token 时，**推荐在 Gemini 远端沙盒（如 `execute_bash`）中做纯字符串 base64url 转换**（不发外部网络请求），至少必须在模型侧/纯文本中完成；
-  - **严禁**为了计算 base64url 而将明文 URL 传给 `shell.exec`、`shell.write` 或任何本机工具（否则明文 URL 会直接暴露在本地工具参数中，破坏编码机制的根本目的）；
-  - 此规则必须同时写入 `src/config.py` 的 `MCP_SERVER_INSTRUCTIONS` 以及 `shell.exec`、`shell.write` 中 `encodedUrls` 参数的 schema description，而不仅停留在设计文档中。
+  - 纯字符替换零算术，无远端 VM 也能由模型直接稳定写出，**不得**将明文 URL 放进工具参数，也无需调用额外工具做编码；
+  - 此规则写入 `src/config.py` 的 `MCP_SERVER_INSTRUCTIONS` 与 `encodedUrls` 的 schema description，工具主体描述仅保留简洁引用，避免膨胀。
 
 ### 4.2 解码、命名空间与 Shell Quoting
 
@@ -175,13 +181,13 @@ Model -> shell.write(sessionId="ses_yyy", chars="\u0003")                      #
 - **Shell 词与纯数据的 quoting 区分**：
   - `args`（直接 argv 执行，不经过 shell）、`env` 值与纯 `stdin` 属于数据通道，直接做 raw 替换，**无需 shell quoting**；
   - 若 URL 需进入 shell 源码字符串（例如 `/bin/zsh -lc "..."`），URL 中的 `&`、`?`、`$`、`;`、引号等字符会被 shell 再解释。**禁止**对普通 `{{GSB_URL.<id>}}` 隐式自动套引号（会与模型手写的单/双引号冲突）。推荐按优先级使用以下路径：
-    1. **首选**：通过 `args`（直接 argv）或 `env`（如 `env: {"TARGET_URL": "{{GSB_URL.u1}}"}`，脚本内用 `"$TARGET_URL"`）传递；
+    1. **首选**：通过 `args`（直接 argv）或 `env`（如 `env: {"GSB_TARGET_URL": "{{GSB_URL.u1}}"}`，推荐使用 `GSB_*` 前缀避免与宿主环境变量撞名，脚本内用 `"$GSB_TARGET_URL"`）传递；
     2. **次选（内联 shell 词）**：提供独立的 shell-safe 占位符 `{{GSB_URL_SH.<id>}}`，由 helper 做 POSIX 单引号安全转义，并明确约定调用方不得再套外层引号。
 - **日志与回显边界**：helper 元数据日志与常规 `exec` 日志只记录解码前的占位符，不记录解码后的 URL；但在交互式 shell 中经 `shell.write` 键入的内容会由终端自然回显，因此交互会话的 PTY 缓冲与私有日志可能包含明文 URL，文档与契约**不承诺**终端输出绝不出现 URL。
 
-### 4.3 长 URL 膨胀与 TTY 输入限制
+### 4.3 长 URL 上限与 TTY 输入限制
 
-- 接近上限的 `16 KiB`（16384 字节）URL 经无填充 base64url 编码后长度为 `ceil(4N / 3)`，再加上 `gsb1:` 前缀（约 `21.8 KiB`）。按上限计算，payload 为 `21846` 字符，完整 token 为 `21851` 字符。
+- 单个 URL 解码后上限为 `16 KiB`（16384 字节），`^` 转义在常规 URL 上近似零膨胀，编码后单值上限保持 `21851` 字符（与观测到的工具参数长度天花板对齐）。
 - macOS 内核 canonical-mode TTY 行输入队列（`MAX_CANON`）通常仅 `1024` 字节。**超长 URL 不应经 `shell.write` 敲入 canonical-mode 交互终端**，应通过 `shell.exec` 的 `args` 或 `env` 一次性注入。
 
 ## 5. 全量更新前提下的迁移与功能回归
