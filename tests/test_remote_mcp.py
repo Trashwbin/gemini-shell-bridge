@@ -125,7 +125,6 @@ class TestRemoteHelpers(unittest.TestCase):
 
     def test_rotate_preserves_readonly_and_remaining_ttl(self) -> None:
         parser = cli.build_parser()
-        args = parser.parse_args(["remote", "rotate"])
         running = {
             "pid": os.getpid(),
             "mode": "quick",
@@ -135,17 +134,19 @@ class TestRemoteHelpers(unittest.TestCase):
             "readonly_only": True,
             "expires_epoch": time.time() + 600,
         }
-        with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
-             mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
-             mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
-             mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
-            rc = cli.cmd_remote(args)
-            self.assertEqual(rc, 0)
-            kwargs = m_start.call_args.kwargs
-            self.assertTrue(kwargs["readonly_only"])
-            self.assertIsNotNone(kwargs["ttl_seconds"])
-            self.assertGreater(kwargs["ttl_seconds"], 500)
-            self.assertLessEqual(kwargs["ttl_seconds"], 600)
+        for argv in (["remote", "rotate"], ["remote", "--rotate"]):
+            args = parser.parse_args(argv)
+            with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
+                 mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
+                 mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
+                 mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
+                rc = cli.cmd_remote(args)
+                self.assertEqual(rc, 0)
+                kwargs = m_start.call_args.kwargs
+                self.assertTrue(kwargs["readonly_only"], f"failed for {argv}")
+                self.assertIsNotNone(kwargs["ttl_seconds"], f"failed for {argv}")
+                self.assertGreater(kwargs["ttl_seconds"], 500)
+                self.assertLessEqual(kwargs["ttl_seconds"], 600)
 
 
 class TestRemoteHttpGatewayIntegration(unittest.TestCase):
@@ -226,7 +227,18 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["id"], "chk-1")
 
-        # Verify bounded concurrency returns 503 when semaphore is exhausted.
+        # Malformed chunked request returns 400 and closes Keep-Alive connection.
+        st_bad, bad_hdrs, _ = _http_req(
+            self.port,
+            "POST",
+            good_path,
+            body=b"ZZZ\r\n",
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(bad_hdrs.get("connection"), "close")
+
+        # Verify bounded concurrency returns valid 503 JSON when semaphore is exhausted.
         lim_srv = bridge_http.create_http_server(self.runtime, port=0, max_conns=1)
         lim_port = int(lim_srv.server_address[1])
         lim_th = threading.Thread(target=lim_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
@@ -236,7 +248,7 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
             try:
                 st_503, _, body_503 = _http_req(lim_port, "GET", "/favicon.png")
                 self.assertEqual(st_503, 503)
-                self.assertIn(b"too_many_connections", body_503)
+                self.assertEqual(json.loads(body_503)["error"], "too_many_connections")
             finally:
                 lim_srv._conn_sem.release()
         finally:

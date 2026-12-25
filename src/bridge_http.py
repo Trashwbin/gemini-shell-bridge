@@ -551,10 +551,12 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
             try:
                 raw_body, err_status, err_msg = self._read_request_body()
             except socket.timeout:
-                self._send_json(408, {"error": "request read timeout"})
+                self.close_connection = True
+                self._send_json(408, {"error": "request read timeout"}, {"Connection": "close"})
                 return
             if raw_body is None:
-                self._send_json(err_status, {"error": err_msg})
+                self.close_connection = True
+                self._send_json(err_status, {"error": err_msg}, {"Connection": "close"})
                 return
 
             try:
@@ -675,19 +677,24 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address) -> None:
         if not self._conn_sem.acquire(blocking=False):
+            body = b'{"error":"too_many_connections"}'
             try:
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: application/json\r\n"
-                    b"Content-Length: 31\r\n"
-                    b"Connection: close\r\n\r\n"
-                    b'{"error":"too_many_connections"}'
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
                 )
             except OSError:
                 pass
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:

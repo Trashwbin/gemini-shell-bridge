@@ -1045,7 +1045,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
         mode = "no-tunnel"
     elif fixed or raw_token or raw_tunnel:
         mode = "fixed"
-    elif action == "rotate" and running:
+    elif rotate and running:
         mode = str(running.get("mode") or "quick")
     else:
         mode = "quick"
@@ -1070,7 +1070,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
         return 0
 
     # Preserve security/lifecycle settings (readonly, remaining TTL, port, origin) when rotating a running gateway.
-    if action == "rotate" and running:
+    if rotate and running:
         if not readonly_only and running.get("readonly_only"):
             readonly_only = True
         if ttl_seconds is None and isinstance(running.get("expires_epoch"), (int, float)):
@@ -1081,14 +1081,14 @@ def cmd_remote(args: argparse.Namespace) -> int:
     tunnel_name = raw_tunnel or (saved_cfg.get("tunnel") if mode == "fixed" and not token else None) or None
     fallback_origin = ""
     if mode != "quick":
-        if action == "rotate" and running and running.get("public_origin"):
+        if rotate and running and running.get("public_origin"):
             fallback_origin = str(running["public_origin"])
         else:
             fallback_origin = str(saved_cfg.get("url") or "")
     origin = bridge_http.normalize_public_origin(raw_url or fallback_origin)
     if raw_port is not None:
         port = int(raw_port)
-    elif action == "rotate" and running and running.get("port") and mode != "quick":
+    elif rotate and running and running.get("port") and mode != "quick":
         port = int(running["port"])
     elif mode == "quick":
         port = 0
