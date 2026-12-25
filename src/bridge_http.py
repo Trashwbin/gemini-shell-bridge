@@ -29,8 +29,11 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import config, mcp_core  # noqa: E402
+from src.terminal_manager import get_process_identity  # noqa: E402
 
 MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
+MAX_CONCURRENT_HTTP_CONNS = 64
+HTTP_READ_TIMEOUT_SEC = 30.0
 GZIP_MIN_BYTES = 4096
 DEFAULT_FIXED_PORT = 18765
 QUICK_TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
@@ -93,11 +96,17 @@ def parse_ttl_seconds(raw: str | None) -> int | None:
 
 def write_private_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
     raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         os.write(fd, raw)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         os.close(fd)
     os.replace(tmp, path)
@@ -158,11 +167,43 @@ def pid_alive(pid: object) -> bool:
         return False
 
 
+def _pid_matches_identity(pid: object, expected_start: object) -> bool:
+    if not pid_alive(pid):
+        return False
+    if isinstance(expected_start, str) and expected_start:
+        ident = get_process_identity(int(pid))
+        if not ident or ident[0] != expected_start:
+            return False
+    return True
+
+
+def _terminate_pid(pid: object, expected_start: object, timeout: float = 4.0) -> bool:
+    if not _pid_matches_identity(pid, expected_start):
+        return False
+    int_pid = int(pid)
+    try:
+        os.kill(int_pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and _pid_matches_identity(int_pid, expected_start):
+        time.sleep(0.1)
+    if _pid_matches_identity(int_pid, expected_start):
+        try:
+            os.kill(int_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        end_kill = time.monotonic() + 1.0
+        while time.monotonic() < end_kill and _pid_matches_identity(int_pid, expected_start):
+            time.sleep(0.05)
+    return True
+
+
 def get_running_remote_state() -> dict | None:
     st = load_remote_state()
     if not st:
         return None
-    if pid_alive(st.get("pid")):
+    if _pid_matches_identity(st.get("pid"), st.get("pid_start_time")):
         return st
     clear_remote_state(expected_pid=st.get("pid"))
     return None
@@ -172,31 +213,10 @@ def stop_remote_daemon(timeout: float = 5.0) -> bool:
     st = load_remote_state()
     if not st:
         return False
-    pid = st.get("pid")
-    tunnel_pid = st.get("tunnel_pid")
-    stopped = False
-    if pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            stopped = True
-        except OSError:
-            pass
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and pid_alive(pid):
-            time.sleep(0.1)
-        if pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    if pid_alive(tunnel_pid):
-        try:
-            os.kill(tunnel_pid, signal.SIGTERM)
-            stopped = True
-        except OSError:
-            pass
+    stopped_main = _terminate_pid(st.get("pid"), st.get("pid_start_time"), timeout=timeout)
+    stopped_tunnel = _terminate_pid(st.get("tunnel_pid"), st.get("tunnel_start_time"), timeout=2.0)
     clear_remote_state()
-    return stopped
+    return stopped_main or stopped_tunnel
 
 
 def find_cloudflared() -> str | None:
@@ -358,9 +378,65 @@ def _cors_headers() -> dict[str, str]:
 def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
     class RemoteMcpHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_READ_TIMEOUT_SEC
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(HTTP_READ_TIMEOUT_SEC)
+            except OSError:
+                pass
 
         def log_message(self, fmt: str, *args) -> None:
             return
+
+        def _read_request_body(self) -> tuple[bytes | None, int, str]:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    size_line = self.rfile.readline(1024)
+                    if not size_line:
+                        return None, 400, "unexpected EOF in chunked body"
+                    size_str = size_line.split(b";", 1)[0].strip()
+                    try:
+                        chunk_size = int(size_str, 16)
+                    except ValueError:
+                        return None, 400, "invalid chunk size"
+                    if chunk_size < 0:
+                        return None, 400, "invalid chunk size"
+                    if chunk_size == 0:
+                        while True:
+                            trailer = self.rfile.readline(4096)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    total += chunk_size
+                    if total > MAX_HTTP_BODY_BYTES:
+                        return None, 413, "request body too large"
+                    data = self.rfile.read(chunk_size)
+                    if len(data) != chunk_size:
+                        return None, 400, "truncated chunked body"
+                    crlf = self.rfile.read(2)
+                    if crlf not in (b"\r\n", b"\n", b""):
+                        return None, 400, "malformed chunk delimiter"
+                    chunks.append(data)
+                raw = b"".join(chunks)
+                if not raw:
+                    return None, 400, "empty chunked body"
+                return raw, 200, ""
+
+            try:
+                content_length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return None, 400, "invalid Content-Length"
+            if content_length <= 0 or content_length > MAX_HTTP_BODY_BYTES:
+                return None, (413 if content_length > MAX_HTTP_BODY_BYTES else 400), "invalid body size"
+            raw = self.rfile.read(content_length)
+            if len(raw) != content_length:
+                return None, 400, "truncated body"
+            return raw, 200, ""
 
         def _session_header(self) -> dict[str, str]:
             incoming = (self.headers.get("Mcp-Session-Id") or "").strip()
@@ -473,15 +549,14 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
                 return
 
             try:
-                content_length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                self._send_json(400, {"error": "invalid Content-Length"})
+                raw_body, err_status, err_msg = self._read_request_body()
+            except socket.timeout:
+                self._send_json(408, {"error": "request read timeout"})
                 return
-            if content_length <= 0 or content_length > MAX_HTTP_BODY_BYTES:
-                self._send_json(413 if content_length > MAX_HTTP_BODY_BYTES else 400, {"error": "invalid body size"})
+            if raw_body is None:
+                self._send_json(err_status, {"error": err_msg})
                 return
 
-            raw_body = self.rfile.read(content_length)
             try:
                 msg = json.loads(raw_body.decode("utf-8"))
             except Exception:
@@ -589,9 +664,45 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
     return RemoteMcpHandler
 
 
-def create_http_server(runtime: RemoteMcpRuntime, port: int = 0) -> ThreadingHTTPServer:
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer capped by a bounded semaphore to prevent thread/fd exhaustion."""
+
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, max_conns: int = MAX_CONCURRENT_HTTP_CONNS):
+        self._conn_sem = threading.BoundedSemaphore(max_conns)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 31\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"error":"too_many_connections"}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+def create_http_server(
+    runtime: RemoteMcpRuntime,
+    port: int = 0,
+    max_conns: int = MAX_CONCURRENT_HTTP_CONNS,
+) -> BoundedThreadingHTTPServer:
     handler_cls = make_handler(runtime)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    server = BoundedThreadingHTTPServer(("127.0.0.1", port), handler_cls, max_conns=max_conns)
     server.daemon_threads = True
     return server
 
@@ -608,10 +719,12 @@ def _spawn_cloudflared(
         raise RuntimeError(
             "cloudflared not found in PATH or /opt/homebrew/bin; install it via `brew install cloudflared`"
         )
+    env = build_clean_tunnel_env()
     if mode == "quick":
         cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
     elif token:
-        cmd = [cf_bin, "tunnel", "--no-autoupdate", "run", "--token", token]
+        env["TUNNEL_TOKEN"] = token
+        cmd = [cf_bin, "tunnel", "--no-autoupdate", "run"]
     elif tunnel_name:
         cmd = [cf_bin, "tunnel", "--no-autoupdate", "run", tunnel_name]
     else:
@@ -619,7 +732,7 @@ def _spawn_cloudflared(
 
     return subprocess.Popen(
         cmd,
-        env=build_clean_tunnel_env(),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -655,7 +768,6 @@ def run_gateway(
             return
         stop_event.set()
         runtime.shutdown_sockets()
-        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
@@ -685,23 +797,30 @@ def run_gateway(
                 url_ready.set()
 
             threading.Thread(target=_pump_cf, daemon=True).start()
-            wait_sec = 25.0 if mode == "quick" else 10.0
-            url_ready.wait(timeout=wait_sec)
+            wait_sec = 25.0 if mode == "quick" else 15.0
+            registered = url_ready.wait(timeout=wait_sec)
             if cf_proc.poll() is not None:
                 snippet = " | ".join(cf_lines[-5:])
                 raise RuntimeError(f"cloudflared exited early (rc={cf_proc.returncode}): {snippet}")
             if mode == "quick" and not runtime.public_origin:
                 snippet = " | ".join(cf_lines[-5:])
                 raise RuntimeError(f"cloudflared quick tunnel did not emit a trycloudflare.com URL: {snippet}")
+            if mode == "fixed" and not registered:
+                snippet = " | ".join(cf_lines[-5:])
+                raise RuntimeError(f"cloudflared fixed tunnel did not register within {int(wait_sec)}s: {snippet}")
 
         origin = runtime.public_origin or f"http://127.0.0.1:{actual_port}"
         mcp_url = f"{origin}/{secret}/mcp"
         now_ts = int(time.time())
         expires_at = (now_ts + ttl_seconds) if ttl_seconds else None
+        self_ident = get_process_identity(pid)
+        tunnel_ident = get_process_identity(cf_proc.pid) if cf_proc else None
 
         state = {
             "pid": pid,
+            "pid_start_time": self_ident[0] if self_ident else "",
             "tunnel_pid": cf_proc.pid if cf_proc else None,
+            "tunnel_start_time": tunnel_ident[0] if tunnel_ident else "",
             "mode": mode,
             "port": actual_port,
             "public_origin": origin,
@@ -740,14 +859,21 @@ def run_gateway(
             server.server_close()
         except Exception:
             pass
-        if cf_proc is not None and cf_proc.poll() is None:
-            try:
-                cf_proc.terminate()
-                cf_proc.wait(timeout=3.0)
-            except Exception:
+        if cf_proc is not None:
+            if cf_proc.poll() is None:
                 try:
-                    cf_proc.kill()
+                    cf_proc.terminate()
+                    cf_proc.wait(timeout=3.0)
                 except Exception:
+                    try:
+                        cf_proc.kill()
+                        cf_proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            if cf_proc.stdout is not None:
+                try:
+                    cf_proc.stdout.close()
+                except OSError:
                     pass
         clear_remote_state(expected_pid=pid)
         runtime.audit(f"remote stopped pid={pid}")
@@ -758,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run the Gemini Shell Bridge Remote HTTP MCP gateway.")
     ap.add_argument("--mode", choices=["quick", "fixed", "no-tunnel"], default="quick")
     ap.add_argument("--port", type=int, default=0)
-    ap.add_argument("--secret", required=True)
+    ap.add_argument("--secret", default="")
     ap.add_argument("--url", default="")
     ap.add_argument("--token", default="")
     ap.add_argument("--tunnel", default="")
@@ -767,13 +893,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--foreground", action="store_true")
     args = ap.parse_args(argv)
 
+    secret = os.environ.pop("GSB_REMOTE_SECRET", "") or args.secret
+    token = os.environ.pop("GSB_REMOTE_TUNNEL_TOKEN", "") or os.environ.pop("TUNNEL_TOKEN", "") or args.token
+    if not secret:
+        print("error: remote secret is required (via GSB_REMOTE_SECRET or --secret)", file=sys.stderr)
+        return 2
+
     origin = normalize_public_origin(args.url) if args.url else ""
     return run_gateway(
         mode=args.mode,
         port=args.port,
-        secret=args.secret,
+        secret=secret,
         public_origin=origin,
-        token=args.token or None,
+        token=token or None,
         tunnel_name=args.tunnel or None,
         ttl_seconds=args.ttl_seconds if args.ttl_seconds > 0 else None,
         readonly_only=bool(args.readonly),

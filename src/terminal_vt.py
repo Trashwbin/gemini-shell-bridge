@@ -186,12 +186,18 @@ class _VTStateMachine:
                 elif ch == "\x1b":
                     st = self.ST_OSC_ESC
             elif st == self.ST_OSC_ESC:
-                st = self.ST_GROUND if ch == "\\" else self.ST_OSC
+                if ch == "\\":
+                    st = self.ST_GROUND
+                elif ch != "\x1b":
+                    st = self.ST_OSC
             elif st == self.ST_DCS:
                 if ch == "\x1b":
                     st = self.ST_DCS_ESC
             elif st == self.ST_DCS_ESC:
-                st = self.ST_GROUND if ch == "\\" else self.ST_DCS
+                if ch == "\\":
+                    st = self.ST_GROUND
+                elif ch != "\x1b":
+                    st = self.ST_DCS
 
         self._state = st
 

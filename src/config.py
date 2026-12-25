@@ -137,7 +137,7 @@ _ENCODED_URLS_SCHEMA = {
         "type": "string",
         "minLength": 1,
         "pattern": r"^[^\s:/.]+$",
-        "maxLength": 21851,
+        "maxLength": 32768,
     },
     "description": (
         "Optional per-call URL aliases: id -> `^`-escaped http(s) URL (max 16 KiB decoded): "

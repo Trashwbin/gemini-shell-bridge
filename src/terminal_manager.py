@@ -15,6 +15,7 @@ import json
 import os
 import pty
 import secrets
+import select
 import signal
 import stat
 import struct
@@ -184,6 +185,15 @@ class TerminalSession:
         self._write_lock = threading.Lock()
         self._master_closed = False
         self._reader_eof = threading.Event()
+        self._wake_lock = threading.Lock()
+        self._wake_closed = False
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        try:
+            os.set_blocking(self.master_fd, False)
+        except OSError:
+            pass
 
         # Bounded raw byte ring & absolute byte offset tracking.
         self._ring = bytearray()
@@ -224,6 +234,25 @@ class TerminalSession:
             except OSError:
                 pass
 
+    def _signal_reader_stop(self) -> None:
+        with self._wake_lock:
+            if not self._wake_closed:
+                try:
+                    os.write(self._wake_w, b"x")
+                except OSError:
+                    pass
+
+    def _close_wake_pipe(self) -> None:
+        with self._wake_lock:
+            if self._wake_closed:
+                return
+            self._wake_closed = True
+            for fd in (self._wake_r, self._wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _close_log_fd(self) -> None:
         fd = self._log_fd
         if fd is not None and fd >= 0:
@@ -237,48 +266,77 @@ class TerminalSession:
         try:
             while True:
                 try:
-                    chunk = os.read(self.master_fd, 32768)
-                except OSError as exc:
-                    if exc.errno in (errno.EIO, errno.EBADF):
-                        break
-                    if exc.errno == errno.EINTR:
-                        continue
+                    rlist, _, _ = select.select([self.master_fd, self._wake_r], [], [], 0.5)
+                except (OSError, ValueError):
                     break
-                if not chunk:
-                    break
-
-                # Write to private session log file (bounded by _session_log_limit).
-                if self._log_fd >= 0 and not self.log_capped:
-                    remaining = self._session_log_limit - self.log_bytes_written
-                    if remaining > 0:
-                        to_write = chunk[:remaining]
+                if self._wake_r in rlist:
+                    # Drain any remaining buffered bytes once before closing master_fd exclusively.
+                    while True:
                         try:
-                            os.write(self._log_fd, to_write)
-                            self.log_bytes_written += len(to_write)
+                            chunk = os.read(self.master_fd, 32768)
                         except OSError:
-                            self.log_capped = True
-                        if len(chunk) > remaining:
-                            self.log_capped = True
-                    else:
-                        self.log_capped = True
-
-                now = time.monotonic()
-                with self.cond:
-                    self._ring.extend(chunk)
-                    self.total_bytes += len(chunk)
-                    overflow = len(self._ring) - self._ring_limit
-                    if overflow > 0:
-                        del self._ring[:overflow]
-                        self.ring_start_offset += overflow
-                    self.emulator.feed(chunk)
-                    self.last_output_at = now
-                    self.cond.notify_all()
+                            break
+                        if not chunk:
+                            break
+                        self._ingest_chunk(chunk)
+                    break
+                if self.master_fd not in rlist:
+                    continue
+                eof = False
+                while True:
+                    try:
+                        chunk = os.read(self.master_fd, 32768)
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            break
+                        if exc.errno == errno.EINTR:
+                            continue
+                        eof = True
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    self._ingest_chunk(chunk)
+                if eof:
+                    break
         finally:
+            # Exclusively close master_fd from the reader thread to avoid cross-thread fd reuse races.
+            with self._write_lock:
+                self._close_master_locked()
+            self._close_wake_pipe()
             with self.cond:
                 self.emulator.flush()
                 self.cond.notify_all()
             self._reader_eof.set()
             self._close_log_fd()
+
+    def _ingest_chunk(self, chunk: bytes) -> None:
+        # Write to private session log file (bounded by _session_log_limit).
+        if self._log_fd >= 0 and not self.log_capped:
+            remaining = self._session_log_limit - self.log_bytes_written
+            if remaining > 0:
+                to_write = chunk[:remaining]
+                try:
+                    os.write(self._log_fd, to_write)
+                    self.log_bytes_written += len(to_write)
+                except OSError:
+                    self.log_capped = True
+                if len(chunk) > remaining:
+                    self.log_capped = True
+            else:
+                self.log_capped = True
+
+        now = time.monotonic()
+        with self.cond:
+            self._ring.extend(chunk)
+            self.total_bytes += len(chunk)
+            overflow = len(self._ring) - self._ring_limit
+            if overflow > 0:
+                del self._ring[:overflow]
+                self.ring_start_offset += overflow
+            self.emulator.feed(chunk)
+            self.last_output_at = now
+            self.cond.notify_all()
 
     def _waiter_loop(self) -> None:
         returncode: int | None = None
@@ -305,12 +363,11 @@ class TerminalSession:
                 # Residual grandchildren may still hold slave fd; terminate remaining process group.
                 _kill_pgid_graceful(self.pgid, grace_sec=0.3)
                 if not self._reader_eof.wait(timeout=0.15):
-                    with self._write_lock:
-                        self._close_master_locked()
-                    self._reader_eof.wait(timeout=0.5)
-
-            with self._write_lock:
-                self._close_master_locked()
+                    # Wake the reader thread via pipe so IT closes master_fd exclusively.
+                    self._signal_reader_stop()
+                    self._reader_eof.wait(timeout=1.0)
+            else:
+                self._signal_reader_stop()
 
             now = time.monotonic()
             with self.cond:
@@ -377,21 +434,28 @@ class TerminalSession:
             pass
 
     def send_signal(self, action: str) -> None:
+        if action not in ("interrupt", "terminate", "kill"):
+            raise ValueError(f"unknown signal action: {action!r}")
+        with self.cond:
+            if self.status != "running":
+                if action == "interrupt":
+                    raise RuntimeError("session is not running")
+                # terminate/kill on an already-finished session is a safe no-op (never touch released PGID).
+                return
+            if action == "terminate":
+                self._killed_by_signal = "SIGTERM"
+            elif action == "kill":
+                self._killed_by_signal = "SIGKILL"
         if action == "interrupt":
             self.write_bytes(b"\x03")
             return
         if action == "terminate":
-            self._killed_by_signal = "SIGTERM"
             _kill_pgid_graceful(self.pgid, grace_sec=TERM_GRACE_SEC)
             return
-        if action == "kill":
-            self._killed_by_signal = "SIGKILL"
-            try:
-                os.killpg(self.pgid, signal.SIGKILL)
-            except OSError:
-                pass
-            return
-        raise ValueError(f"unknown signal action: {action!r}")
+        try:
+            os.killpg(self.pgid, signal.SIGKILL)
+        except OSError:
+            pass
 
     def wait_and_read(
         self,
@@ -601,6 +665,7 @@ class TerminalManager:
         self.boot_id = secrets.token_hex(6)
         self._lock = threading.Lock()
         self._sessions: dict[str, TerminalSession] = {}
+        self._pending_sessions = 0
         self._foreground_ops = 0
         self._lock_fd: int | None = None
         self._shutting_down = threading.Event()
@@ -801,15 +866,20 @@ class TerminalManager:
                 (s for s in self._sessions.values() if s.finished_at is not None),
                 key=lambda s: s.finished_at,
             )
-            while len(self._sessions) >= self.max_sessions and finished:
+            while len(self._sessions) + self._pending_sessions >= self.max_sessions and finished:
                 victim = finished.pop(0)
                 if self._sessions.pop(victim.session_id, None) is not None:
                     victim.release_memory()
             running_count = sum(1 for s in self._sessions.values() if s.status == "running")
-            if running_count >= self.max_sessions or len(self._sessions) >= self.max_sessions:
+            if (
+                running_count + self._pending_sessions >= self.max_sessions
+                or len(self._sessions) + self._pending_sessions >= self.max_sessions
+            ):
                 raise RuntimeError(f"too many active terminal sessions (limit {self.max_sessions})")
             session_id = f"ses_{secrets.token_hex(8)}"
+            self._pending_sessions += 1
             self._foreground_ops += 1
+        registered = False
 
         try:
             master_fd, slave_fd = pty.openpty()
@@ -877,6 +947,8 @@ class TerminalManager:
 
             with self._lock:
                 self._sessions[session_id] = sess
+                self._pending_sessions = max(0, self._pending_sessions - 1)
+                registered = True
             self._write_state_file()
 
             if stdin_text:
@@ -891,6 +963,8 @@ class TerminalManager:
             )
         finally:
             with self._lock:
+                if not registered:
+                    self._pending_sessions = max(0, self._pending_sessions - 1)
                 self._foreground_ops = max(0, self._foreground_ops - 1)
 
     @staticmethod

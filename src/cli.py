@@ -925,13 +925,9 @@ def _start_remote_gateway(
         mode,
         "--port",
         str(port),
-        "--secret",
-        secret,
     ]
     if public_origin:
         cmd.extend(["--url", public_origin])
-    if token:
-        cmd.extend(["--token", token])
     if tunnel_name:
         cmd.extend(["--tunnel", tunnel_name])
     if ttl_seconds:
@@ -939,12 +935,20 @@ def _start_remote_gateway(
     if readonly_only:
         cmd.append("--readonly")
 
+    # Pass sensitive secret and tunnel token via environment variables rather than argv.
+    child_env = dict(os.environ)
+    child_env["GSB_REMOTE_SECRET"] = secret
+    if token:
+        child_env["GSB_REMOTE_TUNNEL_TOKEN"] = token
+
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     config.rotate_log(config.REMOTE_LOG)
     boot_log = config.LOG_DIR / "remote-boot.log"
-    with open(boot_log, "w", encoding="utf-8") as bf:
+    boot_fd = os.open(str(boot_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
         proc = subprocess.Popen(
             cmd,
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=bf,
             stderr=subprocess.STDOUT,
@@ -1065,11 +1069,27 @@ def cmd_remote(args: argparse.Namespace) -> int:
         _print_remote_card(running, copied=copied)
         return 0
 
+    # Preserve security/lifecycle settings (readonly, remaining TTL, port, origin) when rotating a running gateway.
+    if action == "rotate" and running:
+        if not readonly_only and running.get("readonly_only"):
+            readonly_only = True
+        if ttl_seconds is None and isinstance(running.get("expires_epoch"), (int, float)):
+            rem = int(running["expires_epoch"] - time.time())
+            ttl_seconds = max(1, rem)
+
     token = raw_token or (saved_cfg.get("token") if mode == "fixed" else None) or None
     tunnel_name = raw_tunnel or (saved_cfg.get("tunnel") if mode == "fixed" and not token else None) or None
-    origin = bridge_http.normalize_public_origin(raw_url or (saved_cfg.get("url") if mode != "quick" else ""))
+    fallback_origin = ""
+    if mode != "quick":
+        if action == "rotate" and running and running.get("public_origin"):
+            fallback_origin = str(running["public_origin"])
+        else:
+            fallback_origin = str(saved_cfg.get("url") or "")
+    origin = bridge_http.normalize_public_origin(raw_url or fallback_origin)
     if raw_port is not None:
         port = int(raw_port)
+    elif action == "rotate" and running and running.get("port") and mode != "quick":
+        port = int(running["port"])
     elif mode == "quick":
         port = 0
     else:
@@ -1177,8 +1197,13 @@ def cmd_doctor() -> int:
     approver_active = agent_running(config.APPROVER_LABEL)
     if trusted is True:
         check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
+    elif approver_active and bool(reg and reg.get("readonly_auto_allow")):
+        check("accessibility", False, f"full-access auto-approve is active but not trusted for {config.APP_BUNDLE}")
     elif approver_active:
-        check("accessibility", False, f"approver is active but not trusted for {config.APP_BUNDLE}")
+        print(
+            f"  [INFO] accessibility: menu bar assistant running in degraded mode (remote MCP ready; "
+            f"click menu bar to grant Accessibility to {config.APP_BUNDLE_NAME})"
+        )
     else:
         print(
             f"  [INFO] accessibility: not yet verified under launchd for {config.APP_BUNDLE} "

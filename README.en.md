@@ -57,7 +57,7 @@ Two terminal tools are exposed to the model (alongside `system.info` for host en
 ```
 
 - **No encoding tool needed**: uniform character escaping requires zero arithmetic and works without a remote VM; keep raw URLs out of tool arguments. When passing URLs via `env`, prefer a `GSB_*` prefix (e.g. `GSB_URL_TARGET`) to avoid colliding with host environment variables.
-- **Long & complex URLs**: up to 128 entries per call and 16 KiB decoded per URL (21851 encoded chars max), restricted to `http` and `https`. Prefer passing long or special-character URLs via `shell.exec` `args` or `env` rather than typing them into interactive line-buffered prompts via `shell.write`.
+- **Long & complex URLs**: up to 128 entries per call and 16 KiB decoded per URL (32768 encoded chars max), restricted to `http` and `https`. Prefer passing long or special-character URLs via `shell.exec` `args` or `env` rather than typing them into interactive line-buffered prompts via `shell.write`.
 - **Validation & logging**: helper decodes locally right before exec/write and fails fast on unescaped `:`/`/`/`.`, invalid `^` escapes, or any unknown `GSB_URL` placeholder (leaving ordinary `{{...}}` templates untouched). Mappings are call-scoped, never persisted, and helper metadata logs retain original placeholders. Natural echo inside interactive terminal sessions may appear in terminal output/private session logs and is not redacted by this mechanism.
 
 ## Remote MCP (Gemini Web / Cloudflare Tunnel)

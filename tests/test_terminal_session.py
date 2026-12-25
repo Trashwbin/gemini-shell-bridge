@@ -173,11 +173,14 @@ class TestUrlTokens(unittest.TestCase):
         exact = prefix + ("a" * (16384 - len(prefix.encode("utf-8"))))
         self.assertEqual(len(exact.encode("utf-8")), 16384)
         token = encode_gsb_url(exact)
-        self.assertLessEqual(len(token), 21851)
+        self.assertLessEqual(len(token), 32768)
         schema_prop = config.get_tools()[1]["inputSchema"]["properties"]["encodedUrls"]["additionalProperties"]
-        self.assertEqual(schema_prop["maxLength"], 21851)
+        self.assertEqual(schema_prop["maxLength"], 32768)
         self.assertEqual(schema_prop["pattern"], r"^[^\s:/.]+$")
         self.assertEqual(decode_encoded_urls({"exact": token})["exact"], exact)
+        dense_slashes = prefix + ("/" * (16384 - len(prefix.encode("utf-8"))))
+        self.assertEqual(len(dense_slashes.encode("utf-8")), 16384)
+        self.assertEqual(decode_encoded_urls({"dense": encode_gsb_url(dense_slashes)})["dense"], dense_slashes)
         with self.assertRaises(ValueError):
             decode_encoded_urls({"over": token + "a"})
 
@@ -220,8 +223,8 @@ class TestTerminalVT(unittest.TestCase):
         self.assertIn("你好世界", emu.snapshot()["screen"])
 
     def test_clean_text_progress_cr_and_backspace(self) -> None:
-        raw = b"10%\r50%\r100%\r\nabx\bc\r\n"
-        self.assertEqual(render_clean_text(raw), "100%\nabc\n")
+        raw = b"10%\r50%\r100%\r\nabx\bc\r\n\x1b]0;title\x1b\x1b\\OK\r\n"
+        self.assertEqual(render_clean_text(raw), "100%\nabc\nOK\n")
 
     def test_alternate_screen_and_resize(self) -> None:
         emu = TerminalEmulator(cols=40, rows=5)
@@ -281,6 +284,23 @@ class TestTerminalSessionIntegration(unittest.TestCase):
         self.assertTrue(res2["ok"])
         self.assertEqual(res2["status"], "exited")
         self.assertEqual(res2["exitCode"], 1)
+        # Signaling an already-exited session: interrupt rejects, terminate is a safe no-op.
+        sig_int = self._call({
+            "id": "2-int",
+            "op": "write",
+            "sessionId": res2["sessionId"],
+            "signal": "interrupt",
+        })
+        self.assertFalse(sig_int["ok"])
+        self.assertIn("not running", sig_int["error"])
+        sig_term = self._call({
+            "id": "2-term",
+            "op": "write",
+            "sessionId": res2["sessionId"],
+            "signal": "terminate",
+        })
+        self.assertTrue(sig_term["ok"])
+        self.assertEqual(sig_term["status"], "exited")
 
     def test_sleep_yield_and_empty_write_poll(self) -> None:
         script = "import time; print('STEP1', flush=True); time.sleep(0.8); print('STEP2', flush=True)"

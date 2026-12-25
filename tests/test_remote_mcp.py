@@ -123,6 +123,30 @@ class TestRemoteHelpers(unittest.TestCase):
             self.assertTrue(kwargs["readonly_only"])
             self.assertFalse(kwargs["copy_url"])
 
+    def test_rotate_preserves_readonly_and_remaining_ttl(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["remote", "rotate"])
+        running = {
+            "pid": os.getpid(),
+            "mode": "quick",
+            "port": 19999,
+            "public_origin": "https://old.trycloudflare.com",
+            "mcp_url": "https://old.trycloudflare.com/oldsec/mcp",
+            "readonly_only": True,
+            "expires_epoch": time.time() + 600,
+        }
+        with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
+             mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
+             mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
+             mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
+            rc = cli.cmd_remote(args)
+            self.assertEqual(rc, 0)
+            kwargs = m_start.call_args.kwargs
+            self.assertTrue(kwargs["readonly_only"])
+            self.assertIsNotNone(kwargs["ttl_seconds"])
+            self.assertGreater(kwargs["ttl_seconds"], 500)
+            self.assertLessEqual(kwargs["ttl_seconds"], 600)
+
 
 class TestRemoteHttpGatewayIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -182,6 +206,43 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
 
         st_del, _, _ = _http_req(self.port, "DELETE", good_path)
         self.assertEqual(st_del, 200)
+
+    def test_chunked_transfer_encoding_and_connection_limit(self) -> None:
+        good_path = f"/{self.secret}/mcp"
+        payload = json.dumps({"jsonrpc": "2.0", "id": "chk-1", "method": "ping", "params": {}}).encode("utf-8")
+        p1, p2 = payload[:18], payload[18:]
+        chunked = (
+            f"{len(p1):x}\r\n".encode("ascii") + p1 + b"\r\n"
+            + f"{len(p2):x}\r\n".encode("ascii") + p2 + b"\r\n"
+            + b"0\r\n\r\n"
+        )
+        st, _, raw = _http_req(
+            self.port,
+            "POST",
+            good_path,
+            body=chunked,
+            headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["id"], "chk-1")
+
+        # Verify bounded concurrency returns 503 when semaphore is exhausted.
+        lim_srv = bridge_http.create_http_server(self.runtime, port=0, max_conns=1)
+        lim_port = int(lim_srv.server_address[1])
+        lim_th = threading.Thread(target=lim_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        lim_th.start()
+        try:
+            self.assertTrue(lim_srv._conn_sem.acquire(blocking=False))
+            try:
+                st_503, _, body_503 = _http_req(lim_port, "GET", "/favicon.png")
+                self.assertEqual(st_503, 503)
+                self.assertIn(b"too_many_connections", body_503)
+            finally:
+                lim_srv._conn_sem.release()
+        finally:
+            lim_srv.shutdown()
+            lim_srv.server_close()
+            lim_th.join(timeout=3.0)
 
     def test_favicon_and_etag(self) -> None:
         st, hdrs, png = _http_req(self.port, "GET", "/favicon.png")
@@ -378,6 +439,7 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
     def test_daemon_no_tunnel_lifecycle_and_private_state_file(self) -> None:
         sec = bridge_http.generate_secret()
         env = self.helper.env()
+        env["GSB_REMOTE_SECRET"] = sec
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -386,8 +448,6 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
                 "no-tunnel",
                 "--port",
                 "0",
-                "--secret",
-                sec,
                 "--url",
                 "https://fixed.example.invalid",
             ],
@@ -410,6 +470,7 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
             assert state is not None
             self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
             self.assertEqual(state["mcp_url"], f"https://fixed.example.invalid/{sec}/mcp")
+            self.assertTrue(state.get("pid_start_time"))
             self.assertTrue(bridge_http.stop_remote_daemon())
             proc.wait(timeout=4.0)
             self.assertFalse(state_path.exists())

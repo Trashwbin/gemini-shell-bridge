@@ -466,10 +466,42 @@ def main() -> int:
     os.chmod(sock_path, 0o600)
     sock_ino = os.lstat(sock_path).st_ino
     srv.listen(MAX_CONCURRENT_CONNS)
+    srv.settimeout(0.5)
     log(f"listening {sock_path} pid={os.getpid()} boot={TERMINAL_MANAGER.boot_id} ino={sock_ino}")
 
+    stop_event = threading.Event()
+    stop_signal: list[int] = []
+
     def _shutdown(signum, _frame):
-        log(f"received signal {signum}, shutting down")
+        # Signal handler must remain lock-free and reentrant; defer all cleanup to main's finally block.
+        if not stop_signal:
+            stop_signal.append(signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError as e:
+                if not stop_event.is_set():
+                    log(f"accept error: {e}")
+                break
+            if not CONN_SEMAPHORE.acquire(blocking=False):
+                try:
+                    conn.sendall(b'{"ok":false,"error":"too many concurrent requests"}\n')
+                except Exception:
+                    pass
+                conn.close()
+                continue
+            threading.Thread(target=serve_connection, args=(conn, TERMINAL_MANAGER), daemon=True).start()
+    finally:
+        if stop_signal:
+            log(f"received signal {stop_signal[0]}, shutting down")
         TERMINAL_MANAGER.shutdown_all()
         try:
             srv.close()
@@ -479,25 +511,6 @@ def main() -> int:
                     os.unlink(sock_path)
             except OSError:
                 pass
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-
-    while True:
-        try:
-            conn, _ = srv.accept()
-        except OSError as e:
-            log(f"accept error: {e}")
-            break
-        if not CONN_SEMAPHORE.acquire(blocking=False):
-            try:
-                conn.sendall(b'{"ok":false,"error":"too many concurrent requests"}\n')
-            except Exception:
-                pass
-            conn.close()
-            continue
-        threading.Thread(target=serve_connection, args=(conn, TERMINAL_MANAGER), daemon=True).start()
     return 0
 
 

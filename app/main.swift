@@ -927,17 +927,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     refreshUI()
     refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
+      let nowTrusted = AXIsProcessTrusted()
       if !self.axTrusted {
         if let deadline = self.axWatchDeadline, Date() > deadline {
           self.axWatchDeadline = nil
         }
-        if AXIsProcessTrusted() {
+        if nowTrusted {
           self.axWatchDeadline = nil
           self.axTrusted = true
           fputs("[\(ts())] approver_trust=true\n", stderr)
           self.activateAxEngine()
           self.refreshUI()
         }
+      } else if !nowTrusted {
+        self.axTrusted = false
+        self.axWatchDeadline = nil
+        self.refreshUI()
       }
       if !self.remoteBusy {
         let prevUrl = self.remoteState?.mcpUrl
@@ -1032,11 +1037,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   }
 
   func menuWillOpen(_ menu: NSMenu) {
-    if !axTrusted && AXIsProcessTrusted() {
+    let nowTrusted = AXIsProcessTrusted()
+    if !axTrusted && nowTrusted {
       axTrusted = true
       axWatchDeadline = nil
       fputs("[\(ts())] approver_trust=true\n", stderr)
       activateAxEngine()
+    } else if axTrusted && !nowTrusted {
+      axTrusted = false
+      axWatchDeadline = nil
     }
     if !remoteBusy {
       reloadRemoteState()
@@ -1229,13 +1238,49 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
       var exitCode: Int32 = -1
       var outputText = ""
+      var timedOut = false
+      let outputLock = NSLock()
+      var capturedData = Data()
+      let readHandle = pipe.fileHandleForReading
+      readHandle.readabilityHandler = { handle in
+        let chunk = handle.availableData
+        if chunk.isEmpty {
+          handle.readabilityHandler = nil
+          return
+        }
+        outputLock.lock()
+        if capturedData.count < 65536 {
+          capturedData.append(chunk)
+        }
+        outputLock.unlock()
+      }
+
+      let doneSem = DispatchSemaphore(value: 0)
+      proc.terminationHandler = { _ in
+        doneSem.signal()
+      }
+
       do {
         try proc.run()
-        let outData = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        exitCode = proc.terminationStatus
-        outputText = String(data: outData, encoding: .utf8) ?? ""
+        if doneSem.wait(timeout: .now() + 45.0) == .timedOut {
+          timedOut = true
+          if proc.isRunning {
+            proc.terminate()
+            if doneSem.wait(timeout: .now() + 2.0) == .timedOut && proc.isRunning {
+              kill(proc.processIdentifier, SIGKILL)
+              _ = doneSem.wait(timeout: .now() + 1.0)
+            }
+          }
+        }
+        readHandle.readabilityHandler = nil
+        try? readHandle.close()
+        exitCode = timedOut ? -2 : proc.terminationStatus
+        outputLock.lock()
+        outputText = timedOut ? "操作超时（45s）" : (String(data: capturedData, encoding: .utf8) ?? "")
+        outputLock.unlock()
       } catch {
+        readHandle.readabilityHandler = nil
+        try? readHandle.close()
         outputText = error.localizedDescription
       }
 

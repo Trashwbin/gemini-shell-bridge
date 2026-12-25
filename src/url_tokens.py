@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 MAX_ENCODED_URLS = 128
 MAX_DECODED_URL_BYTES = 16 * 1024
-MAX_ENCODED_TOKEN_CHARS = 21851
+MAX_ENCODED_TOKEN_CHARS = MAX_DECODED_URL_BYTES * 2  # worst-case 2x expansion for ^-escaping
 ENCODED_URL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _UNESCAPED_FORBIDDEN = frozenset(":/.")
 _ESCAPE_MAP = {
