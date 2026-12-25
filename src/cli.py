@@ -2,12 +2,13 @@
 """Unified CLI for gemini-shell-bridge.
 
 Usage:
-  ./gemini                                     Start Gemini with unsandboxed shell bridge (manual approval)
-  ./gemini --dangerously-skip-permissions      Start Gemini in full-access auto-approve mode
+  ./gemini                                     Auto-install/update, start menubar assistant, and launch Gemini
+  ./gemini --dangerously-skip-permissions      Start Gemini with full-access auto-approve enabled
   ./gemini --full-disk-access                  Require macOS Full Disk Access before launching Gemini
   ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
-  ./gemini stop                                Exit full-access mode (stops approver, keeps helper running)
+  ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
+  ./gemini remote [status|stop|rotate|logs]    Start/manage remote HTTP MCP over Cloudflare Tunnel (alias: remotemcp)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
   ./gemini install [--rebuild] [--full-disk-access]
@@ -30,7 +31,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config, registrar  # noqa: E402
+from src import bridge_http, config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -212,8 +213,12 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
             return True
 
         print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
-        print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-        print(f"  2. Enable '{config.APP_BUNDLE_NAME}' in the list (or click '+' to add {config.APP_BUNDLE})", file=sys.stderr)
+        print("  1. System Settings -> Privacy & Security -> Accessibility (opened automatically)", file=sys.stderr)
+        print(
+            f"  2. macOS auto-registers '{config.APP_BUNDLE_NAME}' in the list via the system prompt — "
+            "just toggle its switch ON (no drag-and-drop needed).",
+            file=sys.stderr,
+        )
         print(
             "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
             file=sys.stderr,
@@ -302,23 +307,36 @@ def require_full_disk_access(
         run(["open", FDA_PREF_URL])
 
     busy_warned = False
+    bg_warned = False
+    busy_started: float | None = None
 
     def probe_fda() -> str:
-        """Return 'granted', 'busy' (active execs prevented refresh), or 'ungranted'."""
-        nonlocal busy_warned
+        """Return 'granted', 'busy' (active foreground ops deferred refresh), or 'ungranted'."""
+        nonlocal busy_warned, bg_warned, busy_started
         cur = ping_helper()
         if cur and cur.get("ok"):
             info = cur.get("info") or {}
             if info.get("fullDiskAccess") is True:
                 return "granted"
-            if int(info.get("activeExecs") or 0) > 0:
-                if not busy_warned:
-                    busy_warned = True
-                    print(
-                        "  waiting for active shell.exec commands to finish before refreshing helper TCC state...",
-                        flush=True,
-                    )
-                return "busy"
+            fg_ops = int(info.get("activeForegroundOps", info.get("activeExecs")) or 0)
+            bg_sessions = int(info.get("activeSessions") or 0)
+            if fg_ops > 0:
+                if busy_started is None:
+                    busy_started = time.monotonic()
+                if time.monotonic() - busy_started < 15.0:
+                    if not busy_warned:
+                        busy_warned = True
+                        print(
+                            "  waiting for active terminal requests to finish before refreshing helper TCC state...",
+                            flush=True,
+                        )
+                    return "busy"
+            if bg_sessions > 0 and not bg_warned:
+                bg_warned = True
+                print(
+                    f"  note: restarting helper to refresh TCC state will close {bg_sessions} active background terminal session(s)...",
+                    flush=True,
+                )
         try:
             restart_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         except RuntimeError:
@@ -450,6 +468,9 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
     helper_was_running = agent_running(config.HELPER_LABEL)
+    prev_remote = bridge_http.get_running_remote_state()
+    if prev_remote:
+        bridge_http.stop_remote_daemon()
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
@@ -490,15 +511,76 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
         if not require_full_disk_access(required=full_disk_access):
             return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
-    print(f"approver : installed on-demand ({config.APPROVER_LABEL})")
+    print(f"assistant: installed ({config.APPROVER_LABEL})")
+    _restore_remote_after_install(prev_remote)
     print("\nNext:")
-    print("  ./gemini                                  # safe mode (manual tool approval)")
+    print("  ./gemini                                  # auto-update, menubar assistant + safe mode")
     print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
-    print("  ./gemini --full-disk-access               # require macOS Full Disk Access for Desktop/Documents/Mail")
+    print("  ./gemini remote                           # start remote HTTP MCP over Cloudflare Tunnel")
+    print("  ./gemini --full-disk-access               # enable macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
 
 
+def _restore_remote_after_install(prev_remote: dict | None) -> None:
+    """Prevent stale bridge_http.py processes from surviving an upgrade.
+
+    - Fixed / no-tunnel modes keep a stable URL & secret, so restart automatically in place.
+    - Quick Tunnel has an ephemeral trycloudflare.com URL, so leave it stopped and prompt the user.
+    """
+    if not prev_remote:
+        return
+    mode = str(prev_remote.get("mode") or "quick")
+    if mode not in {"fixed", "no-tunnel"}:
+        print("remote   : stopped old quick tunnel during update (run './gemini remote' to start updated gateway)")
+        return
+
+    expires_epoch = prev_remote.get("expires_epoch")
+    remaining_ttl: int | None = None
+    if isinstance(expires_epoch, (int, float)):
+        rem = int(expires_epoch - time.time())
+        if rem <= 5:
+            print("remote   : previous session TTL expired during update; left stopped")
+            return
+        remaining_ttl = rem
+
+    cfg = bridge_http.load_remote_config()
+    secret = str(cfg.get("secret") or "")
+    if not secret:
+        # Recover secret segment from previous /<secret>/mcp URL if config lacked it.
+        prev_url = str(prev_remote.get("mcp_url") or "")
+        parts = [p for p in prev_url.split("/") if p]
+        if len(parts) >= 2 and parts[-1] == "mcp":
+            secret = parts[-2]
+    if not secret:
+        print("remote   : stopped old remote gateway (run './gemini remote --fixed' to restart)")
+        return
+
+    origin = str(prev_remote.get("public_origin") or cfg.get("url") or "")
+    port = int(prev_remote.get("port") or cfg.get("port") or bridge_http.DEFAULT_FIXED_PORT)
+    token = (cfg.get("token") or None) if mode == "fixed" else None
+    tunnel_name = (cfg.get("tunnel") or None) if (mode == "fixed" and not token) else None
+    if mode == "fixed" and not token and not tunnel_name:
+        print("remote   : stopped old fixed gateway (credentials not saved; run './gemini remote --fixed ...' to restart)")
+        return
+
+    rc = _start_remote_gateway(
+        mode=mode,
+        port=port,
+        secret=secret,
+        public_origin=origin,
+        token=token,
+        tunnel_name=tunnel_name,
+        ttl_seconds=remaining_ttl,
+        readonly_only=bool(prev_remote.get("readonly_only")),
+        foreground=False,
+        copy_url=False,
+    )
+    if rc != 0:
+        print("remote   : failed to auto-restart after update (run './gemini remote --fixed' manually)")
+
+
 def cmd_uninstall() -> int:
+    bridge_http.stop_remote_daemon()
     bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
     for p in (config.HELPER_PLIST, config.APPROVER_PLIST, config.LEGACY_APPROVER_PLIST, config.SOCKET_PATH):
@@ -514,35 +596,73 @@ def cmd_uninstall() -> int:
     return 0
 
 
+def set_assistant_pref(key: str, value: bool) -> None:
+    run(["defaults", "write", config.APP_BUNDLE_ID, key, "-bool", "true" if value else "false"])
+
+
+def ensure_installed_for_launch() -> bool:
+    """Auto-install or update GeminiShellBridge.app & LaunchAgents whenever missing or outdated."""
+    reasons: list[str] = []
+    if not config.HELPER_PLIST.exists():
+        reasons.append("helper plist missing")
+    elif not plist_matches_repo(config.HELPER_PLIST):
+        reasons.append("helper plist path changed")
+    if not plist_matches_repo(config.APPROVER_PLIST):
+        reasons.append("assistant plist missing/changed")
+    app_reason = app_update_reason()
+    if app_reason is not None:
+        reasons.append(f"app {app_reason}")
+    if not reasons:
+        return True
+    print(f"  setup    : auto-installing/updating ({', '.join(reasons)})...")
+    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True) == 0
+
+
+def try_start_menubar_assistant() -> tuple[bool, bool]:
+    """Start the unified menubar assistant without blocking launch.
+
+    Returns (started, ax_trusted). Even when Accessibility is not yet granted, the menubar
+    assistant stays running so remote MCP controls work and the user can click inside the
+    menu bar to trigger the native Accessibility prompt on demand.
+    """
+    if not config.APP_BIN.exists() or not config.APPROVER_PLIST.exists():
+        return False, False
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    config.rotate_log(config.APPROVER_LOG)
+    offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
+    try:
+        restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+    except Exception:
+        return False, False
+    trusted, _ = wait_for_log_trust(offset, timeout=3.0)
+    if trusted is True:
+        return True, True
+    if trusted is False or agent_running(config.APPROVER_LABEL):
+        return True, False
+    return False, False
+
+
 def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
     print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
-    if not config.HELPER_PLIST.exists():
-        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
-        return 1
-    if not plist_matches_repo(config.HELPER_PLIST):
-        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-        return 1
-    if dangerous and not plist_matches_repo(config.APPROVER_PLIST):
-        print("error: approver plist missing or points to a different repo path. Run ./gemini install first.", file=sys.stderr)
+    if not ensure_installed_for_launch():
         return 1
     if not config.GEMINI_STORE.exists():
         print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
         return 1
 
-    update_reason = app_update_reason()
-    if update_reason is not None:
-        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
-
     approver_started = False
+    approver_ax_trusted = False
     registered_readonly = False
     try:
+        config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
+        set_assistant_pref("GSBAutoApproveEnabled", bool(dangerous))
         if dangerous:
-            if not config.APP_BIN.exists():
-                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
-                return 1
             if not require_approver_accessibility():
                 return 1
             approver_started = True
+            approver_ax_trusted = True
+        else:
+            approver_started, approver_ax_trusted = try_start_menubar_assistant()
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -556,14 +676,13 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
             print("  full disk: granted")
 
         if dangerous:
-            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+            print("  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
+        elif approver_started and approver_ax_trusted:
+            print("  assistant: ACTIVE in menu bar (auto-prefill ON, auto-approve OFF — toggle anytime in menu bar)")
+        elif approver_started:
+            print("  assistant: ACTIVE in menu bar (remote MCP ready; click menu bar to grant Accessibility for auto-prefill/approve)")
         else:
-            config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
-            if agent_loaded(config.APPROVER_LABEL):
-                bootout_agent(config.APPROVER_LABEL)
-                print("  approver : stopped (safe mode)")
-            else:
-                print("  approver : off")
+            print("  assistant: off (run ./gemini install to set up the menu bar assistant)")
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
@@ -598,30 +717,21 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
         f"{config.APP_NAME} v{config.APP_VERSION} new window "
         f"({'FULL-ACCESS auto-approve' if dangerous else 'inherit/safe'})"
     )
-    if not config.HELPER_PLIST.exists():
-        print("error: not installed. Run ./gemini install first.", file=sys.stderr)
+    if not ensure_installed_for_launch():
         return 1
-    if not plist_matches_repo(config.HELPER_PLIST):
-        print("error: installed LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-        return 1
-
-    update_reason = app_update_reason()
-    if update_reason is not None:
-        print(f"  note     : app update available ({update_reason}); run ./gemini install to update", file=sys.stderr)
 
     approver_was_loaded = agent_loaded(config.APPROVER_LABEL)
     approver_started_here = False
     try:
         if dangerous:
-            if not config.APP_BIN.exists():
-                print(f"error: {config.APP_BUNDLE_NAME} missing. Run ./gemini install.", file=sys.stderr)
-                return 1
-            if not plist_matches_repo(config.APPROVER_PLIST):
-                print("error: installed approver LaunchAgent points to a different repo path. Run ./gemini install first.", file=sys.stderr)
-                return 1
+            set_assistant_pref("GSBAutoApproveEnabled", True)
             if not require_approver_accessibility():
                 return 1
             approver_started_here = not approver_was_loaded
+        elif not agent_running(config.APPROVER_LABEL):
+            set_assistant_pref("GSBAutoApproveEnabled", False)
+            started_mb, _ = try_start_menubar_assistant()
+            approver_started_here = started_mb
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -635,14 +745,11 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
             print("  full disk: granted")
 
         if dangerous:
-            print(f"  approver : ACTIVE ({config.APPROVER_LABEL})")
+            print("  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
         elif agent_running(config.APPROVER_LABEL):
-            print(
-                f"  approver : ACTIVE (global full-access mode applies to all Gemini windows; "
-                "run ./gemini stop to turn off)"
-            )
+            print("  assistant: ACTIVE in menu bar (toggle auto-prefill / auto-approve anytime)")
         else:
-            print("  approver : off")
+            print("  assistant: off (grant Accessibility to GeminiShellBridge.app for menu bar auto-prefill/auto-approve)")
             reg = registrar.inspect_registration()
             if reg and reg.get("readonly_auto_allow"):
                 if not registrar.gemini_running():
@@ -650,7 +757,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
                     print("  mcp      : restored safe tool annotations (manual approval)")
                 else:
                     print(
-                        "  warning  : shell.exec is still registered with readonly auto-allow for running Gemini; "
+                        "  warning  : shell.exec/shell.write are still registered with readonly auto-allow for running Gemini; "
                         "run './gemini' to relaunch in safe manual-approve mode",
                         file=sys.stderr,
                     )
@@ -682,7 +789,7 @@ def cmd_stop() -> int:
             print("mcp      : restored safe tool annotations (manual approval)")
         else:
             print(
-                "note     : shell.exec is still registered with readonly auto-allow for the running Gemini session; "
+                "note     : shell.exec/shell.write are still registered with readonly auto-allow for the running Gemini session; "
                 "run './gemini' to relaunch in safe manual-approve mode"
             )
     return 0
@@ -713,15 +820,326 @@ def cmd_status() -> int:
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
     print(f"full disk : {fda_text}")
-    print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
+    approver_label = (
+        "ACTIVE (menu bar + Accessibility)"
+        if approver_ok and trusted is True
+        else ("ACTIVE (menu bar only; Accessibility not granted)" if approver_ok else "off")
+    )
+    print(f"approver  : {approver_label}")
     print(f"ax trust  : {trust_text}")
+    if sock_ok:
+        info = ping.get("info") or {}
+        print(f"sessions  : {info.get('activeSessions', 0)} active / {info.get('maxSessions', 32)} max")
     if reg:
         mode_note = "readonly-auto-allow" if reg.get("readonly_auto_allow") else "manual-approve"
+        tools_text = ",".join(reg.get("tools") or []) or "none"
         print(f"connector : {reg['name']} ({reg['id']}) -> {reg['command']}")
-        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, shell.exec={mode_note})")
+        print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, tools={tools_text}, mode={mode_note})")
     else:
         print("connector : not registered")
+    rem = bridge_http.get_running_remote_state()
+    if rem:
+        ro = ", readonly" if rem.get("readonly_only") else ""
+        print(f"remote    : running ({rem.get('mode')}{ro}) -> {rem.get('mcp_url')}")
+    else:
+        print("remote    : off")
     return 0
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    try:
+        proc = subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, capture_output=True, timeout=3.0)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _print_remote_card(state: dict, *, copied: bool = False) -> None:
+    print(f"remote    : running ({config.REMOTE_SERVER_NAME})")
+    print(f"mode      : {state.get('mode')}{' (readonly)' if state.get('readonly_only') else ''}")
+    print(f"pid       : {state.get('pid')} (tunnel_pid={state.get('tunnel_pid') or '-'})")
+    print(f"local     : http://127.0.0.1:{state.get('port')}")
+    print(f"mcp url   : {state.get('mcp_url')}")
+    if state.get("expires_at"):
+        print(f"expires   : {state.get('expires_at')}")
+    print(f"log       : {config.REMOTE_LOG}")
+    if copied:
+        print("clipboard : copied MCP URL via pbcopy")
+
+
+def _ensure_helper_for_remote() -> bool:
+    ping = ping_helper()
+    if ping and ping.get("ok"):
+        return True
+    if config.HELPER_PLIST.exists():
+        bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
+        if wait_for_helper_socket(timeout=5.0):
+            return True
+    if not ensure_installed_for_launch():
+        return False
+    return bool(wait_for_helper_socket(timeout=5.0))
+
+
+def _start_remote_gateway(
+    *,
+    mode: str,
+    port: int,
+    secret: str,
+    public_origin: str,
+    token: str | None,
+    tunnel_name: str | None,
+    ttl_seconds: int | None,
+    readonly_only: bool,
+    foreground: bool,
+    copy_url: bool,
+) -> int:
+    if not _ensure_helper_for_remote():
+        print(
+            f"error: helper socket unreachable ({config.SOCKET_PATH}); run './gemini install' or check {config.HELPER_LOG}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if mode in {"quick", "fixed"} and not bridge_http.find_cloudflared():
+        print("error: cloudflared not found; install it with `brew install cloudflared`", file=sys.stderr)
+        return 1
+
+    if foreground:
+        print(f"starting {config.REMOTE_SERVER_NAME} in foreground (mode={mode}, Ctrl-C to stop)...", flush=True)
+        return bridge_http.run_gateway(
+            mode=mode,
+            port=port,
+            secret=secret,
+            public_origin=public_origin,
+            token=token,
+            tunnel_name=tunnel_name,
+            ttl_seconds=ttl_seconds,
+            readonly_only=readonly_only,
+            verbose_stdout=True,
+        )
+
+    cmd = [
+        sys.executable,
+        str(config.REPO_DIR / "src" / "bridge_http.py"),
+        "--mode",
+        mode,
+        "--port",
+        str(port),
+    ]
+    if public_origin:
+        cmd.extend(["--url", public_origin])
+    if tunnel_name:
+        cmd.extend(["--tunnel", tunnel_name])
+    if ttl_seconds:
+        cmd.extend(["--ttl-seconds", str(ttl_seconds)])
+    if readonly_only:
+        cmd.append("--readonly")
+
+    # Pass sensitive secret and tunnel token via environment variables rather than argv.
+    child_env = dict(os.environ)
+    child_env["GSB_REMOTE_SECRET"] = secret
+    if token:
+        child_env["GSB_REMOTE_TUNNEL_TOKEN"] = token
+
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    config.rotate_log(config.REMOTE_LOG)
+    boot_log = config.LOG_DIR / "remote-boot.log"
+    boot_fd = os.open(str(boot_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=bf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + (30.0 if mode == "quick" else 15.0)
+    state: dict | None = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err_out = ""
+            try:
+                err_out = boot_log.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            print(f"error: remote gateway failed to start (rc={proc.returncode}): {err_out}", file=sys.stderr)
+            return 1
+        st = bridge_http.load_remote_state()
+        if st and st.get("pid") == proc.pid and st.get("mcp_url"):
+            state = st
+            break
+        time.sleep(0.15)
+
+    if state is None:
+        bridge_http.stop_remote_daemon()
+        if proc.poll() is None:
+            proc.terminate()
+        err_out = ""
+        try:
+            err_out = boot_log.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        print(f"error: timed out waiting for remote gateway URL: {err_out}", file=sys.stderr)
+        return 1
+
+    copied = _copy_to_clipboard(str(state["mcp_url"])) if copy_url else False
+    _print_remote_card(state, copied=copied)
+    return 0
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    action = getattr(args, "remote_action", None) or "start"
+
+    if action == "status":
+        st = bridge_http.get_running_remote_state()
+        if not st:
+            print("remote    : off")
+            cfg = bridge_http.load_remote_config()
+            if cfg.get("url"):
+                print(f"saved url : {cfg['url']} (mode={cfg.get('mode', 'fixed')}, port={cfg.get('port', bridge_http.DEFAULT_FIXED_PORT)})")
+            return 0
+        _print_remote_card(st, copied=False)
+        return 0
+
+    if action == "stop":
+        stopped = bridge_http.stop_remote_daemon()
+        print("remote    : stopped" if stopped else "remote    : already stopped")
+        return 0
+
+    if action == "logs":
+        if not config.REMOTE_LOG.exists():
+            print(f"no remote log yet ({config.REMOTE_LOG})")
+            return 0
+        lines = config.REMOTE_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-40:]:
+            print(line)
+        return 0
+
+    saved_cfg = bridge_http.load_remote_config()
+    rotate = bool(getattr(args, "rotate", False)) or action == "rotate"
+    fixed = bool(getattr(args, "fixed", False))
+    no_tunnel = bool(getattr(args, "no_tunnel", False))
+    raw_token = (getattr(args, "token", None) or "").strip()
+    raw_tunnel = (getattr(args, "tunnel", None) or "").strip()
+    raw_url = (getattr(args, "url", None) or "").strip()
+    raw_port = getattr(args, "port", None)
+    save_flag = bool(getattr(args, "save", False))
+    readonly_only = bool(getattr(args, "readonly", False))
+    foreground = bool(getattr(args, "foreground", False))
+    copy_url = not bool(getattr(args, "no_copy", False))
+    ttl_seconds = bridge_http.parse_ttl_seconds(getattr(args, "ttl", None))
+
+    running = bridge_http.get_running_remote_state()
+
+    if action == "rotate" and not running:
+        new_secret = bridge_http.generate_secret()
+        saved_cfg["secret"] = new_secret
+        bridge_http.save_remote_config(saved_cfg)
+        print("remote    : rotated saved secret (not currently running; next --fixed/--no-tunnel start will use the new path)")
+        return 0
+
+    # Determine mode
+    if no_tunnel:
+        mode = "no-tunnel"
+    elif fixed or raw_token or raw_tunnel:
+        mode = "fixed"
+    elif rotate and running:
+        mode = str(running.get("mode") or "quick")
+    else:
+        mode = "quick"
+
+    # If already running and user simply ran `./gemini remote` with no override flags, return existing card.
+    explicit_override = any([
+        rotate,
+        fixed,
+        no_tunnel,
+        bool(raw_token),
+        bool(raw_tunnel),
+        bool(raw_url),
+        raw_port is not None,
+        save_flag,
+        readonly_only,
+        foreground,
+        ttl_seconds is not None,
+    ])
+    if running and not explicit_override:
+        copied = _copy_to_clipboard(str(running["mcp_url"])) if copy_url else False
+        _print_remote_card(running, copied=copied)
+        return 0
+
+    # Preserve security/lifecycle settings (readonly, remaining TTL, port, origin) when rotating a running gateway.
+    if rotate and running:
+        if not readonly_only and running.get("readonly_only"):
+            readonly_only = True
+        if ttl_seconds is None and isinstance(running.get("expires_epoch"), (int, float)):
+            rem = int(running["expires_epoch"] - time.time())
+            ttl_seconds = max(1, rem)
+
+    token = raw_token or (saved_cfg.get("token") if mode == "fixed" else None) or None
+    tunnel_name = raw_tunnel or (saved_cfg.get("tunnel") if mode == "fixed" and not token else None) or None
+    fallback_origin = ""
+    if mode != "quick":
+        if rotate and running and running.get("public_origin"):
+            fallback_origin = str(running["public_origin"])
+        else:
+            fallback_origin = str(saved_cfg.get("url") or "")
+    origin = bridge_http.normalize_public_origin(raw_url or fallback_origin)
+    if raw_port is not None:
+        port = int(raw_port)
+    elif rotate and running and running.get("port") and mode != "quick":
+        port = int(running["port"])
+    elif mode == "quick":
+        port = 0
+    else:
+        port = int(saved_cfg.get("port") or bridge_http.DEFAULT_FIXED_PORT)
+
+    if mode == "fixed":
+        if not token and not tunnel_name:
+            print(
+                "error: --fixed requires --token <CF_TUNNEL_TOKEN> or --tunnel <name> (or save once with --save)",
+                file=sys.stderr,
+            )
+            return 2
+        if not origin:
+            print("error: --fixed requires --url https://<your-domain> (or save once with --save)", file=sys.stderr)
+            return 2
+
+    if mode == "quick":
+        secret = bridge_http.generate_secret()
+    else:
+        secret = bridge_http.generate_secret() if (rotate or not saved_cfg.get("secret")) else str(saved_cfg["secret"])
+        updated_cfg = dict(saved_cfg)
+        updated_cfg["secret"] = secret
+        if save_flag:
+            updated_cfg["mode"] = mode
+            updated_cfg["port"] = port
+            if origin:
+                updated_cfg["url"] = origin
+            if token:
+                updated_cfg["token"] = token
+                updated_cfg.pop("tunnel", None)
+            elif tunnel_name:
+                updated_cfg["tunnel"] = tunnel_name
+                updated_cfg.pop("token", None)
+        bridge_http.save_remote_config(updated_cfg)
+
+    if running:
+        bridge_http.stop_remote_daemon()
+
+    return _start_remote_gateway(
+        mode=mode,
+        port=port,
+        secret=secret,
+        public_origin=origin,
+        token=token,
+        tunnel_name=tunnel_name,
+        ttl_seconds=ttl_seconds,
+        readonly_only=readonly_only,
+        foreground=foreground,
+        copy_url=copy_url,
+    )
 
 
 def cmd_doctor() -> int:
@@ -736,6 +1154,8 @@ def cmd_doctor() -> int:
         print(f"  [{mark}] {label}: {detail}")
 
     check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
+    launcher = config.resolve_pty_launcher()
+    check("pty launcher", launcher is not None, str(launcher) if launcher else "missing gsb-pty-launcher (run ./app/build.sh --compile)")
     update_reason = app_update_reason()
     check(
         "companion app",
@@ -749,7 +1169,7 @@ def cmd_doctor() -> int:
     check(
         "helper socket",
         bool(ping and ping.get("ok")),
-        f"sandboxed={ping['info']['sandboxed']}" if ping and ping.get("ok") else f"unreachable ({config.SOCKET_PATH})",
+        f"sandboxed={ping['info']['sandboxed']} sessions={ping['info'].get('activeSessions', 0)}" if ping and ping.get("ok") else f"unreachable ({config.SOCKET_PATH})",
     )
     if ping and ping.get("ok"):
         fda = (ping.get("info") or {}).get("fullDiskAccess")
@@ -767,7 +1187,8 @@ def cmd_doctor() -> int:
         bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
         (
             f"{reg['name']} full_access={reg['full_access']} "
-            f"shell.exec={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
+            f"tools={','.join(reg.get('tools') or [])} "
+            f"mode={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
             if reg
             else "not registered"
         ),
@@ -776,8 +1197,13 @@ def cmd_doctor() -> int:
     approver_active = agent_running(config.APPROVER_LABEL)
     if trusted is True:
         check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
+    elif approver_active and bool(reg and reg.get("readonly_auto_allow")):
+        check("accessibility", False, f"full-access auto-approve is active but not trusted for {config.APP_BUNDLE}")
     elif approver_active:
-        check("accessibility", False, f"approver is active but not trusted for {config.APP_BUNDLE}")
+        print(
+            f"  [INFO] accessibility: menu bar assistant running in degraded mode (remote MCP ready; "
+            f"click menu bar to grant Accessibility to {config.APP_BUNDLE_NAME})"
+        )
     else:
         print(
             f"  [INFO] accessibility: not yet verified under launchd for {config.APP_BUNDLE} "
@@ -864,6 +1290,31 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
     sub.add_parser("status", help="Show current runtime status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
+
+    p_remote = sub.add_parser(
+        "remote",
+        aliases=["remotemcp"],
+        help="Start or manage remote Streamable HTTP MCP over Cloudflare Tunnel (background by default).",
+    )
+    p_remote.add_argument(
+        "remote_action",
+        nargs="?",
+        choices=["start", "status", "stop", "rotate", "logs"],
+        default="start",
+        help="Action: start (default), status, stop, rotate secret path, or logs.",
+    )
+    p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
+    p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
+    p_remote.add_argument("--tunnel", default="", help="Local cloudflared Named Tunnel name (implies --fixed).")
+    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help="Run local HTTP MCP only without spawning cloudflared.")
+    p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
+    p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
+    p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
+    p_remote.add_argument("--rotate", action="store_true", help="Rotate the 256-bit random path secret (invalidates old URL immediately).")
+    p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
+    p_remote.add_argument("--readonly", action="store_true", help="Expose only read-only system.info tool.")
+    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in foreground instead of background.")
+    p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
     return p
 
 
@@ -895,6 +1346,8 @@ def main(argv: list[str] | None = None) -> int:
                 full_disk_access=bool(getattr(args, "full_disk_access", False)),
                 skip_fda=bool(getattr(args, "skip_fda", False)),
             )
+        if cmd in ("remote", "remotemcp"):
+            return cmd_remote(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:

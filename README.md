@@ -10,28 +10,83 @@
 |---|---|---|
 | **沙盒外桥接**（stdio MCP → Unix Socket → LaunchAgent） | 官方本地 MCP 缺少 `mach-lookup`，无法连 LaunchServices / Mach 服务 | 无沙盒本机 Shell，可直接驱动桌面控制（`cua-driver`）、浏览器（`ego-browser`）、读写 `Desktop`/`Documents`/`Downloads` |
 | **SwiftData 注入**（`registrar.py`） | 免手工改 UI 配置 | 自动注册 `Gemini Shell Bridge` 并开启文件与网络 Full Access |
-| **按需自动审批**（Accessibility API） | 工具调用每次都需人工点允许 | 支持 `--dangerously-skip-permissions` 完全访问模式，全程自动执行（默认安全模式关闭） |
+| **按需自动审批与菜单栏助手**（Accessibility API + `NSStatusBar`） | 工具调用每次都需人工点允许、缺少快捷开关 | 顶部菜单栏随时切换自动预填、自动审批与远程 MCP；未授辅助功能权限时菜单栏仍可常驻使用远程 MCP，并在菜单内一键触发系统授权 |
+| **远程 HTTP MCP**（`bridge_http.py` + Cloudflare Tunnel） | Gemini Web 等云端客户端无法直接连接本地 stdio MCP | 通过 `/<256-bit-secret>/mcp` 与本机 `cloudflared` 暴露 `Gemini Shell Bridge Remote`，与本地共用同一个 `TerminalManager` 与会话池 |
 | **`/tmp` 双写兜底**（`stdin` + `returnFiles`） | 宿主会丢弃 MCP 返回的 `image` block、大输出截断 | 图片/PDF/二进制输出自动落盘 `/tmp/gemini-shell-bridge-<uid>/media/`，配合 `view_file` 直接看图操作 |
 
 ## 前置条件
 
 - **macOS 14+**（Apple Silicon / Intel 通用）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（需在**任务模式**下使用，且至少打开过一次以初始化本地配置库）
 - **完全访问模式 / 桌面控制需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`（`helper` 与 `approver` 共用此 App 身份，启用后桌面控制工具如 `cua-driver` 与自动审批均可使用）
+- **远程 MCP 模式需要（可选）**：安装 `cloudflared`（`brew install cloudflared`），或配合 `--no-tunnel` 使用自备反向代理
 
 ## 使用
 
 ```sh
 ./gemini install [--full-disk-access]         # 组装并签名 GeminiShellBridge.app，安装后台服务（可选引导完全磁盘访问权限）
-./gemini                                      # 安全模式启动（无沙盒 Shell，手动点允许）
+./gemini                                      # 安全模式启动（无沙盒 Shell + 菜单栏助手，手动点允许）
 ./gemini --dangerously-skip-permissions       # 完全访问模式启动（自动批准所有工具调用）
 ./gemini --full-disk-access                   # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
 ./gemini new [--dangerously-skip-permissions] # 多开一个新窗口（不重启现有窗口）
-./gemini stop                                 # 关闭自动审批，退回安全模式
+./gemini remote                               # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接；别名 remotemcp）
+./gemini status                               # 查看本地服务、连接器与远程 MCP 状态
+./gemini stop                                 # 关闭菜单栏助手 / 自动审批，退回安全模式
 ./gemini doctor                               # 检查运行状态与权限
-./gemini uninstall                            # 卸载服务、socket 与配置记录
+./gemini uninstall                            # 卸载服务、停用远程网关、移除 socket 与配置记录
 ```
 
 > 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。启动或卸载时会优雅关闭/重启 Gemini Mac App 以安全同步本地配置库；卸载默认保留历史备份与日志目录。
+
+## 终端会话模型
+
+对外提供两个核心终端工具（以及用于查看环境与活跃会话摘要的 `system.info`）：
+
+- `shell.exec`：启动一个新本机终端会话（保留 `command` + `args` 直接执行、`cwd`、`env`、`stdin`、`returnFiles`），支持 `yieldMs`（单次等待上限，默认 10s、上限 30s，到期不杀进程并返回 `running` + `sessionId`）与可选 `timeoutMs`（硬超时）。
+- `shell.write`：继续已有会话（`sessionId` 必填）：传入非空 `chars` 写入输入（Ctrl-C 为 `\u0003`），省略或传空字符串 `""` 仅等待/读取新输出；同时支持可选 `signal`（`interrupt`/`terminate`/`kill`）与 `resize`（`{cols, rows}`）。
+
+## URL 编码引用
+
+`shell.exec` 与 `shell.write` 支持按调用传递编码 URL，无需维护持久化 URL 表。对整条 URL 统一做 `^` 转义（`^`→`^^`、`:`→`^c`、`/`→`^s`、`.`→`^d`）放进 `encodedUrls`，然后引用 `{{GSB_URL.<id>}}`（原始替换，用于 `args`/`env`/`stdin`/`chars`）或 `{{GSB_URL_SH.<id>}}`（POSIX 单引号转义，用于 shell 源码内联且不要再加外层引号）：
+
+```json
+{
+  "command": "/usr/bin/curl",
+  "args": ["-fsSL", "{{GSB_URL.u1}}"],
+  "encodedUrls": {"u1": "https^c^s^slinux^ddo^s"}
+}
+```
+
+- **无需外部编码工具**：纯字符替换零算术，无远端 VM 也能直接写出；不要把明文 URL 放进工具参数。通过 `env` 传 URL 变量时建议使用 `GSB_*` 前缀（如 `GSB_URL_TARGET`）避免与宿主环境变量撞名。
+- **长 URL 与复杂 URL**：单个 URL 上限 16 KiB（编码后上限 32768 字符），单次最多 128 个映射，仅接受 `http` 与 `https`。长 URL 或含 `&`、`?`、`$()` 等特殊字符的 URL 请优先通过 `shell.exec` 的 `args` 或 `env` 传入，避免通过 `shell.write` 敲进交互式行缓冲终端。
+- **校验与日志**：请求到达 helper 后才在本地解码并展开，遇到未转义的 `:`、`/`、`.`、非法 `^` 转义或未知 `GSB_URL` 占位符都会在执行前立即报错（不会误伤普通 `{{...}}` 模板）。映射仅在本次调用有效，不写盘、不进会话状态；helper 元数据日志只记录原始占位符，不记录解码后的 URL。交互式终端的正常回显可能出现在终端输出/私有日志中，不在此机制遮蔽范围内。
+
+## 远程 MCP（Gemini Web / Cloudflare Tunnel）
+
+`./gemini remote`（别名 `./gemini remotemcp`）通过本机 `cloudflared` 主动出站隧道提供 Streamable HTTP MCP 入口（`Gemini Shell Bridge Remote`，带项目品牌图标与 `transport: "remote"` 响应标识），经共享分发层 `mcp_core.py` 直连本机唯一的 `bridge_helper.py` / `TerminalManager`，与本地 Gemini Mac App 共用同一个终端会话池。
+
+```sh
+./gemini remote                               # 默认后台启动 Quick Tunnel，自动 pbcopy 复制 https://<host>/<secret>/mcp
+./gemini remote status                        # 查看运行状态与公网链接（同步显示在 ./gemini status）
+./gemini remote logs                          # 查看 ~/Library/Logs/gemini-shell-bridge/remote.log 脱敏审计日志
+./gemini remote rotate                        # 轮换 256-bit 随机路径密钥，旧链接立即 404 失效
+./gemini remote stop                          # 立即关停隧道与本地 HTTP 服务
+
+# 固定域名模式（Cloudflare Named Tunnel，--save 保存一次后可直接 ./gemini remote --fixed）
+./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
+./gemini remote --fixed
+
+# 其他常用参数：--tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
+```
+
+- **默认关闭、随机路径防护**：公网路径采用 `/<256-bit-secret>/mcp` 并以恒定时间比较校验，其余路径（含 `/`、`/mcp`）一律返回 `404`；自动清理代理环境变量（防止 Clash/Mihomo 劫持回环），大响应（`>=4 KiB`）自动 `gzip` 压缩。
+- **升级一致性**：运行 `./gemini install` 时会自动停掉旧版远程进程；其中 `--fixed` / `--no-tunnel` 模式会在新 helper 就绪后保留原链接自动原地重启，临时 Quick Tunnel 则干净停掉待手动重启。
+
+## 菜单栏助手
+
+运行 `./gemini` 后顶部菜单栏会自动驻留 **Gemini Shell Bridge** 图标：
+
+- **远程 MCP 控制（免辅助功能权限）**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接或打开远程日志，状态与 CLI 实时同步。
+- **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击即触发系统官方授权弹窗（自动注册条目，在设置页直接拨开关即可，无需拖拽图标）并在授权后原地激活；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
 
 ## 社区
 

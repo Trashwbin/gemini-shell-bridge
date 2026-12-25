@@ -14,10 +14,11 @@
   <string>GeminiShellBridge</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <!-- Overwritten at build time by app/build.sh from src/config.py (APP_VERSION) -->
   <key>CFBundleShortVersionString</key>
-  <string>1.2.0</string>
+  <string>0.0.0</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>0.0.0</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>LSUIElement</key>
