@@ -106,10 +106,18 @@ else
   PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$SRC_BIN" | awk '{print $1}')"
 fi
 
+APP_VERSION="$(sed -nE 's/^APP_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$DIR/../src/config.py" | head -n 1)"
+if [ -z "$APP_VERSION" ]; then
+  echo "error: failed to read APP_VERSION from $DIR/../src/config.py" >&2
+  exit 1
+fi
+
 MACOS="$STAGE_APP/Contents/MacOS"
 RESOURCES="$STAGE_APP/Contents/Resources"
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$DIR/Info.plist" "$STAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$STAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$STAGE_APP/Contents/Info.plist"
 cp "$SRC_BIN" "$MACOS/GeminiShellBridge"

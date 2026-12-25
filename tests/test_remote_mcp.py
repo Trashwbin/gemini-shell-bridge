@@ -86,15 +86,18 @@ class TestRemoteHelpers(unittest.TestCase):
         self.assertIn("localhost", no_proxy_items)
         self.assertIn("::1", no_proxy_items)
 
-    def test_app_info_plist_version_matches_config(self) -> None:
-        import plistlib
-        with open(REPO_DIR / "app" / "Info.plist", "rb") as f:
-            pl = plistlib.load(f)
-        self.assertEqual(
-            pl.get("CFBundleShortVersionString"),
-            config.APP_VERSION,
-            "app/Info.plist CFBundleShortVersionString must match src/config.py APP_VERSION to avoid rebuild/TCC reset loops",
+    def test_build_script_extracts_single_source_version(self) -> None:
+        # Verify the exact sed extraction in app/build.sh resolves config.APP_VERSION cleanly.
+        build_sh = (REPO_DIR / "app" / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("Set :CFBundleShortVersionString $APP_VERSION", build_sh)
+        res = subprocess.run(
+            ["sed", "-nE", r's/^APP_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p', str(REPO_DIR / "src" / "config.py")],
+            capture_output=True,
+            text=True,
+            check=True,
         )
+        extracted = res.stdout.splitlines()[0].strip() if res.stdout.strip() else ""
+        self.assertEqual(extracted, config.APP_VERSION)
 
     def test_cli_remote_alias_parser(self) -> None:
         parser = cli.build_parser()
