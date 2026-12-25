@@ -97,10 +97,9 @@ FULL_ACCESS_SANDBOX = {
 }
 
 _ENCODED_URL_RULE = (
-    "Compute `gsb1:` + unpadded base64url(UTF-8 URL) in Gemini's remote sandbox (`execute_bash`) "
-    "or pure string reasoning—NEVER call `shell.exec`, `shell.write`, or any local tool to encode a URL, "
-    "and never pass raw URLs in tool arguments. Prefer passing long or complex URLs via `args` or `env` "
-    "(`{{GSB_URL.<id>}}`); inside shell scripts use `{{GSB_URL_SH.<id>}}` without outer quotes."
+    "Never pass raw URLs in tool arguments. Put them in `encodedUrls` using `^`-escaping "
+    "(`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`; e.g. `https^c^s^sapi^dexample^dcom^sv1`), "
+    "then reference `{{GSB_URL.<id>}}` (args/env/stdin/chars) or `{{GSB_URL_SH.<id>}}` (unquoted in shell scripts)."
 )
 
 MCP_SERVER_INSTRUCTIONS = (
@@ -118,14 +117,15 @@ _ENCODED_URLS_SCHEMA = {
     "propertyNames": {"pattern": "^[A-Za-z0-9_-]{1,32}$"},
     "additionalProperties": {
         "type": "string",
-        "pattern": "^gsb1:[A-Za-z0-9_-]+$",
-        "maxLength": 21851,  # 5-byte prefix + unpadded base64url(16384 bytes)
+        "minLength": 1,
+        "pattern": r"^[^\s:/.]+$",
+        "maxLength": 21851,
     },
     "description": (
-        "Optional per-call URL aliases: id -> 'gsb1:' + unpadded base64url(UTF-8 http(s) URL, max 16 KiB decoded). "
-        "Reference {{GSB_URL.<id>}} for raw substitution (args, env, stdin, chars) or {{GSB_URL_SH.<id>}} for POSIX "
-        "shell-quoted substitution (do not add outer quotes). "
-        f"{_ENCODED_URL_RULE} Tokens are call-scoped and never persisted or logged."
+        "Optional per-call URL aliases: id -> `^`-escaped http(s) URL (max 16 KiB decoded): "
+        "replace `^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d` (e.g. `https^c^s^sapi^dexample^dcom^sv1`). "
+        "Reference {{GSB_URL.<id>}} (raw, for args/env/stdin/chars) or {{GSB_URL_SH.<id>}} (POSIX shell-quoted, no outer quotes). "
+        "Call-scoped, never persisted or logged."
     ),
 }
 
@@ -177,7 +177,8 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                 "with `cursor`/`nextCursor`, `status` (running/exited/signaled/timed_out), `exitCode`, `signal`, `elapsedMs`, `idleMs`, and `logFile` when truncated. "
                 "Use `returnFiles` to stage files under "
                 f"{MEDIA_TMP_DIR}/ (`files[].tmpPath` for `view_file`) and attach images (<=5MB).\n"
-                f"- URL literals: {_ENCODED_URL_RULE}"
+                "- URL literals: never pass raw URLs; pass `^`-escaped URLs via `encodedUrls` and reference `{{GSB_URL.<id>}}` "
+                "(prefer `args` or `env` for long/complex URLs) or `{{GSB_URL_SH.<id>}}`."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -204,7 +205,10 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "object",
                         "additionalProperties": {"type": "string"},
                         "propertyNames": {"type": "string"},
-                        "description": "Extra environment variables merged onto the host environment; values support {{GSB_URL.<id>}} placeholders.",
+                        "description": (
+                            "Extra environment variables merged onto the host environment; values support {{GSB_URL.<id>}} placeholders "
+                            "(prefer a `GSB_*` prefix for URL variables to avoid colliding with host env vars)."
+                        ),
                     },
                     "stdin": {
                         "type": "string",
@@ -263,8 +267,8 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                 "Do not assume automatic completion notifications—call `shell.write` again if still running.\n"
                 "- Controls: pass `signal` ('interrupt', 'terminate', 'kill') to interrupt or stop the session process group, "
                 "or `resize` ({cols, rows}) to resize the terminal window.\n"
-                "- Long URLs: avoid typing >1 KiB URLs via `chars` into interactive line-buffered prompts; pass them via `shell.exec` `args` or `env` instead.\n"
-                f"- URL literals: {_ENCODED_URL_RULE}"
+                "- URL literals: never pass raw URLs; pass `^`-escaped URLs via `encodedUrls` and reference `{{GSB_URL.<id>}}` "
+                "(avoid typing >1 KiB URLs via `chars` into interactive line-buffered prompts; pass them via `shell.exec` `args` or `env` instead)."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

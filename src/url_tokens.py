@@ -1,18 +1,21 @@
 """Per-call encoded URL decoding and placeholder expansion for gemini-shell-bridge."""
 from __future__ import annotations
 
-import base64
-import binascii
 import re
 import shlex
 from urllib.parse import urlsplit
 
 MAX_ENCODED_URLS = 128
 MAX_DECODED_URL_BYTES = 16 * 1024
-MAX_ENCODED_PAYLOAD_CHARS = (4 * MAX_DECODED_URL_BYTES + 2) // 3  # 21846 unpadded
-ENCODED_URL_PREFIX = "gsb1:"
+MAX_ENCODED_TOKEN_CHARS = 21851
 ENCODED_URL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-ENCODED_URL_PAYLOAD_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_UNESCAPED_FORBIDDEN = frozenset(":/.")
+_ESCAPE_MAP = {
+    "^": "^",
+    "c": ":",
+    "s": "/",
+    "d": ".",
+}
 
 # Strictly match only the GSB_URL / GSB_URL_SH namespace (case-insensitive) so
 # ordinary Jinja/Go/GitHub Actions {{...}} templates are never touched.
@@ -21,8 +24,54 @@ GSB_URL_PLACEHOLDER_RE = re.compile(
 )
 
 
+def encode_url_token(url: str) -> str:
+    """Encode a URL with uniform `^`-escaping (`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`)."""
+    return (
+        url.replace("^", "^^")
+        .replace(":", "^c")
+        .replace("/", "^s")
+        .replace(".", "^d")
+    )
+
+
+def _decode_url_token(token: str, name: str) -> str:
+    if not isinstance(token, str) or not token:
+        raise ValueError(f"encodedUrls[{name}] must be a non-empty string")
+    if len(token) > MAX_ENCODED_TOKEN_CHARS:
+        raise ValueError(f"encodedUrls[{name}] exceeds {MAX_ENCODED_TOKEN_CHARS} characters")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise ValueError(f"encodedUrls[{name}] contains whitespace or control characters")
+
+    out: list[str] = []
+    i = 0
+    n = len(token)
+    while i < n:
+        ch = token[i]
+        if ch in _UNESCAPED_FORBIDDEN:
+            raise ValueError(
+                f"encodedUrls[{name}] contains unescaped {ch!r} "
+                "(escape ':'->'^c', '/'->'^s', '.'->'^d', '^'->'^^')"
+            )
+        if ch == "^":
+            if i + 1 >= n:
+                raise ValueError(f"encodedUrls[{name}] has a trailing '^' escape")
+            code = token[i + 1]
+            mapped = _ESCAPE_MAP.get(code)
+            if mapped is None:
+                raise ValueError(
+                    f"encodedUrls[{name}] has invalid escape '^{code}' "
+                    "(allowed: '^c', '^s', '^d', '^^')"
+                )
+            out.append(mapped)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def decode_encoded_urls(raw: object) -> dict[str, str]:
-    """Decode one-call gsb1: URL tokens into transient lowercase id -> URL map."""
+    """Decode one-call `^`-escaped URL tokens into a transient lowercase id -> URL map."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -33,21 +82,9 @@ def decode_encoded_urls(raw: object) -> dict[str, str]:
     for name, token in raw.items():
         if not isinstance(name, str) or not ENCODED_URL_NAME_RE.fullmatch(name):
             raise ValueError("encodedUrls keys must match [A-Za-z0-9_-]{1,32}")
-        if not isinstance(token, str) or not token.startswith(ENCODED_URL_PREFIX):
-            raise ValueError(f"encodedUrls[{name}] must start with {ENCODED_URL_PREFIX!r}")
-        payload = token[len(ENCODED_URL_PREFIX):]
-        if not payload or not ENCODED_URL_PAYLOAD_RE.fullmatch(payload) or len(payload) > MAX_ENCODED_PAYLOAD_CHARS:
-            raise ValueError(f"encodedUrls[{name}] has an invalid payload")
-        try:
-            data = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError(f"encodedUrls[{name}] is not valid unpadded base64url") from exc
-        if len(data) > MAX_DECODED_URL_BYTES:
+        url = _decode_url_token(token, name)
+        if len(url.encode("utf-8")) > MAX_DECODED_URL_BYTES:
             raise ValueError(f"encodedUrls[{name}] exceeds {MAX_DECODED_URL_BYTES} bytes")
-        try:
-            url = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"encodedUrls[{name}] is not valid UTF-8") from exc
         if not url or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
             raise ValueError(f"encodedUrls[{name}] contains whitespace or control characters")
         try:

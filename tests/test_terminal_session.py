@@ -28,12 +28,11 @@ sys.path.insert(0, str(REPO_DIR))
 from src import config, registrar  # noqa: E402
 from src.terminal_manager import TerminalManager, get_process_identity  # noqa: E402
 from src.terminal_vt import TerminalEmulator, render_clean_text  # noqa: E402
-from src.url_tokens import decode_encoded_urls, expand_url_placeholders  # noqa: E402
+from src.url_tokens import decode_encoded_urls, encode_url_token, expand_url_placeholders  # noqa: E402
 
 
 def encode_gsb_url(url: str) -> str:
-    b64 = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
-    return f"gsb1:{b64}"
+    return encode_url_token(url)
 
 
 def make_test_url(path: str = "/test") -> str:
@@ -134,12 +133,25 @@ class IsolatedHelperProcess:
 
 class TestUrlTokens(unittest.TestCase):
     def test_decode_and_expand_raw_and_shell_safe(self) -> None:
-        u = make_test_url("/a?x=1&y=$(id)&z='q'#frag")
-        aliases = decode_encoded_urls({"U1": encode_gsb_url(u)})
+        u = make_test_url("/a-b/c_d~e?x=1&y=$(id)&z='q'&caret=a^b&next=" + make_test_url("/nested:8080/p") + "#frag")
+        tok = encode_gsb_url(u)
+        self.assertNotIn(":", tok)
+        self.assertNotIn("/", tok)
+        self.assertNotIn(".", tok)
+        aliases = decode_encoded_urls({"U1": tok})
         self.assertEqual(expand_url_placeholders("{{GSB_URL.u1}}", aliases), u)
         quoted = expand_url_placeholders("curl {{GSB_URL_SH.u1}}", aliases)
         self.assertTrue(quoted.startswith("curl '"))
         self.assertNotIn("{{GSB_URL", quoted)
+
+    def test_ipv6_http_and_utf8_roundtrip(self) -> None:
+        urls = [
+            "http" + "://[::1]:8080/health?q=中文&tag=a^b",
+            "https" + "://user:pass@127.0.0.1:9443/a//b?k=1&v=2%203",
+        ]
+        for idx, u in enumerate(urls):
+            tok = encode_gsb_url(u)
+            self.assertEqual(decode_encoded_urls({f"u{idx}": tok})[f"u{idx}"], u)
 
     def test_unknown_placeholder_fails_fast_even_without_encoded_urls(self) -> None:
         with self.assertRaises(ValueError):
@@ -161,16 +173,33 @@ class TestUrlTokens(unittest.TestCase):
         exact = prefix + ("a" * (16384 - len(prefix.encode("utf-8"))))
         self.assertEqual(len(exact.encode("utf-8")), 16384)
         token = encode_gsb_url(exact)
-        self.assertEqual(len(token) - len("gsb1:"), 21846)
-        self.assertEqual(len(token), 21851)
-        self.assertEqual(config.get_tools()[1]["inputSchema"]["properties"]["encodedUrls"]["additionalProperties"]["maxLength"], 21851)
+        self.assertLessEqual(len(token), 21851)
+        schema_prop = config.get_tools()[1]["inputSchema"]["properties"]["encodedUrls"]["additionalProperties"]
+        self.assertEqual(schema_prop["maxLength"], 21851)
+        self.assertEqual(schema_prop["pattern"], r"^[^\s:/.]+$")
         self.assertEqual(decode_encoded_urls({"exact": token})["exact"], exact)
         with self.assertRaises(ValueError):
-            decode_encoded_urls({"padded": token + "A"})
+            decode_encoded_urls({"over": token + "a"})
 
         too_long = make_test_url("/" + ("a" * 16400))
         with self.assertRaises(ValueError):
             decode_encoded_urls({"big": encode_gsb_url(too_long)})
+
+        # Reject unescaped ':', '/', '.'
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"raw_dot": "https^c^s^sexample.invalid^s"})
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"raw_slash": "https^c^s^sexample^dinvalid/a"})
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"raw_colon": "https:^s^sexample^dinvalid"})
+
+        # Reject invalid or dangling '^' escapes
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"bad_esc": "https^c^s^sexample^xinvalid"})
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"upper_esc": "https^c^s^sexample^Dinvalid"})
+        with self.assertRaises(ValueError):
+            decode_encoded_urls({"trailing": "https^c^s^sexample^dinvalid^"})
 
         with self.assertRaises(ValueError):
             decode_encoded_urls({"bad": encode_gsb_url("file" + ":///etc/passwd")})
@@ -747,12 +776,16 @@ class TestMcpStdioAndRegistrar(unittest.TestCase):
 
                 init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
                 instr = init["result"]["instructions"]
-                self.assertIn("execute_bash", instr)
-                self.assertIn("NEVER", instr)
+                self.assertIn("encodedUrls", instr)
+                self.assertIn("^d", instr)
+                self.assertNotIn("gsb1:", instr)
 
                 tools_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-                names = [t["name"] for t in tools_resp["result"]["tools"]]
+                tools = tools_resp["result"]["tools"]
+                names = [t["name"] for t in tools]
                 self.assertEqual(names, ["system.info", "shell.exec", "shell.write"])
+                env_desc = tools[1]["inputSchema"]["properties"]["env"]["description"]
+                self.assertIn("GSB_*", env_desc)
 
                 call1 = rpc({
                     "jsonrpc": "2.0",

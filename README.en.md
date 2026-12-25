@@ -42,19 +42,19 @@ Two terminal tools are exposed to the model (alongside `system.info` for host en
 
 ## Encoded URL References
 
-`shell.exec` and `shell.write` support per-call encoded URLs without a persistent URL table. Encode the URL's UTF-8 bytes as unpadded base64url, prefix it with `gsb1:`, put it in `encodedUrls`, and reference `{{GSB_URL.<id>}}` (raw substitution for `args`/`env`/`stdin`/`chars`) or `{{GSB_URL_SH.<id>}}` (POSIX single-quoted substitution for inline shell scripts without outer quotes):
+`shell.exec` and `shell.write` support per-call encoded URLs without a persistent URL table. Apply uniform `^`-escaping across the URL (`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`), put it in `encodedUrls`, and reference `{{GSB_URL.<id>}}` (raw substitution for `args`/`env`/`stdin`/`chars`) or `{{GSB_URL_SH.<id>}}` (POSIX single-quoted substitution for inline shell scripts without outer quotes):
 
 ```json
 {
   "command": "/usr/bin/curl",
   "args": ["-fsSL", "{{GSB_URL.u1}}"],
-  "encodedUrls": {"u1": "gsb1:aHR0cHM6Ly9saW51eC5kby8"}
+  "encodedUrls": {"u1": "https^c^s^slinux^ddo^s"}
 }
 ```
 
-- **Where to encode**: compute base64url in Gemini's remote sandbox (e.g., `execute_bash`) or pure string reasoning; **never** call `shell.exec`, `shell.write`, or any local tool to encode a URL, and keep raw URLs out of tool arguments.
-- **Long & complex URLs**: up to 128 entries per call and 16 KiB decoded per URL (~21.8 KiB encoded), restricted to `http` and `https`. Prefer passing long or special-character URLs via `shell.exec` `args` or `env` rather than typing them into interactive line-buffered prompts via `shell.write`.
-- **Validation & logging**: helper decodes locally right before exec/write and fails fast on any unknown `GSB_URL` placeholder (leaving ordinary `{{...}}` templates untouched). Mappings are call-scoped, never persisted, and helper metadata logs retain original placeholders. Natural echo inside interactive terminal sessions may appear in terminal output/private session logs and is not redacted by this mechanism.
+- **No encoding tool needed**: uniform character escaping requires zero arithmetic and works without a remote VM; keep raw URLs out of tool arguments. When passing URLs via `env`, prefer a `GSB_*` prefix (e.g. `GSB_URL_TARGET`) to avoid colliding with host environment variables.
+- **Long & complex URLs**: up to 128 entries per call and 16 KiB decoded per URL (21851 encoded chars max), restricted to `http` and `https`. Prefer passing long or special-character URLs via `shell.exec` `args` or `env` rather than typing them into interactive line-buffered prompts via `shell.write`.
+- **Validation & logging**: helper decodes locally right before exec/write and fails fast on unescaped `:`/`/`/`.`, invalid `^` escapes, or any unknown `GSB_URL` placeholder (leaving ordinary `{{...}}` templates untouched). Mappings are call-scoped, never persisted, and helper metadata logs retain original placeholders. Natural echo inside interactive terminal sessions may appear in terminal output/private session logs and is not redacted by this mechanism.
 
 ## Community
 

@@ -42,19 +42,19 @@
 
 ## URL 编码引用
 
-`shell.exec` 与 `shell.write` 支持按调用传递编码 URL，无需维护持久化 URL 表。把 URL 的 UTF-8 字节编码为无填充 base64url，加上 `gsb1:` 前缀放进 `encodedUrls`，然后引用 `{{GSB_URL.<id>}}`（原始替换，用于 `args`/`env`/`stdin`/`chars`）或 `{{GSB_URL_SH.<id>}}`（POSIX 单引号转义，用于 shell 源码内联且不要再加外层引号）：
+`shell.exec` 与 `shell.write` 支持按调用传递编码 URL，无需维护持久化 URL 表。对整条 URL 统一做 `^` 转义（`^`→`^^`、`:`→`^c`、`/`→`^s`、`.`→`^d`）放进 `encodedUrls`，然后引用 `{{GSB_URL.<id>}}`（原始替换，用于 `args`/`env`/`stdin`/`chars`）或 `{{GSB_URL_SH.<id>}}`（POSIX 单引号转义，用于 shell 源码内联且不要再加外层引号）：
 
 ```json
 {
   "command": "/usr/bin/curl",
   "args": ["-fsSL", "{{GSB_URL.u1}}"],
-  "encodedUrls": {"u1": "gsb1:aHR0cHM6Ly9saW51eC5kby8"}
+  "encodedUrls": {"u1": "https^c^s^slinux^ddo^s"}
 }
 ```
 
-- **编码职责**：请在 Gemini 远端沙盒（如 `execute_bash`）或纯字符串计算中完成 base64url 编码；**严禁**为了编码 URL 而调用 `shell.exec`、`shell.write` 或任何本机工具，也不要把明文 URL 放进工具参数。
-- **长 URL 与复杂 URL**：单个 URL 上限 16 KiB（编码后约 21.8 KiB），单次最多 128 个映射，仅接受 `http` 与 `https`。长 URL 或含 `&`、`?`、`$()` 等特殊字符的 URL 请优先通过 `shell.exec` 的 `args` 或 `env` 传入，避免通过 `shell.write` 敲进交互式行缓冲终端。
-- **校验与日志**：请求到达 helper 后才在本地解码并展开，任何未知 `GSB_URL` 占位符都会在执行前立即报错（不会误伤普通 `{{...}}` 模板）。映射仅在本次调用有效，不写盘、不进会话状态；helper 元数据日志只记录原始占位符，不记录解码后的 URL。交互式终端的正常回显可能出现在终端输出/私有日志中，不在此机制遮蔽范围内。
+- **无需外部编码工具**：纯字符替换零算术，无远端 VM 也能直接写出；不要把明文 URL 放进工具参数。通过 `env` 传 URL 变量时建议使用 `GSB_*` 前缀（如 `GSB_URL_TARGET`）避免与宿主环境变量撞名。
+- **长 URL 与复杂 URL**：单个 URL 上限 16 KiB（编码后上限 21851 字符），单次最多 128 个映射，仅接受 `http` 与 `https`。长 URL 或含 `&`、`?`、`$()` 等特殊字符的 URL 请优先通过 `shell.exec` 的 `args` 或 `env` 传入，避免通过 `shell.write` 敲进交互式行缓冲终端。
+- **校验与日志**：请求到达 helper 后才在本地解码并展开，遇到未转义的 `:`、`/`、`.`、非法 `^` 转义或未知 `GSB_URL` 占位符都会在执行前立即报错（不会误伤普通 `{{...}}` 模板）。映射仅在本次调用有效，不写盘、不进会话状态；helper 元数据日志只记录原始占位符，不记录解码后的 URL。交互式终端的正常回显可能出现在终端输出/私有日志中，不在此机制遮蔽范围内。
 
 ## 社区
 
