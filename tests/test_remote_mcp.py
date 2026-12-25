@@ -279,8 +279,28 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
         self.assertEqual(st_w, 200)
         write_body = json.loads(json.loads(raw_w)["result"]["content"][0]["text"])
         self.assertEqual(write_body["transport"], "remote")
+        combined_out = write_body.get("output", "")
+        for _ in range(10):
+            if write_body.get("status") == "exited" and ("ECHO:" + test_url) in combined_out:
+                break
+            _, _, raw_p = _http_req(
+                self.port,
+                "POST",
+                mcp_path,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": "write-poll",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "shell.write",
+                        "arguments": {"sessionId": session_id, "chars": "", "yieldMs": 2000},
+                    },
+                },
+            )
+            write_body = json.loads(json.loads(raw_p)["result"]["content"][0]["text"])
+            combined_out += write_body.get("output", "")
         self.assertEqual(write_body["status"], "exited")
-        self.assertIn("ECHO:" + test_url, write_body["output"])
+        self.assertIn("ECHO:" + test_url, combined_out)
 
         # 5) Check remote.log never leaks secret or decoded URL
         log_text = (self.helper.log_dir / "remote.log").read_text(encoding="utf-8")

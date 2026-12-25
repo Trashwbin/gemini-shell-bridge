@@ -855,9 +855,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     let readonlyOnly: Bool
   }
 
-  private let engine: ApproverEngine
   private let statusItem: NSStatusItem
+  private let prefillText: String
+  private var autoPrefillEnabled: Bool
+  private var autoApproveEnabled: Bool
+  private var axTrusted: Bool
+  private var engine: ApproverEngine?
+  private var heartbeat: Heartbeat?
+  private var axWatchDeadline: Date?
+
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
+  private let grantAxItem = NSMenuItem(
+    title: "授权辅助功能权限（启用自动预填/审批）…",
+    action: #selector(requestAccessibilityPermission),
+    keyEquivalent: ""
+  )
   private let prefillItem = NSMenuItem(
     title: "新任务自动预填 @Gemini Shell Bridge",
     action: #selector(togglePrefill),
@@ -888,6 +900,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     action: #selector(openRemoteLog),
     keyEquivalent: ""
   )
+  private let scanItem = NSMenuItem(
+    title: "立即扫描当前窗口",
+    action: #selector(scanNow),
+    keyEquivalent: ""
+  )
 
   private var remoteBusy = false
   private var remoteBusyLabel = ""
@@ -895,22 +912,74 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   private var remoteState: RemoteState?
   private var refreshTimer: Timer?
 
-  init(engine: ApproverEngine) {
-    self.engine = engine
+  init(autoApproveEnabled: Bool, autoPrefillEnabled: Bool, prefillText: String, axTrusted: Bool) {
+    self.autoApproveEnabled = autoApproveEnabled
+    self.autoPrefillEnabled = autoPrefillEnabled
+    self.prefillText = prefillText
+    self.axTrusted = axTrusted
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
     setupMenu()
+    if axTrusted {
+      activateAxEngine()
+    }
     reloadRemoteState()
     refreshUI()
-    refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-      guard let self = self, !self.remoteBusy else { return }
-      self.reloadRemoteState()
-      self.refreshUI()
+    refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      guard let self = self else { return }
+      if !self.axTrusted {
+        if let deadline = self.axWatchDeadline, Date() > deadline {
+          self.axWatchDeadline = nil
+        }
+        if AXIsProcessTrusted() {
+          self.axWatchDeadline = nil
+          self.axTrusted = true
+          fputs("[\(ts())] approver_trust=true\n", stderr)
+          self.activateAxEngine()
+          self.refreshUI()
+        }
+      }
+      if !self.remoteBusy {
+        let prevUrl = self.remoteState?.mcpUrl
+        self.reloadRemoteState()
+        if prevUrl != self.remoteState?.mcpUrl {
+          self.refreshUI()
+        }
+      }
     }
   }
 
   deinit {
     refreshTimer?.invalidate()
+  }
+
+  private func activateAxEngine() {
+    guard engine == nil else { return }
+    let hb = Heartbeat()
+    self.heartbeat = hb
+    let watchdog = Thread {
+      while true {
+        sleep(2)
+        if hb.age() > 15 {
+          fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
+          Darwin._exit(3)
+        }
+      }
+    }
+    watchdog.start()
+
+    let eng = ApproverEngine(
+      heartbeat: hb,
+      autoApproveEnabled: autoApproveEnabled,
+      autoPrefillEnabled: autoPrefillEnabled,
+      prefillText: prefillText
+    )
+    self.engine = eng
+    fputs(
+      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver autoPrefill=\(autoPrefillEnabled) autoApprove=\(autoApproveEnabled)\n",
+      stderr
+    )
+    eng.start()
   }
 
   private func setupMenu() {
@@ -929,8 +998,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     menu.addItem(headerItem)
     menu.addItem(.separator())
 
+    grantAxItem.target = self
     prefillItem.target = self
     approveItem.target = self
+    menu.addItem(grantAxItem)
     menu.addItem(prefillItem)
     menu.addItem(approveItem)
     menu.addItem(.separator())
@@ -945,7 +1016,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     menu.addItem(remoteLogItem)
     menu.addItem(.separator())
 
-    let scanItem = NSMenuItem(title: "立即扫描当前窗口", action: #selector(scanNow), keyEquivalent: "")
     scanItem.target = self
     menu.addItem(scanItem)
 
@@ -962,6 +1032,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   }
 
   func menuWillOpen(_ menu: NSMenu) {
+    if !axTrusted && AXIsProcessTrusted() {
+      axTrusted = true
+      axWatchDeadline = nil
+      fputs("[\(ts())] approver_trust=true\n", stderr)
+      activateAxEngine()
+    }
     if !remoteBusy {
       reloadRemoteState()
     }
@@ -1046,8 +1122,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   }
 
   private func refreshUI() {
-    prefillItem.state = engine.autoPrefillEnabled ? .on : .off
-    approveItem.state = engine.autoApproveEnabled ? .on : .off
+    grantAxItem.isHidden = axTrusted
+    if axTrusted {
+      prefillItem.isEnabled = true
+      approveItem.isEnabled = true
+      scanItem.isEnabled = true
+      prefillItem.state = autoPrefillEnabled ? .on : .off
+      approveItem.state = autoApproveEnabled ? .on : .off
+      prefillItem.title = "新任务自动预填 @Gemini Shell Bridge"
+      approveItem.title = "自动审批确认卡片（Full-Access）"
+    } else {
+      prefillItem.isEnabled = false
+      approveItem.isEnabled = false
+      scanItem.isEnabled = false
+      prefillItem.state = .off
+      approveItem.state = .off
+      prefillItem.title = "新任务自动预填（需辅助功能权限）"
+      approveItem.title = "自动审批确认卡片（需辅助功能权限）"
+      grantAxItem.title = axWatchDeadline != nil
+        ? "等待辅助功能授权中（请在系统设置打开开关）…"
+        : "授权辅助功能权限（启用自动预填/审批）…"
+    }
 
     if remoteBusy {
       remoteToggleItem.state = .mixed
@@ -1076,10 +1171,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     var modes: [String] = []
-    if engine.autoPrefillEnabled { modes.append("自动预填") }
-    if engine.autoApproveEnabled { modes.append("自动审批") }
+    if axTrusted && autoPrefillEnabled { modes.append("自动预填") }
+    if axTrusted && autoApproveEnabled { modes.append("自动审批") }
     if remoteState != nil { modes.append("远程 MCP") }
-    let summary = modes.isEmpty ? "已暂停" : modes.joined(separator: " + ")
+    let summary: String
+    if !modes.isEmpty {
+      summary = modes.joined(separator: " + ")
+    } else if !axTrusted {
+      summary = "待授权（可先用远程 MCP）"
+    } else {
+      summary = "已暂停"
+    }
     headerItem.title = "Gemini Shell Bridge · \(summary)"
     statusItem.button?.toolTip = "Gemini Shell Bridge (\(summary))"
     if let btn = statusItem.button {
@@ -1158,23 +1260,52 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
   }
 
-  @objc private func togglePrefill() {
-    engine.autoPrefillEnabled.toggle()
-    UserDefaults.standard.set(engine.autoPrefillEnabled, forKey: "GSBAutoPrefillEnabled")
-    fputs("[\(ts())] [menu] autoPrefill=\(engine.autoPrefillEnabled)\n", stderr)
+  @objc private func requestAccessibilityPermission() {
+    fputs("[\(ts())] [menu] requesting Accessibility permission prompt\n", stderr)
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    let nowTrusted = AXIsProcessTrustedWithOptions(opts)
+    if nowTrusted {
+      axTrusted = true
+      axWatchDeadline = nil
+      fputs("[\(ts())] approver_trust=true\n", stderr)
+      activateAxEngine()
+      refreshUI()
+      return
+    }
+    axWatchDeadline = Date().addingTimeInterval(120)
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+      NSWorkspace.shared.open(url)
+    }
     refreshUI()
-    if engine.autoPrefillEnabled {
-      engine.scanAllNow()
+  }
+
+  @objc private func togglePrefill() {
+    guard axTrusted else {
+      requestAccessibilityPermission()
+      return
+    }
+    autoPrefillEnabled.toggle()
+    engine?.autoPrefillEnabled = autoPrefillEnabled
+    UserDefaults.standard.set(autoPrefillEnabled, forKey: "GSBAutoPrefillEnabled")
+    fputs("[\(ts())] [menu] autoPrefill=\(autoPrefillEnabled)\n", stderr)
+    refreshUI()
+    if autoPrefillEnabled {
+      engine?.scanAllNow()
     }
   }
 
   @objc private func toggleApprove() {
-    engine.autoApproveEnabled.toggle()
-    UserDefaults.standard.set(engine.autoApproveEnabled, forKey: "GSBAutoApproveEnabled")
-    fputs("[\(ts())] [menu] autoApprove=\(engine.autoApproveEnabled)\n", stderr)
+    guard axTrusted else {
+      requestAccessibilityPermission()
+      return
+    }
+    autoApproveEnabled.toggle()
+    engine?.autoApproveEnabled = autoApproveEnabled
+    UserDefaults.standard.set(autoApproveEnabled, forKey: "GSBAutoApproveEnabled")
+    fputs("[\(ts())] [menu] autoApprove=\(autoApproveEnabled)\n", stderr)
     refreshUI()
-    if engine.autoApproveEnabled {
-      engine.scanAllNow()
+    if autoApproveEnabled {
+      engine?.scanAllNow()
     }
   }
 
@@ -1214,7 +1345,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   }
 
   @objc private func scanNow() {
-    engine.scanAllNow()
+    engine?.scanAllNow()
   }
 
   @objc private func openLog() {
@@ -1252,13 +1383,6 @@ func runApproverMode() -> Never {
   let trusted = AXIsProcessTrusted()
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
 
-  if !trusted {
-    // Stay idle without spamming prompts; cli.py restarts us every 2s to pick up a fresh TCC token.
-    while true {
-      sleep(60)
-    }
-  }
-
   let defaults = UserDefaults.standard
   let autoPrefill = defaults.object(forKey: "GSBAutoPrefillEnabled") as? Bool ?? true
   let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? true
@@ -1266,37 +1390,24 @@ func runApproverMode() -> Never {
     ?? defaults.string(forKey: "GSBAutoPrefillText")
     ?? "@Gemini Shell Bridge "
 
-  fputs(
-    "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver autoPrefill=\(autoPrefill) autoApprove=\(autoApprove)\n",
-    stderr
-  )
-
-  // Watchdog: exit if Accessibility IPC genuinely deadlocks for >15s; launchd KeepAlive restarts cleanly.
-  let heartbeat = Heartbeat()
-  let watchdog = Thread {
-    while true {
-      sleep(2)
-      if heartbeat.age() > 15 {
-        fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
-        Darwin._exit(3)
-      }
-    }
+  if !trusted {
+    fputs(
+      "[\(ts())] GeminiShellBridge menubar started in degraded mode (trusted=false; remote MCP ready, click menu bar to grant Accessibility)\n",
+      stderr
+    )
   }
-  watchdog.start()
 
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
 
-  let engine = ApproverEngine(
-    heartbeat: heartbeat,
+  let statusBar = StatusBarController(
     autoApproveEnabled: autoApprove,
     autoPrefillEnabled: autoPrefill,
-    prefillText: prefix
+    prefillText: prefix,
+    axTrusted: trusted
   )
-  let statusBar = StatusBarController(engine: engine)
-  engine.start()
 
-  withExtendedLifetime((engine, statusBar)) {
+  withExtendedLifetime(statusBar) {
     app.run()
   }
   exit(0)

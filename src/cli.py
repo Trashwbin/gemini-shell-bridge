@@ -213,8 +213,12 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
             return True
 
         print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
-        print("  1. System Settings -> Privacy & Security -> Accessibility", file=sys.stderr)
-        print(f"  2. Enable '{config.APP_BUNDLE_NAME}' in the list (or click '+' to add {config.APP_BUNDLE})", file=sys.stderr)
+        print("  1. System Settings -> Privacy & Security -> Accessibility (opened automatically)", file=sys.stderr)
+        print(
+            f"  2. macOS auto-registers '{config.APP_BUNDLE_NAME}' in the list via the system prompt — "
+            "just toggle its switch ON (no drag-and-drop needed).",
+            file=sys.stderr,
+        )
         print(
             "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
             file=sys.stderr,
@@ -551,22 +555,28 @@ def ensure_installed_for_launch() -> bool:
     return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True) == 0
 
 
-def try_start_menubar_assistant() -> bool:
-    """Best-effort start of the unified menubar assistant without blocking launch if Accessibility is not yet granted."""
+def try_start_menubar_assistant() -> tuple[bool, bool]:
+    """Start the unified menubar assistant without blocking launch.
+
+    Returns (started, ax_trusted). Even when Accessibility is not yet granted, the menubar
+    assistant stays running so remote MCP controls work and the user can click inside the
+    menu bar to trigger the native Accessibility prompt on demand.
+    """
     if not config.APP_BIN.exists() or not config.APPROVER_PLIST.exists():
-        return False
+        return False, False
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
     try:
         restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
     except Exception:
-        return False
+        return False, False
     trusted, _ = wait_for_log_trust(offset, timeout=3.0)
     if trusted is True:
-        return True
-    bootout_agent(config.APPROVER_LABEL)
-    return False
+        return True, True
+    if trusted is False or agent_running(config.APPROVER_LABEL):
+        return True, False
+    return False, False
 
 
 def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
@@ -578,6 +588,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         return 1
 
     approver_started = False
+    approver_ax_trusted = False
     registered_readonly = False
     try:
         config.LEGACY_APPROVER_PLIST.unlink(missing_ok=True)
@@ -586,8 +597,9 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
             if not require_approver_accessibility():
                 return 1
             approver_started = True
+            approver_ax_trusted = True
         else:
-            approver_started = try_start_menubar_assistant()
+            approver_started, approver_ax_trusted = try_start_menubar_assistant()
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -601,11 +613,13 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
             print("  full disk: granted")
 
         if dangerous:
-            print(f"  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
+            print("  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
+        elif approver_started and approver_ax_trusted:
+            print("  assistant: ACTIVE in menu bar (auto-prefill ON, auto-approve OFF — toggle anytime in menu bar)")
         elif approver_started:
-            print(f"  assistant: ACTIVE in menu bar (auto-prefill ON, auto-approve OFF — toggle anytime in menu bar)")
+            print("  assistant: ACTIVE in menu bar (remote MCP ready; click menu bar to grant Accessibility for auto-prefill/approve)")
         else:
-            print("  assistant: off (grant Accessibility to GeminiShellBridge.app for menu bar auto-prefill/auto-approve)")
+            print("  assistant: off (run ./gemini install to set up the menu bar assistant)")
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
@@ -653,7 +667,8 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
             approver_started_here = not approver_was_loaded
         elif not agent_running(config.APPROVER_LABEL):
             set_assistant_pref("GSBAutoApproveEnabled", False)
-            approver_started_here = try_start_menubar_assistant()
+            started_mb, _ = try_start_menubar_assistant()
+            approver_started_here = started_mb
 
         bootstrap_agent(config.HELPER_LABEL, config.HELPER_PLIST)
         if not wait_for_helper_socket(timeout=5.0):
@@ -742,7 +757,12 @@ def cmd_status() -> int:
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
     print(f"full disk : {fda_text}")
-    print(f"approver  : {'ACTIVE (full-access mode)' if approver_ok else 'off (safe mode)'}")
+    approver_label = (
+        "ACTIVE (menu bar + Accessibility)"
+        if approver_ok and trusted is True
+        else ("ACTIVE (menu bar only; Accessibility not granted)" if approver_ok else "off")
+    )
+    print(f"approver  : {approver_label}")
     print(f"ax trust  : {trust_text}")
     if sock_ok:
         info = ping.get("info") or {}
