@@ -86,6 +86,16 @@ class TestRemoteHelpers(unittest.TestCase):
         self.assertIn("localhost", no_proxy_items)
         self.assertIn("::1", no_proxy_items)
 
+    def test_app_info_plist_version_matches_config(self) -> None:
+        import plistlib
+        with open(REPO_DIR / "app" / "Info.plist", "rb") as f:
+            pl = plistlib.load(f)
+        self.assertEqual(
+            pl.get("CFBundleShortVersionString"),
+            config.APP_VERSION,
+            "app/Info.plist CFBundleShortVersionString must match src/config.py APP_VERSION to avoid rebuild/TCC reset loops",
+        )
+
     def test_cli_remote_alias_parser(self) -> None:
         parser = cli.build_parser()
         a1 = parser.parse_args(["remote", "--fixed", "--url", "https://mcp.example.com", "--port", "18765", "--save"])
