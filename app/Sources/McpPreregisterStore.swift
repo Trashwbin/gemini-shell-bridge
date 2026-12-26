@@ -26,6 +26,7 @@ struct McpPreregisterConfig: Codable {
   var mcps: [McpPreregisterEntry]
   var conversations: [String: [String: Int]]
   var conversationUpdatedAt: [String: Double]
+  var discoveredRemoteMcps: [String]
 
   enum CodingKeys: String, CodingKey {
     case version
@@ -34,6 +35,7 @@ struct McpPreregisterConfig: Codable {
     case mcps
     case conversations
     case conversationUpdatedAt = "conversation_updated_at"
+    case discoveredRemoteMcps = "discovered_remote_mcps"
   }
 
   init(
@@ -42,7 +44,8 @@ struct McpPreregisterConfig: Codable {
     mode: McpPreregisterMode = .onSend,
     mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)],
     conversations: [String: [String: Int]] = [:],
-    conversationUpdatedAt: [String: Double] = [:]
+    conversationUpdatedAt: [String: Double] = [:],
+    discoveredRemoteMcps: [String] = []
   ) {
     self.version = version
     self.enabled = enabled
@@ -50,6 +53,7 @@ struct McpPreregisterConfig: Codable {
     self.mcps = mcps
     self.conversations = conversations
     self.conversationUpdatedAt = conversationUpdatedAt
+    self.discoveredRemoteMcps = discoveredRemoteMcps
   }
 
   init(from decoder: Decoder) throws {
@@ -61,6 +65,7 @@ struct McpPreregisterConfig: Codable {
       ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)]
     conversations = try c.decodeIfPresent([String: [String: Int]].self, forKey: .conversations) ?? [:]
     conversationUpdatedAt = try c.decodeIfPresent([String: Double].self, forKey: .conversationUpdatedAt) ?? [:]
+    discoveredRemoteMcps = try c.decodeIfPresent([String].self, forKey: .discoveredRemoteMcps) ?? []
   }
 }
 
@@ -254,6 +259,25 @@ final class McpPreregisterStore {
     }
     saveToDiskLocked()
     fputs("[\(ts())] [preregister] bumped all MCP epochs (count=\(config.mcps.count))\n", stderr)
+  }
+
+  func setDiscoveredRemoteMcps(_ names: [String]) {
+    lock.lock()
+    defer { lock.unlock() }
+    reloadIfChangedLocked()
+    var seen = Set<String>()
+    var cleaned: [String] = []
+    for raw in names {
+      let c = Self.cleanMcpName(raw)
+      guard !c.isEmpty else { continue }
+      let key = c.lowercased()
+      if seen.insert(key).inserted {
+        cleaned.append(c)
+      }
+    }
+    config.discoveredRemoteMcps = cleaned.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    saveToDiskLocked()
+    fputs("[\(ts())] [preregister] cached \(cleaned.count) discovered remote MCP(s)\n", stderr)
   }
 
   // MARK: - Mention / Diff / Accounting

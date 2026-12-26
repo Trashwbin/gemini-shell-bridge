@@ -14,6 +14,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
   private let statusItem: NSStatusItem
   private let preregisterStore = McpPreregisterStore.shared
+  private var preregisterPanel: McpPreregisterPanelController?
   private let prefillText: String
   private var autoPrefillEnabled: Bool
   private var autoApproveEnabled: Bool
@@ -33,8 +34,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     action: #selector(togglePrefill),
     keyEquivalent: ""
   )
+  private let preregisterManagerItem = NSMenuItem(
+    title: "管理预注册 MCP（扫描本地/远端）…",
+    action: #selector(openPreregisterManagerPanel),
+    keyEquivalent: ""
+  )
   private let preregisterConfigItem = NSMenuItem(
-    title: "配置预注册 MCP 列表",
+    title: "快速配置预注册列表",
     action: nil,
     keyEquivalent: ""
   )
@@ -177,10 +183,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     grantAxItem.target = self
     prefillItem.target = self
+    preregisterManagerItem.target = self
     approveItem.target = self
     preregisterConfigItem.submenu = preregisterSubmenu
     menu.addItem(grantAxItem)
     menu.addItem(prefillItem)
+    menu.addItem(preregisterManagerItem)
     menu.addItem(preregisterConfigItem)
     menu.addItem(approveItem)
     menu.addItem(.separator())
@@ -356,12 +364,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     preregisterSubmenu.addItem(.separator())
 
     let addItem = NSMenuItem(
-      title: "添加自定义 MCP…",
-      action: #selector(promptAddCustomPreregisterMcp),
+      title: "打开预注册管理面板（扫描本地/远端）…",
+      action: #selector(openPreregisterManagerPanel),
       keyEquivalent: ""
     )
     addItem.target = self
     preregisterSubmenu.addItem(addItem)
+
+    let manualAddItem = NSMenuItem(
+      title: "手动添加自定义 MCP…",
+      action: #selector(promptAddCustomPreregisterMcp),
+      keyEquivalent: ""
+    )
+    manualAddItem.target = self
+    preregisterSubmenu.addItem(manualAddItem)
 
     let bumpItem = NSMenuItem(
       title: "升级全部 Epoch（老会话下轮重新注册）",
@@ -698,6 +714,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   @objc private func bumpAllPreregisterEpochs() {
     preregisterStore.bumpAllEpochs()
     refreshUI()
+  }
+
+  @objc private func openPreregisterManagerPanel() {
+    if preregisterPanel == nil {
+      preregisterPanel = McpPreregisterPanelController(
+        store: preregisterStore,
+        isTapActiveProvider: { [weak self] in self?.engine?.isSendInterceptorActive ?? false },
+        onChange: { [weak self] in
+          self?.refreshUI()
+          if self?.preregisterStore.isEnabled == true {
+            self?.engine?.scanAllNow()
+          }
+        }
+      )
+    }
+    preregisterPanel?.show()
   }
 
   @objc private func openPreregisterConfigFile() {

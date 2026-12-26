@@ -1377,6 +1377,7 @@ def load_preregister_config(path: Path | None = None) -> dict:
         "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
         "conversations": {},
         "conversation_updated_at": {},
+        "discovered_remote_mcps": [],
     }
     if not target.exists():
         return default
@@ -1394,6 +1395,8 @@ def load_preregister_config(path: Path | None = None) -> dict:
         merged["conversations"] = {}
     if not isinstance(merged.get("conversation_updated_at"), dict):
         merged["conversation_updated_at"] = {}
+    if not isinstance(merged.get("discovered_remote_mcps"), list):
+        merged["discovered_remote_mcps"] = []
     return merged
 
 

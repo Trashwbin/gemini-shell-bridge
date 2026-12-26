@@ -59,11 +59,11 @@ if [ "$COMPILE" = "1" ]; then
   tmp_x86_64="$TMP_DIR/x86_64"
   tmp_out="$TMP_DIR/GeminiShellBridge"
   SWIFT_SRCS=("$DIR"/Sources/*.swift)
-  if swiftc -O -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
-     && swiftc -O -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64" 2>/dev/null; then
+  if swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
+     && swiftc -O -lsqlite3 -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64" 2>/dev/null; then
     lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
   else
-    swiftc -O -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "${SWIFT_SRCS[@]}" -o "$tmp_out"
+    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "${SWIFT_SRCS[@]}" -o "$tmp_out"
   fi
   chmod +x "$tmp_out"
   if [ "$UPDATE_PREBUILT" = "1" ]; then

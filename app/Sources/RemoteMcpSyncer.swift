@@ -590,6 +590,91 @@ enum RemoteMcpSyncer {
       message: "synced \(serverName) to Gemini Mac & Web\(suffix)"
     )
   }
+
+  /// Discover all cloud/remote custom MCP connector display names from Gemini's
+  /// Customize -> Connected Apps page, cache them in McpPreregisterStore, and restore
+  /// the user's original Gemini view and frontmost app.
+  static func discoverRemoteMcps(timeoutSeconds: TimeInterval = 20.0) -> (ok: Bool, names: [String], message: String) {
+    guard AXIsProcessTrusted() else {
+      return (false, [], "Accessibility permission required to scan Gemini Connected Apps")
+    }
+    ApproverEngine.externalUiBusy = true
+    defer { ApproverEngine.externalUiBusy = false }
+
+    let prevFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
+    guard let geminiApp = NSRunningApplication.runningApplications(
+      withBundleIdentifier: "com.google.GeminiMacOS"
+    ).first else {
+      return (false, [], "Gemini Mac App is not running")
+    }
+    let geminiPid = geminiApp.processIdentifier
+    guard let mainWin = findMainWindow(pid: geminiPid) else {
+      return (false, [], "Gemini main window not found")
+    }
+
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    let savedState = AXSupport.captureCurrentView(window: mainWin)
+    var didExpandMore = false
+    defer {
+      AXSupport.restoreView(
+        window: mainWin,
+        saved: savedState.view,
+        didExpandSidebar: savedState.didExpandSidebar,
+        didExpandMore: didExpandMore
+      )
+      if let prev = prevFrontApp, prev.processIdentifier != geminiPid {
+        AXSupport.runOnMainSync { _ = prev.activate() }
+      }
+    }
+
+    guard ensureOnConnectorsPage(window: mainWin, didExpandMore: &didExpandMore) else {
+      return (false, [], "failed to open Gemini Customize -> Connected Apps")
+    }
+
+    // Scroll custom apps list to materialize remote MCP rows (tab_stop_item_row_<32+hex>).
+    AXSupport.bringAppToFront(pid: geminiPid, window: mainWin, app: geminiApp)
+    let groups = AXSupport.findAll(in: mainWin, maxNodes: 600) { AXSupport.axRole($0) == "AXOpaqueProviderGroup" }
+    for g in groups {
+      _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
+    }
+    usleep(140_000)
+
+    var foundNames: [String] = []
+    var seenLower = Set<String>()
+
+    func collectVisibleRemoteRows() {
+      let rows = AXSupport.findAll(in: mainWin, maxNodes: 900) { el in
+        guard AXSupport.axRole(el) == "AXButton" else { return false }
+        let id = AXSupport.axId(el)
+        guard id.hasPrefix("tab_stop_item_row_") else { return false }
+        let suffix = String(id.dropFirst("tab_stop_item_row_".count))
+        return suffix.count >= 32 && suffix.allSatisfy { $0.isHexDigit }
+      }
+      for row in rows {
+        let lbl = AXSupport.axLabel(row).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lbl.isEmpty else { continue }
+        let key = lbl.lowercased()
+        if seenLower.insert(key).inserted {
+          foundNames.append(lbl)
+        }
+      }
+    }
+
+    collectVisibleRemoteRows()
+    if let fr = AXSupport.axFrame(mainWin) {
+      let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
+      for _ in 0..<5 {
+        if Date() >= deadline { break }
+        AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 3)
+        usleep(160_000)
+        collectVisibleRemoteRows()
+      }
+    }
+
+    foundNames.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    McpPreregisterStore.shared.setDiscoveredRemoteMcps(foundNames)
+    return (true, foundNames, "发现 \(foundNames.count) 个远端 MCP")
+  }
 }
 
 func runSyncRemoteMcpMode(args: [String]) -> Never {
