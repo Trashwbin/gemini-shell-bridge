@@ -28,14 +28,17 @@ func isConsentDetail(_ text: String) -> Bool {
     || text.contains("正在等待输入") || text.contains("需要输入内容")
 }
 
-let scanAttrs: CFArray = [
+let scanMetaAttrs: CFArray = [
   kAXRoleAttribute as CFString,
   kAXIdentifierAttribute as CFString,
   kAXDescriptionAttribute as CFString,
   kAXTitleAttribute as CFString,
+  kAXEnabledAttribute as CFString,
+] as CFArray
+
+let scanChildAttrs: CFArray = [
   kAXChildrenAttribute as CFString,
   kAXVisibleChildrenAttribute as CFString,
-  kAXEnabledAttribute as CFString,
 ] as CFArray
 
 let cardAttrs: CFArray = [
@@ -51,7 +54,6 @@ struct ScanNode {
   let identifier: String
   let description: String
   let title: String
-  let children: [AXUIElement]
   let enabled: Bool
 
   var texts: [String] {
@@ -68,28 +70,39 @@ struct CardNode {
   let children: [AXUIElement]
 }
 
+/// Fetch lightweight node metadata ONLY (never queries kAXChildrenAttribute so pruned subtrees
+/// like sidebar AXOutline are never forced to re-materialize virtualized rows).
 func fetchScanNode(_ element: AXUIElement) -> ScanNode? {
   var rawValues: CFArray?
   let err = AXUIElementCopyMultipleAttributeValues(
-    element, scanAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
+    element, scanMetaAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
   )
-  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 7 else {
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 5 else {
     return nil
   }
-  let allChildren = (arr[4] as? [AXUIElement]) ?? []
-  let visibleChildren = (arr[5] as? [AXUIElement]) ?? []
-  let effectiveChildren = (!visibleChildren.isEmpty && visibleChildren.count < allChildren.count)
-    ? visibleChildren
-    : allChildren
-  let enabled = (arr[6] as? Bool) ?? true
+  let enabled = (arr[4] as? Bool) ?? true
   return ScanNode(
     role: (arr[0] as? String) ?? "",
     identifier: (arr[1] as? String) ?? "",
     description: (arr[2] as? String) ?? "",
     title: (arr[3] as? String) ?? "",
-    children: effectiveChildren,
     enabled: enabled
   )
+}
+
+func fetchScanChildren(_ element: AXUIElement) -> [AXUIElement] {
+  var rawValues: CFArray?
+  let err = AXUIElementCopyMultipleAttributeValues(
+    element, scanChildAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
+  )
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 2 else {
+    return []
+  }
+  let allChildren = (arr[0] as? [AXUIElement]) ?? []
+  let visibleChildren = (arr[1] as? [AXUIElement]) ?? []
+  return (!visibleChildren.isEmpty && visibleChildren.count < allChildren.count)
+    ? visibleChildren
+    : allChildren
 }
 
 func fetchCardNode(_ element: AXUIElement) -> CardNode? {

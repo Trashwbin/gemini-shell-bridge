@@ -407,7 +407,11 @@ final class ApproverEngine {
         return
       }
 
-      for child in node.children.reversed() {
+      // Skip fetching children for leaf roles or when budget is exhausted.
+      if visited >= nodeBudget || node.role == (kAXStaticTextRole as String) || node.role == (kAXImageRole as String) {
+        return
+      }
+      for child in fetchScanChildren(el).reversed() {
         if visited >= nodeBudget { return }
         if !autoApproveEnabled && foundComposer != nil { return }
         if clicked && (!allowPrefill || !autoPrefillEnabled || foundComposer != nil) { return }
