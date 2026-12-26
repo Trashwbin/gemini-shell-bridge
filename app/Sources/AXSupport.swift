@@ -684,6 +684,45 @@ enum AXSupport {
     return nil
   }
 
+  /// Trigger Gemini's native View -> Reload menu item purely via AX (never steals focus)
+  /// so cloud/mobile/web conversations sync immediately into the background Mac App sidebar.
+  @discardableResult
+  static func triggerMenuReloadInBackground(pid: pid_t) -> Bool {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+    var mbRaw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbRaw) == .success,
+          let mbObj = mbRaw,
+          CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+      return false
+    }
+    let menuBar = unsafeBitCast(mbObj, to: AXUIElement.self)
+    for barItem in axChildren(menuBar) {
+      let barTitle = axTitle(barItem)
+      if barTitle == "Apple" || barTitle == "帮助" || barTitle == "Help" { continue }
+      for submenu in axChildren(barItem) {
+        for mi in axChildren(submenu) {
+          let title = axTitle(mi).trimmingCharacters(in: .whitespacesAndNewlines)
+          if title == "重新加载" || title == "Reload" {
+            guard axEnabled(mi) else { return false }
+            let err = AXUIElementPerformAction(mi, kAXPressAction as CFString)
+            return err == .success || err.rawValue == -25200 || err.rawValue == -25205
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  /// Pure-AX scroll of the sidebar outline to the top without activating the app or moving the cursor.
+  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) {
+    guard let outline = findOutlineShallow(in: window) else { return }
+    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
+    if let parent = parentOf(outline), axRole(parent) == "AXScrollArea" {
+      _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
+    }
+  }
+
   /// Pure-background restore after millisecond background approval sweep (never steals focus).
   /// Verifies the target conversation actually switched back (tolerating SwiftUI's spurious -25200/-25205 AXPress codes).
   static func restoreActiveViewInBackground(window: AXUIElement, saved: SavedGeminiView) {

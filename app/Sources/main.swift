@@ -132,6 +132,16 @@ case "ax-prompt":
   runPermissionPromptMode(kind: .accessibility, required: cliArgs.contains("--required"))
 case "sync-remote-mcp":
   runSyncRemoteMcpMode(args: Array(cliArgs.dropFirst()))
+case "agent-dispatch":
+  runAgentDispatchMode(args: Array(cliArgs.dropFirst()))
+case "agent-send":
+  runAgentSendMode(args: Array(cliArgs.dropFirst()))
+case "agent-delete":
+  runAgentDeleteMode(args: Array(cliArgs.dropFirst()))
+case "agent-probe":
+  runAgentProbeMode(args: Array(cliArgs.dropFirst()))
+case "agent-stop":
+  runAgentStopMode(args: Array(cliArgs.dropFirst()))
 case "approver":
   runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
 case nil:
@@ -151,7 +161,7 @@ case nil:
   runApproverMode(openPanelOnLaunch: true, defaultAutoApproveIfUnset: false)
 default:
   fputs(
-    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | --check]\n",
+    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | --check]\n",
     stderr
   )
   exit(2)

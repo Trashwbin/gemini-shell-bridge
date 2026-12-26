@@ -33,7 +33,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import bridge_http, config, registrar  # noqa: E402
+from src import agent_mcp, agent_runner, bridge_http, config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -166,6 +166,11 @@ def compute_runtime_sha(root: Path | None = None) -> str | None:
     tpl_dir = base / "templates"
     if tpl_dir.is_dir():
         for p in sorted(tpl_dir.glob("*.plist")):
+            if p.is_file():
+                rel_paths.append(p.relative_to(base).as_posix())
+    skill_dir = base / "skills"
+    if skill_dir.is_dir():
+        for p in sorted(skill_dir.rglob("*")):
             if p.is_file():
                 rel_paths.append(p.relative_to(base).as_posix())
     if not rel_paths:
@@ -1803,6 +1808,210 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_agent(args: argparse.Namespace) -> int:
+    action = getattr(args, "agent_action", None) or "status"
+    as_json = bool(getattr(args, "json_out", False))
+
+    if action == "mcp":
+        return agent_mcp.main()
+
+    if action == "_monitor":
+        tid = getattr(args, "task_id", "")
+        if not tid:
+            print("error: missing task_id for _monitor", file=sys.stderr)
+            return 2
+        return agent_runner.run_monitor(tid)
+
+    if action == "run":
+        prompt_text = getattr(args, "prompt", "") or ""
+        prompt_file = getattr(args, "prompt_file", None)
+        if prompt_file:
+            prompt_text = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+        if not prompt_text.strip():
+            print("error: provide a prompt argument or --prompt-file", file=sys.stderr)
+            return 2
+        mcps = None
+        raw_mcps = getattr(args, "mcps", None)
+        if raw_mcps:
+            mcps = [m.strip() for m in str(raw_mcps).split(",") if m.strip()]
+        res = agent_runner.spawn_task(
+            workspace_dir=getattr(args, "dir", None) or os.getcwd(),
+            prompt=prompt_text,
+            role=getattr(args, "role", "") or "",
+            model=getattr(args, "model", None),
+            mcps=mcps,
+            cleanup=getattr(args, "cleanup", None),
+            timeout_min=getattr(args, "timeout_min", None),
+            on_done=getattr(args, "on_done", "") or "",
+        )
+        if res.get("ok") and bool(getattr(args, "wait", False)):
+            res = agent_runner.wait_for_task(str(res["task_id"]))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('error') or res.get('message')}", file=sys.stderr)
+                return 1
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')}")
+            print(f"conv_id     : {res.get('conv_id')}")
+            print(f"cleanup     : {res.get('cleanup_policy')}")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("result"):
+                print("\n" + str(res["result"]))
+        return 0 if res.get("ok") else 1
+
+    if action == "send":
+        tid = getattr(args, "task_id", "")
+        msg = getattr(args, "message", "") or ""
+        prompt_file = getattr(args, "prompt_file", None)
+        if prompt_file:
+            msg = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+        if not tid or not msg.strip():
+            print("error: usage: gsb agent send <task_id> <message>", file=sys.stderr)
+            return 2
+        res = agent_runner.send_followup(
+            task_id=tid,
+            message=msg,
+            timeout_min=getattr(args, "timeout_min", None),
+            on_done=getattr(args, "on_done", "") or "",
+        )
+        if res.get("ok") and bool(getattr(args, "wait", False)):
+            res = agent_runner.wait_for_task(tid)
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('error') or res.get('message')}", file=sys.stderr)
+                return 1
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')}")
+            print(f"turn        : {res.get('turn')}")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("result"):
+                print("\n" + str(res["result"]))
+        return 0 if res.get("ok") else 1
+
+    if action == "status":
+        tid = getattr(args, "task_id", None)
+        res = agent_runner.get_status(task_id=tid, include_all=bool(getattr(args, "all", False)))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"error: {res.get('error')}", file=sys.stderr)
+            return 1
+        if tid:
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')} (outcome={res.get('outcome') or '-'})")
+            print(f"conv_id     : {res.get('conv_id') or '-'}")
+            print(f"role        : {res.get('role') or '-'}")
+            print(f"dir         : {res.get('dir') or '-'}")
+            print(f"cleanup     : {res.get('cleanup_policy')}")
+            print(f"elapsed     : {res.get('elapsed_seconds')}s")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("error"):
+                print(f"error       : {res.get('error')}")
+            if res.get("result"):
+                print("\n--- result ---")
+                print(res["result"])
+        else:
+            items = res.get("tasks") or []
+            if not items:
+                print("No tracked agent tasks.")
+            else:
+                for it in items:
+                    role_s = f" [{it['role']}]" if it.get("role") else ""
+                    print(
+                        f"- {it['task_id']}  {it.get('status'):<10}  "
+                        f"cleanup={it.get('cleanup_policy'):<10}  elapsed={it.get('elapsed_seconds')}s{role_s}"
+                    )
+        return 0
+
+    if action == "close":
+        tid = getattr(args, "task_id", "")
+        if not tid:
+            print("error: usage: gsb agent close <task_id>", file=sys.stderr)
+            return 2
+        res = agent_runner.close_task(
+            task_id=tid,
+            purge_files=bool(getattr(args, "purge_files", False)),
+            allow_selected=bool(getattr(args, "force", False)),
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res.get("ok"):
+                print(f"closed {tid} ({res.get('delete_status')})")
+            else:
+                print(f"error: {res.get('message') or res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if action == "cleanup":
+        res = agent_runner.cleanup_tasks(
+            all_done=bool(getattr(args, "all_done", False)),
+            older_than=getattr(args, "older_than", None),
+            purge_files=bool(getattr(args, "purge_files", False)),
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"cleanup: checked={res['checked']} cleaned={res['cleaned_count']} "
+                f"skipped={res['skipped_count']} errors={res['error_count']} "
+                f"pruned_disk_dirs={res['pruned_disk_dirs']}"
+            )
+        return 0 if res.get("ok") else 1
+
+    if action == "config":
+        updates: dict[str, object] = {}
+        if getattr(args, "default_cleanup", None) is not None:
+            updates["default_cleanup"] = args.default_cleanup
+        if getattr(args, "default_model", None) is not None:
+            updates["default_model"] = args.default_model
+        if getattr(args, "default_timeout_min", None) is not None:
+            updates["default_timeout_min"] = args.default_timeout_min
+        if getattr(args, "auto_gc", None) is not None:
+            updates["auto_gc_enabled"] = args.auto_gc == "on"
+        if getattr(args, "disk_retention_days", None) is not None:
+            updates["disk_retention_days"] = args.disk_retention_days
+        cfg = agent_runner.save_agent_config(updates) if updates else agent_runner.load_agent_config()
+        if as_json:
+            print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        else:
+            print(f"config file     : {config.AGENT_CONFIG_FILE}")
+            print(f"default_cleanup : {cfg['default_cleanup']}")
+            print(f"default_model   : {cfg['default_model'] or '(current)'}")
+            print(f"timeout_min     : {cfg['default_timeout_min']}m")
+            print(f"auto_gc_enabled : {'on' if cfg['auto_gc_enabled'] else 'off'}")
+            print(f"disk_retention  : {cfg['disk_retention_days']}d")
+        return 0
+
+    if action == "setup":
+        # Ensure ~/.local/bin/gsb exists when installing from standalone .app or repo if absent.
+        if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.exists():
+            try:
+                cmd_install_cli(as_json=False)
+            except Exception:
+                pass
+        clients = getattr(args, "clients", None)
+        res = agent_runner.setup_harnesses(
+            clients=clients if clients else None,
+            remove=bool(getattr(args, "remove", False)),
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"gsb-agent setup ({res['action']}) -> {res['command']}")
+            for cname, detail in res["clients"].items():
+                mark = "OK" if detail["ok"] else "ERR"
+                print(f"  [{mark}] {cname}: {detail['mcp']} | {detail['skill']}")
+        return 0 if res.get("ok") else 1
+
+    print(f"error: unknown agent action {action!r}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     prog_name = os.environ.get("GSB_CLI_PROG") or (
         "gsb" if (sys.argv and os.path.basename(sys.argv[0]) == "gsb") else "./gemini"
@@ -1923,6 +2132,76 @@ def build_parser() -> argparse.ArgumentParser:
         help="Action: status, add <name>, remove <name>, toggle [name], or clear.",
     )
     p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
+
+    p_agent = sub.add_parser(
+        "agent",
+        help="Delegate background subagent tasks to Gemini Mac App with automatic cleanup.",
+    )
+    agent_sub = p_agent.add_subparsers(dest="agent_action")
+
+    p_arun = agent_sub.add_parser("run", help="Spawn a new clean Gemini subagent conversation (async by default).")
+    p_arun.add_argument("prompt", nargs="?", default="", help="Task prompt text (or use --prompt-file).")
+    p_arun.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read task prompt from a file.")
+    p_arun.add_argument("--dir", default=None, help="Target workspace directory (default: current directory).")
+    p_arun.add_argument("--role", default="", help="Short role label (e.g. 'Code Reviewer').")
+    p_arun.add_argument("--model", default=None, help="Optional Gemini model name (e.g. Neon, Hydrogen).")
+    p_arun.add_argument("--mcps", default=None, help="Comma-separated MCP names to @-mention (always includes Gemini Shell Bridge).")
+    p_arun.add_argument("--cleanup", default=None, help="Cleanup policy: auto, after_done, keep, or ttl:<dur> (default ttl:30m).")
+    p_arun.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Hard timeout in minutes (default 15).")
+    p_arun.add_argument("--wait", action="store_true", help="Block until the subagent finishes and print result.")
+    p_arun.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run when the task finishes.")
+    p_arun.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_asend = agent_sub.add_parser("send", help="Send a follow-up message to an existing uncleaned subagent.")
+    p_asend.add_argument("task_id", help="Task ID returned by 'gsb agent run'.")
+    p_asend.add_argument("message", nargs="?", default="", help="Follow-up message text (or use --prompt-file).")
+    p_asend.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read follow-up message from a file.")
+    p_asend.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Timeout override in minutes.")
+    p_asend.add_argument("--wait", action="store_true", help="Block until this turn finishes.")
+    p_asend.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run on completion.")
+    p_asend.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_astatus = agent_sub.add_parser("status", help="Inspect one subagent task or list tracked tasks.")
+    p_astatus.add_argument("task_id", nargs="?", default=None, help="Optional task ID to inspect in detail.")
+    p_astatus.add_argument("--all", action="store_true", help="Include already-cleaned tasks when listing.")
+    p_astatus.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_aclose = agent_sub.add_parser("close", help="Stop (if running) and delete a subagent conversation from sidebar.")
+    p_aclose.add_argument("task_id", help="Task ID to close.")
+    p_aclose.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove ~/.gsb/tasks/<task_id>/.")
+    p_aclose.add_argument("--force", action="store_true", help="Allow deleting even if currently selected in Gemini.")
+    p_aclose.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_aclean = agent_sub.add_parser("cleanup", help="Batch delete finished/expired temporary subagent conversations.")
+    p_aclean.add_argument("--all-done", dest="all_done", action="store_true", help="Delete all finished tasks regardless of TTL.")
+    p_aclean.add_argument("--older-than", dest="older_than", default=None, help="Delete finished tasks older than duration (e.g. 30m).")
+    p_aclean.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove on-disk task directories.")
+    p_aclean.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_acfg = agent_sub.add_parser("config", help="View or update default gsb agent settings.")
+    p_acfg.add_argument("--default-cleanup", dest="default_cleanup", default=None, help="Default policy: after_done, keep, or ttl:<dur>.")
+    p_acfg.add_argument("--default-model", dest="default_model", default=None, help="Default Gemini model name (empty = keep current).")
+    p_acfg.add_argument("--default-timeout-min", dest="default_timeout_min", type=int, default=None, help="Default timeout in minutes.")
+    p_acfg.add_argument("--auto-gc", dest="auto_gc", choices=["on", "off"], default=None, help="Enable or disable 5-minute background GC.")
+    p_acfg.add_argument("--disk-retention-days", dest="disk_retention_days", type=int, default=None, help="Days to retain on-disk task logs.")
+    p_acfg.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    agent_sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server ('gsb-agent').")
+
+    p_asetup = agent_sub.add_parser("setup", help="Register (or remove) gsb-agent MCP & Skill across AI harnesses.")
+    p_asetup.add_argument(
+        "--client",
+        dest="clients",
+        action="append",
+        choices=["antigravity", "claude", "codex", "cursor", "all"],
+        help="Target harness client(s); omit to auto-detect installed harnesses.",
+    )
+    p_asetup.add_argument("--remove", action="store_true", help="Remove gsb-agent MCP & Skill from target clients.")
+    p_asetup.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_amon = agent_sub.add_parser("_monitor", help=argparse.SUPPRESS)
+    p_amon.add_argument("task_id")
+
     return p
 
 
@@ -1970,6 +2249,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_remote(args)
         if cmd == "preregister":
             return cmd_preregister(args)
+        if cmd == "agent":
+            return cmd_agent(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:

@@ -62,7 +62,7 @@
 
 ## 远程 MCP（Gemini Web / Cloudflare Tunnel）
 
-`./gemini remote`（别名 `./gemini remotemcp`）通过本机 `cloudflared` 主动出站隧道提供 Streamable HTTP MCP 入口（`Gemini Shell Bridge Remote`，带项目品牌图标与 `transport: "remote"` 响应标识），经共享分发层 `mcp_core.py` 直连本机唯一的 `bridge_helper.py` / `TerminalManager`，与本地 Gemini Mac App 共用同一个终端会话池。
+`./gemini remote` 通过本机 `cloudflared` 主动出站隧道提供 Streamable HTTP MCP 入口（`Gemini Shell Bridge Remote`，带项目品牌图标与 `transport: "remote"` 响应标识），经共享分发层 `mcp_core.py` 直连本机唯一的 `bridge_helper.py` / `TerminalManager`，与本地 Gemini Mac App 共用同一个终端会话池。
 
 ```sh
 ./gemini remote                               # 默认后台启动 Quick Tunnel，自动 pbcopy 复制 https://<host>/<secret>/mcp
@@ -89,6 +89,21 @@
 
 - **远程 MCP 控制**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接、手动触发「同步到 Gemini（Mac/网页）」或打开远程日志，状态与 CLI 实时同步。已授辅助功能权限且 Gemini 运行中时，开启或轮换远程 MCP 会顺便自动同步到 Gemini。
 - **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击后会自动清除旧签名残留条目并弹出悬浮拖拽卡片，将图标直接拖入「辅助功能」列表即可生效并自动关闭卡片；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
+
+## `gsb agent` 原生 Subagent 引擎
+
+通过 `gsb agent` CLI、`gsb-agent` stdio MCP 与 `gsb-agent` Skill，可将本机已登录的 Gemini Mac App 直接作为 Antigravity / Claude Code / Codex / Cursor 的异步后台 Subagent 引擎：
+
+```sh
+gsb agent setup                                  # 自动探测并注册 gsb-agent MCP 与 Skill
+gsb agent run "审查最近改动" --dir . --cleanup after_done
+gsb agent status [task_id]                       # 查看任务进度与内联结果（<=24 KB 直接返回）
+gsb agent send <task_id> "继续补充边界测试"      # 同会话异步追问并重置 TTL
+gsb agent close <task_id>                        # 停止并从侧边栏删除临时对话
+gsb agent cleanup --all-done                     # 批量清理已结束的临时 Subagent 对话
+```
+
+- **零复用槽 & 自动清理**：每次派单自动创建干净新对话并联动 `McpPreregisterStore` 预注册 `@` 列表，任务包落盘在 `~/.gsb/tasks/<task_id>/`（零空格短路径、不污染目标仓库）；支持任务级（`after_done` / 默认 `ttl:30m` / `keep`）、调用方显式 `close`/`cleanup` 与常驻助手 5 分钟后台 GC 三层自动清理（仅删除账本白名单内非当前选中的精确 `conv_id`）。
 
 ## 社区
 

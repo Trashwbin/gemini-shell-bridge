@@ -173,7 +173,15 @@ func isAlwaysAllowLabel(_ text: String) -> Bool {
 func isNeedsAttentionSidebarLabel(_ text: String) -> Bool {
   if text.isEmpty { return false }
   let lower = text.lowercased()
-  return text.contains("需要注意") || lower.contains("needs attention")
+  return text.contains("需要注意")
+    || text.contains("需要批准")
+    || text.contains("等待批准")
+    || text.contains("等待你输入")
+    || text.contains("等待输入")
+    || lower.contains("needs attention")
+    || lower.contains("needs approval")
+    || lower.contains("waiting for approval")
+    || lower.contains("action required")
 }
 
 func matchesAllowLabel(_ text: String) -> Bool {

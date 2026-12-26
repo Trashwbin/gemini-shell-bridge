@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Zero-dependency stdio JSON-RPC MCP Server (`gsb-agent`) for native Gemini subagent delegation.
+
+Exposes 5 async-first tools aligned with modern harness primitives:
+- `spawn`:  create a clean Gemini conversation, dispatch asynchronously (~3s return)
+- `send`:   follow up inside an uncleaned task conversation asynchronously (~3s return)
+- `status`: inspect one task (with <=24 KB inline result) or list active/uncleaned tasks
+- `close`:  stop (if running) and delete a task's temporary sidebar conversation
+- `cleanup`: batch delete finished/expired temporary subagent conversations
+
+Forward-compatible notifications: a lightweight background watcher pushes MCP
+`notifications/message` whenever a task spawned/sent in this MCP session enters a terminal state.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from typing import Any
+
+from src import agent_runner, config
+
+AGENT_MCP_SERVER_NAME = "gsb-agent"
+AGENT_MCP_INSTRUCTIONS = (
+    "Delegate independent coding, review, test-writing, or research tasks to the local Gemini Mac App "
+    "as clean slotless background subagents. `spawn` and `send` are purely asynchronous (~3s return) "
+    "and immediately return `status='running'` with `task_id`, `conv_id`, and `result_path`. "
+    "Never spin-poll; check progress with `status(task_id)` every ~60s (or via a timer/schedule). "
+    "When finished and no further follow-up is needed, call `close(task_id)` to remove the temporary "
+    "sidebar conversation immediately."
+)
+
+
+def get_agent_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "spawn",
+            "description": (
+                "Spawn a new clean Gemini Mac App subagent conversation asynchronously (~3s return). "
+                "Automatically attaches `@Gemini Shell Bridge` (plus any enabled pre-registered MCPs) "
+                "and instructs the subagent to write its structured report to `~/.gsb/tasks/<task_id>/result.md` "
+                "ending with a standalone `DONE` line. Returns immediately with `status='running'`, "
+                "`task_id`, `conv_id`, `result_path`, and `suggested_poll_seconds`."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "dir": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path to the workspace directory the subagent should operate in.",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Clear task brief including scope, constraints, and verification commands.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional short role label (e.g. 'Code Reviewer', 'Test Author').",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional Gemini model name (e.g. 'Neon', 'Hydrogen'); omit to keep current.",
+                    },
+                    "mcps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional explicit MCP names to `@`-mention; always includes Gemini Shell Bridge.",
+                    },
+                    "cleanup": {
+                        "type": "string",
+                        "description": (
+                            "Sidebar auto-cleanup policy: 'auto' (config default, ttl:30m), "
+                            "'after_done' (delete immediately on completion), 'ttl:<dur>' (e.g. 'ttl:30m'), or 'keep'."
+                        ),
+                    },
+                    "timeout_min": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": "Hard timeout in minutes before marking timed_out (default 15).",
+                    },
+                },
+                "required": ["dir", "prompt"],
+            },
+        },
+        {
+            "name": "send",
+            "description": (
+                "Send a follow-up message to an existing uncleaned subagent conversation asynchronously (~3s return). "
+                "Resets the task to `running` and refreshes its cleanup TTL."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Task identifier returned by `spawn`.",
+                    },
+                    "message": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Follow-up prompt or revision instructions.",
+                    },
+                    "timeout_min": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": "Optional timeout override in minutes for this turn.",
+                    },
+                },
+                "required": ["task_id", "message"],
+            },
+        },
+        {
+            "name": "status",
+            "description": (
+                "Instant non-blocking status check. Pass `task_id` to inspect one task (returns inline `result` "
+                "when <=24 KB or truncated 16 KB preview + `result_path` when larger), or omit `task_id` to list tasks."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional specific task_id to inspect.",
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "When listing tasks, include already-cleaned history entries.",
+                    },
+                },
+            },
+        },
+        {
+            "name": "close",
+            "description": (
+                "Stop a subagent (if still running) and delete its temporary conversation from the Gemini sidebar. "
+                "Preserves on-disk `result.md` by default unless `purge_files` is true."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Task identifier to close and remove from Gemini sidebar.",
+                    },
+                    "purge_files": {
+                        "type": "boolean",
+                        "description": "Also delete `~/.gsb/tasks/<task_id>/` on disk (default false).",
+                    },
+                },
+                "required": ["task_id"],
+            },
+        },
+        {
+            "name": "cleanup",
+            "description": (
+                "Batch delete finished or expired temporary `gsb agent` sidebar conversations "
+                "(strictly limited to ledger-tracked conversations; never touches user chats)."
+            ),
+            "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "all_done": {
+                        "type": "boolean",
+                        "description": "Delete all completed/failed/timed_out/cancelled conversations regardless of TTL.",
+                    },
+                    "older_than": {
+                        "type": "string",
+                        "description": "Delete finished conversations older than duration (e.g. '30m', '2h').",
+                    },
+                    "purge_files": {
+                        "type": "boolean",
+                        "description": "Also delete corresponding `~/.gsb/tasks/<task_id>/` directories.",
+                    },
+                },
+            },
+        },
+    ]
+
+
+class AgentMcpServer:
+    """Stateless stdio JSON-RPC MCP server with background completion notifications."""
+
+    def __init__(self, *, stdout_stream=None, watcher_interval: float = 3.0) -> None:
+        self._out = stdout_stream or sys.stdout
+        self._write_lock = threading.Lock()
+        self._watch_lock = threading.Lock()
+        self._watched_tasks: dict[str, int] = {}  # task_id -> watched turn
+        self._stop_event = threading.Event()
+        self._watcher_interval = watcher_interval
+        self._watcher_thread: threading.Thread | None = None
+
+    def _emit(self, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            self._out.write(line)
+            self._out.flush()
+
+    def _watch_task(self, task_id: str, turn: int) -> None:
+        with self._watch_lock:
+            self._watched_tasks[task_id] = turn
+
+    def _watcher_loop(self) -> None:
+        while not self._stop_event.wait(self._watcher_interval):
+            with self._watch_lock:
+                snapshot = dict(self._watched_tasks)
+            if not snapshot:
+                continue
+            try:
+                ledger = agent_runner.load_ledger()
+                tasks = ledger.get("tasks", {})
+            except Exception:
+                continue
+
+            finished_notifs: list[dict[str, Any]] = []
+            for tid, watched_turn in snapshot.items():
+                entry = tasks.get(tid)
+                if not isinstance(entry, dict):
+                    with self._watch_lock:
+                        self._watched_tasks.pop(tid, None)
+                    continue
+                status = str(entry.get("status") or "")
+                cur_turn = int(entry.get("turn") or 1)
+                if cur_turn == watched_turn and status in agent_runner.TERMINAL_STATUSES:
+                    with self._watch_lock:
+                        if self._watched_tasks.get(tid) == watched_turn:
+                            self._watched_tasks.pop(tid, None)
+                    finished_notifs.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/message",
+                            "params": {
+                                "level": "info",
+                                "logger": AGENT_MCP_SERVER_NAME,
+                                "data": {
+                                    "event": "task_finished",
+                                    "task_id": tid,
+                                    "conv_id": entry.get("conv_id") or "",
+                                    "status": status,
+                                    "outcome": entry.get("outcome") or "",
+                                    "result_path": entry.get("result_path") or "",
+                                },
+                            },
+                        }
+                    )
+            for notif in finished_notifs:
+                try:
+                    self._emit(notif)
+                except Exception:
+                    return
+
+    def start_watcher(self) -> None:
+        if self._watcher_thread is not None:
+            return
+        t = threading.Thread(target=self._watcher_loop, name="gsb-agent-mcp-watcher", daemon=True)
+        t.start()
+        self._watcher_thread = t
+
+    def stop_watcher(self) -> None:
+        self._stop_event.set()
+
+    def _tool_reply(self, payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": bool(is_error),
+        }
+
+    def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        method = msg.get("method")
+        mid = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # Notifications carry no id and expect no reply.
+        if mid is None:
+            return None
+
+        if method == "initialize":
+            req_ver = params.get("protocolVersion")
+            ver = (
+                req_ver
+                if isinstance(req_ver, str) and req_ver in config.SUPPORTED_MCP_PROTOCOL_VERSIONS
+                else config.SUPPORTED_MCP_PROTOCOL_VERSIONS[0]
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": ver,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "logging": {},
+                    },
+                    "serverInfo": {
+                        "name": AGENT_MCP_SERVER_NAME,
+                        "title": "GSB Subagent Engine",
+                        "version": config.APP_VERSION,
+                    },
+                    "instructions": AGENT_MCP_INSTRUCTIONS,
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": get_agent_tools()}}
+
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments")
+            if not isinstance(args, dict):
+                args = {}
+            try:
+                result = self._dispatch_tool(name, args)
+                return {"jsonrpc": "2.0", "id": mid, "result": result}
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": self._tool_reply({"ok": False, "error": str(exc)}, is_error=True),
+                }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "spawn":
+            res = agent_runner.spawn_task(
+                workspace_dir=str(args.get("dir") or ""),
+                prompt=str(args.get("prompt") or ""),
+                role=str(args.get("role") or ""),
+                model=args.get("model"),
+                mcps=args.get("mcps") if isinstance(args.get("mcps"), list) else None,
+                cleanup=args.get("cleanup"),
+                timeout_min=args.get("timeout_min"),
+            )
+            if res.get("ok") and res.get("task_id"):
+                self._watch_task(str(res["task_id"]), 1)
+            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+
+        if name == "send":
+            res = agent_runner.send_followup(
+                task_id=str(args.get("task_id") or ""),
+                message=str(args.get("message") or ""),
+                timeout_min=args.get("timeout_min"),
+            )
+            if res.get("ok") and res.get("task_id"):
+                self._watch_task(str(res["task_id"]), int(res.get("turn") or 2))
+            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+
+        if name == "status":
+            tid = args.get("task_id")
+            res = agent_runner.get_status(
+                task_id=str(tid).strip() if tid else None,
+                include_all=bool(args.get("all", False)),
+            )
+            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+
+        if name == "close":
+            res = agent_runner.close_task(
+                task_id=str(args.get("task_id") or ""),
+                purge_files=bool(args.get("purge_files", False)),
+            )
+            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+
+        if name == "cleanup":
+            res = agent_runner.cleanup_tasks(
+                all_done=bool(args.get("all_done", False)),
+                older_than=args.get("older_than"),
+                purge_files=bool(args.get("purge_files", False)),
+            )
+            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+
+        return self._tool_reply({"ok": False, "error": f"unknown tool: {name}"}, is_error=True)
+
+    def serve_stdio(self) -> int:
+        self.start_watcher()
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    self._emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Parse error"},
+                        }
+                    )
+                    continue
+                if not isinstance(msg, dict):
+                    self._emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request"},
+                        }
+                    )
+                    continue
+                reply = self.handle_message(msg)
+                if reply is not None:
+                    self._emit(reply)
+        finally:
+            self.stop_watcher()
+        return 0
+
+
+def main() -> int:
+    return AgentMcpServer().serve_stdio()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

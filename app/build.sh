@@ -136,6 +136,10 @@ cp "$REPO_ROOT/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gemini-shell-bridge-mc
 cp "$REPO_ROOT/bin/gsb" "$RUNTIME/bin/gsb"
 chmod +x "$RUNTIME/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gsb"
 cp "$REPO_ROOT"/templates/*.plist "$RUNTIME/templates/"
+if [ -d "$REPO_ROOT/skills" ]; then
+  mkdir -p "$RUNTIME/skills"
+  cp -R "$REPO_ROOT"/skills/* "$RUNTIME/skills/"
+fi
 
 RUNTIME_SHA="$(python3 - "$RUNTIME" <<'PY'
 import hashlib, sys

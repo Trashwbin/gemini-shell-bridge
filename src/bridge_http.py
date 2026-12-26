@@ -302,6 +302,60 @@ class RemoteMcpRuntime:
         self.active_lock = threading.Lock()
         self.active_socks: set[socket.socket] = set()
         self.png_icon, self.ico_icon = _load_icon_assets()
+        self._hint_lock = threading.Lock()
+        self._last_tools_call_mono = 0.0
+        self._hint_timers: list[threading.Timer] = []
+
+    def _cancel_hint_timers_locked(self) -> None:
+        for t in self._hint_timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        self._hint_timers.clear()
+
+    def _touch_remote_approval_hint(self, expected_after_mono: float) -> None:
+        if self.shutdown_event.is_set():
+            return
+        with self._hint_lock:
+            if self._last_tools_call_mono >= expected_after_mono:
+                return
+        try:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = config.REMOTE_APPROVAL_HINT_FILE.with_suffix(f".{os.getpid()}.tmp")
+            payload = f"{time.time():.3f}\n".encode("utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            os.replace(tmp, config.REMOTE_APPROVAL_HINT_FILE)
+        except OSError:
+            pass
+
+    def note_remote_tools_list(self) -> None:
+        """Schedule lightweight approval hints if tools/list is not followed quickly by tools/call.
+
+        When a user invokes Gemini Shell Bridge Remote from mobile/web on a newly synced connector,
+        Gemini cloud fetches tools/list and pauses on the consent card before issuing tools/call.
+        Touching REMOTE_APPROVAL_HINT_FILE signals the local ApproverEngine to silently reload the
+        background Gemini Mac App sidebar and approve the card within seconds.
+        """
+        if self.shutdown_event.is_set():
+            return
+        now_mono = time.monotonic()
+        with self._hint_lock:
+            self._cancel_hint_timers_locked()
+            for delay in (1.5, 6.5):
+                t = threading.Timer(delay, self._touch_remote_approval_hint, args=(now_mono,))
+                t.daemon = True
+                self._hint_timers.append(t)
+                t.start()
+
+    def note_remote_tools_call(self) -> None:
+        with self._hint_lock:
+            self._last_tools_call_mono = time.monotonic()
+            self._cancel_hint_timers_locked()
 
     def build_icons(self) -> list[dict]:
         if not self.png_icon or not self.public_origin:
@@ -339,6 +393,8 @@ class RemoteMcpRuntime:
 
     def shutdown_sockets(self) -> None:
         self.shutdown_event.set()
+        with self._hint_lock:
+            self._cancel_hint_timers_locked()
         with self.active_lock:
             socks = list(self.active_socks)
         for s in socks:
@@ -611,10 +667,12 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
             if method == "tools/list":
                 tools = config.get_tools(readonly_auto_allow=False)
                 runtime.audit(f"tools/list count={len(tools)}")
+                runtime.note_remote_tools_list()
                 self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}, sess_hdr)
                 return
 
             if method == "tools/call":
+                runtime.note_remote_tools_call()
                 summary = _summarize_tool_call(params)
                 t0 = time.monotonic()
                 try:

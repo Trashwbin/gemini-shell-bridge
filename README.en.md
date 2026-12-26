@@ -62,7 +62,7 @@ Two terminal tools are exposed to the model (alongside `system.info` for host en
 
 ## Remote MCP (Gemini Web / Cloudflare Tunnel)
 
-`./gemini remote` (alias `./gemini remotemcp`) exposes a Streamable HTTP MCP gateway (`Gemini Shell Bridge Remote`, with app icon metadata and `"transport": "remote"` response tagging) over an outbound `cloudflared` tunnel. It shares `mcp_core.py` and the single host `bridge_helper.py` / `TerminalManager` with the local stdio bridge.
+`./gemini remote` exposes a Streamable HTTP MCP gateway (`Gemini Shell Bridge Remote`, with app icon metadata and `"transport": "remote"` response tagging) over an outbound `cloudflared` tunnel. It shares `mcp_core.py` and the single host `bridge_helper.py` / `TerminalManager` with the local stdio bridge.
 
 ```sh
 ./gemini remote                               # Background Quick Tunnel, copies https://<host>/<secret>/mcp via pbcopy
@@ -87,6 +87,21 @@ Running `./gemini` keeps the **Gemini Shell Bridge** icon available in the macOS
 
 - **Remote MCP controls (no Accessibility required)**: toggle remote MCP on/off (automatically uses `--fixed` if saved, otherwise Quick Tunnel), copy URL, rotate secret path, or open `remote.log`—fully synced with CLI state.
 - **Auto-prefill & auto-approval**: when Accessibility is not yet granted, the menu shows a one-click item to trigger the native macOS Accessibility prompt (which auto-registers the app so you only flip the switch—no drag-and-drop needed) and activates in place once granted; once trusted, toggle `@Gemini Shell Bridge` auto-prefill and consent card auto-approval anytime.
+
+## `gsb agent` Native Subagent Engine
+
+Turn your logged-in local Gemini Mac App into an async-first background subagent engine for Antigravity, Claude Code, Codex, Cursor, or shell scripts via `gsb agent` CLI, `gsb-agent` stdio MCP, and the thin `gsb-agent` Skill:
+
+```sh
+gsb agent setup                                  # Auto-detect and register gsb-agent MCP & Skill
+gsb agent run "Review recent diff" --dir . --cleanup after_done
+gsb agent status [task_id]                       # Instant status & inline result (<=24 KB)
+gsb agent send <task_id> "Check edge cases too"  # Async follow-up in the same conversation
+gsb agent close <task_id>                        # Stop and delete temporary sidebar conversation
+gsb agent cleanup --all-done                     # Batch remove finished temporary subagent chats
+```
+
+- **Slotless & 3-layer auto-cleanup**: every dispatch creates a clean chat with pre-registered `@` MCPs, writes task artifacts to `~/.gsb/tasks/<task_id>/` (zero spaces, clean target git repos), and cleans up temporary sidebar conversations via per-task policy (`after_done` / default `ttl:30m` / `keep`), explicit `close`/`cleanup`, and a 5-minute background GC inside the menubar assistant (strictly ledger-whitelisted exact `conv_id`s, never touching active or user chats).
 
 ## Community
 
