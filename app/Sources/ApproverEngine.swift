@@ -92,6 +92,7 @@ final class ApproverEngine {
 
     // Start CGEventTap pre-send interceptor for silent on_send MCP pre-registration.
     _ = sendInterceptor.start()
+    McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
 
     let livePids = syncObservers()
     for pid in livePids {
@@ -127,6 +128,7 @@ final class ApproverEngine {
       return
     }
     trustRevokedLogged = false
+    McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
     let livePids = syncObservers()
     for pid in livePids {
       scanPid(pid, allowBgSweep: true)

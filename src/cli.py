@@ -1378,6 +1378,7 @@ def load_preregister_config(path: Path | None = None) -> dict:
         "conversations": {},
         "conversation_updated_at": {},
         "discovered_remote_mcps": [],
+        "fingerprints": {},
     }
     if not target.exists():
         return default
@@ -1397,6 +1398,8 @@ def load_preregister_config(path: Path | None = None) -> dict:
         merged["conversation_updated_at"] = {}
     if not isinstance(merged.get("discovered_remote_mcps"), list):
         merged["discovered_remote_mcps"] = []
+    if not isinstance(merged.get("fingerprints"), dict):
+        merged["fingerprints"] = {}
     return merged
 
 

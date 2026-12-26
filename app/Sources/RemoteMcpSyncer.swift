@@ -641,6 +641,7 @@ enum RemoteMcpSyncer {
 
     var foundNames: [String] = []
     var seenLower = Set<String>()
+    var remoteFingerprints: [String: String] = [:]
 
     func collectVisibleRemoteRows() {
       let rows = AXSupport.findAll(in: mainWin, maxNodes: 900) { el in
@@ -653,9 +654,12 @@ enum RemoteMcpSyncer {
       for row in rows {
         let lbl = AXSupport.axLabel(row).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lbl.isEmpty else { continue }
+        let id = AXSupport.axId(row)
+        let hexId = String(id.dropFirst("tab_stop_item_row_".count))
         let key = lbl.lowercased()
         if seenLower.insert(key).inserted {
           foundNames.append(lbl)
+          remoteFingerprints[lbl] = "remote:\(hexId)"
         }
       }
     }
@@ -673,6 +677,7 @@ enum RemoteMcpSyncer {
 
     foundNames.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     McpPreregisterStore.shared.setDiscoveredRemoteMcps(foundNames)
+    McpPreregisterStore.shared.syncFingerprints(remoteFingerprints)
     return (true, foundNames, "发现 \(foundNames.count) 个远端 MCP")
   }
 }

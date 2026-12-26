@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -16,12 +17,44 @@ struct DiscoveredMcpItem: Equatable {
 }
 
 enum McpDiscoveryScanner {
+  private static let localStorePath =
+    NSHomeDirectory() + "/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
+  private static let mtimeLock = NSLock()
+  private static var lastCheckedStoreMtime: Date?
+
   private static func dataDirURL() -> URL {
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
       return URL(fileURLWithPath: custom)
     }
     return URL(fileURLWithPath: NSHomeDirectory())
       .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
+  }
+
+  /// Zero-overhead mtime-gated watcher: when Gemini's local MCP store changes (e.g. after `./gemini install`
+  /// updates tool schemas/commands), automatically sync fingerprints and bump epochs on changed MCPs.
+  static func syncLocalFingerprintsIfChanged(store: McpPreregisterStore = .shared, force: Bool = false) {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: localStorePath) else { return }
+    let attrs = try? fm.attributesOfItem(atPath: localStorePath)
+    let walAttrs = try? fm.attributesOfItem(atPath: localStorePath + "-wal")
+    let mainMtime = attrs?[.modificationDate] as? Date ?? .distantPast
+    let walMtime = walAttrs?[.modificationDate] as? Date ?? .distantPast
+    let newest = max(mainMtime, walMtime)
+
+    mtimeLock.lock()
+    if !force, let prev = lastCheckedStoreMtime, newest <= prev {
+      mtimeLock.unlock()
+      return
+    }
+    lastCheckedStoreMtime = newest
+    mtimeLock.unlock()
+
+    let rows = readGeminiLocalStoreRows(path: localStorePath)
+    var fps: [String: String] = [:]
+    for row in rows {
+      fps[row.name] = row.fingerprint
+    }
+    store.syncFingerprints(fps)
   }
 
   /// Scan only Gemini Mac App's own custom MCPs:
@@ -51,11 +84,13 @@ enum McpDiscoveryScanner {
       }
     }
 
-    let storePath = NSHomeDirectory()
-      + "/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
-    for name in readGeminiLocalStoreNames(path: storePath) {
-      appendLocal(name)
+    let localRows = readGeminiLocalStoreRows(path: localStorePath)
+    var localFps: [String: String] = [:]
+    for row in localRows {
+      appendLocal(row.name)
+      localFps[row.name] = row.fingerprint
     }
+    store.syncFingerprints(localFps)
 
     let snap = store.snapshot()
     for name in snap.discoveredRemoteMcps {
@@ -72,7 +107,7 @@ enum McpDiscoveryScanner {
     return (localItems, remoteItems)
   }
 
-  private static func readGeminiLocalStoreNames(path: String) -> [String] {
+  private static func readGeminiLocalStoreRows(path: String) -> [(name: String, fingerprint: String)] {
     guard FileManager.default.fileExists(atPath: path) else { return [] }
     var db: OpaquePointer?
     let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
@@ -84,7 +119,7 @@ enum McpDiscoveryScanner {
     sqlite3_busy_timeout(handle, 500)
 
     let sql = """
-      SELECT ZNAME, ZID
+      SELECT ZNAME, ZID, ZCOMMAND, ZSUPPORTEDOPERATIONSDATA
         FROM ZPERSISTENTCUSTOMLOCALMCPSERVER
        WHERE COALESCE(ZISBUNDLED, 0) = 0
        ORDER BY Z_PK ASC;
@@ -95,7 +130,7 @@ enum McpDiscoveryScanner {
     }
     defer { sqlite3_finalize(s) }
 
-    var results: [String] = []
+    var results: [(String, String)] = []
     while sqlite3_step(s) == SQLITE_ROW {
       let nameStr: String = {
         if let ptr = sqlite3_column_text(s, 0) {
@@ -109,9 +144,23 @@ enum McpDiscoveryScanner {
         }
         return ""
       }()
+      let cmdStr: String = {
+        if let ptr = sqlite3_column_text(s, 2) {
+          return String(cString: ptr)
+        }
+        return ""
+      }()
+      var payload = Data("local|\(idStr)|\(cmdStr)|".utf8)
+      if let blob = sqlite3_column_blob(s, 3) {
+        let len = Int(sqlite3_column_bytes(s, 3))
+        if len > 0 {
+          payload.append(Data(bytes: blob, count: len))
+        }
+      }
+      let digest = SHA256.hash(data: payload).prefix(8).map { String(format: "%02x", $0) }.joined()
       let picked = !nameStr.isEmpty ? nameStr : idStr
       if !picked.isEmpty {
-        results.append(picked)
+        results.append((picked, "local:\(digest)"))
       }
     }
     return results
@@ -238,22 +287,16 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     addRow.spacing = 8
     addRow.translatesAutoresizingMaskIntoConstraints = false
 
-    // Compact footer: status + subtle reset link
+    // Compact footer: status only (epoch/versioning is handled automatically via fingerprints)
     footerStatusLabel = NSTextField(labelWithString: "")
     footerStatusLabel.font = NSFont.systemFont(ofSize: 11)
     footerStatusLabel.textColor = .secondaryLabelColor
     footerStatusLabel.lineBreakMode = .byTruncatingTail
+    footerStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    let resetBtn = NSButton(title: "重置记录", target: self, action: #selector(bumpAllEpochs))
-    resetBtn.isBordered = false
-    resetBtn.font = NSFont.systemFont(ofSize: 11)
-    resetBtn.contentTintColor = .secondaryLabelColor
-    resetBtn.toolTip = "升级全部版本号，老会话下次发消息时重新注册"
-
-    let footerRow = NSStackView(views: [footerStatusLabel, NSView(), resetBtn])
+    let footerRow = NSStackView(views: [footerStatusLabel, NSView()])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
-    footerRow.spacing = 6
     footerRow.translatesAutoresizingMaskIntoConstraints = false
 
     let mainStack = NSStackView(views: [
@@ -386,28 +429,12 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
 
       var rowViews: [NSView] = [check, NSView()]
 
-      if let e = entry {
-        let ver = NSTextField(labelWithString: "v\(e.epoch)")
-        ver.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        ver.textColor = .secondaryLabelColor
-        rowViews.append(ver)
-
-        if e.enabled {
-          let bumpBtn = NSButton(title: "↻", target: self, action: #selector(bumpSingleEpoch(_:)))
-          bumpBtn.bezelStyle = .rounded
-          bumpBtn.controlSize = .small
-          bumpBtn.identifier = NSUserInterfaceItemIdentifier(e.name)
-          bumpBtn.toolTip = "升至 v\(e.epoch + 1)，老会话下次发消息时重新注册"
-          rowViews.append(bumpBtn)
-        }
-      }
-
       if allowDelete {
         let delBtn = NSButton(title: "×", target: self, action: #selector(deleteCustomRow(_:)))
         delBtn.bezelStyle = .rounded
         delBtn.controlSize = .small
         delBtn.identifier = NSUserInterfaceItemIdentifier(name)
-        delBtn.toolTip = "删除该自定义条目"
+        delBtn.toolTip = "移除"
         rowViews.append(delBtn)
       }
 
@@ -481,15 +508,6 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     reloadUI()
   }
 
-  @objc private func bumpSingleEpoch(_ sender: NSButton) {
-    guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
-    if let v = store.bumpEpochIfConfigured(name: name) {
-      noticeText = "\(name) 已升至 v\(v)"
-    }
-    onChange()
-    reloadUI()
-  }
-
   @objc private func deleteCustomRow(_ sender: NSButton) {
     guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
     store.removeMcp(name: name)
@@ -504,13 +522,6 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     store.addOrEnableMcp(name: cleaned)
     customNameField.stringValue = ""
     noticeText = "已添加 \(cleaned)"
-    onChange()
-    reloadUI()
-  }
-
-  @objc private func bumpAllEpochs() {
-    store.bumpAllEpochs()
-    noticeText = "已重置会话记录"
     onChange()
     reloadUI()
   }

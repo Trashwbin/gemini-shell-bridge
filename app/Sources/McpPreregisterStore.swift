@@ -27,6 +27,7 @@ struct McpPreregisterConfig: Codable {
   var conversations: [String: [String: Int]]
   var conversationUpdatedAt: [String: Double]
   var discoveredRemoteMcps: [String]
+  var fingerprints: [String: String]
 
   enum CodingKeys: String, CodingKey {
     case version
@@ -36,6 +37,7 @@ struct McpPreregisterConfig: Codable {
     case conversations
     case conversationUpdatedAt = "conversation_updated_at"
     case discoveredRemoteMcps = "discovered_remote_mcps"
+    case fingerprints
   }
 
   init(
@@ -45,7 +47,8 @@ struct McpPreregisterConfig: Codable {
     mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)],
     conversations: [String: [String: Int]] = [:],
     conversationUpdatedAt: [String: Double] = [:],
-    discoveredRemoteMcps: [String] = []
+    discoveredRemoteMcps: [String] = [],
+    fingerprints: [String: String] = [:]
   ) {
     self.version = version
     self.enabled = enabled
@@ -54,6 +57,7 @@ struct McpPreregisterConfig: Codable {
     self.conversations = conversations
     self.conversationUpdatedAt = conversationUpdatedAt
     self.discoveredRemoteMcps = discoveredRemoteMcps
+    self.fingerprints = fingerprints
   }
 
   init(from decoder: Decoder) throws {
@@ -66,6 +70,7 @@ struct McpPreregisterConfig: Codable {
     conversations = try c.decodeIfPresent([String: [String: Int]].self, forKey: .conversations) ?? [:]
     conversationUpdatedAt = try c.decodeIfPresent([String: Double].self, forKey: .conversationUpdatedAt) ?? [:]
     discoveredRemoteMcps = try c.decodeIfPresent([String].self, forKey: .discoveredRemoteMcps) ?? []
+    fingerprints = try c.decodeIfPresent([String: String].self, forKey: .fingerprints) ?? [:]
   }
 }
 
@@ -278,6 +283,43 @@ final class McpPreregisterStore {
     config.discoveredRemoteMcps = cleaned.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     saveToDiskLocked()
     fputs("[\(ts())] [preregister] cached \(cleaned.count) discovered remote MCP(s)\n", stderr)
+  }
+
+  /// Sync observed MCP fingerprints (`name -> hash/connectorId`).
+  /// First observation records the baseline without bumping; any subsequent change automatically
+  /// increments the matching MCP's epoch so existing conversations lazily re-register.
+  func syncFingerprints(_ observed: [String: String]) {
+    guard !observed.isEmpty else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    reloadIfChangedLocked()
+
+    var dirty = false
+    for (rawName, fp) in observed {
+      let clean = Self.cleanMcpName(rawName)
+      guard !clean.isEmpty, !fp.isEmpty else { continue }
+      let key = clean.lowercased()
+      if let prev = config.fingerprints[key] {
+        if prev != fp {
+          config.fingerprints[key] = fp
+          dirty = true
+          if let idx = config.mcps.firstIndex(where: { $0.name.lowercased() == key }) {
+            config.mcps[idx].epoch += 1
+            fputs(
+              "[\(ts())] [preregister] auto-detected MCP change name=[\(config.mcps[idx].name)] epoch=\(config.mcps[idx].epoch)\n",
+              stderr
+            )
+          }
+        }
+      } else {
+        config.fingerprints[key] = fp
+        dirty = true
+      }
+    }
+
+    if dirty {
+      saveToDiskLocked()
+    }
   }
 
   // MARK: - Mention / Diff / Accounting
