@@ -69,15 +69,17 @@
 ./gemini remote status                        # 查看运行状态与公网链接（同步显示在 ./gemini status）
 ./gemini remote logs                          # 查看 ~/Library/Logs/gemini-shell-bridge/remote.log 脱敏审计日志
 ./gemini remote rotate                        # 轮换 256-bit 随机路径密钥，旧链接立即 404 失效
+./gemini remote sync                          # 将当前运行中的远程 MCP 链接自动同步到 Gemini（删旧 + 加新，同步至网页版）
 ./gemini remote stop                          # 立即关停隧道与本地 HTTP 服务
 
 # 固定域名模式（Cloudflare Named Tunnel，--save 保存一次后可直接 ./gemini remote --fixed）
 ./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
 ./gemini remote --fixed
 
-# 其他常用参数：--tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
+# 其他常用参数：--sync | --no-sync | --tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
 ```
 
+- **一键自动同步到 Gemini Mac & 网页版**：终端启动或轮换远程链接后会询问 `[y/N]`（输入 `y`/`yes` 执行，直接回车跳过，也可用 `--sync` / `--no-sync` 跳过询问）。同步时会自动展开折叠边栏与「更多」、彻底删除过期旧连接防止堆积、填入新链接并自动返回你原来的新对话或会话页。
 - **默认关闭、随机路径防护**：公网路径采用 `/<256-bit-secret>/mcp` 并以恒定时间比较校验，其余路径（含 `/`、`/mcp`）一律返回 `404`；自动清理代理环境变量（防止 Clash/Mihomo 劫持回环），大响应（`>=4 KiB`）自动 `gzip` 压缩。
 - **升级一致性**：运行 `./gemini install` 时会自动停掉旧版远程进程；其中 `--fixed` / `--no-tunnel` 模式会在新 helper 就绪后保留原链接自动原地重启，临时 Quick Tunnel 则干净停掉待手动重启。
 
@@ -85,8 +87,8 @@
 
 运行 `./gemini` 后顶部菜单栏会自动驻留 **Gemini Shell Bridge** 图标：
 
-- **远程 MCP 控制（免辅助功能权限）**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接或打开远程日志，状态与 CLI 实时同步。
-- **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击即触发系统官方授权弹窗（自动注册条目，在设置页直接拨开关即可，无需拖拽图标）并在授权后原地激活；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
+- **远程 MCP 控制**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接、手动触发「同步到 Gemini（Mac/网页）」或打开远程日志，状态与 CLI 实时同步。已授辅助功能权限且 Gemini 运行中时，开启或轮换远程 MCP 会顺便自动同步到 Gemini。
+- **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击后会自动清除旧签名残留条目并弹出悬浮拖拽卡片，将图标直接拖入「辅助功能」列表即可生效并自动关闭卡片；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
 
 ## 社区
 

@@ -507,5 +507,80 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
                 proc.stdout.close()
 
 
+class TestRemoteAutoSyncCli(unittest.TestCase):
+    def test_parse_yes_no_confirm_default_no(self) -> None:
+        for truthy in ("y", "Y", "yes", "YES", "Yes", "  y  ", "\tyes\n"):
+            self.assertTrue(cli._parse_yes_no_confirm(truthy), f"expected True for {truthy!r}")
+        for falsy in ("", "   ", "\n", "n", "N", "no", "NO", "true", "1", "yeah", "ok"):
+            self.assertFalse(cli._parse_yes_no_confirm(falsy), f"expected False for {falsy!r}")
+
+    def test_remote_sync_flags_and_prompt(self) -> None:
+        parser = cli.build_parser()
+        # --sync and --no-sync are mutually exclusive
+        conflict_args = parser.parse_args(["remote", "--sync", "--no-sync"])
+        self.assertEqual(cli.cmd_remote(conflict_args), 2)
+
+        sample_state = {
+            "mode": "quick",
+            "pid": 12345,
+            "tunnel_pid": 12346,
+            "port": 55555,
+            "mcp_url": "https://demo.trycloudflare.com/secret/mcp",
+        }
+
+        # Already running + default interactive prompt: empty input skips sync
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
+             mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
+             mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+             mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+             mock.patch("builtins.input", return_value=""), \
+             mock.patch.object(cli, "_sync_remote_to_gemini") as mock_sync:
+            rc = cli.cmd_remote(parser.parse_args(["remote", "--no-copy"]))
+            self.assertEqual(rc, 0)
+            mock_sync.assert_not_called()
+
+        # Interactive prompt with "YES" triggers sync
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
+             mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
+             mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+             mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+             mock.patch("builtins.input", return_value="YES"), \
+             mock.patch.object(cli, "_sync_remote_to_gemini", return_value=(True, "synced")) as mock_sync:
+            rc = cli.cmd_remote(parser.parse_args(["remote", "--no-copy"]))
+            self.assertEqual(rc, 0)
+            mock_sync.assert_called_once_with(sample_state["mcp_url"])
+
+        # Explicit --sync skips prompt and calls sync directly (even non-tty)
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
+             mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
+             mock.patch.object(cli.sys.stdin, "isatty", return_value=False), \
+             mock.patch.object(cli, "_sync_remote_to_gemini", return_value=(True, "synced")) as mock_sync:
+            rc = cli.cmd_remote(parser.parse_args(["remote", "--no-copy", "--sync"]))
+            self.assertEqual(rc, 0)
+            mock_sync.assert_called_once_with(sample_state["mcp_url"])
+
+        # Explicit --no-sync never prompts or calls sync
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
+             mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
+             mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+             mock.patch("builtins.input", side_effect=AssertionError("should not prompt")), \
+             mock.patch.object(cli, "_sync_remote_to_gemini") as mock_sync:
+            rc = cli.cmd_remote(parser.parse_args(["remote", "--no-copy", "--no-sync"]))
+            self.assertEqual(rc, 0)
+            mock_sync.assert_not_called()
+
+        # `./gemini remote sync` subcommand
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None):
+            self.assertEqual(cli.cmd_remote(parser.parse_args(["remote", "sync"])), 1)
+        with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
+             mock.patch.object(cli, "_sync_remote_to_gemini", return_value=(True, "synced")) as mock_sync:
+            self.assertEqual(cli.cmd_remote(parser.parse_args(["remote", "sync"])), 0)
+            mock_sync.assert_called_once_with(sample_state["mcp_url"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
