@@ -97,7 +97,8 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         self.assertIsNone(data["state"])
 
     def test_bundled_app_gsb_entrypoint_detects_bundled_mode(self) -> None:
-        bundled_gsb = REPO_DIR / "app" / "GeminiShellBridge.app" / "Contents" / "Resources" / "runtime" / "bin" / "gsb"
+        bundled_app = REPO_DIR / "app" / "GeminiShellBridge.app"
+        bundled_gsb = bundled_app / "Contents" / "Resources" / "runtime" / "bin" / "gsb"
         if not bundled_gsb.is_file():
             self.skipTest("GeminiShellBridge.app not built in workspace")
         res = subprocess.run(
@@ -110,10 +111,34 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         data = json.loads(res.stdout)
         self.assertTrue(data["bundled"])
-        self.assertEqual(
-            Path(data["app_bundle"]).resolve(),
-            (REPO_DIR / "app" / "GeminiShellBridge.app").resolve(),
+        self.assertEqual(Path(data["app_bundle"]).resolve(), bundled_app.resolve())
+        # Running bundled Python MUST NOT write __pycache__ inside the signed .app bundle.
+        pycache = bundled_app / "Contents" / "Resources" / "runtime" / "src" / "__pycache__"
+        self.assertFalse(pycache.exists(), f"unexpected __pycache__ written inside signed bundle: {pycache}")
+        verify = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundled_app)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
+        self.assertEqual(verify.returncode, 0, msg=verify.stderr)
+
+    def test_bundled_app_install_rejects_rebuild_without_stopping_agents(self) -> None:
+        with mock.patch.object(config, "IS_BUNDLED_APP", True), \
+             mock.patch.object(cli, "bootout_agent") as m_bootout:
+            rc = cli.cmd_install(rebuild=True, skip_fda=True)
+            self.assertEqual(rc, 2)
+            m_bootout.assert_not_called()
+
+    def test_cmd_panel_invokes_open_new_instance(self) -> None:
+        with mock.patch.object(config, "APP_BUNDLE", REPO_DIR), \
+             mock.patch.object(config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli, "agent_running", return_value=True), \
+             mock.patch.object(cli, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
+            rc = cli.cmd_panel()
+            self.assertEqual(rc, 0)
+            m_run.assert_called_once_with(["open", "-n", "-a", str(REPO_DIR)])
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@
 ./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
 ./gemini remote --fixed
 
-# 其他常用参数：--sync | --no-sync | --tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
+# 其他常用参数：--sync | --no-sync | --tunnel <name> | --ttl 2h
 ```
 
 - **一键自动同步到 Gemini Mac & 网页版**：终端启动或轮换远程链接后会询问 `[y/N]`（输入 `y`/`yes` 执行，直接回车跳过，也可用 `--sync` / `--no-sync` 跳过询问）。同步时会自动展开折叠边栏与「更多」、彻底删除过期旧连接防止堆积、填入新链接并自动返回你原来的新对话或会话页。

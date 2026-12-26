@@ -633,9 +633,10 @@ func axObserverCallback(
 
 func runApproverMode(
   openPanelOnLaunch: Bool = false,
-  defaultAutoApproveIfUnset: Bool = true
+  defaultAutoApproveIfUnset: Bool = true,
+  takeoverExisting: Bool = false
 ) -> Never {
-  if !ApproverInstanceLock.tryAcquire() {
+  if !ApproverInstanceLock.acquireWithTakeoverIfNeeded(takeover: takeoverExisting) {
     if openPanelOnLaunch {
       DistributedNotificationCenter.default().postNotificationName(
         GSBOpenPanelNotification,

@@ -46,16 +46,51 @@ enum ApproverInstanceLock {
     return dir + "/approver.lock"
   }
 
+  private static func writePidLocked(fd: Int32) {
+    _ = ftruncate(fd, 0)
+    let text = "\(getpid())\n"
+    text.withCString { ptr in
+      _ = pwrite(fd, ptr, strlen(ptr), 0)
+    }
+  }
+
+  private static func readHolderPid() -> pid_t? {
+    guard let raw = try? String(contentsOfFile: lockPath(), encoding: .utf8) else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let num = Int32(trimmed), num > 1, num != getpid() else { return nil }
+    return pid_t(num)
+  }
+
   static func tryAcquire() -> Bool {
     if heldFd >= 0 { return true }
     let fd = open(lockPath(), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     guard fd >= 0 else { return false }
     if flock(fd, LOCK_EX | LOCK_NB) == 0 {
       heldFd = fd
+      writePidLocked(fd: fd)
       return true
     }
     close(fd)
     return false
+  }
+
+  /// Acquire lock; when `takeover` is true (launchd-managed approver), gracefully signal any
+  /// standalone user-launched instance holding the lock so launchd never enters a KeepAlive respawn loop.
+  static func acquireWithTakeoverIfNeeded(takeover: Bool) -> Bool {
+    if tryAcquire() { return true }
+    guard takeover else { return false }
+    if let oldPid = readHolderPid() {
+      fputs("[\(ts())] [approver] taking over lock from existing standalone pid=\(oldPid)\n", stderr)
+      _ = kill(oldPid, SIGTERM)
+      let deadline = Date().addingTimeInterval(2.5)
+      while Date() < deadline {
+        usleep(80_000)
+        if tryAcquire() {
+          return true
+        }
+      }
+    }
+    return tryAcquire()
   }
 
   static func isAnotherInstanceRunning() -> Bool {
@@ -98,7 +133,7 @@ case "ax-prompt":
 case "sync-remote-mcp":
   runSyncRemoteMcpMode(args: Array(cliArgs.dropFirst()))
 case "approver":
-  runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"))
+  runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
 case nil:
   // Standalone .app launch (Finder double-click / `open -a` / `gsb panel`):
   // If the menubar assistant is already running, ask it to reveal the 3-tab panel and exit cleanly.

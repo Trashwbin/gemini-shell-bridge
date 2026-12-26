@@ -25,7 +25,7 @@ func resolvePython3() -> String {
 func runHelperMode(scriptPath: String) -> Never {
   let proc = Process()
   proc.executableURL = URL(fileURLWithPath: resolvePython3())
-  proc.arguments = ["-I", scriptPath]
+  proc.arguments = ["-I", "-B", scriptPath]
 
   // Forward SIGTERM / SIGINT to the child python helper for clean socket teardown.
   let sigSources = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in

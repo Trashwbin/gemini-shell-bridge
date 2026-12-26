@@ -559,10 +559,17 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
         return 2
+    if rebuild and config.IS_BUNDLED_APP:
+        print("error: --rebuild is only supported from a source checkout (bundled .app is already prebuilt).", file=sys.stderr)
+        return 2
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
+    if not config.IS_BUNDLED_APP or not os.access(config.BRIDGE_ENTRYPOINT, os.X_OK):
+        try:
+            os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
+        except OSError:
+            pass
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
     helper_was_running = agent_running(config.HELPER_LABEL)
@@ -1006,6 +1013,27 @@ def cmd_uninstall_cli(target_dir: str | None = None, *, as_json: bool = False) -
     return 0
 
 
+def _is_approver_lock_held() -> bool:
+    import fcntl
+
+    lock_path = config.DATA_DIR / "approver.lock"
+    if not lock_path.exists():
+        return False
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def cmd_panel() -> int:
     """Open or bring forward the native 3-tab GeminiShellBridge preferences panel."""
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
@@ -1014,7 +1042,12 @@ def cmd_panel() -> int:
     if not agent_running(config.APPROVER_LABEL) and config.APPROVER_PLIST.exists():
         try:
             bootstrap_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
-            time.sleep(0.35)
+            # Wait for launchd's approver instance to acquire approver.lock before sending wake-up.
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if _is_approver_lock_held():
+                    break
+                time.sleep(0.08)
         except Exception:
             pass
     res = run(["open", "-n", "-a", str(config.APP_BUNDLE)])
@@ -1292,6 +1325,7 @@ def _start_remote_gateway(
 
     cmd = [
         sys.executable,
+        "-B",
         str(config.REPO_DIR / "src" / "bridge_http.py"),
         "--mode",
         mode,
@@ -1307,6 +1341,7 @@ def _start_remote_gateway(
 
     # Pass sensitive secret and tunnel token via environment variables rather than argv.
     child_env = dict(os.environ)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
     child_env["GSB_REMOTE_SECRET"] = secret
     if token:
         child_env["GSB_REMOTE_TUNNEL_TOKEN"] = token

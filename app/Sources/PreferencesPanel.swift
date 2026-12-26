@@ -73,6 +73,7 @@ func makeGlassCard(
     content.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -padding.bottom),
   ])
 
+  #if compiler(>=6.2)
   if #available(macOS 26.0, *) {
     let glass = NSGlassEffectView()
     glass.style = .regular
@@ -88,26 +89,26 @@ func makeGlassCard(
       ])
     }
     return glass
-  } else {
-    let fx = NSVisualEffectView()
-    fx.material = .hudWindow
-    fx.blendingMode = .withinWindow
-    fx.state = .active
-    fx.wantsLayer = true
-    fx.layer?.cornerRadius = cornerRadius
-    fx.layer?.masksToBounds = true
-    fx.layer?.borderWidth = 0.5
-    fx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-    fx.translatesAutoresizingMaskIntoConstraints = false
-    fx.addSubview(wrapper)
-    NSLayoutConstraint.activate([
-      wrapper.topAnchor.constraint(equalTo: fx.topAnchor),
-      wrapper.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
-      wrapper.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
-      wrapper.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
-    ])
-    return fx
   }
+  #endif
+  let fx = NSVisualEffectView()
+  fx.material = .hudWindow
+  fx.blendingMode = .withinWindow
+  fx.state = .active
+  fx.wantsLayer = true
+  fx.layer?.cornerRadius = cornerRadius
+  fx.layer?.masksToBounds = true
+  fx.layer?.borderWidth = 0.5
+  fx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+  fx.translatesAutoresizingMaskIntoConstraints = false
+  fx.addSubview(wrapper)
+  NSLayoutConstraint.activate([
+    wrapper.topAnchor.constraint(equalTo: fx.topAnchor),
+    wrapper.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
+    wrapper.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+    wrapper.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
+  ])
+  return fx
 }
 
 private func makeStatusDot() -> NSView {
@@ -163,6 +164,7 @@ private final class GeneralTabView: NSView {
   private var asyncStatus: PreferencesGeneralAsyncStatus?
   private var isWorking = false
   private var noticeText: String?
+  private var statusGeneration: UInt64 = 0
 
   init(bridge: PreferencesPanelBridge) {
     self.bridge = bridge
@@ -342,8 +344,10 @@ private final class GeneralTabView: NSView {
     }
 
     if refreshAsync {
+      statusGeneration &+= 1
+      let gen = statusGeneration
       bridge.fetchGeneralAsyncStatus { [weak self] st in
-        guard let self = self else { return }
+        guard let self = self, self.statusGeneration == gen else { return }
         self.asyncStatus = st
         self.reloadUI(refreshAsync: false)
       }
@@ -485,8 +489,12 @@ private final class RemoteMcpTabView: NSView {
 
     urlField.isEditable = false
     urlField.isSelectable = true
+    urlField.usesSingleLineMode = true
+    urlField.cell?.isScrollable = true
     urlField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
     urlField.lineBreakMode = .byTruncatingMiddle
+    urlField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
     urlField.translatesAutoresizingMaskIntoConstraints = false
 
     copyBtn = NSButton(title: "复制链接", target: self, action: #selector(onCopyUrl))
@@ -658,8 +666,17 @@ private final class RemoteMcpTabView: NSView {
     let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 18765
+    let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let isFixed = modeSegment.selectedSegment == 1
+
+    var portVal = 18765
+    if !rawPort.isEmpty {
+      guard let parsedPort = Int(rawPort), (1...65535).contains(parsedPort) else {
+        noticeText = "本地端口须为 1–65535 之间的整数"
+        return false
+      }
+      portVal = parsedPort
+    }
 
     if isFixed {
       guard domain.lowercased().hasPrefix("https://") else {
@@ -681,13 +698,40 @@ private final class RemoteMcpTabView: NSView {
     obj["url"] = domain
     obj["token"] = token
     obj["tunnel"] = tunnel
-    obj["port"] = max(1, min(65535, portVal))
+    obj["port"] = portVal
 
     do {
-      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      let dir = url.deletingLastPathComponent()
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       let out = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
-      try out.write(to: url, options: .atomic)
-      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+      // Create temp file with 0600 permissions BEFORE writing any secret/token, then rename atomically.
+      let tmpURL = dir.appendingPathComponent(".remote-config.\(getpid()).\(UUID().uuidString).tmp")
+      let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      var writeOk = false
+      defer {
+        Darwin.close(fd)
+        if !writeOk {
+          try? FileManager.default.removeItem(at: tmpURL)
+        }
+      }
+      try out.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        var written = 0
+        while written < out.count {
+          let n = Darwin.write(fd, base.advanced(by: written), out.count - written)
+          if n <= 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+          }
+          written += n
+        }
+      }
+      guard Darwin.rename(tmpURL.path, url.path) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      writeOk = true
       return true
     } catch {
       noticeText = "保存配置失败：\(error.localizedDescription)"
@@ -859,6 +903,7 @@ private final class LiquidGlassTabBar: NSView {
   private let pillView = NSView()
   private var buttons: [NSButton] = []
   private var pillLeadingConstraint: NSLayoutConstraint?
+  private var lastTrackWidth: CGFloat = 0
   private(set) var selectedIndex: Int = 0
 
   init(titles: [String], onSelect: @escaping (Int) -> Void) {
@@ -942,7 +987,11 @@ private final class LiquidGlassTabBar: NSView {
 
   override func layout() {
     super.layout()
-    syncPillPosition(animated: false)
+    let w = trackHost.bounds.width
+    if abs(w - lastTrackWidth) > 0.5 {
+      lastTrackWidth = w
+      syncPillPosition(animated: false)
+    }
   }
 
   override func viewDidChangeEffectiveAppearance() {
@@ -1076,6 +1125,11 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
     preregisterTab.reloadUI()
     remoteTab.reloadUI()
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    // Automatically refresh FDA / Helper status when user returns from System Settings.
+    refreshAll(refreshAsync: true)
   }
 
   private func buildWindow() {

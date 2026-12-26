@@ -257,6 +257,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       refreshUI()
       statusItem.menu = contextMenu
       statusItem.button?.performClick(nil)
+      statusItem.menu = nil
       return
     }
 
@@ -1002,7 +1003,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let proc = Process()
       proc.executableURL = URL(fileURLWithPath: brewPath)
       proc.arguments = ["install", "cloudflared"]
-      proc.environment = self.buildCliEnvironment()
+      var brewEnv = self.buildCliEnvironment()
+      brewEnv["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+      brewEnv["NONINTERACTIVE"] = "1"
+      proc.environment = brewEnv
 
       let pipe = Pipe()
       proc.standardOutput = pipe
@@ -1031,7 +1035,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       do {
         try proc.run()
         if sem.wait(timeout: .now() + 180.0) == .timedOut {
-          if proc.isRunning { proc.terminate() }
+          if proc.isRunning {
+            proc.terminate()
+            if sem.wait(timeout: .now() + 2.0) == .timedOut && proc.isRunning {
+              kill(proc.processIdentifier, SIGKILL)
+              _ = sem.wait(timeout: .now() + 1.0)
+            }
+          }
           msg = "安装超时，请在终端执行 brew install cloudflared"
         } else {
           ok = (proc.terminationStatus == 0) && self.isCloudflaredInstalled()

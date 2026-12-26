@@ -17,7 +17,7 @@ for py in \
   "$(command -v python3 2>/dev/null || true)" \
   /usr/bin/python3; do
   if [ -n "$py" ] && [ -x "$py" ]; then
-    GSB_CLI_PROG=gsb exec "$py" -I "$ROOT/src/cli.py" "$@"
+    GSB_CLI_PROG=gsb exec "$py" -I -B "$ROOT/src/cli.py" "$@"
   fi
 done
 echo "error: python3 not found; install Python 3.9+ (e.g. brew install python or xcode-select --install)" >&2

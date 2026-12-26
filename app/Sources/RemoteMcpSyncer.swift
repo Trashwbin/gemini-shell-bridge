@@ -74,7 +74,71 @@ enum RemoteMcpSyncer {
     }
   }
 
-  private static func ensureOnConnectorsPage(window: AXUIElement, didExpandMore: inout Bool) -> Bool {
+  private static func scrollSidebarToTop(
+    window: AXUIElement,
+    pid: pid_t,
+    geminiApp: NSRunningApplication
+  ) {
+    guard let outline = AXSupport.findFirst(in: window, maxNodes: 300, matching: { AXSupport.axRole($0) == "AXOutline" }) else {
+      return
+    }
+    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
+    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
+    var rawParent: CFTypeRef?
+    if AXUIElementCopyAttributeValue(outline, kAXParentAttribute as CFString, &rawParent) == .success,
+       let parentRef = rawParent,
+       CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
+      let parent = unsafeBitCast(parentRef, to: AXUIElement.self)
+      if AXSupport.axRole(parent) == "AXScrollArea" {
+        _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
+      }
+    }
+    if let fr = AXSupport.axFrame(outline), fr.width > 40, fr.height > 40 {
+      let pt = CGPoint(x: fr.minX + fr.width * 0.5, y: fr.minY + min(fr.height * 0.35, 160))
+      // Positive scroll notches scroll upward toward the top of the sidebar where Customize/More live.
+      AXSupport.scrollDownAt(pt, notches: 30, repeatCount: 5)
+      usleep(140_000)
+    }
+  }
+
+  private static func activateSidebarButton(
+    _ btn: AXUIElement,
+    window: AXUIElement,
+    pid: pid_t,
+    geminiApp: NSRunningApplication,
+    waitCondition: () -> Bool
+  ) -> Bool {
+    _ = AXUIElementPerformAction(btn, "AXScrollToVisible" as CFString)
+    usleep(80_000)
+    _ = AXSupport.press(btn)
+    if AXSupport.waitFor(timeout: 1.8, pollMs: 80, { waitCondition() ? true : nil }) != nil {
+      return true
+    }
+    // Fallback: if SwiftUI ignored AXPress on a scrolled sidebar row, scroll sidebar to top and click directly.
+    scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
+    _ = AXUIElementPerformAction(btn, "AXScrollToVisible" as CFString)
+    usleep(80_000)
+    _ = AXSupport.press(btn)
+    if AXSupport.waitFor(timeout: 1.5, pollMs: 80, { waitCondition() ? true : nil }) != nil {
+      return true
+    }
+    if let fr = AXSupport.axFrame(btn),
+       let winFr = AXSupport.axFrame(window),
+       fr.width > 10, fr.height > 10,
+       winFr.contains(CGPoint(x: fr.midX, y: fr.midY)) {
+      AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
+      AXSupport.clickPoint(CGPoint(x: fr.midX, y: fr.midY))
+      return AXSupport.waitFor(timeout: 2.5, pollMs: 80, { waitCondition() ? true : nil }) != nil
+    }
+    return false
+  }
+
+  private static func ensureOnConnectorsPage(
+    window: AXUIElement,
+    pid: pid_t,
+    geminiApp: NSRunningApplication,
+    didExpandMore: inout Bool
+  ) -> Bool {
     if let backBtn = AXSupport.findBackButton(in: window) {
       _ = AXSupport.press(backBtn)
       _ = AXSupport.waitFor(timeout: 3.0) { AXSupport.findBackButton(in: window) == nil ? true : nil }
@@ -85,17 +149,22 @@ enum RemoteMcpSyncer {
         _ = AXSupport.press(toggle)
         _ = AXSupport.waitFor(timeout: 2.5) { AXSupport.isSidebarVisible(in: window) ? true : nil }
       }
+      // Always scroll the sidebar back to top first so scrolled-off Customize / More rows become visible & clickable.
+      scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
+
       var sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
       if sideBtn == nil, let moreBtn = AXSupport.findSidebarMoreButton(in: window) {
-        _ = AXSupport.press(moreBtn)
+        _ = activateSidebarButton(moreBtn, window: window, pid: pid, geminiApp: geminiApp) {
+          AXSupport.findSidebarCustomizeButton(in: window) != nil
+        }
         didExpandMore = true
-        sideBtn = AXSupport.waitFor(timeout: 2.5) { AXSupport.findSidebarCustomizeButton(in: window) }
+        sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
       }
       guard let btn = sideBtn else { return false }
-      _ = AXSupport.press(btn)
-      guard AXSupport.waitFor(timeout: 4.0, { AXSupport.findById("customize_tab_connectors", in: window) }) != nil else {
-        return false
+      let opened = activateSidebarButton(btn, window: window, pid: pid, geminiApp: geminiApp) {
+        AXSupport.findById("customize_tab_connectors", in: window) != nil
       }
+      guard opened else { return false }
     }
 
     if findAddCustomButton(in: window) == nil
@@ -325,7 +394,7 @@ enum RemoteMcpSyncer {
 
       guard AXSupport.waitFor(timeout: 4.0, { AXSupport.findById("CustomizeAppDetails.MoreOptionsButton", in: mainWin) }) != nil else {
         inspectedIds.insert(rowId)
-        _ = ensureOnConnectorsPage(window: mainWin, didExpandMore: &didExpandMore)
+        _ = ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore)
         continue
       }
 
@@ -435,7 +504,7 @@ enum RemoteMcpSyncer {
       )
     }
 
-    guard ensureOnConnectorsPage(window: mainWin, didExpandMore: &didExpandMore) else {
+    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore) else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
@@ -649,7 +718,7 @@ enum RemoteMcpSyncer {
       }
     }
 
-    guard ensureOnConnectorsPage(window: mainWin, didExpandMore: &didExpandMore) else {
+    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore) else {
       return (false, [], "failed to open Gemini Customize -> Connected Apps")
     }
 
