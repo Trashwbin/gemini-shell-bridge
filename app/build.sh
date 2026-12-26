@@ -1,6 +1,6 @@
 #!/bin/bash
 # Assemble GeminiShellBridge.app from prebuilt universal binary (default, no Xcode CLT needed)
-# or compile from app/main.swift when --compile is passed or host arch is missing from prebuilt.
+# or compile from app/Sources/*.swift when --compile is passed or host arch is missing from prebuilt.
 # Pass --update-prebuilt to also atomically update app/prebuilt/GeminiShellBridge (maintainer flow).
 set -euo pipefail
 
@@ -58,11 +58,12 @@ if [ "$COMPILE" = "1" ]; then
   tmp_arm64="$TMP_DIR/arm64"
   tmp_x86_64="$TMP_DIR/x86_64"
   tmp_out="$TMP_DIR/GeminiShellBridge"
-  if swiftc -O -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_arm64" 2>/dev/null \
-     && swiftc -O -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "$DIR/main.swift" -o "$tmp_x86_64" 2>/dev/null; then
+  SWIFT_SRCS=("$DIR"/Sources/*.swift)
+  if swiftc -O -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
+     && swiftc -O -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64" 2>/dev/null; then
     lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
   else
-    swiftc -O -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "$DIR/main.swift" -o "$tmp_out"
+    swiftc -O -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "${SWIFT_SRCS[@]}" -o "$tmp_out"
   fi
   chmod +x "$tmp_out"
   if [ "$UPDATE_PREBUILT" = "1" ]; then

@@ -69,6 +69,24 @@ class TestRemoteHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge_http.normalize_public_origin("ftp://mcp.example.com")
 
+    def test_wait_for_public_mcp_ready_accepts_405_and_retries(self) -> None:
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=3.5):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("TLS not ready yet")
+            raise bridge_http.urllib.error.HTTPError(
+                req.full_url, 405, "Method Not Allowed", {"Allow": "POST, DELETE, OPTIONS"}, None
+            )
+
+        with mock.patch.object(bridge_http.urllib.request, "urlopen", side_effect=fake_urlopen):
+            ok, _ = bridge_http.wait_for_public_mcp_ready(
+                "https://demo.trycloudflare.com/sec/mcp", timeout_sec=2.0, interval_sec=0.01
+            )
+            self.assertTrue(ok)
+            self.assertEqual(calls["n"], 2)
+
     def test_build_clean_tunnel_env_strips_proxies_and_sets_no_proxy(self) -> None:
         dirty = {
             "PATH": "/usr/bin",
@@ -152,6 +170,7 @@ class TestRemoteHelpers(unittest.TestCase):
             with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
                  mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
                  mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
+                 mock.patch.object(cli, "_maybe_sync_remote_after_start"), \
                  mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
                 rc = cli.cmd_remote(args)
                 self.assertEqual(rc, 0)

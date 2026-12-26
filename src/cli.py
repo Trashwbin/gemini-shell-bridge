@@ -1083,7 +1083,7 @@ def _start_remote_gateway(
             start_new_session=True,
         )
 
-    deadline = time.monotonic() + (30.0 if mode == "quick" else 15.0)
+    deadline = time.monotonic() + (45.0 if mode == "quick" else 25.0)
     state: dict | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
