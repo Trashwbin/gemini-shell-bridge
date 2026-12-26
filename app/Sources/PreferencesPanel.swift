@@ -41,9 +41,11 @@ protocol PreferencesPanelBridge: AnyObject {
     url: String,
     token: String,
     tunnel: String,
-    port: Int?,
-    readonlyOnly: Bool
+    port: Int?
   )
+  func isCloudflaredInstalled() -> Bool
+  func isHomebrewInstalled() -> Bool
+  func installCloudflaredFromPanel(completion: @escaping (Bool, String) -> Void)
   func stopRemoteFromPanel()
   func rotateRemoteFromPanel()
   func syncRemoteFromPanel()
@@ -403,6 +405,12 @@ private final class GeneralTabView: NSView {
 private final class RemoteMcpTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
 
+  private var cfMissingCard: NSView!
+  private var cfInstallBtn: NSButton!
+  private var cfCopyCmdBtn: NSButton!
+  private var cfDownloadBtn: NSButton!
+  private var isInstallingCf = false
+
   private let statusDot = makeStatusDot()
   private let statusTitleLabel = NSTextField(labelWithString: "未开启")
   private var toggleBtn: NSButton!
@@ -414,7 +422,6 @@ private final class RemoteMcpTabView: NSView {
   private var syncBtn: NSButton!
 
   private var modeSegment: NSSegmentedControl!
-  private var readonlySwitch: NSSwitch!
 
   private let fixedFormStack = NSStackView()
   private let domainField = NSTextField(string: "")
@@ -439,6 +446,34 @@ private final class RemoteMcpTabView: NSView {
   }
 
   private func buildUI() {
+    // Optional cloudflared missing banner (hidden completely when cloudflared is installed)
+    let cfDot = makeStatusDot()
+    cfDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+    let cfLabel = NSTextField(labelWithString: "需安装 cloudflared 才能开启公网隧道")
+    cfLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+    cfInstallBtn = NSButton(title: "一键安装", target: self, action: #selector(onInstallCloudflared))
+    cfInstallBtn.bezelStyle = .rounded
+    cfInstallBtn.controlSize = .small
+
+    cfCopyCmdBtn = NSButton(title: "复制命令", target: self, action: #selector(onCopyCfInstallCmd))
+    cfCopyCmdBtn.bezelStyle = .rounded
+    cfCopyCmdBtn.controlSize = .small
+
+    cfDownloadBtn = NSButton(title: "前往下载", target: self, action: #selector(onOpenCfDownload))
+    cfDownloadBtn.bezelStyle = .rounded
+    cfDownloadBtn.controlSize = .small
+
+    let cfRow = NSStackView(views: [cfDot, cfLabel, makeFlexSpacer(), cfInstallBtn, cfCopyCmdBtn, cfDownloadBtn])
+    cfRow.orientation = .horizontal
+    cfRow.alignment = .centerY
+    cfRow.spacing = 6
+    cfMissingCard = makeGlassCard(
+      content: cfRow,
+      padding: NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+    )
+    cfMissingCard.isHidden = true
+
     statusTitleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
     toggleBtn = NSButton(title: "开启", target: self, action: #selector(onToggleRemote))
     toggleBtn.bezelStyle = .rounded
@@ -504,15 +539,6 @@ private final class RemoteMcpTabView: NSView {
     modeRow.orientation = .horizontal
     modeRow.alignment = .centerY
 
-    let roLabel = NSTextField(labelWithString: "仅只读模式")
-    roLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-    readonlySwitch = NSSwitch()
-    readonlySwitch.controlSize = .small
-    readonlySwitch.state = .off
-    let roRow = NSStackView(views: [roLabel, makeFlexSpacer(), readonlySwitch])
-    roRow.orientation = .horizontal
-    roRow.alignment = .centerY
-
     domainField.placeholderString = "https://mcp.example.com"
     tokenField.placeholderString = "Cloudflare Tunnel Token（或留空填隧道名）"
     tunnelField.placeholderString = "本地 cloudflared 隧道名称（可选）"
@@ -539,7 +565,7 @@ private final class RemoteMcpTabView: NSView {
       v.widthAnchor.constraint(equalTo: fixedFormStack.widthAnchor).isActive = true
     }
 
-    let cfgStack = NSStackView(views: [modeRow, makeRowSeparator(), roRow, fixedFormStack])
+    let cfgStack = NSStackView(views: [modeRow, fixedFormStack])
     cfgStack.orientation = .vertical
     cfgStack.alignment = .leading
     cfgStack.spacing = 10
@@ -561,7 +587,7 @@ private final class RemoteMcpTabView: NSView {
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
 
-    let mainStack = NSStackView(views: [statusCard, cfgCard, NSView(), footerRow])
+    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, NSView(), footerRow])
     mainStack.orientation = .vertical
     mainStack.alignment = .leading
     mainStack.spacing = 12
@@ -574,6 +600,7 @@ private final class RemoteMcpTabView: NSView {
       mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
       mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
 
+      cfMissingCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       statusCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
@@ -615,7 +642,6 @@ private final class RemoteMcpTabView: NSView {
     let savedToken = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let savedTunnel = (obj["tunnel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let savedPort = obj["port"] as? Int
-    let savedRo = obj["readonly_only"] as? Bool ?? false
 
     domainField.stringValue = savedUrl
     tokenField.stringValue = savedToken
@@ -623,7 +649,6 @@ private final class RemoteMcpTabView: NSView {
     if let p = savedPort, p > 0 {
       portField.stringValue = String(p)
     }
-    readonlySwitch.state = savedRo ? .on : .off
     modeSegment.selectedSegment = (!savedUrl.isEmpty && (!savedToken.isEmpty || !savedTunnel.isEmpty)) ? 1 : 0
     updateFixedFormVisibility()
   }
@@ -658,7 +683,6 @@ private final class RemoteMcpTabView: NSView {
     obj["token"] = token
     obj["tunnel"] = tunnel
     obj["port"] = max(1, min(65535, portVal))
-    obj["readonly_only"] = (readonlySwitch.state == .on)
 
     do {
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -680,6 +704,17 @@ private final class RemoteMcpTabView: NSView {
     guard let bridge = bridge else { return }
     loadSavedRemoteConfig()
     updateFixedFormVisibility()
+
+    let hasCf = bridge.isCloudflaredInstalled()
+    let hasBrew = bridge.isHomebrewInstalled()
+    cfMissingCard.isHidden = hasCf
+    if !hasCf {
+      cfInstallBtn.isHidden = !hasBrew
+      cfInstallBtn.isEnabled = !isInstallingCf
+      cfInstallBtn.title = isInstallingCf ? "安装中…" : "一键安装"
+      cfCopyCmdBtn.isHidden = hasBrew
+      cfDownloadBtn.isHidden = hasBrew
+    }
 
     let snap = bridge.remoteSnapshot()
     if snap.busy {
@@ -705,7 +740,7 @@ private final class RemoteMcpTabView: NSView {
       statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       statusTitleLabel.stringValue = "未开启"
       toggleBtn.title = "开启"
-      toggleBtn.isEnabled = true
+      toggleBtn.isEnabled = hasCf && !isInstallingCf
       urlContainer.isHidden = true
       urlField.stringValue = ""
       copyBtn.isEnabled = false
@@ -763,9 +798,35 @@ private final class RemoteMcpTabView: NSView {
       url: domain,
       token: token,
       tunnel: tunnel,
-      port: portVal,
-      readonlyOnly: readonlySwitch.state == .on
+      port: portVal
     )
+  }
+
+  @objc private func onInstallCloudflared() {
+    guard !isInstallingCf else { return }
+    isInstallingCf = true
+    noticeText = "正在通过 Homebrew 安装 cloudflared…"
+    reloadUI()
+    bridge?.installCloudflaredFromPanel { [weak self] ok, msg in
+      guard let self = self else { return }
+      self.isInstallingCf = false
+      self.noticeText = ok ? "cloudflared 安装完成，可开启远程 MCP" : msg
+      self.reloadUI()
+    }
+  }
+
+  @objc private func onCopyCfInstallCmd() {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString("brew install cloudflared", forType: .string)
+    noticeText = "已复制安装命令：brew install cloudflared"
+    reloadUI()
+  }
+
+  @objc private func onOpenCfDownload() {
+    if let url = URL(string: "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/") {
+      NSWorkspace.shared.open(url)
+    }
   }
 
   @objc private func onCopyUrl() {

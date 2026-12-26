@@ -949,8 +949,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     url: String,
     token: String,
     tunnel: String,
-    port: Int?,
-    readonlyOnly: Bool
+    port: Int?
   ) {
     // Fixed-mode credentials (url/token/tunnel/port) are persisted to 0600 remote-config.json
     // before launch so secrets are never passed via process argv.
@@ -958,11 +957,111 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if fixed {
       args.append("--fixed")
     }
-    if readonlyOnly {
-      args.append("--readonly")
-    }
     let label = fixed ? "正在启动固定域名…" : "正在启动临时隧道…"
     runRemoteCli(args: args, busyLabel: label, autoSyncAfterSuccess: true)
+  }
+
+  private func findExecutableInPath(names: [String], extraPaths: [String]) -> String? {
+    let fm = FileManager.default
+    for path in extraPaths {
+      if fm.isExecutableFile(atPath: path) {
+        return path
+      }
+    }
+    let pathEnv = buildCliEnvironment()["PATH"] ?? ""
+    for dir in pathEnv.split(separator: ":") {
+      for name in names {
+        let full = "\(dir)/\(name)"
+        if fm.isExecutableFile(atPath: full) {
+          return full
+        }
+      }
+    }
+    return nil
+  }
+
+  func isCloudflaredInstalled() -> Bool {
+    findExecutableInPath(
+      names: ["cloudflared"],
+      extraPaths: [
+        "/opt/homebrew/bin/cloudflared",
+        "/usr/local/bin/cloudflared",
+        NSHomeDirectory() + "/.local/bin/cloudflared",
+      ]
+    ) != nil
+  }
+
+  func isHomebrewInstalled() -> Bool {
+    findExecutableInPath(
+      names: ["brew"],
+      extraPaths: ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+    ) != nil
+  }
+
+  func installCloudflaredFromPanel(completion: @escaping (Bool, String) -> Void) {
+    guard let brewPath = findExecutableInPath(
+      names: ["brew"],
+      extraPaths: ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+    ) else {
+      completion(false, "未检测到 Homebrew，请点击「前往下载」手动安装")
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: brewPath)
+      proc.arguments = ["install", "cloudflared"]
+      proc.environment = self.buildCliEnvironment()
+
+      let pipe = Pipe()
+      proc.standardOutput = pipe
+      proc.standardError = pipe
+      let outputLock = NSLock()
+      var captured = Data()
+      let handle = pipe.fileHandleForReading
+      handle.readabilityHandler = { h in
+        let chunk = h.availableData
+        if chunk.isEmpty {
+          h.readabilityHandler = nil
+          return
+        }
+        outputLock.lock()
+        if captured.count < 65536 {
+          captured.append(chunk)
+        }
+        outputLock.unlock()
+      }
+
+      let sem = DispatchSemaphore(value: 0)
+      proc.terminationHandler = { _ in sem.signal() }
+
+      var ok = false
+      var msg = ""
+      do {
+        try proc.run()
+        if sem.wait(timeout: .now() + 180.0) == .timedOut {
+          if proc.isRunning { proc.terminate() }
+          msg = "安装超时，请在终端执行 brew install cloudflared"
+        } else {
+          ok = (proc.terminationStatus == 0) && self.isCloudflaredInstalled()
+          if !ok {
+            outputLock.lock()
+            let text = String(data: captured, encoding: .utf8) ?? ""
+            outputLock.unlock()
+            let tail = text.split(separator: "\n").last.map(String.init) ?? "rc=\(proc.terminationStatus)"
+            msg = "安装失败：\(String(tail.prefix(44)))"
+          }
+        }
+      } catch {
+        msg = "启动 brew 失败：\(error.localizedDescription)"
+      }
+      handle.readabilityHandler = nil
+      try? handle.close()
+
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
   }
 
   func stopRemoteFromPanel() {

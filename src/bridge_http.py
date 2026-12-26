@@ -225,7 +225,11 @@ def find_cloudflared() -> str | None:
     found = shutil.which("cloudflared")
     if found:
         return found
-    for cand in ("/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"):
+    for cand in (
+        "/opt/homebrew/bin/cloudflared",
+        "/usr/local/bin/cloudflared",
+        os.path.expanduser("~/.local/bin/cloudflared"),
+    ):
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return None
