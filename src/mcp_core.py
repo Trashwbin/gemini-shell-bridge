@@ -132,7 +132,6 @@ def execute_tool_call(
     *,
     transport: str = "local",
     call_fn: Callable[..., dict] = call_helper,
-    readonly_only: bool = False,
 ) -> dict:
     """Dispatch one MCP tools/call request to the shared host helper."""
     name = params.get("name")
@@ -146,24 +145,6 @@ def execute_tool_call(
                     "type": "text",
                     "text": json.dumps(
                         {"ok": False, "error": "arguments must be an object", "transport": transport},
-                        ensure_ascii=False,
-                    ),
-                }
-            ],
-            "isError": True,
-        }
-
-    if readonly_only and name != "system.info":
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"tool {name!r} is disabled in readonly remote mode",
-                            "transport": transport,
-                        },
                         ensure_ascii=False,
                     ),
                 }
