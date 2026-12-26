@@ -120,10 +120,7 @@ final class McpPreregisterStore {
       self.fileURL = dataDir.appendingPathComponent("mcp-preregister.json")
     }
 
-    let legacyEnabled = defaultEnabled
-      ?? (UserDefaults.standard.object(forKey: "GSBAutoPrefillEnabled") as? Bool)
-      ?? true
-    self.config = McpPreregisterConfig(enabled: legacyEnabled)
+    self.config = McpPreregisterConfig(enabled: defaultEnabled ?? true)
     loadFromDiskLocked(createIfMissing: true)
   }
 
@@ -222,7 +219,6 @@ final class McpPreregisterStore {
     defer { lock.unlock() }
     reloadIfChangedLocked()
     config.enabled = enabled
-    UserDefaults.standard.set(enabled, forKey: "GSBAutoPrefillEnabled")
     saveToDiskLocked()
   }
 

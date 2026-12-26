@@ -9,13 +9,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let pid: pid_t
     let mode: String
     let mcpUrl: String
-    let readonlyOnly: Bool
   }
 
   private let statusItem: NSStatusItem
   private let preregisterStore = McpPreregisterStore.shared
   private var preferencesPanel: PreferencesPanelController?
-  private let prefillText: String
   private var autoPrefillEnabled: Bool
   private(set) var autoApproveEnabled: Bool
   private(set) var axTrusted: Bool
@@ -89,14 +87,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   init(
     autoApproveEnabled: Bool,
-    autoPrefillEnabled: Bool,
-    prefillText: String,
     axTrusted: Bool,
     openPanelOnLaunch: Bool = false
   ) {
     self.autoApproveEnabled = autoApproveEnabled
-    self.autoPrefillEnabled = autoPrefillEnabled
-    self.prefillText = prefillText
+    self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
     self.axTrusted = axTrusted
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
@@ -182,9 +177,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let eng = ApproverEngine(
       heartbeat: hb,
       preregisterStore: preregisterStore,
-      autoApproveEnabled: autoApproveEnabled,
-      autoPrefillEnabled: nil,
-      prefillText: prefillText
+      autoApproveEnabled: autoApproveEnabled
     )
     self.engine = eng
     let snap = preregisterStore.snapshot()
@@ -513,8 +506,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
       let mode = (obj["mode"] as? String) ?? "quick"
-      let ro = (obj["readonly_only"] as? Bool) ?? false
-      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, readonlyOnly: ro)
+      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
       remoteLastError = nil
       if prevUrl != nil && prevUrl != mcpUrl {
         remoteSyncError = nil
@@ -861,8 +853,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       busyLabel: remoteBusyLabel,
       errorText: remoteSyncError ?? remoteLastError,
       mode: remoteState?.mode,
-      mcpUrl: remoteState?.mcpUrl,
-      readonlyOnly: remoteState?.readonlyOnly ?? false
+      mcpUrl: remoteState?.mcpUrl
     )
   }
 

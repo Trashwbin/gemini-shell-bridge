@@ -69,7 +69,6 @@ def handle_tool_call(mid, params: dict) -> None:
             params,
             transport="local",
             call_fn=call_helper,
-            readonly_only=False,
         )
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     except Exception as e:

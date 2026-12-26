@@ -292,12 +292,10 @@ class RemoteMcpRuntime:
         *,
         secret: str,
         public_origin: str = "",
-        readonly_only: bool = False,
         verbose_stdout: bool = False,
     ) -> None:
         self.secret = secret
         self.public_origin = public_origin
-        self.readonly_only = readonly_only
         self.verbose_stdout = verbose_stdout
         self.default_session_id = f"gsb_rem_{secrets.token_hex(12)}"
         self.shutdown_event = threading.Event()
@@ -611,8 +609,8 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
                 return
 
             if method == "tools/list":
-                tools = config.get_tools(readonly_auto_allow=False, readonly_only=runtime.readonly_only)
-                runtime.audit(f"tools/list count={len(tools)} readonly={runtime.readonly_only}")
+                tools = config.get_tools(readonly_auto_allow=False)
+                runtime.audit(f"tools/list count={len(tools)}")
                 self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}, sess_hdr)
                 return
 
@@ -625,7 +623,6 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
                         params,
                         transport="remote",
                         call_fn=runtime.call_helper,
-                        readonly_only=runtime.readonly_only,
                     )
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     runtime.audit(f"{summary} -> ok={not result.get('isError')} ({elapsed_ms}ms)")
@@ -811,13 +808,11 @@ def run_gateway(
     token: str | None = None,
     tunnel_name: str | None = None,
     ttl_seconds: int | None = None,
-    readonly_only: bool = False,
     verbose_stdout: bool = False,
 ) -> int:
     runtime = RemoteMcpRuntime(
         secret=secret,
         public_origin=public_origin,
-        readonly_only=readonly_only,
         verbose_stdout=verbose_stdout,
     )
     server = create_http_server(runtime, port=port)
@@ -906,7 +901,6 @@ def run_gateway(
             "port": actual_port,
             "public_origin": origin,
             "mcp_url": mcp_url,
-            "readonly_only": readonly_only,
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts)),
             "expires_at": (
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expires_at)) if expires_at else None
@@ -916,7 +910,7 @@ def run_gateway(
         write_private_json(config.REMOTE_STATE_FILE, state)
         runtime.audit(
             f"remote started pid={pid} mode={mode} port={actual_port} "
-            f"origin={origin} readonly={readonly_only} ttl={ttl_seconds or 'none'}"
+            f"origin={origin} ttl={ttl_seconds or 'none'}"
         )
 
         if ttl_seconds:
@@ -970,7 +964,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--token", default="")
     ap.add_argument("--tunnel", default="")
     ap.add_argument("--ttl-seconds", type=int, default=0)
-    ap.add_argument("--readonly", action="store_true")
     ap.add_argument("--foreground", action="store_true")
     args = ap.parse_args(argv)
 
@@ -989,7 +982,6 @@ def main(argv: list[str] | None = None) -> int:
         token=token or None,
         tunnel_name=args.tunnel or None,
         ttl_seconds=args.ttl_seconds if args.ttl_seconds > 0 else None,
-        readonly_only=bool(args.readonly),
         verbose_stdout=bool(args.foreground),
     )
 

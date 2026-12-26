@@ -10,7 +10,6 @@ struct PreferencesRemoteSnapshot {
   let errorText: String?
   let mode: String?
   let mcpUrl: String?
-  let readonlyOnly: Bool
 
   var isRunning: Bool { mcpUrl != nil && !(mcpUrl?.isEmpty ?? true) }
 }

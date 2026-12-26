@@ -9,7 +9,7 @@ Usage:
                                                Open an additional Gemini window without restarting existing ones
   ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
   ./gemini remote [status|stop|rotate|sync|logs]
-                                               Start/manage remote HTTP MCP over Cloudflare Tunnel (alias: remotemcp)
+                                               Start/manage remote terminal access over Cloudflare Tunnel
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
   ./gemini install [--rebuild] [--full-disk-access]
@@ -679,7 +679,6 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         token=token,
         tunnel_name=tunnel_name,
         ttl_seconds=remaining_ttl,
-        readonly_only=bool(prev_remote.get("readonly_only")),
         foreground=False,
         copy_url=False,
     )
@@ -1069,7 +1068,6 @@ def cmd_status(*, as_json: bool = False) -> int:
             "remote": {
                 "running": bool(rem),
                 "mode": rem.get("mode") if rem else None,
-                "readonly_only": bool(rem.get("readonly_only")) if rem else False,
                 "mcp_url": rem.get("mcp_url") if rem else None,
                 "pid": rem.get("pid") if rem else None,
                 "expires_at": rem.get("expires_at") if rem else None,
@@ -1108,8 +1106,7 @@ def cmd_status(*, as_json: bool = False) -> int:
     else:
         print("connector : not registered")
     if rem:
-        ro = ", readonly" if rem.get("readonly_only") else ""
-        print(f"remote    : running ({rem.get('mode')}{ro}) -> {rem.get('mcp_url')}")
+        print(f"remote    : running ({rem.get('mode')}) -> {rem.get('mcp_url')}")
     else:
         print("remote    : off")
     if cli_link["installed"]:
@@ -1233,7 +1230,7 @@ def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace)
 
 def _print_remote_card(state: dict, *, copied: bool = False) -> None:
     print(f"remote    : running ({config.REMOTE_SERVER_NAME})")
-    print(f"mode      : {state.get('mode')}{' (readonly)' if state.get('readonly_only') else ''}")
+    print(f"mode      : {state.get('mode')}")
     print(f"pid       : {state.get('pid')} (tunnel_pid={state.get('tunnel_pid') or '-'})")
     print(f"local     : http://127.0.0.1:{state.get('port')}")
     print(f"mcp url   : {state.get('mcp_url')}")
@@ -1266,7 +1263,6 @@ def _start_remote_gateway(
     token: str | None,
     tunnel_name: str | None,
     ttl_seconds: int | None,
-    readonly_only: bool,
     foreground: bool,
     copy_url: bool,
 ) -> int:
@@ -1291,7 +1287,6 @@ def _start_remote_gateway(
             token=token,
             tunnel_name=tunnel_name,
             ttl_seconds=ttl_seconds,
-            readonly_only=readonly_only,
             verbose_stdout=True,
         )
 
@@ -1309,8 +1304,6 @@ def _start_remote_gateway(
         cmd.extend(["--tunnel", tunnel_name])
     if ttl_seconds:
         cmd.extend(["--ttl-seconds", str(ttl_seconds)])
-    if readonly_only:
-        cmd.append("--readonly")
 
     # Pass sensitive secret and tunnel token via environment variables rather than argv.
     child_env = dict(os.environ)
@@ -1383,7 +1376,6 @@ def cmd_remote(args: argparse.Namespace) -> int:
                     "port": cfg.get("port"),
                     "has_token": bool(cfg.get("token")),
                     "tunnel": cfg.get("tunnel"),
-                    "readonly_only": bool(cfg.get("readonly_only", False)),
                 } if cfg else None,
             }
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1429,7 +1421,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
         return 2
 
     saved_cfg = bridge_http.load_remote_config()
-    rotate = bool(getattr(args, "rotate", False)) or action == "rotate"
+    rotate = action == "rotate"
     fixed = bool(getattr(args, "fixed", False))
     no_tunnel = bool(getattr(args, "no_tunnel", False))
     raw_token = (getattr(args, "token", None) or "").strip()
@@ -1437,7 +1429,6 @@ def cmd_remote(args: argparse.Namespace) -> int:
     raw_url = (getattr(args, "url", None) or "").strip()
     raw_port = getattr(args, "port", None)
     save_flag = bool(getattr(args, "save", False))
-    readonly_only = bool(getattr(args, "readonly", False))
     foreground = bool(getattr(args, "foreground", False))
     copy_url = not bool(getattr(args, "no_copy", False))
     ttl_seconds = bridge_http.parse_ttl_seconds(getattr(args, "ttl", None))
@@ -1461,7 +1452,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     else:
         mode = "quick"
 
-    # If already running and user simply ran `./gemini remote` with no override flags, return existing card.
+    # If already running and user simply ran `gsb remote` with no override flags, return existing card.
     explicit_override = any([
         rotate,
         fixed,
@@ -1471,7 +1462,6 @@ def cmd_remote(args: argparse.Namespace) -> int:
         bool(raw_url),
         raw_port is not None,
         save_flag,
-        readonly_only,
         foreground,
         ttl_seconds is not None,
     ])
@@ -1481,10 +1471,8 @@ def cmd_remote(args: argparse.Namespace) -> int:
         _maybe_sync_remote_after_start(running, args)
         return 0
 
-    # Preserve security/lifecycle settings (readonly, remaining TTL, port, origin) when rotating a running gateway.
+    # Preserve lifecycle settings (remaining TTL, port, origin) when rotating a running gateway.
     if rotate and running:
-        if not readonly_only and running.get("readonly_only"):
-            readonly_only = True
         if ttl_seconds is None and isinstance(running.get("expires_epoch"), (int, float)):
             rem = int(running["expires_epoch"] - time.time())
             ttl_seconds = max(1, rem)
@@ -1548,7 +1536,6 @@ def cmd_remote(args: argparse.Namespace) -> int:
         token=token,
         tunnel_name=tunnel_name,
         ttl_seconds=ttl_seconds,
-        readonly_only=readonly_only,
         foreground=foreground,
         copy_url=copy_url,
     )
@@ -1782,22 +1769,21 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    invoked = os.path.basename(sys.argv[0]) if sys.argv else ""
-    prog_name = "gsb" if invoked == "gsb" else "./gemini"
+    prog_name = os.environ.get("GSB_CLI_PROG") or (
+        "gsb" if (sys.argv and os.path.basename(sys.argv[0]) == "gsb") else "./gemini"
+    )
     p = argparse.ArgumentParser(
         prog=prog_name,
         description="Launch Gemini Mac App with an unsandboxed local shell MCP bridge.",
     )
     p.add_argument(
         "--dangerously-skip-permissions",
-        "--dangerous",
         dest="dangerous",
         action="store_true",
         help="Enable full-access mode (auto-approve all Gemini MCP tool consent dialogs).",
     )
     p.add_argument(
         "--full-disk-access",
-        "--fda",
         dest="full_disk_access",
         action="store_true",
         help="Require macOS Full Disk Access for GeminiShellBridge.app before proceeding.",
@@ -1807,7 +1793,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_start = sub.add_parser("start", help="Ensure bridge is running, register MCP, and launch Gemini.")
     p_start.add_argument(
         "--dangerously-skip-permissions",
-        "--dangerous",
         dest="dangerous",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1815,7 +1800,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_start.add_argument(
         "--full-disk-access",
-        "--fda",
         dest="full_disk_access",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1825,7 +1809,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_new = sub.add_parser("new", help="Open an additional Gemini window without restarting existing windows.")
     p_new.add_argument(
         "--dangerously-skip-permissions",
-        "--dangerous",
         dest="dangerous",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1833,7 +1816,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_new.add_argument(
         "--full-disk-access",
-        "--fda",
         dest="full_disk_access",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1844,7 +1826,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--rebuild", action="store_true", help=f"Compile {config.APP_BUNDLE_NAME} from source.")
     p_install.add_argument(
         "--full-disk-access",
-        "--fda",
         dest="full_disk_access",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1872,7 +1853,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_remote = sub.add_parser(
         "remote",
-        aliases=["remotemcp"],
         help="Start or manage remote terminal access over Cloudflare Tunnel (background by default).",
     )
     p_remote.add_argument(
@@ -1889,9 +1869,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
     p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
     p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
-    p_remote.add_argument("--rotate", action="store_true", help=argparse.SUPPRESS)
     p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
-    p_remote.add_argument("--readonly", action="store_true", help=argparse.SUPPRESS)
     p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help=argparse.SUPPRESS)
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy URL to clipboard.")
     p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote URL to Gemini Mac & Web without prompting.")
@@ -1900,7 +1878,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser(
         "preregister",
-        aliases=["prereg"],
         help="Manage automatic per-conversation MCP pre-registration.",
     )
     p_pre.add_argument(
@@ -1954,9 +1931,9 @@ def main(argv: list[str] | None = None) -> int:
                 full_disk_access=bool(getattr(args, "full_disk_access", False)),
                 skip_fda=bool(getattr(args, "skip_fda", False)),
             )
-        if cmd in ("remote", "remotemcp"):
+        if cmd == "remote":
             return cmd_remote(args)
-        if cmd in ("preregister", "prereg"):
+        if cmd == "preregister":
             return cmd_preregister(args)
         if cmd == "uninstall":
             return cmd_uninstall()

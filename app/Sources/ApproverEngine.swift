@@ -63,24 +63,17 @@ final class ApproverEngine {
     get { preregisterStore.isEnabled }
     set { preregisterStore.setEnabled(newValue) }
   }
-  var prefillText: String
   var isSendInterceptorActive: Bool { sendInterceptor.isRunning }
 
   init(
     heartbeat: Heartbeat,
     preregisterStore: McpPreregisterStore = .shared,
-    autoApproveEnabled: Bool = true,
-    autoPrefillEnabled: Bool? = nil,
-    prefillText: String = "@Gemini Shell Bridge "
+    autoApproveEnabled: Bool = true
   ) {
     self.heartbeat = heartbeat
     self.preregisterStore = preregisterStore
     self.sendInterceptor = SendInterceptor(store: preregisterStore)
     self._autoApproveEnabled = autoApproveEnabled
-    self.prefillText = prefillText
-    if let explicit = autoPrefillEnabled {
-      preregisterStore.setEnabled(explicit)
-    }
   }
 
   func start() {
@@ -237,8 +230,7 @@ final class ApproverEngine {
     if snap.mode == .onSend && sendInterceptor.isRunning {
       return
     }
-    let dynamicPrefix = preregisterStore.activeDefaultPrefix()
-    let targetPrefix = dynamicPrefix.isEmpty ? prefillText : dynamicPrefix
+    let targetPrefix = preregisterStore.activeDefaultPrefix()
     guard !targetPrefix.isEmpty else { return }
     if prefilledNewChatWindows.contains(winKey) { return }
 
@@ -520,10 +512,7 @@ final class ApproverEngine {
     if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
        frontPid == pid {
       let draft = attr(activeComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-      let dynamicDefault = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
-      let defaultPrefix = dynamicDefault.isEmpty
-        ? prefillText.trimmingCharacters(in: .whitespacesAndNewlines)
-        : dynamicDefault
+      let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
       if !draft.isEmpty && draft != defaultPrefix {
         return
       }
@@ -663,11 +652,7 @@ func runApproverMode(
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
 
   let defaults = UserDefaults.standard
-  let autoPrefill = defaults.object(forKey: "GSBAutoPrefillEnabled") as? Bool ?? true
   let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? defaultAutoApproveIfUnset
-  let prefix = ProcessInfo.processInfo.environment["GSB_AUTO_PREFIX"]
-    ?? defaults.string(forKey: "GSBAutoPrefillText")
-    ?? "@Gemini Shell Bridge "
 
   if !trusted {
     fputs(
@@ -681,8 +666,6 @@ func runApproverMode(
 
   let statusBar = StatusBarController(
     autoApproveEnabled: autoApprove,
-    autoPrefillEnabled: autoPrefill,
-    prefillText: prefix,
     axTrusted: trusted,
     openPanelOnLaunch: openPanelOnLaunch
   )

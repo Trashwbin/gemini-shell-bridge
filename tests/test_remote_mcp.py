@@ -170,7 +170,7 @@ class TestRemoteHelpers(unittest.TestCase):
         extracted = res.stdout.splitlines()[0].strip() if res.stdout.strip() else ""
         self.assertEqual(extracted, config.APP_VERSION)
 
-    def test_cli_remote_alias_parser(self) -> None:
+    def test_cli_remote_parser(self) -> None:
         parser = cli.build_parser()
         a1 = parser.parse_args(["remote", "--fixed", "--url", "https://mcp.example.com", "--port", "18765", "--save"])
         self.assertEqual(a1.command, "remote")
@@ -178,9 +178,10 @@ class TestRemoteHelpers(unittest.TestCase):
         self.assertEqual(a1.port, 18765)
         self.assertTrue(a1.save)
 
-        a2 = parser.parse_args(["remotemcp", "status"])
-        self.assertEqual(a2.command, "remotemcp")
+        a2 = parser.parse_args(["remote", "status", "--json"])
+        self.assertEqual(a2.command, "remote")
         self.assertEqual(a2.remote_action, "status")
+        self.assertTrue(a2.json_out)
 
     def test_restore_remote_after_install_behavior(self) -> None:
         # 1) quick tunnel should NOT auto-restart (URL would change anyway)
@@ -188,7 +189,7 @@ class TestRemoteHelpers(unittest.TestCase):
             cli._restore_remote_after_install({"mode": "quick", "mcp_url": "https://a.trycloudflare.com/sec/mcp"})
             m_start.assert_not_called()
 
-        # 2) no-tunnel / fixed mode SHOULD auto-restart preserving secret, port, origin, readonly
+        # 2) no-tunnel / fixed mode SHOULD auto-restart preserving secret, port, origin
         with mock.patch.object(bridge_http, "load_remote_config", return_value={"secret": "keep_sec", "port": 18765, "url": "https://mcp.example.com"}), \
              mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
             cli._restore_remote_after_install({
@@ -196,7 +197,6 @@ class TestRemoteHelpers(unittest.TestCase):
                 "port": 18765,
                 "public_origin": "https://mcp.example.com",
                 "mcp_url": "https://mcp.example.com/keep_sec/mcp",
-                "readonly_only": True,
             })
             m_start.assert_called_once()
             kwargs = m_start.call_args.kwargs
@@ -204,10 +204,9 @@ class TestRemoteHelpers(unittest.TestCase):
             self.assertEqual(kwargs["secret"], "keep_sec")
             self.assertEqual(kwargs["port"], 18765)
             self.assertEqual(kwargs["public_origin"], "https://mcp.example.com")
-            self.assertTrue(kwargs["readonly_only"])
             self.assertFalse(kwargs["copy_url"])
 
-    def test_rotate_preserves_readonly_and_remaining_ttl(self) -> None:
+    def test_rotate_preserves_remaining_ttl(self) -> None:
         parser = cli.build_parser()
         running = {
             "pid": os.getpid(),
@@ -215,23 +214,20 @@ class TestRemoteHelpers(unittest.TestCase):
             "port": 19999,
             "public_origin": "https://old.trycloudflare.com",
             "mcp_url": "https://old.trycloudflare.com/oldsec/mcp",
-            "readonly_only": True,
             "expires_epoch": time.time() + 600,
         }
-        for argv in (["remote", "rotate"], ["remote", "--rotate"]):
-            args = parser.parse_args(argv)
-            with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
-                 mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
-                 mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
-                 mock.patch.object(cli, "_maybe_sync_remote_after_start"), \
-                 mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
-                rc = cli.cmd_remote(args)
-                self.assertEqual(rc, 0)
-                kwargs = m_start.call_args.kwargs
-                self.assertTrue(kwargs["readonly_only"], f"failed for {argv}")
-                self.assertIsNotNone(kwargs["ttl_seconds"], f"failed for {argv}")
-                self.assertGreater(kwargs["ttl_seconds"], 500)
-                self.assertLessEqual(kwargs["ttl_seconds"], 600)
+        args = parser.parse_args(["remote", "rotate"])
+        with mock.patch.object(bridge_http, "load_remote_config", return_value={}), \
+             mock.patch.object(bridge_http, "get_running_remote_state", return_value=running), \
+             mock.patch.object(bridge_http, "stop_remote_daemon", return_value=True), \
+             mock.patch.object(cli, "_maybe_sync_remote_after_start"), \
+             mock.patch.object(cli, "_start_remote_gateway", return_value=0) as m_start:
+            rc = cli.cmd_remote(args)
+            self.assertEqual(rc, 0)
+            kwargs = m_start.call_args.kwargs
+            self.assertIsNotNone(kwargs["ttl_seconds"])
+            self.assertGreater(kwargs["ttl_seconds"], 500)
+            self.assertLessEqual(kwargs["ttl_seconds"], 600)
 
 
 class TestRemoteHttpGatewayIntegration(unittest.TestCase):
@@ -257,7 +253,6 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
         self.runtime = bridge_http.RemoteMcpRuntime(
             secret=self.secret,
             public_origin=self.public_origin,
-            readonly_only=False,
         )
         self.server = bridge_http.create_http_server(self.runtime, port=0)
         self.port = int(self.server.server_address[1])
@@ -490,48 +485,6 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
         self.assertIn("tools/call shell.exec", log_text)
         self.assertNotIn(self.secret, log_text)
         self.assertNotIn("example.invalid", log_text)
-
-    def test_readonly_remote_mode_blocks_shell_exec(self) -> None:
-        ro_secret = bridge_http.generate_secret()
-        ro_runtime = bridge_http.RemoteMcpRuntime(secret=ro_secret, public_origin=self.public_origin, readonly_only=True)
-        ro_srv = bridge_http.create_http_server(ro_runtime, port=0)
-        ro_port = int(ro_srv.server_address[1])
-        ro_th = threading.Thread(target=ro_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        ro_th.start()
-        try:
-            p = f"/{ro_secret}/mcp"
-            _, _, raw_l = _http_req(ro_port, "POST", p, body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-            names = [t["name"] for t in json.loads(raw_l)["result"]["tools"]]
-            self.assertEqual(names, ["system.info"])
-
-            _, _, raw_i = _http_req(
-                ro_port,
-                "POST",
-                p,
-                body={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "system.info", "arguments": {}}},
-            )
-            info_body = json.loads(json.loads(raw_i)["result"]["content"][0]["text"])
-            self.assertEqual(info_body["transport"], "remote")
-
-            _, _, raw_e = _http_req(
-                ro_port,
-                "POST",
-                p,
-                body={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "shell.exec", "arguments": {"command": "/bin/echo", "args": ["nope"]}},
-                },
-            )
-            res_e = json.loads(raw_e)["result"]
-            self.assertTrue(res_e["isError"])
-            self.assertIn("readonly", res_e["content"][0]["text"])
-        finally:
-            ro_runtime.shutdown_sockets()
-            ro_srv.shutdown()
-            ro_srv.server_close()
-            ro_th.join(timeout=3.0)
 
     def test_daemon_no_tunnel_lifecycle_and_private_state_file(self) -> None:
         sec = bridge_http.generate_secret()

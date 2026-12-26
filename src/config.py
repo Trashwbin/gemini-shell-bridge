@@ -166,7 +166,7 @@ _ENCODED_URLS_SCHEMA = {
 
 
 # Single source of truth for MCP tools (used by bridge_mcp.py, bridge_http.py, and registrar.py)
-def get_tools(readonly_auto_allow: bool = False, *, readonly_only: bool = False) -> list[dict]:
+def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
     """Return MCP tool definitions.
 
     In safe mode (readonly_auto_allow=False), `shell.exec` and `shell.write` advertise
@@ -356,8 +356,6 @@ def get_tools(readonly_auto_allow: bool = False, *, readonly_only: bool = False)
             "annotations": shell_annotations,
         },
     ]
-    if readonly_only:
-        return [t for t in tools if t["name"] == "system.info"]
     return tools
 
 
