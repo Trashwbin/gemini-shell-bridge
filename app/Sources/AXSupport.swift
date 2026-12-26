@@ -96,10 +96,11 @@ final class UiAutomationLock {
   static let shared = UiAutomationLock()
 
   private let lock = NSLock()
+  private let lockFilePath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
 
-  private var lockFilePath: String {
+  private init() {
     let dir: String
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
       dir = custom
@@ -107,7 +108,7 @@ final class UiAutomationLock {
       dir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
     }
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    return dir + "/ui-automation.lock"
+    self.lockFilePath = dir + "/ui-automation.lock"
   }
 
   /// Acquire exclusive cross-process UI automation ownership (waits up to `timeout` seconds).

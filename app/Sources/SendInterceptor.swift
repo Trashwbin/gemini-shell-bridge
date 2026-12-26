@@ -105,20 +105,10 @@ final class SendInterceptor {
       return Unmanaged.passUnretained(event)
     }
 
-    // Fast-path exit (<0.02ms) when not in Gemini, injecting, or disabled.
-    if isInjecting || UiAutomationLock.shared.isBusy() {
+    // Ultra-fast zero-syscall exits for unrelated keys, non-Gemini apps, or in-flight injection.
+    if isInjecting {
       return Unmanaged.passUnretained(event)
     }
-    let snap = store.snapshot()
-    guard snap.enabled, snap.mode == .onSend else {
-      return Unmanaged.passUnretained(event)
-    }
-    guard let front = NSWorkspace.shared.frontmostApplication,
-          front.bundleIdentifier == "com.google.GeminiMacOS" else {
-      return Unmanaged.passUnretained(event)
-    }
-    let pid = front.processIdentifier
-
     if type == .keyDown {
       let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
       guard keyCode == Int64(kVK_Return) || keyCode == Int64(kVK_ANSI_KeypadEnter) else {
@@ -129,6 +119,24 @@ final class SendInterceptor {
       if !event.flags.intersection(disallowedModifiers).isEmpty {
         return Unmanaged.passUnretained(event)
       }
+    } else if type != .leftMouseDown {
+      return Unmanaged.passUnretained(event)
+    }
+
+    guard let front = NSWorkspace.shared.frontmostApplication,
+          front.bundleIdentifier == "com.google.GeminiMacOS" else {
+      return Unmanaged.passUnretained(event)
+    }
+    if UiAutomationLock.shared.isBusy() {
+      return Unmanaged.passUnretained(event)
+    }
+    let snap = store.snapshot()
+    guard snap.enabled, snap.mode == .onSend else {
+      return Unmanaged.passUnretained(event)
+    }
+    let pid = front.processIdentifier
+
+    if type == .keyDown {
       if tryInterceptReturn(pid: pid) {
         return nil
       }

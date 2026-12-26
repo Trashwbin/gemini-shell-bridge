@@ -46,7 +46,19 @@ final class ApproverEngine {
   private var fallbackTimer: Timer?
   private var trustRevokedLogged = false
 
-  var autoApproveEnabled: Bool
+  private var _autoApproveEnabled: Bool
+  var autoApproveEnabled: Bool {
+    get {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return _autoApproveEnabled
+    }
+    set {
+      stateLock.lock()
+      _autoApproveEnabled = newValue
+      stateLock.unlock()
+    }
+  }
   var autoPrefillEnabled: Bool {
     get { preregisterStore.isEnabled }
     set { preregisterStore.setEnabled(newValue) }
@@ -64,7 +76,7 @@ final class ApproverEngine {
     self.heartbeat = heartbeat
     self.preregisterStore = preregisterStore
     self.sendInterceptor = SendInterceptor(store: preregisterStore)
-    self.autoApproveEnabled = autoApproveEnabled
+    self._autoApproveEnabled = autoApproveEnabled
     self.prefillText = prefillText
     if let explicit = autoPrefillEnabled {
       preregisterStore.setEnabled(explicit)
@@ -354,7 +366,6 @@ final class ApproverEngine {
       let detail: Bool
       let cancel: Bool
       let nodes: Int
-      let isAlways: Bool
     }
     var fallback: FallbackCandidate? = nil
 
@@ -434,8 +445,7 @@ final class ApproverEngine {
               title: card.title,
               detail: card.detail,
               cancel: card.cancel,
-              nodes: visited,
-              isAlways: isAlways
+              nodes: visited
             )
           }
         }
@@ -547,7 +557,7 @@ final class ApproverEngine {
       var cooldownUpdates: [String: Date] = [:]
 
       defer {
-        if switchedAny {
+        if switchedAny && !ApproverEngine.externalUiBusy {
           self.heartbeat.beat()
           AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
           fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
