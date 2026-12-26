@@ -238,22 +238,19 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     addRow.spacing = 8
     addRow.translatesAutoresizingMaskIntoConstraints = false
 
-    // Compact footer: status + re-register all + config file
+    // Compact footer: status + subtle reset link
     footerStatusLabel = NSTextField(labelWithString: "")
     footerStatusLabel.font = NSFont.systemFont(ofSize: 11)
     footerStatusLabel.textColor = .secondaryLabelColor
     footerStatusLabel.lineBreakMode = .byTruncatingTail
 
-    let bumpAllBtn = NSButton(title: "全部重注", target: self, action: #selector(bumpAllEpochs))
-    bumpAllBtn.bezelStyle = .rounded
-    bumpAllBtn.controlSize = .small
-    bumpAllBtn.toolTip = "升级所有 MCP 版本号，老会话下次发消息时自动重新预注册"
+    let resetBtn = NSButton(title: "重置记录", target: self, action: #selector(bumpAllEpochs))
+    resetBtn.isBordered = false
+    resetBtn.font = NSFont.systemFont(ofSize: 11)
+    resetBtn.contentTintColor = .secondaryLabelColor
+    resetBtn.toolTip = "升级全部版本号，老会话下次发消息时重新注册"
 
-    let openJsonBtn = NSButton(title: "配置文件", target: self, action: #selector(openConfigJson))
-    openJsonBtn.bezelStyle = .rounded
-    openJsonBtn.controlSize = .small
-
-    let footerRow = NSStackView(views: [footerStatusLabel, NSView(), bumpAllBtn, openJsonBtn])
+    let footerRow = NSStackView(views: [footerStatusLabel, NSView(), resetBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 6
@@ -513,7 +510,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
 
   @objc private func bumpAllEpochs() {
     store.bumpAllEpochs()
-    noticeText = "已全部升级版本"
+    noticeText = "已重置会话记录"
     onChange()
     reloadUI()
   }
@@ -536,10 +533,5 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
         self.window?.makeKeyAndOrderFront(nil)
       }
     }
-  }
-
-  @objc private func openConfigJson() {
-    _ = store.snapshot()
-    NSWorkspace.shared.open(store.fileURL)
   }
 }

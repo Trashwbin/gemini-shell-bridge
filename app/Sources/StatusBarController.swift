@@ -44,34 +44,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     action: #selector(toggleApprove),
     keyEquivalent: ""
   )
+  private let remoteMenuItem = NSMenuItem(
+    title: "远程 MCP",
+    action: nil,
+    keyEquivalent: ""
+  )
+  private let remoteSubmenu = NSMenu(title: "远程 MCP")
   private let remoteToggleItem = NSMenuItem(
-    title: "远程 MCP（Cloudflare Tunnel）",
+    title: "开启远程 MCP",
     action: #selector(toggleRemoteMcp),
     keyEquivalent: ""
   )
   private let remoteCopyItem = NSMenuItem(
-    title: "复制远程 MCP 链接",
+    title: "复制链接",
     action: #selector(copyRemoteUrl),
     keyEquivalent: ""
   )
   private let remoteRotateItem = NSMenuItem(
-    title: "轮换远程 MCP 链接",
+    title: "轮换链接",
     action: #selector(rotateRemoteUrl),
     keyEquivalent: ""
   )
   private let remoteSyncItem = NSMenuItem(
-    title: "同步到 Gemini（Mac/网页）",
+    title: "同步到 Gemini",
     action: #selector(syncRemoteToGemini),
     keyEquivalent: ""
   )
   private let remoteLogItem = NSMenuItem(
-    title: "查看远程 MCP 日志",
+    title: "查看日志",
     action: #selector(openRemoteLog),
-    keyEquivalent: ""
-  )
-  private let scanItem = NSMenuItem(
-    title: "立即扫描当前窗口",
-    action: #selector(scanNow),
     keyEquivalent: ""
   )
 
@@ -170,6 +171,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     let menu = NSMenu()
+    menu.autoenablesItems = false
     menu.delegate = self
     headerItem.isEnabled = false
     menu.addItem(headerItem)
@@ -190,22 +192,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     remoteRotateItem.target = self
     remoteSyncItem.target = self
     remoteLogItem.target = self
-    menu.addItem(remoteToggleItem)
-    menu.addItem(remoteCopyItem)
-    menu.addItem(remoteRotateItem)
-    menu.addItem(remoteSyncItem)
-    menu.addItem(remoteLogItem)
+    remoteSubmenu.autoenablesItems = false
+    remoteSubmenu.addItem(remoteToggleItem)
+    remoteSubmenu.addItem(.separator())
+    remoteSubmenu.addItem(remoteCopyItem)
+    remoteSubmenu.addItem(remoteRotateItem)
+    remoteSubmenu.addItem(remoteSyncItem)
+    remoteSubmenu.addItem(.separator())
+    remoteSubmenu.addItem(remoteLogItem)
+    remoteMenuItem.submenu = remoteSubmenu
+    menu.addItem(remoteMenuItem)
     menu.addItem(.separator())
 
-    scanItem.target = self
-    menu.addItem(scanItem)
-
-    let logItem = NSMenuItem(title: "查看助手日志", action: #selector(openLog), keyEquivalent: "")
+    let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "")
     logItem.target = self
     menu.addItem(logItem)
-    menu.addItem(.separator())
 
-    let quitItem = NSMenuItem(title: "停止后台助手", action: #selector(stopAssistant), keyEquivalent: "")
+    let quitItem = NSMenuItem(title: "停止助手", action: #selector(stopAssistant), keyEquivalent: "")
     quitItem.target = self
     menu.addItem(quitItem)
 
@@ -314,7 +317,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       prefillItem.isEnabled = true
       preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = true
-      scanItem.isEnabled = true
       prefillItem.state = preregSnap.enabled ? .on : .off
       approveItem.state = autoApproveEnabled ? .on : .off
       prefillItem.title = activeCount > 0 ? "MCP 自动预注册 · \(activeCount) 项" : "MCP 自动预注册"
@@ -324,53 +326,53 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       prefillItem.isEnabled = false
       preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = false
-      scanItem.isEnabled = false
       prefillItem.state = .off
       approveItem.state = .off
-      prefillItem.title = "MCP 自动预注册（需辅助功能权限）"
+      prefillItem.title = "MCP 自动预注册"
       preregisterManagerItem.title = "管理预注册 MCP…"
-      approveItem.title = "自动审批确认卡片（需辅助功能权限）"
+      approveItem.title = "自动审批确认卡片"
       grantAxItem.title = axWatchDeadline != nil
         ? "等待辅助功能授权中…"
         : "授权辅助功能权限…"
     }
 
     if remoteBusy {
+      remoteMenuItem.title = remoteBusyLabel.isEmpty ? "远程 MCP · 处理中…" : remoteBusyLabel
       remoteToggleItem.state = .mixed
       remoteToggleItem.isEnabled = false
-      remoteToggleItem.title = remoteBusyLabel.isEmpty ? "远程 MCP（处理中…）" : remoteBusyLabel
+      remoteToggleItem.title = remoteBusyLabel.isEmpty ? "处理中…" : remoteBusyLabel
       remoteCopyItem.isEnabled = false
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
     } else if let st = remoteState {
+      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "Quick Tunnel")
+      remoteMenuItem.title = "远程 MCP · 运行中"
       remoteToggleItem.state = .on
       remoteToggleItem.isEnabled = true
-      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "Quick Tunnel")
       if let err = remoteLastError {
-        remoteToggleItem.title = "远程 MCP（运行中 · \(modeText) · \(err)）"
+        remoteToggleItem.title = "停止 · \(modeText) · \(err)"
       } else {
-        remoteToggleItem.title = "远程 MCP（运行中 · \(modeText)）"
+        remoteToggleItem.title = "停止 · \(modeText)"
       }
       remoteCopyItem.isEnabled = true
       remoteRotateItem.isEnabled = true
       let isHttpsRemote = st.mcpUrl.lowercased().hasPrefix("https://")
-      remoteSyncItem.isEnabled = isHttpsRemote
-      remoteSyncItem.title = axTrusted
-        ? "同步到 Gemini（Mac/网页）"
-        : "同步到 Gemini（需辅助功能权限）"
+      remoteSyncItem.isEnabled = isHttpsRemote && axTrusted
+      remoteSyncItem.title = "同步到 Gemini"
     } else {
+      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "Quick Tunnel"
+      remoteMenuItem.title = "远程 MCP"
       remoteToggleItem.state = .off
       remoteToggleItem.isEnabled = true
-      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "Quick Tunnel"
       if let err = remoteLastError {
-        remoteToggleItem.title = "远程 MCP（\(modeHint) · 上次失败：\(err)）"
+        remoteToggleItem.title = "开启 · \(modeHint) · 上次失败：\(err)"
       } else {
-        remoteToggleItem.title = "远程 MCP（\(modeHint)）"
+        remoteToggleItem.title = "开启 · \(modeHint)"
       }
       remoteCopyItem.isEnabled = false
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
-      remoteSyncItem.title = "同步到 Gemini（Mac/网页）"
+      remoteSyncItem.title = "同步到 Gemini"
     }
 
     var modes: [String] = []
@@ -665,10 +667,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       FileManager.default.createFile(atPath: logPath, contents: Data())
     }
     NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
-  }
-
-  @objc private func scanNow() {
-    engine?.scanAllNow()
   }
 
   @objc private func openLog() {
