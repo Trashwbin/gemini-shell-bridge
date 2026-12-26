@@ -35,18 +35,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     keyEquivalent: ""
   )
   private let preregisterManagerItem = NSMenuItem(
-    title: "管理预注册 MCP（扫描本地/远端）…",
+    title: "管理预注册 MCP…",
     action: #selector(openPreregisterManagerPanel),
     keyEquivalent: ""
   )
-  private let preregisterConfigItem = NSMenuItem(
-    title: "快速配置预注册列表",
-    action: nil,
-    keyEquivalent: ""
-  )
-  private let preregisterSubmenu = NSMenu(title: "配置预注册 MCP 列表")
   private let approveItem = NSMenuItem(
-    title: "自动审批确认卡片（含后台会话 · Full-Access）",
+    title: "自动审批确认卡片",
     action: #selector(toggleApprove),
     keyEquivalent: ""
   )
@@ -185,11 +179,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     prefillItem.target = self
     preregisterManagerItem.target = self
     approveItem.target = self
-    preregisterConfigItem.submenu = preregisterSubmenu
     menu.addItem(grantAxItem)
     menu.addItem(prefillItem)
     menu.addItem(preregisterManagerItem)
-    menu.addItem(preregisterConfigItem)
     menu.addItem(approveItem)
     menu.addItem(.separator())
 
@@ -312,126 +304,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
   }
 
-  private func rebuildPreregisterSubmenu(snap: McpPreregisterConfig) {
-    preregisterSubmenu.removeAllItems()
-
-    let onSendItem = NSMenuItem(
-      title: "模式：发送前静默注入（推荐 · 不干扰打字）",
-      action: #selector(selectPreregisterModeOnSend),
-      keyEquivalent: ""
-    )
-    onSendItem.target = self
-    onSendItem.state = snap.mode == .onSend ? .on : .off
-    preregisterSubmenu.addItem(onSendItem)
-
-    let prefillModeItem = NSMenuItem(
-      title: "模式：新任务空框提前预填",
-      action: #selector(selectPreregisterModePrefill),
-      keyEquivalent: ""
-    )
-    prefillModeItem.target = self
-    prefillModeItem.state = snap.mode == .prefill ? .on : .off
-    preregisterSubmenu.addItem(prefillModeItem)
-
-    preregisterSubmenu.addItem(.separator())
-
-    var listedLower = Set<String>()
-    for entry in snap.mcps {
-      listedLower.insert(entry.name.lowercased())
-      let item = NSMenuItem(
-        title: "@\(entry.name)  (v\(entry.epoch))",
-        action: #selector(togglePreregisterMcpItem(_:)),
-        keyEquivalent: ""
-      )
-      item.target = self
-      item.representedObject = entry.name
-      item.state = entry.enabled ? .on : .off
-      preregisterSubmenu.addItem(item)
-    }
-
-    if !listedLower.contains("gemini shell bridge remote") {
-      let quickRemote = NSMenuItem(
-        title: "@Gemini Shell Bridge Remote（点击加入）",
-        action: #selector(togglePreregisterMcpItem(_:)),
-        keyEquivalent: ""
-      )
-      quickRemote.target = self
-      quickRemote.representedObject = "Gemini Shell Bridge Remote"
-      quickRemote.state = .off
-      preregisterSubmenu.addItem(quickRemote)
-    }
-
-    preregisterSubmenu.addItem(.separator())
-
-    let addItem = NSMenuItem(
-      title: "打开预注册管理面板（扫描本地/远端）…",
-      action: #selector(openPreregisterManagerPanel),
-      keyEquivalent: ""
-    )
-    addItem.target = self
-    preregisterSubmenu.addItem(addItem)
-
-    let manualAddItem = NSMenuItem(
-      title: "手动添加自定义 MCP…",
-      action: #selector(promptAddCustomPreregisterMcp),
-      keyEquivalent: ""
-    )
-    manualAddItem.target = self
-    preregisterSubmenu.addItem(manualAddItem)
-
-    let bumpItem = NSMenuItem(
-      title: "升级全部 Epoch（老会话下轮重新注册）",
-      action: #selector(bumpAllPreregisterEpochs),
-      keyEquivalent: ""
-    )
-    bumpItem.target = self
-    preregisterSubmenu.addItem(bumpItem)
-
-    let openCfgItem = NSMenuItem(
-      title: "打开预注册配置文件（已记账 \(snap.conversations.count) 个会话）…",
-      action: #selector(openPreregisterConfigFile),
-      keyEquivalent: ""
-    )
-    openCfgItem.target = self
-    preregisterSubmenu.addItem(openCfgItem)
-  }
-
   private func refreshUI() {
     grantAxItem.isHidden = axTrusted
     let preregSnap = preregisterStore.snapshot()
     autoPrefillEnabled = preregSnap.enabled
-    let activeMcps = preregSnap.mcps.filter(\.enabled)
-    rebuildPreregisterSubmenu(snap: preregSnap)
+    let activeCount = preregSnap.mcps.filter(\.enabled).count
 
     if axTrusted {
       prefillItem.isEnabled = true
-      preregisterConfigItem.isEnabled = true
+      preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = true
       scanItem.isEnabled = true
       prefillItem.state = preregSnap.enabled ? .on : .off
       approveItem.state = autoApproveEnabled ? .on : .off
-      let modeTag: String
-      if preregSnap.mode == .onSend {
-        modeTag = (engine?.isSendInterceptorActive ?? false) ? "发送前静默注入" : "空框预填回退"
-      } else {
-        modeTag = "空框预填"
-      }
-      prefillItem.title = "MCP 自动预注册（\(modeTag) · \(activeMcps.count) 项）"
-      preregisterConfigItem.title = "配置预注册 MCP 列表（已记账 \(preregSnap.conversations.count) 个会话）"
-      approveItem.title = "自动审批确认卡片（含后台会话 · Full-Access）"
+      prefillItem.title = activeCount > 0 ? "MCP 自动预注册 · \(activeCount) 项" : "MCP 自动预注册"
+      preregisterManagerItem.title = "管理预注册 MCP…"
+      approveItem.title = "自动审批确认卡片"
     } else {
       prefillItem.isEnabled = false
-      preregisterConfigItem.isEnabled = true
+      preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = false
       scanItem.isEnabled = false
       prefillItem.state = .off
       approveItem.state = .off
       prefillItem.title = "MCP 自动预注册（需辅助功能权限）"
-      preregisterConfigItem.title = "配置预注册 MCP 列表（\(activeMcps.count) 项）"
+      preregisterManagerItem.title = "管理预注册 MCP…"
       approveItem.title = "自动审批确认卡片（需辅助功能权限）"
       grantAxItem.title = axWatchDeadline != nil
-        ? "等待辅助功能授权中（请将图标拖入辅助功能列表）…"
-        : "授权辅助功能权限（启用自动预注册/审批）…"
+        ? "等待辅助功能授权中…"
+        : "授权辅助功能权限…"
     }
 
     if remoteBusy {
@@ -664,56 +565,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     autoPrefillEnabled = next
     fputs("[\(ts())] [menu] preregister.enabled=\(next)\n", stderr)
     refreshUI()
+    preregisterPanel?.reloadUI()
     if next {
       engine?.scanAllNow()
     }
-  }
-
-  @objc private func selectPreregisterModeOnSend() {
-    preregisterStore.setMode(.onSend)
-    fputs("[\(ts())] [menu] preregister.mode=on_send\n", stderr)
-    refreshUI()
-  }
-
-  @objc private func selectPreregisterModePrefill() {
-    preregisterStore.setMode(.prefill)
-    fputs("[\(ts())] [menu] preregister.mode=prefill\n", stderr)
-    refreshUI()
-    engine?.scanAllNow()
-  }
-
-  @objc private func togglePreregisterMcpItem(_ sender: NSMenuItem) {
-    guard let name = sender.representedObject as? String, !name.isEmpty else { return }
-    preregisterStore.toggleMcp(name: name)
-    fputs("[\(ts())] [menu] preregister.toggle name=[\(name)]\n", stderr)
-    refreshUI()
-  }
-
-  @objc private func promptAddCustomPreregisterMcp() {
-    NSApp.activate()
-    let alert = NSAlert()
-    alert.messageText = "添加自动预注册的 MCP"
-    alert.informativeText = "输入在 Gemini 中显示的 MCP 名称（无需写 @，例如 Keenable Web Search）。新增后将在新会话和后续切回的老会话首轮自动补注。"
-    alert.addButton(withTitle: "添加")
-    alert.addButton(withTitle: "取消")
-    let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-    input.placeholderString = "例如：Keenable Web Search"
-    alert.accessoryView = input
-    alert.window.initialFirstResponder = input
-    let resp = alert.runModal()
-    if resp == .alertFirstButtonReturn {
-      let cleaned = McpPreregisterStore.cleanMcpName(input.stringValue)
-      if !cleaned.isEmpty {
-        preregisterStore.addOrEnableMcp(name: cleaned)
-        fputs("[\(ts())] [menu] preregister.add name=[\(cleaned)]\n", stderr)
-        refreshUI()
-      }
-    }
-  }
-
-  @objc private func bumpAllPreregisterEpochs() {
-    preregisterStore.bumpAllEpochs()
-    refreshUI()
   }
 
   @objc private func openPreregisterManagerPanel() {
@@ -730,11 +585,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       )
     }
     preregisterPanel?.show()
-  }
-
-  @objc private func openPreregisterConfigFile() {
-    _ = preregisterStore.snapshot()
-    NSWorkspace.shared.open(preregisterStore.fileURL)
   }
 
   @objc private func toggleApprove() {
