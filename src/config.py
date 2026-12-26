@@ -54,6 +54,7 @@ HELPER_STATE_FILE = DATA_DIR / "helper-state.json"
 HELPER_LOCK_FILE = DATA_DIR / "helper.lock"
 REMOTE_CONFIG_FILE = DATA_DIR / "remote-config.json"
 REMOTE_STATE_FILE = DATA_DIR / "remote-state.json"
+MCP_PREREGISTER_FILE = DATA_DIR / "mcp-preregister.json"
 REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
 MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"

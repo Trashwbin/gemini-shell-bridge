@@ -25,6 +25,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -714,6 +716,56 @@ def create_http_server(
     return server
 
 
+def wait_for_public_mcp_ready(
+    mcp_url: str,
+    *,
+    timeout_sec: float = 12.0,
+    interval_sec: float = 0.8,
+    per_req_timeout: float = 3.5,
+) -> tuple[bool, int]:
+    """Probe the public /<secret>/mcp endpoint until Cloudflare edge routing & TLS are live (HTTP 405 + Allow: POST).
+
+    Bypasses local system/env HTTP proxies so the probe verifies direct Cloudflare edge reachability.
+    Returns (ready, elapsed_ms). If the host itself cannot reach the public origin (e.g. local firewall
+    without proxy while Google Cloud can), returns (False, elapsed_ms) after timeout_sec rather than
+    aborting the tunnel.
+    """
+    if not str(mcp_url or "").lower().startswith("https://"):
+        return True, 0
+    t0 = time.monotonic()
+    deadline = t0 + timeout_sec
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        mcp_url,
+        method="GET",
+        headers={"User-Agent": f"gemini-shell-bridge-probe/{config.SERVER_VERSION}"},
+    )
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, int((time.monotonic() - t0) * 1000)
+        req_timeout = min(per_req_timeout, max(0.5, remaining))
+        try:
+            with opener.open(req, timeout=req_timeout) as resp:
+                status = getattr(resp, "status", 200)
+                allow_hdr = str(resp.headers.get("Allow") or "") if getattr(resp, "headers", None) else ""
+                if status == 405 and "POST" in allow_hdr.upper():
+                    return True, int((time.monotonic() - t0) * 1000)
+        except urllib.error.HTTPError as he:
+            try:
+                allow_hdr = str(he.headers.get("Allow") or "") if he.headers else ""
+                if he.code == 405 and "POST" in allow_hdr.upper():
+                    return True, int((time.monotonic() - t0) * 1000)
+            finally:
+                he.close()
+        except Exception:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, int((time.monotonic() - t0) * 1000)
+        time.sleep(min(interval_sec, max(0.05, remaining)))
+
+
 def _spawn_cloudflared(
     *,
     mode: str,
@@ -786,6 +838,7 @@ def run_gateway(
         if mode in {"quick", "fixed"}:
             cf_proc = _spawn_cloudflared(mode=mode, port=actual_port, token=token, tunnel_name=tunnel_name)
             url_ready = threading.Event()
+            conn_registered = threading.Event()
             cf_lines: list[str] = []
 
             def _pump_cf() -> None:
@@ -799,25 +852,42 @@ def run_gateway(
                         if m:
                             runtime.public_origin = m.group(0)
                             url_ready.set()
-                    elif mode == "fixed" and ("Registered tunnel connection" in line or "Connection " in line):
-                        url_ready.set()
+                    if "Registered tunnel connection" in line or (
+                        mode == "fixed" and bool(re.search(r"Connection\s+[0-9a-f-]+\s+registered", line, re.I))
+                    ):
+                        conn_registered.set()
+                        if mode == "fixed":
+                            url_ready.set()
                 url_ready.set()
+                conn_registered.set()
 
             threading.Thread(target=_pump_cf, daemon=True).start()
-            wait_sec = 25.0 if mode == "quick" else 15.0
+            wait_sec = 20.0 if mode == "quick" else 15.0
             registered = url_ready.wait(timeout=wait_sec)
             if cf_proc.poll() is not None:
                 snippet = " | ".join(cf_lines[-5:])
                 raise RuntimeError(f"cloudflared exited early (rc={cf_proc.returncode}): {snippet}")
-            if mode == "quick" and not runtime.public_origin:
-                snippet = " | ".join(cf_lines[-5:])
-                raise RuntimeError(f"cloudflared quick tunnel did not emit a trycloudflare.com URL: {snippet}")
+            if mode == "quick":
+                if not runtime.public_origin:
+                    snippet = " | ".join(cf_lines[-5:])
+                    raise RuntimeError(f"cloudflared quick tunnel did not emit a trycloudflare.com URL: {snippet}")
+                # Wait for cloudflared to actually register its edge connection before handing the URL to Gemini.
+                if not conn_registered.wait(timeout=10.0):
+                    snippet = " | ".join(cf_lines[-5:])
+                    raise RuntimeError(f"cloudflared quick tunnel did not register edge connection: {snippet}")
+                if cf_proc.poll() is not None:
+                    snippet = " | ".join(cf_lines[-5:])
+                    raise RuntimeError(f"cloudflared exited before edge registration (rc={cf_proc.returncode}): {snippet}")
             if mode == "fixed" and not registered:
                 snippet = " | ".join(cf_lines[-5:])
                 raise RuntimeError(f"cloudflared fixed tunnel did not register within {int(wait_sec)}s: {snippet}")
 
         origin = runtime.public_origin or f"http://127.0.0.1:{actual_port}"
         mcp_url = f"{origin}/{secret}/mcp"
+        if mode in {"quick", "fixed"} and origin.lower().startswith("https://"):
+            probe_timeout = 12.0 if mode == "quick" else 8.0
+            probe_ok, probe_ms = wait_for_public_mcp_ready(mcp_url, timeout_sec=probe_timeout)
+            runtime.audit(f"public_probe ok={probe_ok} ms={probe_ms} mode={mode}")
         now_ts = int(time.time())
         expires_at = (now_ts + ttl_seconds) if ttl_seconds else None
         self_ident = get_process_identity(pid)

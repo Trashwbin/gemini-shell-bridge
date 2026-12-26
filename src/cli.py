@@ -8,7 +8,8 @@ Usage:
   ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
   ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
-  ./gemini remote [status|stop|rotate|logs]    Start/manage remote HTTP MCP over Cloudflare Tunnel (alias: remotemcp)
+  ./gemini remote [status|stop|rotate|sync|logs]
+                                               Start/manage remote HTTP MCP over Cloudflare Tunnel (alias: remotemcp)
   ./gemini status                              Show compact runtime status
   ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
   ./gemini install [--rebuild] [--full-disk-access]
@@ -23,6 +24,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -215,35 +217,59 @@ def require_approver_accessibility(wait_seconds: int = 120) -> bool:
         print("error: --dangerously-skip-permissions requires Accessibility permission.", file=sys.stderr)
         print("  1. System Settings -> Privacy & Security -> Accessibility (opened automatically)", file=sys.stderr)
         print(
-            f"  2. macOS auto-registers '{config.APP_BUNDLE_NAME}' in the list via the system prompt — "
-            "just toggle its switch ON (no drag-and-drop needed).",
+            f"  2. Stale entry was reset automatically — drag '{config.APP_BUNDLE_NAME}' "
+            "from the floating card straight into the Accessibility list.",
             file=sys.stderr,
         )
-        print(
-            "  note: if GeminiShellBridge is already listed & ON, it is a stale build — select it, click '-', then re-run.",
-            file=sys.stderr,
-        )
-        run(["open", "-n", "-a", str(config.APP_BUNDLE), "--args", "prompt"])
-        run(["open", AX_PREF_URL])
 
         if not sys.stdin.isatty():
+            run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
+            run(["open", AX_PREF_URL])
             bootout_agent(config.APPROVER_LABEL)
             print("  refusing to enter full-access mode without Accessibility permission.", file=sys.stderr)
             return False
 
+        prompt_proc = None
+        if config.APP_BIN.exists():
+            prompt_proc = subprocess.Popen(
+                [str(config.APP_BIN), "ax-prompt", "--required"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
+            run(["open", AX_PREF_URL])
+
         print(
-            f"  waiting for Accessibility permission (checking every 2s, up to {wait_seconds}s, Ctrl+C to cancel)...",
+            f"  waiting for Accessibility permission (checking every 2s, up to {wait_seconds}s, Ctrl+C or close card to cancel)...",
             flush=True,
         )
         deadline = time.monotonic() + wait_seconds
-        while time.monotonic() < deadline:
-            time.sleep(2.0)
-            offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
-            restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
-            trusted, offset = wait_for_log_trust(offset, timeout=3.0)
-            if trusted is True:
-                print("  accessibility : granted")
-                return True
+        next_probe = time.monotonic() + 2.0
+        try:
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                rc = prompt_proc.poll() if prompt_proc is not None else None
+                if rc == FDA_PROMPT_USER_DISMISS_EXIT:
+                    break
+                if rc is not None:
+                    prompt_proc = None
+                    next_probe = time.monotonic()
+                if time.monotonic() >= next_probe:
+                    offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
+                    restart_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+                    trusted, offset = wait_for_log_trust(offset, timeout=3.0)
+                    if trusted is True:
+                        print("  accessibility : granted")
+                        return True
+                    next_probe = time.monotonic() + 2.0
+        finally:
+            if prompt_proc is not None and prompt_proc.poll() is None:
+                prompt_proc.terminate()
+                try:
+                    prompt_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    prompt_proc.kill()
     except KeyboardInterrupt:
         print("", file=sys.stderr)
     except Exception:
@@ -457,6 +483,26 @@ def render_template(template_name: str, dest: Path) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
+def _read_designated_requirement(app_path: Path) -> str:
+    if not app_path.exists():
+        return ""
+    res = run(["/usr/bin/codesign", "-dr", "-", str(app_path)])
+    if res.returncode != 0:
+        return ""
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        if "designated =>" in line:
+            return line.split("designated =>", 1)[1].strip()
+    return ""
+
+
+def _is_stable_designated_requirement(req: str) -> bool:
+    """Return True when the app is signed with a persistent certificate (not cdhash ad-hoc)."""
+    low = req.lower()
+    if not low or "cdhash" in low:
+        return False
+    return ("certificate leaf" in low) or ("anchor apple generic" in low)
+
+
 def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda: bool = False) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
@@ -476,6 +522,7 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
 
     reason = "forced --rebuild" if rebuild else app_update_reason()
     if reason is not None:
+        old_req = _read_designated_requirement(config.APP_BUNDLE)
         build_cmd = [str(config.APP_BUILD_SCRIPT)]
         if rebuild:
             build_cmd.append("--compile")
@@ -489,12 +536,21 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
                     pass
             return 1
         run([LSREGISTER, "-f", str(config.APP_BUNDLE)])
+        new_req = _read_designated_requirement(config.APP_BUNDLE)
+        stable_preserved = (
+            bool(old_req)
+            and old_req == new_req
+            and _is_stable_designated_requirement(new_req)
+        )
         print(f"app      : built ({config.APP_BUNDLE}, {reason})")
         if reason != "missing":
-            run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
-            config.APPROVER_LOG.unlink(missing_ok=True)
-            print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
-            print("           note: if Full Disk Access was previously granted, remove the old entry with '-' and re-add")
+            if stable_preserved:
+                print("           preserved Accessibility & Full Disk Access grants (stable certificate signature)")
+            else:
+                run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
+                config.APPROVER_LOG.unlink(missing_ok=True)
+                print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
+                print("           note: if Full Disk Access was previously granted, remove the old entry with '-' and re-add")
     else:
         print(f"app      : up to date v{config.APP_VERSION} ({config.APP_BUNDLE})")
 
@@ -854,6 +910,110 @@ def _copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def _parse_yes_no_confirm(answer: str) -> bool:
+    """Default-no confirmation parser: only y/yes (any case) returns True."""
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _sync_remote_to_gemini(
+    mcp_url: str,
+    *,
+    server_name: str = config.REMOTE_SERVER_NAME,
+    timeout: float = 75.0,
+) -> tuple[bool, str]:
+    """Invoke GeminiShellBridge.app via LaunchServices so it keeps its Accessibility TCC grant."""
+    if not str(mcp_url or "").lower().startswith("https://"):
+        return False, "remote MCP URL must start with https://"
+    if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
+        return False, f"{config.APP_BUNDLE_NAME} not built; run './gemini install' first"
+    if not registrar.gemini_running():
+        return False, "Gemini Mac App is not running; open Gemini and run './gemini remote sync'"
+
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    result_file = config.DATA_DIR / f".sync-result-{os.getpid()}-{secrets.token_hex(4)}.json"
+    result_file.unlink(missing_ok=True)
+    cmd = [
+        "open",
+        "-W",
+        "-n",
+        "-a",
+        str(config.APP_BUNDLE),
+        "--args",
+        "sync-remote-mcp",
+        mcp_url,
+        "--name",
+        server_name,
+        "--timeout",
+        "55",
+        "--result-file",
+        str(result_file),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        result_file.unlink(missing_ok=True)
+        return False, f"timed out after {int(timeout)}s waiting for Gemini UI sync"
+    except Exception as e:
+        result_file.unlink(missing_ok=True)
+        return False, str(e)
+
+    try:
+        if result_file.exists():
+            data = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+            ok = bool(data.get("ok"))
+            msg = str(data.get("message") or data.get("status") or "").strip()
+            if not ok and "Accessibility" in msg:
+                msg = (
+                    f"{msg} (grant Accessibility via menu bar or './gemini --dangerously-skip-permissions', "
+                    "then run './gemini remote sync')"
+                )
+            return ok, msg or ("synced" if ok else "sync failed")
+    except Exception as e:
+        return False, f"failed to read sync result: {e}"
+    finally:
+        result_file.unlink(missing_ok=True)
+
+    err_detail = (proc.stderr or proc.stdout or "").strip()
+    return False, err_detail or f"sync helper exited without result (rc={proc.returncode})"
+
+
+def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace) -> None:
+    if not state:
+        return
+    mcp_url = str(state.get("mcp_url") or "")
+    if not mcp_url.lower().startswith("https://"):
+        return
+    if bool(getattr(args, "no_sync", False)):
+        return
+
+    explicit_sync = bool(getattr(args, "sync", False))
+    if not explicit_sync:
+        if not sys.stdin.isatty():
+            return
+        if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
+            print("sync      : skipped (app not installed; run './gemini install' first)")
+            return
+        if not registrar.gemini_running():
+            print("sync      : skipped (Gemini Mac App not running; open Gemini and run './gemini remote sync')")
+            return
+        try:
+            ans = input("是否自动同步到 Gemini（删旧并填入新链接，同步至网页版，约需 10-15 秒）? [y/N]: ")
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            print("sync      : skipped (run './gemini remote sync' anytime)")
+            return
+        if not _parse_yes_no_confirm(ans):
+            print("sync      : skipped (run './gemini remote sync' anytime)")
+            return
+
+    print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
+    ok, msg = _sync_remote_to_gemini(mcp_url)
+    if ok:
+        print(f"sync      : {msg}")
+    else:
+        print(f"sync      : failed ({msg})", file=sys.stderr)
+
+
 def _print_remote_card(state: dict, *, copied: bool = False) -> None:
     print(f"remote    : running ({config.REMOTE_SERVER_NAME})")
     print(f"mode      : {state.get('mode')}{' (readonly)' if state.get('readonly_only') else ''}")
@@ -955,7 +1115,7 @@ def _start_remote_gateway(
             start_new_session=True,
         )
 
-    deadline = time.monotonic() + (30.0 if mode == "quick" else 15.0)
+    deadline = time.monotonic() + (60.0 if mode == "quick" else 35.0)
     state: dict | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -1017,6 +1177,23 @@ def cmd_remote(args: argparse.Namespace) -> int:
             print(line)
         return 0
 
+    if action == "sync":
+        st = bridge_http.get_running_remote_state()
+        if not st or not st.get("mcp_url"):
+            print("error: remote MCP is not running; start it first with './gemini remote'", file=sys.stderr)
+            return 1
+        print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
+        ok, msg = _sync_remote_to_gemini(str(st["mcp_url"]))
+        if ok:
+            print(f"sync      : {msg}")
+            return 0
+        print(f"sync      : failed ({msg})", file=sys.stderr)
+        return 1
+
+    if bool(getattr(args, "sync", False)) and bool(getattr(args, "no_sync", False)):
+        print("error: --sync and --no-sync cannot be used together", file=sys.stderr)
+        return 2
+
     saved_cfg = bridge_http.load_remote_config()
     rotate = bool(getattr(args, "rotate", False)) or action == "rotate"
     fixed = bool(getattr(args, "fixed", False))
@@ -1067,6 +1244,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     if running and not explicit_override:
         copied = _copy_to_clipboard(str(running["mcp_url"])) if copy_url else False
         _print_remote_card(running, copied=copied)
+        _maybe_sync_remote_after_start(running, args)
         return 0
 
     # Preserve security/lifecycle settings (readonly, remaining TTL, port, origin) when rotating a running gateway.
@@ -1128,7 +1306,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     if running:
         bridge_http.stop_remote_daemon()
 
-    return _start_remote_gateway(
+    rc = _start_remote_gateway(
         mode=mode,
         port=port,
         secret=secret,
@@ -1140,6 +1318,9 @@ def cmd_remote(args: argparse.Namespace) -> int:
         foreground=foreground,
         copy_url=copy_url,
     )
+    if rc == 0 and not foreground:
+        _maybe_sync_remote_after_start(bridge_http.get_running_remote_state(), args)
+    return rc
 
 
 def cmd_doctor() -> int:
@@ -1210,6 +1391,160 @@ def cmd_doctor() -> int:
             "(only required for --dangerously-skip-permissions or desktop control)"
         )
     return 0 if issues == 0 else 1
+
+
+def _clean_mcp_name(raw: str) -> str:
+    text = str(raw or "").strip()
+    while text.startswith("@"):
+        text = text[1:].strip()
+    return text
+
+
+def load_preregister_config(path: Path | None = None, *, strict: bool = False) -> dict:
+    target = path or config.MCP_PREREGISTER_FILE
+    default = {
+        "version": 1,
+        "enabled": True,
+        "mode": "on_send",
+        "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
+        "conversations": {},
+        "conversation_updated_at": {},
+        "discovered_remote_mcps": [],
+        "fingerprints": {},
+    }
+    if not target.exists():
+        return default
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError(f"preregister config is not a JSON object ({target})")
+            return default
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"preregister config is corrupted ({target}): {exc}") from exc
+        return default
+    merged = dict(default)
+    merged.update(data)
+    if not isinstance(merged.get("mcps"), list):
+        merged["mcps"] = default["mcps"]
+    if not isinstance(merged.get("conversations"), dict):
+        merged["conversations"] = {}
+    if not isinstance(merged.get("conversation_updated_at"), dict):
+        merged["conversation_updated_at"] = {}
+    if not isinstance(merged.get("discovered_remote_mcps"), list):
+        merged["discovered_remote_mcps"] = []
+    if not isinstance(merged.get("fingerprints"), dict):
+        merged["fingerprints"] = {}
+    return merged
+
+
+def save_preregister_config(data: dict, path: Path | None = None) -> None:
+    target = path or config.MCP_PREREGISTER_FILE
+    bridge_http.write_private_json(target, data)
+
+
+def cmd_preregister(args: argparse.Namespace) -> int:
+    action = getattr(args, "prereg_action", None) or "status"
+    name_arg = _clean_mcp_name(" ".join(getattr(args, "target", []) or []))
+    if action == "status":
+        cfg = load_preregister_config(strict=False)
+    else:
+        try:
+            cfg = load_preregister_config(strict=True)
+        except ValueError as exc:
+            print(f"error: {exc}; fix or remove the file before modifying", file=sys.stderr)
+            return 1
+
+    if action == "status":
+        print(f"enabled       : {cfg.get('enabled', True)}")
+        print(f"mode          : {cfg.get('mode', 'on_send')}")
+        print(f"config file   : {config.MCP_PREREGISTER_FILE}")
+        print(f"conversations : {len(cfg.get('conversations') or {})} tracked")
+        mcps = cfg.get("mcps") or []
+        if not mcps:
+            print("mcps          : (none)")
+        else:
+            print("mcps          :")
+            for item in mcps:
+                mark = "ON " if item.get("enabled", True) else "OFF"
+                print(f"  [{mark}] @{item.get('name', '')}  (epoch=v{item.get('epoch', 1)})")
+        return 0
+
+    if action == "add":
+        if not name_arg:
+            print("error: provide an MCP name (e.g. ./gemini preregister add 'Keenable Web Search')", file=sys.stderr)
+            return 2
+        mcps = cfg["mcps"]
+        for item in mcps:
+            if str(item.get("name", "")).lower() == name_arg.lower():
+                item["enabled"] = True
+                save_preregister_config(cfg)
+                print(f"preregister   : enabled @{item['name']} (epoch=v{item.get('epoch', 1)})")
+                return 0
+        mcps.append({"name": name_arg, "enabled": True, "epoch": 1})
+        save_preregister_config(cfg)
+        print(f"preregister   : added @{name_arg} (epoch=v1)")
+        return 0
+
+    if action == "remove":
+        if not name_arg:
+            print("error: provide an MCP name to remove", file=sys.stderr)
+            return 2
+        before = len(cfg["mcps"])
+        cfg["mcps"] = [m for m in cfg["mcps"] if str(m.get("name", "")).lower() != name_arg.lower()]
+        if len(cfg["mcps"]) == before:
+            print(f"preregister   : not found (@{name_arg})")
+            return 1
+        save_preregister_config(cfg)
+        print(f"preregister   : removed @{name_arg}")
+        return 0
+
+    if action == "toggle":
+        if not name_arg:
+            cfg["enabled"] = not bool(cfg.get("enabled", True))
+            save_preregister_config(cfg)
+            print(f"preregister   : enabled={cfg['enabled']}")
+            return 0
+        for item in cfg["mcps"]:
+            if str(item.get("name", "")).lower() == name_arg.lower():
+                item["enabled"] = not bool(item.get("enabled", True))
+                save_preregister_config(cfg)
+                print(f"preregister   : @{item['name']} enabled={item['enabled']}")
+                return 0
+        print(f"preregister   : not found (@{name_arg}); use 'add' first", file=sys.stderr)
+        return 1
+
+    if action == "mode":
+        if name_arg not in ("on_send", "prefill"):
+            print("error: mode must be 'on_send' or 'prefill'", file=sys.stderr)
+            return 2
+        cfg["mode"] = name_arg
+        save_preregister_config(cfg)
+        print(f"preregister   : mode={name_arg}")
+        return 0
+
+    if action == "bump":
+        bumped: list[str] = []
+        for item in cfg["mcps"]:
+            if not name_arg or str(item.get("name", "")).lower() == name_arg.lower():
+                item["epoch"] = max(1, int(item.get("epoch", 1))) + 1
+                bumped.append(f"@{item['name']}:v{item['epoch']}")
+        if not bumped:
+            print(f"preregister   : no matching MCP found ({name_arg})", file=sys.stderr)
+            return 1
+        save_preregister_config(cfg)
+        print(f"preregister   : bumped {', '.join(bumped)}")
+        return 0
+
+    if action == "clear":
+        cfg["conversations"] = {}
+        cfg["conversation_updated_at"] = {}
+        save_preregister_config(cfg)
+        print("preregister   : cleared tracked conversation records")
+        return 0
+
+    return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1299,9 +1634,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument(
         "remote_action",
         nargs="?",
-        choices=["start", "status", "stop", "rotate", "logs"],
+        choices=["start", "status", "stop", "rotate", "sync", "logs"],
         default="start",
-        help="Action: start (default), status, stop, rotate secret path, or logs.",
+        help="Action: start (default), status, stop, rotate secret path, sync to Gemini, or logs.",
     )
     p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
     p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
@@ -1315,6 +1650,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--readonly", action="store_true", help="Expose only read-only system.info tool.")
     p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in foreground instead of background.")
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
+    p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote MCP URL to Gemini Mac & Web without prompting.")
+    p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt after starting/rotating.")
+
+    p_pre = sub.add_parser(
+        "preregister",
+        aliases=["prereg"],
+        help="Configure automatic per-conversation MCP pre-registration (epoch model).",
+    )
+    p_pre.add_argument(
+        "prereg_action",
+        nargs="?",
+        choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
+        default="status",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode <on_send|prefill>, bump [name], clear.",
+    )
+    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
     return p
 
 
@@ -1348,6 +1699,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if cmd in ("remote", "remotemcp"):
             return cmd_remote(args)
+        if cmd in ("preregister", "prereg"):
+            return cmd_preregister(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:
