@@ -206,14 +206,14 @@ enum McpDiscoveryScanner {
   }
 }
 
-// MARK: - Minimal Native MCP Pre-Registration Manager Panel
+// MARK: - Embeddable MCP Pre-Registration Tab View
 
-final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
+final class McpPreregisterTabView: NSView {
   private let store: McpPreregisterStore
   private let onChange: () -> Void
   private let isTapActiveProvider: () -> Bool
+  private let onRequestBringToFront: () -> Void
 
-  private var window: NSWindow?
   private var enabledSwitch: NSSwitch!
   private var modeSegment: NSSegmentedControl!
   private var scanRemoteButton: NSButton!
@@ -230,43 +230,25 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
   init(
     store: McpPreregisterStore = .shared,
     isTapActiveProvider: @escaping () -> Bool,
-    onChange: @escaping () -> Void
+    onChange: @escaping () -> Void,
+    onRequestBringToFront: @escaping () -> Void
   ) {
     self.store = store
     self.isTapActiveProvider = isTapActiveProvider
     self.onChange = onChange
-    super.init()
+    self.onRequestBringToFront = onRequestBringToFront
+    super.init(frame: .zero)
+    buildUI()
   }
 
-  func show() {
-    if window == nil {
-      buildWindow()
-    }
-    reloadUI()
-    NSApp.activate()
-    window?.makeKeyAndOrderFront(nil)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
   }
 
-  private func buildWindow() {
-    let win = NSPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 420, height: 440),
-      styleMask: [.titled, .closable, .resizable, .utilityWindow],
-      backing: .buffered,
-      defer: false
-    )
-    win.title = "MCP 预注册"
-    win.minSize = NSSize(width: 380, height: 360)
-    win.isFloatingPanel = false
-    win.isReleasedWhenClosed = false
-    win.center()
-    win.delegate = self
-
-    let root = NSView(frame: win.contentRect(forFrameRect: win.frame))
-    win.contentView = root
-
-    // Top bar: enable switch + mode segment
+  private func buildUI() {
+    // Top card: enable switch + mode segment
     let enableLabel = NSTextField(labelWithString: "自动预注册")
-    enableLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    enableLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
     enabledSwitch = NSSwitch()
     enabledSwitch.controlSize = .small
@@ -277,19 +259,22 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
       labels: ["发送时注入", "空框预填"],
       trackingMode: .selectOne,
       target: self,
-      action: #selector(changeMode)
+      action: #selector(onChangePreregisterMode)
     )
     modeSegment.controlSize = .small
 
-    let topRow = NSStackView(views: [enableLabel, enabledSwitch, NSView(), modeSegment])
+    let topSpacer = NSView()
+    topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let topRow = NSStackView(views: [enableLabel, enabledSwitch, topSpacer, modeSegment])
     topRow.orientation = .horizontal
     topRow.alignment = .centerY
     topRow.spacing = 8
     topRow.translatesAutoresizingMaskIntoConstraints = false
+    let topCard = makeGlassCard(content: topRow)
 
-    // Section header + single scan button
+    // Middle glass card: section header + single scan button + transparent scroll list
     let listTitle = NSTextField(labelWithString: "Gemini 自定义 MCP")
-    listTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    listTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
     listTitle.textColor = .secondaryLabelColor
 
     scanRemoteButton = NSButton(title: "扫描远端", target: self, action: #selector(scanRemoteMcps))
@@ -297,7 +282,9 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     scanRemoteButton.controlSize = .small
     scanRemoteButton.toolTip = "从 Gemini「自定义 → 关联应用」拉取远端 MCP 列表"
 
-    let listHeaderRow = NSStackView(views: [listTitle, NSView(), scanRemoteButton])
+    let hdrSpacer = NSView()
+    hdrSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let listHeaderRow = NSStackView(views: [listTitle, hdrSpacer, scanRemoteButton])
     listHeaderRow.orientation = .horizontal
     listHeaderRow.alignment = .centerY
     listHeaderRow.translatesAutoresizingMaskIntoConstraints = false
@@ -307,10 +294,19 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     listStack.orientation = .vertical
     listStack.alignment = .leading
     listStack.spacing = 6
-    listStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+    listStack.edgeInsets = NSEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
     listStack.translatesAutoresizingMaskIntoConstraints = false
 
     let scroll = makeScrollContainer(documentStack: listStack)
+
+    let listCardStack = NSStackView(views: [listHeaderRow, makeSeparator(), scroll])
+    listCardStack.orientation = .vertical
+    listCardStack.alignment = .leading
+    listCardStack.spacing = 8
+    listCardStack.translatesAutoresizingMaskIntoConstraints = false
+    listHeaderRow.widthAnchor.constraint(equalTo: listCardStack.widthAnchor).isActive = true
+    scroll.widthAnchor.constraint(equalTo: listCardStack.widthAnchor).isActive = true
+    let listCard = makeGlassCard(content: listCardStack)
 
     // Manual add row
     customNameField = NSTextField(string: "")
@@ -320,7 +316,6 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
 
     let addBtn = NSButton(title: "添加", target: self, action: #selector(addManualMcp))
     addBtn.bezelStyle = .rounded
-    addBtn.keyEquivalent = "\r"
 
     let addRow = NSStackView(views: [customNameField, addBtn])
     addRow.orientation = .horizontal
@@ -328,7 +323,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     addRow.spacing = 8
     addRow.translatesAutoresizingMaskIntoConstraints = false
 
-    // Compact footer: status only (epoch/versioning is handled automatically via fingerprints)
+    // Compact footer: status only
     footerStatusLabel = NSTextField(labelWithString: "")
     footerStatusLabel.font = NSFont.systemFont(ofSize: 11)
     footerStatusLabel.textColor = .secondaryLabelColor
@@ -341,33 +336,28 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     footerRow.translatesAutoresizingMaskIntoConstraints = false
 
     let mainStack = NSStackView(views: [
-      topRow,
-      makeSeparator(),
-      listHeaderRow,
-      scroll,
+      topCard,
+      listCard,
       addRow,
       footerRow,
     ])
     mainStack.orientation = .vertical
     mainStack.alignment = .leading
-    mainStack.spacing = 10
+    mainStack.spacing = 12
     mainStack.translatesAutoresizingMaskIntoConstraints = false
 
-    root.addSubview(mainStack)
+    addSubview(mainStack)
     NSLayoutConstraint.activate([
-      mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-      mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-      mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-      mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+      mainStack.topAnchor.constraint(equalTo: topAnchor),
+      mainStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-      topRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      listHeaderRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      scroll.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      topCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      listCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       addRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
     ])
-
-    self.window = win
   }
 
   private func makeSeparator() -> NSBox {
@@ -385,9 +375,8 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
-    scroll.borderType = .bezelBorder
-    scroll.drawsBackground = true
-    scroll.backgroundColor = NSColor.controlBackgroundColor
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
     scroll.translatesAutoresizingMaskIntoConstraints = false
 
     let clip = FlippedClipView()
@@ -399,7 +388,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
       documentStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
       documentStack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
       documentStack.topAnchor.constraint(equalTo: clip.topAnchor),
-      scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 210),
+      scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 190),
     ])
     return scroll
   }
@@ -407,7 +396,6 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
   // MARK: - Render Unified List
 
   func reloadUI() {
-    guard window != nil else { return }
     let snap = store.snapshot()
     enabledSwitch.state = snap.enabled ? .on : .off
     modeSegment.selectedSegment = snap.mode == .onSend ? 0 : 1
@@ -431,7 +419,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     scanGeneration &+= 1
     let gen = scanGeneration
     McpDiscoveryScanner.scanGeminiCustomMcpsAsync(store: store) { [weak self] local, remote in
-      guard let self = self, self.window != nil, self.scanGeneration == gen else { return }
+      guard let self = self, self.scanGeneration == gen else { return }
       let changed = (local != self.cachedLocalItems) || (remote != self.cachedRemoteItems)
       self.cachedLocalItems = local
       self.cachedRemoteItems = remote
@@ -541,7 +529,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     reloadUI()
   }
 
-  @objc private func changeMode() {
+  @objc private func onChangePreregisterMode() {
     let mode: McpPreregisterMode = modeSegment.selectedSegment == 0 ? .onSend : .prefill
     store.setMode(mode)
     noticeText = nil
@@ -589,8 +577,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
         self.noticeText = result.ok ? result.message : "扫描失败：\(result.message)"
         self.onChange()
         self.reloadUI()
-        NSApp.activate()
-        self.window?.makeKeyAndOrderFront(nil)
+        self.onRequestBringToFront()
       }
     }
   }

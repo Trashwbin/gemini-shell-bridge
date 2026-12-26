@@ -1,0 +1,1112 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+// MARK: - Bridge Protocol between PreferencesPanel and StatusBarController
+
+struct PreferencesRemoteSnapshot {
+  let busy: Bool
+  let busyLabel: String
+  let errorText: String?
+  let mode: String?
+  let mcpUrl: String?
+  let readonlyOnly: Bool
+
+  var isRunning: Bool { mcpUrl != nil && !(mcpUrl?.isEmpty ?? true) }
+}
+
+struct PreferencesGeneralAsyncStatus {
+  let helperRunning: Bool
+  let fullDiskAccess: Bool?
+  let cliInstalled: Bool
+  let cliPath: String
+}
+
+protocol PreferencesPanelBridge: AnyObject {
+  var axTrusted: Bool { get }
+  var autoApproveEnabled: Bool { get }
+  var isSendInterceptorActive: Bool { get }
+  var appVersionString: String { get }
+  var dataDirPath: String { get }
+
+  func remoteSnapshot() -> PreferencesRemoteSnapshot
+  func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void)
+  func requestAccessibilityPermissionFromPanel()
+  func requestFullDiskAccessPermissionFromPanel()
+  func setAutoApproveFromPanel(_ enabled: Bool)
+  func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
+  func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
+  func startRemoteFromPanel(
+    fixed: Bool,
+    url: String,
+    token: String,
+    tunnel: String,
+    port: Int?,
+    readonlyOnly: Bool
+  )
+  func stopRemoteFromPanel()
+  func rotateRemoteFromPanel()
+  func syncRemoteFromPanel()
+  func copyRemoteUrlFromPanel()
+  func openApproverLogFromPanel()
+  func openRemoteLogFromPanel()
+  func stopAssistantFromPanel()
+  func preregisterChangedFromPanel()
+}
+
+// MARK: - Shared Apple Liquid Glass UI Helpers (macOS 26 NSGlassEffectView + 14/15 translucent fallback)
+
+func makeGlassCard(
+  content: NSView,
+  padding: NSEdgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14),
+  cornerRadius: CGFloat = 14
+) -> NSView {
+  let wrapper = NSView()
+  wrapper.translatesAutoresizingMaskIntoConstraints = false
+  content.translatesAutoresizingMaskIntoConstraints = false
+  wrapper.addSubview(content)
+  NSLayoutConstraint.activate([
+    content.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: padding.top),
+    content.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: padding.left),
+    content.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -padding.right),
+    content.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -padding.bottom),
+  ])
+
+  if #available(macOS 26.0, *) {
+    let glass = NSGlassEffectView()
+    glass.style = .regular
+    glass.cornerRadius = cornerRadius
+    glass.translatesAutoresizingMaskIntoConstraints = false
+    glass.contentView = wrapper
+    if wrapper.superview != nil {
+      NSLayoutConstraint.activate([
+        wrapper.topAnchor.constraint(equalTo: glass.topAnchor),
+        wrapper.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+        wrapper.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+        wrapper.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+      ])
+    }
+    return glass
+  } else {
+    let fx = NSVisualEffectView()
+    fx.material = .hudWindow
+    fx.blendingMode = .withinWindow
+    fx.state = .active
+    fx.wantsLayer = true
+    fx.layer?.cornerRadius = cornerRadius
+    fx.layer?.masksToBounds = true
+    fx.layer?.borderWidth = 0.5
+    fx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+    fx.translatesAutoresizingMaskIntoConstraints = false
+    fx.addSubview(wrapper)
+    NSLayoutConstraint.activate([
+      wrapper.topAnchor.constraint(equalTo: fx.topAnchor),
+      wrapper.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
+      wrapper.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+      wrapper.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
+    ])
+    return fx
+  }
+}
+
+private func makeStatusDot() -> NSView {
+  let dot = NSView()
+  dot.wantsLayer = true
+  dot.layer?.cornerRadius = 4
+  dot.translatesAutoresizingMaskIntoConstraints = false
+  NSLayoutConstraint.activate([
+    dot.widthAnchor.constraint(equalToConstant: 8),
+    dot.heightAnchor.constraint(equalToConstant: 8),
+  ])
+  return dot
+}
+
+private func makeRowSeparator() -> NSBox {
+  let sep = NSBox()
+  sep.boxType = .separator
+  sep.translatesAutoresizingMaskIntoConstraints = false
+  return sep
+}
+
+private func makeFlexSpacer() -> NSView {
+  let v = NSView()
+  v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+  v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+  return v
+}
+
+// MARK: - Tab 1: General
+
+private final class GeneralTabView: NSView {
+  private weak var bridge: PreferencesPanelBridge?
+
+  private let axDot = makeStatusDot()
+  private let axStatusLabel = NSTextField(labelWithString: "")
+  private var axActionBtn: NSButton!
+
+  private let fdaDot = makeStatusDot()
+  private let fdaStatusLabel = NSTextField(labelWithString: "检测中…")
+  private var fdaActionBtn: NSButton!
+
+  private let helperDot = makeStatusDot()
+  private let helperStatusLabel = NSTextField(labelWithString: "检测中…")
+  private var helperActionBtn: NSButton!
+
+  private var autoApproveSwitch: NSSwitch!
+
+  private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
+  private var cliActionBtn: NSButton!
+
+  private let footerLabel = NSTextField(labelWithString: "")
+
+  private var asyncStatus: PreferencesGeneralAsyncStatus?
+  private var isWorking = false
+  private var noticeText: String?
+
+  init(bridge: PreferencesPanelBridge) {
+    self.bridge = bridge
+    super.init(frame: .zero)
+    buildUI()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    axActionBtn = NSButton(title: "去授权", target: self, action: #selector(onRequestAx))
+    axActionBtn.bezelStyle = .rounded
+    axActionBtn.controlSize = .small
+
+    fdaActionBtn = NSButton(title: "去授权", target: self, action: #selector(onRequestFda))
+    fdaActionBtn.bezelStyle = .rounded
+    fdaActionBtn.controlSize = .small
+
+    helperActionBtn = NSButton(title: "启动", target: self, action: #selector(onStartHelper))
+    helperActionBtn.bezelStyle = .rounded
+    helperActionBtn.controlSize = .small
+
+    let permStack = NSStackView(views: [
+      makeServiceRow(title: "辅助功能", dot: axDot, status: axStatusLabel, button: axActionBtn),
+      makeRowSeparator(),
+      makeServiceRow(title: "完全磁盘访问", dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
+      makeRowSeparator(),
+      makeServiceRow(title: "本地终端服务", dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
+    ])
+    permStack.orientation = .vertical
+    permStack.alignment = .leading
+    permStack.spacing = 10
+    for v in permStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: permStack.widthAnchor).isActive = true
+    }
+    let permCard = makeGlassCard(content: permStack)
+
+    // Behavior card
+    let approveTitle = NSTextField(labelWithString: "自动审批确认卡片")
+    approveTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    autoApproveSwitch = NSSwitch()
+    autoApproveSwitch.controlSize = .small
+    autoApproveSwitch.target = self
+    autoApproveSwitch.action = #selector(onToggleApprove)
+
+    let approveRow = NSStackView(views: [approveTitle, makeFlexSpacer(), autoApproveSwitch])
+    approveRow.orientation = .horizontal
+    approveRow.alignment = .centerY
+    let behaviorCard = makeGlassCard(content: approveRow)
+
+    // CLI card
+    let cliTitle = NSTextField(labelWithString: "gsb 命令行")
+    cliTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    cliStatusLabel.font = NSFont.systemFont(ofSize: 11)
+    cliStatusLabel.textColor = .secondaryLabelColor
+    cliStatusLabel.lineBreakMode = .byTruncatingMiddle
+
+    let cliTextStack = NSStackView(views: [cliTitle, cliStatusLabel])
+    cliTextStack.orientation = .vertical
+    cliTextStack.alignment = .leading
+    cliTextStack.spacing = 2
+
+    cliActionBtn = NSButton(title: "安装", target: self, action: #selector(onToggleCli))
+    cliActionBtn.bezelStyle = .rounded
+    cliActionBtn.controlSize = .small
+
+    let cliRow = NSStackView(views: [cliTextStack, makeFlexSpacer(), cliActionBtn])
+    cliRow.orientation = .horizontal
+    cliRow.alignment = .centerY
+    let cliCard = makeGlassCard(content: cliRow)
+
+    // Footer
+    footerLabel.font = NSFont.systemFont(ofSize: 11)
+    footerLabel.textColor = .secondaryLabelColor
+    footerLabel.lineBreakMode = .byTruncatingTail
+
+    let logBtn = NSButton(title: "日志", target: self, action: #selector(onOpenLog))
+    logBtn.bezelStyle = .rounded
+    logBtn.controlSize = .small
+
+    let quitBtn = NSButton(title: "停止助手", target: self, action: #selector(onStopAssistant))
+    quitBtn.bezelStyle = .rounded
+    quitBtn.controlSize = .small
+
+    let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn, quitBtn])
+    footerRow.orientation = .horizontal
+    footerRow.alignment = .centerY
+    footerRow.spacing = 8
+
+    let mainStack = NSStackView(views: [permCard, behaviorCard, cliCard, NSView(), footerRow])
+    mainStack.orientation = .vertical
+    mainStack.alignment = .leading
+    mainStack.spacing = 12
+    mainStack.translatesAutoresizingMaskIntoConstraints = false
+
+    addSubview(mainStack)
+    NSLayoutConstraint.activate([
+      mainStack.topAnchor.constraint(equalTo: topAnchor),
+      mainStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+      permCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      behaviorCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      cliCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+    ])
+  }
+
+  private func makeServiceRow(
+    title: String,
+    dot: NSView,
+    status: NSTextField,
+    button: NSButton
+  ) -> NSStackView {
+    let titleLbl = NSTextField(labelWithString: title)
+    titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    status.font = NSFont.systemFont(ofSize: 12)
+    status.textColor = .secondaryLabelColor
+
+    let row = NSStackView(views: [dot, titleLbl, makeFlexSpacer(), status, button])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 8
+    row.translatesAutoresizingMaskIntoConstraints = false
+    return row
+  }
+
+  func reloadUI(refreshAsync: Bool = false) {
+    guard let bridge = bridge else { return }
+
+    let axOk = bridge.axTrusted
+    axDot.layer?.backgroundColor = (axOk ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+    axStatusLabel.stringValue = axOk ? "已授权" : "未授权"
+    axActionBtn.isHidden = axOk
+
+    autoApproveSwitch.isEnabled = axOk
+    autoApproveSwitch.state = (axOk && bridge.autoApproveEnabled) ? .on : .off
+
+    if let st = asyncStatus {
+      if let fda = st.fullDiskAccess {
+        fdaDot.layer?.backgroundColor = (fda ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+        fdaStatusLabel.stringValue = fda ? "已授权" : "未授权"
+        fdaActionBtn.isHidden = fda
+      } else {
+        fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+        fdaStatusLabel.stringValue = "未检测"
+        fdaActionBtn.isHidden = false
+      }
+
+      helperDot.layer?.backgroundColor = (st.helperRunning ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+      helperStatusLabel.stringValue = st.helperRunning ? "运行中" : "未运行"
+      helperActionBtn.isHidden = st.helperRunning
+      helperActionBtn.isEnabled = !isWorking
+
+      if st.cliInstalled {
+        let shortPath = st.cliPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        cliStatusLabel.stringValue = "已安装 · \(shortPath)"
+        cliActionBtn.title = "移除"
+      } else {
+        cliStatusLabel.stringValue = "安装到 ~/.local/bin/gsb，供终端和 AI 直接调用"
+        cliActionBtn.title = "安装"
+      }
+      cliActionBtn.isEnabled = !isWorking
+    } else {
+      fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+      helperDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+      cliActionBtn.isEnabled = false
+    }
+
+    if let notice = noticeText, !notice.isEmpty {
+      footerLabel.stringValue = notice
+    } else {
+      footerLabel.stringValue = ""
+    }
+
+    if refreshAsync {
+      bridge.fetchGeneralAsyncStatus { [weak self] st in
+        guard let self = self else { return }
+        self.asyncStatus = st
+        self.reloadUI(refreshAsync: false)
+      }
+    }
+  }
+
+  @objc private func onRequestAx() {
+    bridge?.requestAccessibilityPermissionFromPanel()
+  }
+
+  @objc private func onRequestFda() {
+    bridge?.requestFullDiskAccessPermissionFromPanel()
+  }
+
+  @objc private func onStartHelper() {
+    guard !isWorking else { return }
+    isWorking = true
+    noticeText = "正在启动本地终端服务…"
+    reloadUI(refreshAsync: false)
+    bridge?.startHelperFromPanel { [weak self] ok, msg in
+      guard let self = self else { return }
+      self.isWorking = false
+      self.noticeText = ok ? "本地终端服务已就绪" : msg
+      self.reloadUI(refreshAsync: true)
+    }
+  }
+
+  @objc private func onToggleApprove() {
+    bridge?.setAutoApproveFromPanel(autoApproveSwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
+  @objc private func onToggleCli() {
+    guard !isWorking else { return }
+    let shouldInstall = !(asyncStatus?.cliInstalled ?? false)
+    isWorking = true
+    noticeText = shouldInstall ? "正在安装 gsb…" : "正在移除 gsb…"
+    reloadUI(refreshAsync: false)
+    bridge?.setCliInstalledFromPanel(shouldInstall) { [weak self] ok, msg in
+      guard let self = self else { return }
+      self.isWorking = false
+      self.noticeText = ok ? (shouldInstall ? "已安装 gsb" : "已移除 gsb") : msg
+      self.reloadUI(refreshAsync: true)
+    }
+  }
+
+  @objc private func onOpenLog() {
+    bridge?.openApproverLogFromPanel()
+  }
+
+  @objc private func onStopAssistant() {
+    bridge?.stopAssistantFromPanel()
+  }
+}
+
+// MARK: - Tab 3: Remote MCP
+
+private final class RemoteMcpTabView: NSView {
+  private weak var bridge: PreferencesPanelBridge?
+
+  private let statusDot = makeStatusDot()
+  private let statusTitleLabel = NSTextField(labelWithString: "未开启")
+  private var toggleBtn: NSButton!
+
+  private let urlContainer = NSStackView()
+  private let urlField = NSTextField(string: "")
+  private var copyBtn: NSButton!
+  private var rotateBtn: NSButton!
+  private var syncBtn: NSButton!
+
+  private var modeSegment: NSSegmentedControl!
+  private var readonlySwitch: NSSwitch!
+
+  private let fixedFormStack = NSStackView()
+  private let domainField = NSTextField(string: "")
+  private let tokenField = NSSecureTextField(string: "")
+  private let tunnelField = NSTextField(string: "")
+  private let portField = NSTextField(string: "18765")
+  private var saveBtn: NSButton!
+
+  private let footerLabel = NSTextField(labelWithString: "")
+  private var noticeText: String?
+  private var loadedConfigOnce = false
+
+  init(bridge: PreferencesPanelBridge) {
+    self.bridge = bridge
+    super.init(frame: .zero)
+    buildUI()
+    loadSavedRemoteConfig()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    statusTitleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    toggleBtn = NSButton(title: "开启", target: self, action: #selector(onToggleRemote))
+    toggleBtn.bezelStyle = .rounded
+    toggleBtn.controlSize = .small
+
+    let statusTopRow = NSStackView(views: [statusDot, statusTitleLabel, makeFlexSpacer(), toggleBtn])
+    statusTopRow.orientation = .horizontal
+    statusTopRow.alignment = .centerY
+    statusTopRow.spacing = 8
+
+    urlField.isEditable = false
+    urlField.isSelectable = true
+    urlField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    urlField.lineBreakMode = .byTruncatingMiddle
+    urlField.translatesAutoresizingMaskIntoConstraints = false
+
+    copyBtn = NSButton(title: "复制链接", target: self, action: #selector(onCopyUrl))
+    copyBtn.bezelStyle = .rounded
+    copyBtn.controlSize = .small
+
+    rotateBtn = NSButton(title: "轮换链接", target: self, action: #selector(onRotateUrl))
+    rotateBtn.bezelStyle = .rounded
+    rotateBtn.controlSize = .small
+
+    syncBtn = NSButton(title: "同步到 Gemini", target: self, action: #selector(onSyncGemini))
+    syncBtn.bezelStyle = .rounded
+    syncBtn.controlSize = .small
+
+    let actionRow = NSStackView(views: [copyBtn, rotateBtn, syncBtn, makeFlexSpacer()])
+    actionRow.orientation = .horizontal
+    actionRow.alignment = .centerY
+    actionRow.spacing = 6
+
+    urlContainer.orientation = .vertical
+    urlContainer.alignment = .leading
+    urlContainer.spacing = 8
+    urlContainer.addArrangedSubview(urlField)
+    urlContainer.addArrangedSubview(actionRow)
+    urlField.widthAnchor.constraint(equalTo: urlContainer.widthAnchor).isActive = true
+    actionRow.widthAnchor.constraint(equalTo: urlContainer.widthAnchor).isActive = true
+
+    let statusStack = NSStackView(views: [statusTopRow, urlContainer])
+    statusStack.orientation = .vertical
+    statusStack.alignment = .leading
+    statusStack.spacing = 10
+    statusTopRow.widthAnchor.constraint(equalTo: statusStack.widthAnchor).isActive = true
+    urlContainer.widthAnchor.constraint(equalTo: statusStack.widthAnchor).isActive = true
+    let statusCard = makeGlassCard(content: statusStack)
+
+    // Mode & Config card
+    let modeLabel = NSTextField(labelWithString: "隧道模式")
+    modeLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    modeSegment = NSSegmentedControl(
+      labels: ["临时隧道", "固定域名"],
+      trackingMode: .selectOne,
+      target: self,
+      action: #selector(onModeChanged)
+    )
+    modeSegment.controlSize = .small
+    modeSegment.selectedSegment = 0
+
+    let modeRow = NSStackView(views: [modeLabel, makeFlexSpacer(), modeSegment])
+    modeRow.orientation = .horizontal
+    modeRow.alignment = .centerY
+
+    let roLabel = NSTextField(labelWithString: "仅只读模式")
+    roLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    readonlySwitch = NSSwitch()
+    readonlySwitch.controlSize = .small
+    readonlySwitch.state = .off
+    let roRow = NSStackView(views: [roLabel, makeFlexSpacer(), readonlySwitch])
+    roRow.orientation = .horizontal
+    roRow.alignment = .centerY
+
+    domainField.placeholderString = "https://mcp.example.com"
+    tokenField.placeholderString = "Cloudflare Tunnel Token（或留空填隧道名）"
+    tunnelField.placeholderString = "本地 cloudflared 隧道名称（可选）"
+    portField.placeholderString = "18765"
+
+    saveBtn = NSButton(title: "保存配置", target: self, action: #selector(onSaveConfig))
+    saveBtn.bezelStyle = .rounded
+    saveBtn.controlSize = .small
+
+    let saveRow = NSStackView(views: [makeFlexSpacer(), saveBtn])
+    saveRow.orientation = .horizontal
+    saveRow.alignment = .centerY
+
+    fixedFormStack.orientation = .vertical
+    fixedFormStack.alignment = .leading
+    fixedFormStack.spacing = 8
+    fixedFormStack.addArrangedSubview(makeRowSeparator())
+    fixedFormStack.addArrangedSubview(makeFormRow("公网域名", field: domainField))
+    fixedFormStack.addArrangedSubview(makeFormRow("Token", field: tokenField))
+    fixedFormStack.addArrangedSubview(makeFormRow("隧道名称", field: tunnelField))
+    fixedFormStack.addArrangedSubview(makeFormRow("本地端口", field: portField))
+    fixedFormStack.addArrangedSubview(saveRow)
+    for v in fixedFormStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: fixedFormStack.widthAnchor).isActive = true
+    }
+
+    let cfgStack = NSStackView(views: [modeRow, makeRowSeparator(), roRow, fixedFormStack])
+    cfgStack.orientation = .vertical
+    cfgStack.alignment = .leading
+    cfgStack.spacing = 10
+    for v in cfgStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: cfgStack.widthAnchor).isActive = true
+    }
+    let cfgCard = makeGlassCard(content: cfgStack)
+
+    // Footer
+    footerLabel.font = NSFont.systemFont(ofSize: 11)
+    footerLabel.textColor = .secondaryLabelColor
+    footerLabel.lineBreakMode = .byTruncatingTail
+
+    let logBtn = NSButton(title: "远端日志", target: self, action: #selector(onOpenLog))
+    logBtn.bezelStyle = .rounded
+    logBtn.controlSize = .small
+
+    let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn])
+    footerRow.orientation = .horizontal
+    footerRow.alignment = .centerY
+
+    let mainStack = NSStackView(views: [statusCard, cfgCard, NSView(), footerRow])
+    mainStack.orientation = .vertical
+    mainStack.alignment = .leading
+    mainStack.spacing = 12
+    mainStack.translatesAutoresizingMaskIntoConstraints = false
+
+    addSubview(mainStack)
+    NSLayoutConstraint.activate([
+      mainStack.topAnchor.constraint(equalTo: topAnchor),
+      mainStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+      statusCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+    ])
+  }
+
+  private func makeFormRow(_ title: String, field: NSControl) -> NSStackView {
+    let lbl = NSTextField(labelWithString: title)
+    lbl.font = NSFont.systemFont(ofSize: 12)
+    lbl.textColor = .secondaryLabelColor
+    lbl.alignment = .right
+    lbl.translatesAutoresizingMaskIntoConstraints = false
+    lbl.widthAnchor.constraint(equalToConstant: 62).isActive = true
+
+    field.controlSize = .small
+    field.translatesAutoresizingMaskIntoConstraints = false
+
+    let row = NSStackView(views: [lbl, field])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 8
+    return row
+  }
+
+  private var remoteConfigURL: URL? {
+    guard let dir = bridge?.dataDirPath else { return nil }
+    return URL(fileURLWithPath: dir).appendingPathComponent("remote-config.json")
+  }
+
+  private func loadSavedRemoteConfig() {
+    guard !loadedConfigOnce, let url = remoteConfigURL else { return }
+    loadedConfigOnce = true
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      updateFixedFormVisibility()
+      return
+    }
+    let savedUrl = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let savedToken = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let savedTunnel = (obj["tunnel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let savedPort = obj["port"] as? Int
+    let savedRo = obj["readonly_only"] as? Bool ?? false
+
+    domainField.stringValue = savedUrl
+    tokenField.stringValue = savedToken
+    tunnelField.stringValue = savedTunnel
+    if let p = savedPort, p > 0 {
+      portField.stringValue = String(p)
+    }
+    readonlySwitch.state = savedRo ? .on : .off
+    modeSegment.selectedSegment = (!savedUrl.isEmpty && (!savedToken.isEmpty || !savedTunnel.isEmpty)) ? 1 : 0
+    updateFixedFormVisibility()
+  }
+
+  @discardableResult
+  private func saveRemoteConfigToDisk() -> Bool {
+    guard let url = remoteConfigURL else { return false }
+    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 18765
+    let isFixed = modeSegment.selectedSegment == 1
+
+    if isFixed {
+      guard domain.lowercased().hasPrefix("https://") else {
+        noticeText = "公网域名必须以 https:// 开头"
+        return false
+      }
+      guard !token.isEmpty || !tunnel.isEmpty else {
+        noticeText = "固定域名模式需填写 Token 或隧道名称"
+        return false
+      }
+    }
+
+    var obj: [String: Any] = [:]
+    if let data = try? Data(contentsOf: url),
+       let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      obj = existing
+    }
+    obj["mode"] = isFixed ? "fixed" : "quick"
+    obj["url"] = domain
+    obj["token"] = token
+    obj["tunnel"] = tunnel
+    obj["port"] = max(1, min(65535, portVal))
+    obj["readonly_only"] = (readonlySwitch.state == .on)
+
+    do {
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      let out = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+      try out.write(to: url, options: .atomic)
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+      return true
+    } catch {
+      noticeText = "保存配置失败：\(error.localizedDescription)"
+      return false
+    }
+  }
+
+  private func updateFixedFormVisibility() {
+    fixedFormStack.isHidden = (modeSegment.selectedSegment != 1)
+  }
+
+  func reloadUI() {
+    guard let bridge = bridge else { return }
+    loadSavedRemoteConfig()
+    updateFixedFormVisibility()
+
+    let snap = bridge.remoteSnapshot()
+    if snap.busy {
+      statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+      statusTitleLabel.stringValue = snap.busyLabel.isEmpty ? "处理中…" : snap.busyLabel
+      toggleBtn.title = "处理中…"
+      toggleBtn.isEnabled = false
+      copyBtn.isEnabled = false
+      rotateBtn.isEnabled = false
+      syncBtn.isEnabled = false
+    } else if snap.isRunning, let mcpUrl = snap.mcpUrl {
+      let modeText = snap.mode == "fixed" ? "固定域名" : (snap.mode == "no-tunnel" ? "本地 HTTP" : "临时隧道")
+      statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+      statusTitleLabel.stringValue = "运行中 · \(modeText)"
+      toggleBtn.title = "停止"
+      toggleBtn.isEnabled = true
+      urlContainer.isHidden = false
+      urlField.stringValue = mcpUrl
+      copyBtn.isEnabled = true
+      rotateBtn.isEnabled = true
+      syncBtn.isEnabled = mcpUrl.lowercased().hasPrefix("https://") && bridge.axTrusted
+    } else {
+      statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+      statusTitleLabel.stringValue = "未开启"
+      toggleBtn.title = "开启"
+      toggleBtn.isEnabled = true
+      urlContainer.isHidden = true
+      urlField.stringValue = ""
+      copyBtn.isEnabled = false
+      rotateBtn.isEnabled = false
+      syncBtn.isEnabled = false
+    }
+
+    if let err = snap.errorText, !err.isEmpty {
+      footerLabel.stringValue = err
+      footerLabel.textColor = .systemRed
+    } else if let notice = noticeText, !notice.isEmpty {
+      footerLabel.stringValue = notice
+      footerLabel.textColor = .secondaryLabelColor
+    } else {
+      footerLabel.stringValue = snap.isRunning ? "可同步到 Gemini 桌面端与网页版" : "通过 Cloudflare Tunnel 暴露当前本地终端"
+      footerLabel.textColor = .secondaryLabelColor
+    }
+  }
+
+  @objc private func onModeChanged() {
+    noticeText = nil
+    updateFixedFormVisibility()
+    reloadUI()
+  }
+
+  @objc private func onSaveConfig() {
+    if saveRemoteConfigToDisk() {
+      noticeText = "已保存远程配置"
+    }
+    reloadUI()
+  }
+
+  @objc private func onToggleRemote() {
+    guard let bridge = bridge else { return }
+    let snap = bridge.remoteSnapshot()
+    if snap.isRunning {
+      noticeText = nil
+      bridge.stopRemoteFromPanel()
+      return
+    }
+    let isFixed = modeSegment.selectedSegment == 1
+    if isFixed {
+      guard saveRemoteConfigToDisk() else {
+        reloadUI()
+        return
+      }
+    }
+    noticeText = nil
+    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+    bridge.startRemoteFromPanel(
+      fixed: isFixed,
+      url: domain,
+      token: token,
+      tunnel: tunnel,
+      port: portVal,
+      readonlyOnly: readonlySwitch.state == .on
+    )
+  }
+
+  @objc private func onCopyUrl() {
+    bridge?.copyRemoteUrlFromPanel()
+    noticeText = "已复制远程 MCP 链接"
+    reloadUI()
+  }
+
+  @objc private func onRotateUrl() {
+    noticeText = nil
+    bridge?.rotateRemoteFromPanel()
+  }
+
+  @objc private func onSyncGemini() {
+    noticeText = nil
+    bridge?.syncRemoteFromPanel()
+  }
+
+  @objc private func onOpenLog() {
+    bridge?.openRemoteLogFromPanel()
+  }
+}
+
+// MARK: - Custom 3-Equal-Segment Liquid Glass Tab Bar (No Icons, Smooth Sliding Pill)
+
+private final class LiquidGlassTabBar: NSView {
+  private let titles: [String]
+  private let onSelect: (Int) -> Void
+
+  private let trackHost = NSView()
+  private let pillView = NSView()
+  private var buttons: [NSButton] = []
+  private var pillLeadingConstraint: NSLayoutConstraint?
+  private(set) var selectedIndex: Int = 0
+
+  init(titles: [String], onSelect: @escaping (Int) -> Void) {
+    self.titles = titles
+    self.onSelect = onSelect
+    super.init(frame: .zero)
+    buildUI()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    translatesAutoresizingMaskIntoConstraints = false
+    trackHost.translatesAutoresizingMaskIntoConstraints = false
+
+    // Sliding frosted/glass highlight pill inside the outer glass track
+    pillView.wantsLayer = true
+    pillView.layer?.cornerRadius = 8.5
+    pillView.layer?.borderWidth = 0.5
+    pillView.layer?.shadowColor = NSColor.black.cgColor
+    pillView.layer?.shadowOpacity = 0.12
+    pillView.layer?.shadowRadius = 3
+    pillView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+    pillView.translatesAutoresizingMaskIntoConstraints = false
+    trackHost.addSubview(pillView)
+
+    let btnStack = NSStackView()
+    btnStack.orientation = .horizontal
+    btnStack.distribution = .fillEqually
+    btnStack.alignment = .centerY
+    btnStack.spacing = 0
+    btnStack.translatesAutoresizingMaskIntoConstraints = false
+
+    for (idx, title) in titles.enumerated() {
+      let btn = NSButton(title: title, target: self, action: #selector(onButtonClicked(_:)))
+      btn.tag = idx
+      btn.isBordered = false
+      btn.setButtonType(.momentaryChange)
+      btn.alignment = .center
+      btn.translatesAutoresizingMaskIntoConstraints = false
+      btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      buttons.append(btn)
+      btnStack.addArrangedSubview(btn)
+    }
+
+    trackHost.addSubview(btnStack)
+    NSLayoutConstraint.activate([
+      btnStack.topAnchor.constraint(equalTo: trackHost.topAnchor),
+      btnStack.leadingAnchor.constraint(equalTo: trackHost.leadingAnchor),
+      btnStack.trailingAnchor.constraint(equalTo: trackHost.trailingAnchor),
+      btnStack.bottomAnchor.constraint(equalTo: trackHost.bottomAnchor),
+
+      pillView.topAnchor.constraint(equalTo: trackHost.topAnchor),
+      pillView.bottomAnchor.constraint(equalTo: trackHost.bottomAnchor),
+    ])
+
+    if let firstBtn = buttons.first {
+      pillView.widthAnchor.constraint(equalTo: firstBtn.widthAnchor).isActive = true
+      let lead = pillView.leadingAnchor.constraint(equalTo: trackHost.leadingAnchor)
+      lead.isActive = true
+      pillLeadingConstraint = lead
+    }
+
+    let outerGlass = makeGlassCard(
+      content: trackHost,
+      padding: NSEdgeInsets(top: 3, left: 3, bottom: 3, right: 3),
+      cornerRadius: 11.5
+    )
+    addSubview(outerGlass)
+    NSLayoutConstraint.activate([
+      outerGlass.topAnchor.constraint(equalTo: topAnchor),
+      outerGlass.leadingAnchor.constraint(equalTo: leadingAnchor),
+      outerGlass.trailingAnchor.constraint(equalTo: trailingAnchor),
+      outerGlass.bottomAnchor.constraint(equalTo: bottomAnchor),
+    ])
+
+    updateColorsAndFonts()
+  }
+
+  override func layout() {
+    super.layout()
+    syncPillPosition(animated: false)
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateColorsAndFonts()
+  }
+
+  func setSelectedIndex(_ index: Int, animated: Bool) {
+    guard index >= 0 && index < titles.count else { return }
+    selectedIndex = index
+    updateColorsAndFonts()
+    syncPillPosition(animated: animated)
+  }
+
+  private func syncPillPosition(animated: Bool) {
+    guard !buttons.isEmpty else { return }
+    let segWidth = trackHost.bounds.width / CGFloat(buttons.count)
+    let targetX = segWidth * CGFloat(selectedIndex)
+    if animated && trackHost.bounds.width > 0 {
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.22
+        ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pillLeadingConstraint?.animator().constant = targetX
+      }
+    } else {
+      pillLeadingConstraint?.constant = targetX
+    }
+  }
+
+  private func updateColorsAndFonts() {
+    let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    pillView.layer?.backgroundColor = (isDark
+      ? NSColor.white.withAlphaComponent(0.18)
+      : NSColor.white.withAlphaComponent(0.86)
+    ).cgColor
+    pillView.layer?.borderColor = (isDark
+      ? NSColor.white.withAlphaComponent(0.24)
+      : NSColor.black.withAlphaComponent(0.06)
+    ).cgColor
+
+    for (idx, btn) in buttons.enumerated() {
+      let active = (idx == selectedIndex)
+      let color: NSColor = active ? .labelColor : .secondaryLabelColor
+      let font = NSFont.systemFont(ofSize: 12.5, weight: active ? .semibold : .medium)
+      btn.attributedTitle = NSAttributedString(
+        string: titles[idx],
+        attributes: [
+          .foregroundColor: color,
+          .font: font,
+        ]
+      )
+    }
+  }
+
+  @objc private func onButtonClicked(_ sender: NSButton) {
+    guard sender.tag != selectedIndex else { return }
+    setSelectedIndex(sender.tag, animated: true)
+    onSelect(sender.tag)
+  }
+}
+
+// MARK: - Unified Apple Liquid Glass 3-Tab Panel Controller
+
+final class PreferencesPanelController: NSObject, NSWindowDelegate {
+  enum Tab: Int, CaseIterable {
+    case general = 0
+    case preregister = 1
+    case remote = 2
+
+    var title: String {
+      switch self {
+      case .general: return "通用"
+      case .preregister: return "MCP 预注册"
+      case .remote: return "远程 MCP"
+      }
+    }
+  }
+
+  private weak var bridge: PreferencesPanelBridge?
+  private let preregisterStore: McpPreregisterStore
+
+  private var window: NSWindow?
+  private var tabBar: LiquidGlassTabBar!
+  private var generalTab: GeneralTabView!
+  private var preregisterTab: McpPreregisterTabView!
+  private var remoteTab: RemoteMcpTabView!
+  private var currentTab: Tab = .general
+
+  init(bridge: PreferencesPanelBridge, preregisterStore: McpPreregisterStore = .shared) {
+    self.bridge = bridge
+    self.preregisterStore = preregisterStore
+    super.init()
+  }
+
+  var isVisibleAndKey: Bool {
+    guard let win = window else { return false }
+    return win.isVisible && NSApp.isActive
+  }
+
+  func toggle(tab: Tab? = nil) {
+    if let target = tab {
+      show(tab: target)
+      return
+    }
+    if isVisibleAndKey {
+      window?.orderOut(nil)
+    } else {
+      show(tab: currentTab)
+    }
+  }
+
+  func show(tab: Tab? = nil) {
+    if window == nil {
+      buildWindow()
+    }
+    if let target = tab {
+      selectTab(target, animated: false, refreshAsync: true)
+    } else {
+      refreshAll(refreshAsync: true)
+    }
+    NSApp.activate()
+    window?.makeKeyAndOrderFront(nil)
+    window?.orderFrontRegardless()
+    if let win = window {
+      fputs("[\(ts())] [panel] shown tab=\(currentTab.rawValue) visible=\(win.isVisible) frame=\(NSStringFromRect(win.frame))\n", stderr)
+    }
+  }
+
+  func refreshAll(refreshAsync: Bool = false) {
+    guard window != nil else { return }
+    generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
+    preregisterTab.reloadUI()
+    remoteTab.reloadUI()
+  }
+
+  private func buildWindow() {
+    guard let bridge = bridge else { return }
+    let win = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 476, height: 468),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    win.title = "Gemini Shell Bridge v\(bridge.appVersionString)"
+    win.titlebarAppearsTransparent = true
+    win.isMovableByWindowBackground = true
+    win.backgroundColor = .clear
+    win.isOpaque = false
+    win.minSize = NSSize(width: 440, height: 430)
+    win.isReleasedWhenClosed = false
+    win.hidesOnDeactivate = false
+    win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    win.center()
+    win.delegate = self
+
+    // Full-window translucent backdrop blending seamlessly under the transparent titlebar
+    let backdrop = NSVisualEffectView(frame: win.contentRect(forFrameRect: win.frame))
+    backdrop.material = .underWindowBackground
+    backdrop.blendingMode = .behindWindow
+    backdrop.state = .active
+    win.contentView = backdrop
+
+    tabBar = LiquidGlassTabBar(titles: Tab.allCases.map(\.title)) { [weak self] idx in
+      guard let tab = Tab(rawValue: idx) else { return }
+      self?.selectTab(tab, animated: true, refreshAsync: true)
+    }
+    backdrop.addSubview(tabBar)
+
+    let contentHost = NSView()
+    contentHost.translatesAutoresizingMaskIntoConstraints = false
+    backdrop.addSubview(contentHost)
+
+    generalTab = GeneralTabView(bridge: bridge)
+    preregisterTab = McpPreregisterTabView(
+      store: preregisterStore,
+      isTapActiveProvider: { [weak self] in self?.bridge?.isSendInterceptorActive ?? false },
+      onChange: { [weak self] in self?.bridge?.preregisterChangedFromPanel() },
+      onRequestBringToFront: { [weak self] in
+        NSApp.activate()
+        self?.window?.makeKeyAndOrderFront(nil)
+        self?.window?.orderFrontRegardless()
+      }
+    )
+    remoteTab = RemoteMcpTabView(bridge: bridge)
+
+    for v in [generalTab!, preregisterTab!, remoteTab!] {
+      v.translatesAutoresizingMaskIntoConstraints = false
+      contentHost.addSubview(v)
+      NSLayoutConstraint.activate([
+        v.topAnchor.constraint(equalTo: contentHost.topAnchor),
+        v.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+        v.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+        v.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+      ])
+    }
+
+    let safeTopAnchor: NSLayoutYAxisAnchor
+    if let guide = win.contentLayoutGuide as? NSLayoutGuide {
+      safeTopAnchor = guide.topAnchor
+    } else {
+      safeTopAnchor = backdrop.topAnchor
+    }
+
+    NSLayoutConstraint.activate([
+      tabBar.topAnchor.constraint(equalTo: safeTopAnchor, constant: 10),
+      tabBar.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
+      tabBar.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+
+      contentHost.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 14),
+      contentHost.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
+      contentHost.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+      contentHost.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -16),
+    ])
+
+    self.window = win
+    selectTab(currentTab, animated: false, refreshAsync: true)
+  }
+
+  private func selectTab(_ tab: Tab, animated: Bool, refreshAsync: Bool) {
+    currentTab = tab
+    tabBar.setSelectedIndex(tab.rawValue, animated: animated)
+    generalTab.isHidden = (tab != .general)
+    preregisterTab.isHidden = (tab != .preregister)
+    remoteTab.isHidden = (tab != .remote)
+    refreshAll(refreshAsync: refreshAsync)
+  }
+}

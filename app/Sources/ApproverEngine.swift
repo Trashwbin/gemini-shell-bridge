@@ -642,13 +642,29 @@ func axObserverCallback(
   }
 }
 
-func runApproverMode() -> Never {
+func runApproverMode(
+  openPanelOnLaunch: Bool = false,
+  defaultAutoApproveIfUnset: Bool = true
+) -> Never {
+  if !ApproverInstanceLock.tryAcquire() {
+    if openPanelOnLaunch {
+      DistributedNotificationCenter.default().postNotificationName(
+        GSBOpenPanelNotification,
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+      )
+      usleep(80_000)
+    }
+    exit(0)
+  }
+
   let trusted = AXIsProcessTrusted()
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
 
   let defaults = UserDefaults.standard
   let autoPrefill = defaults.object(forKey: "GSBAutoPrefillEnabled") as? Bool ?? true
-  let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? true
+  let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? defaultAutoApproveIfUnset
   let prefix = ProcessInfo.processInfo.environment["GSB_AUTO_PREFIX"]
     ?? defaults.string(forKey: "GSBAutoPrefillText")
     ?? "@Gemini Shell Bridge "
@@ -667,8 +683,10 @@ func runApproverMode() -> Never {
     autoApproveEnabled: autoApprove,
     autoPrefillEnabled: autoPrefill,
     prefillText: prefix,
-    axTrusted: trusted
+    axTrusted: trusted,
+    openPanelOnLaunch: openPanelOnLaunch
   )
+  app.delegate = statusBar
 
   withExtendedLifetime(statusBar) {
     app.run()

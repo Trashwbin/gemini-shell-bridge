@@ -36,10 +36,26 @@ GEMINI_STORE = (
 )
 
 REPO_DIR = Path(__file__).resolve().parent.parent
+# When running from <AnyPath>/GeminiShellBridge.app/Contents/Resources/runtime/src/config.py,
+# REPO_DIR is .../Contents/Resources/runtime and the enclosing bundle is .../GeminiShellBridge.app.
+_BUNDLED_APP = (
+    REPO_DIR.parent.parent.parent
+    if REPO_DIR.name == "runtime"
+    and REPO_DIR.parent.name == "Resources"
+    and REPO_DIR.parent.parent.name == "Contents"
+    and REPO_DIR.parent.parent.parent.suffix == ".app"
+    else None
+)
+IS_BUNDLED_APP = _BUNDLED_APP is not None
 BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
-APP_BUNDLE = REPO_DIR / "app" / APP_BUNDLE_NAME
+CLI_ENTRYPOINT = REPO_DIR / "bin" / "gsb"
+DEFAULT_CLI_LINK_DIR = Path.home() / ".local" / "bin"
+DEFAULT_CLI_LINK = DEFAULT_CLI_LINK_DIR / "gsb"
+APP_BUNDLE = _BUNDLED_APP if _BUNDLED_APP is not None else (REPO_DIR / "app" / APP_BUNDLE_NAME)
 APP_INFO_PLIST = APP_BUNDLE / "Contents" / "Info.plist"
 APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "GeminiShellBridge"
+APP_RUNTIME_DIR = APP_BUNDLE / "Contents" / "Resources" / "runtime"
+APP_CLI_ENTRYPOINT = APP_RUNTIME_DIR / "bin" / "gsb"
 PREBUILT_BIN = REPO_DIR / "app" / "prebuilt" / "GeminiShellBridge"
 PTY_LAUNCHER_NAME = "gsb-pty-launcher"
 APP_LAUNCHER_BIN = APP_BUNDLE / "Contents" / "MacOS" / PTY_LAUNCHER_NAME

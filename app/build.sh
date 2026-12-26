@@ -122,12 +122,49 @@ fi
 
 MACOS="$STAGE_APP/Contents/MacOS"
 RESOURCES="$STAGE_APP/Contents/Resources"
-mkdir -p "$MACOS" "$RESOURCES"
+RUNTIME="$RESOURCES/runtime"
+REPO_ROOT="$(cd "$DIR/.." && pwd)"
+mkdir -p "$MACOS" "$RESOURCES" "$RUNTIME/src" "$RUNTIME/bin" "$RUNTIME/templates"
+
+# Bundle self-contained Python runtime, MCP/CLI entrypoints, and LaunchAgent templates
+# so GeminiShellBridge.app can live standalone in /Applications without the git repo.
+cp "$REPO_ROOT"/src/*.py "$RUNTIME/src/"
+if [ -d "$REPO_ROOT/src/assets" ]; then
+  cp -R "$REPO_ROOT/src/assets" "$RUNTIME/src/assets"
+fi
+cp "$REPO_ROOT/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gemini-shell-bridge-mcp"
+cp "$REPO_ROOT/bin/gsb" "$RUNTIME/bin/gsb"
+chmod +x "$RUNTIME/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gsb"
+cp "$REPO_ROOT"/templates/*.plist "$RUNTIME/templates/"
+
+RUNTIME_SHA="$(python3 - "$RUNTIME" <<'PY'
+import hashlib, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rels = []
+for p in sorted(base.rglob("*")):
+    if not p.is_file():
+        continue
+    if "__pycache__" in p.parts or p.suffix == ".pyc":
+        continue
+    rels.append(p.relative_to(base).as_posix())
+h = hashlib.sha256()
+for rel in sorted(set(rels)):
+    h.update(rel.encode("utf-8"))
+    h.update(b"\0")
+    h.update((base / rel).read_bytes())
+    h.update(b"\0")
+print(h.hexdigest())
+PY
+)"
+
 cp "$DIR/Info.plist" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$STAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :GSBRuntimeSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :GSBRuntimeSHA256 string $RUNTIME_SHA" "$STAGE_APP/Contents/Info.plist"
 cp "$SRC_BIN" "$MACOS/GeminiShellBridge"
 chmod +x "$MACOS/GeminiShellBridge"
 cp "$SRC_LAUNCHER" "$MACOS/gsb-pty-launcher"

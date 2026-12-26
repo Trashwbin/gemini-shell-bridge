@@ -2,9 +2,9 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-// MARK: - Menu Bar Status Controller
+// MARK: - Menu Bar Status Controller (Left-click: 3-Tab Panel | Right-click: Quick Menu)
 
-final class StatusBarController: NSObject, NSMenuDelegate {
+final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, PreferencesPanelBridge {
   private struct RemoteState {
     let pid: pid_t
     let mode: String
@@ -14,29 +14,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
   private let statusItem: NSStatusItem
   private let preregisterStore = McpPreregisterStore.shared
-  private var preregisterPanel: McpPreregisterPanelController?
+  private var preferencesPanel: PreferencesPanelController?
   private let prefillText: String
   private var autoPrefillEnabled: Bool
-  private var autoApproveEnabled: Bool
-  private var axTrusted: Bool
+  private(set) var autoApproveEnabled: Bool
+  private(set) var axTrusted: Bool
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
 
+  private let contextMenu = NSMenu()
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
+  private let openPanelItem = NSMenuItem(
+    title: "打开设置面板…",
+    action: #selector(openPreferencesPanel),
+    keyEquivalent: ","
+  )
   private let grantAxItem = NSMenuItem(
-    title: "授权辅助功能权限（启用自动预注册/审批）…",
+    title: "授权辅助功能权限…",
     action: #selector(requestAccessibilityPermission),
     keyEquivalent: ""
   )
   private let prefillItem = NSMenuItem(
     title: "MCP 自动预注册",
     action: #selector(togglePrefill),
-    keyEquivalent: ""
-  )
-  private let preregisterManagerItem = NSMenuItem(
-    title: "管理预注册 MCP…",
-    action: #selector(openPreregisterManagerPanel),
     keyEquivalent: ""
   )
   private let approveItem = NSMenuItem(
@@ -84,23 +85,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   private var verifiedRemotePid: pid_t = 0
   private var verifiedRemotePidStart: String?
   private var refreshTimer: Timer?
+  private var openPanelObserver: NSObjectProtocol?
 
-  init(autoApproveEnabled: Bool, autoPrefillEnabled: Bool, prefillText: String, axTrusted: Bool) {
+  init(
+    autoApproveEnabled: Bool,
+    autoPrefillEnabled: Bool,
+    prefillText: String,
+    axTrusted: Bool,
+    openPanelOnLaunch: Bool = false
+  ) {
     self.autoApproveEnabled = autoApproveEnabled
     self.autoPrefillEnabled = autoPrefillEnabled
     self.prefillText = prefillText
     self.axTrusted = axTrusted
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
-    setupMenu()
+    setupStatusButtonAndContextMenu()
     if axTrusted {
       activateAxEngine()
     }
     reloadRemoteState()
     refreshUI()
+
+    openPanelObserver = DistributedNotificationCenter.default().addObserver(
+      forName: GSBOpenPanelNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      fputs("[\(ts())] [panel] received openPanel notification\n", stderr)
+      self?.showPreferencesPanel()
+    }
+
     refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       let nowTrusted = AXIsProcessTrusted()
+      var uiDirty = false
       if !self.axTrusted {
         if let deadline = self.axWatchDeadline, Date() > deadline {
           self.axWatchDeadline = nil
@@ -110,26 +129,40 @@ final class StatusBarController: NSObject, NSMenuDelegate {
           self.axTrusted = true
           fputs("[\(ts())] approver_trust=true\n", stderr)
           self.activateAxEngine()
-          self.refreshUI()
+          uiDirty = true
         }
       } else if !nowTrusted {
         self.axTrusted = false
         self.axWatchDeadline = nil
-        self.refreshUI()
+        uiDirty = true
       }
       if !self.remoteBusy {
         let prevUrl = self.remoteState?.mcpUrl
         self.reloadRemoteState()
         if prevUrl != self.remoteState?.mcpUrl {
-          self.refreshUI()
+          uiDirty = true
         }
+      }
+      if uiDirty {
+        self.refreshUI()
+      }
+    }
+
+    if openPanelOnLaunch {
+      DispatchQueue.main.async { [weak self] in
+        self?.showPreferencesPanel()
       }
     }
   }
 
   deinit {
     refreshTimer?.invalidate()
+    if let obs = openPanelObserver {
+      DistributedNotificationCenter.default().removeObserver(obs)
+    }
   }
+
+  // MARK: - AX Engine Lifecycle
 
   private func activateAxEngine() {
     guard engine == nil else { return }
@@ -163,7 +196,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     eng.start()
   }
 
-  private func setupMenu() {
+  // MARK: - Status Bar Button & Right-Click Context Menu
+
+  private func setupStatusButtonAndContextMenu() {
     if let btn = statusItem.button {
       if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Gemini Shell Bridge") {
         img.isTemplate = true
@@ -171,24 +206,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       } else {
         btn.title = "GSB"
       }
+      btn.target = self
+      btn.action = #selector(handleStatusBarClick(_:))
+      btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
-    let menu = NSMenu()
-    menu.autoenablesItems = false
-    menu.delegate = self
+    contextMenu.autoenablesItems = false
+    contextMenu.delegate = self
     headerItem.isEnabled = false
-    menu.addItem(headerItem)
-    menu.addItem(.separator())
+    contextMenu.addItem(headerItem)
+    contextMenu.addItem(.separator())
 
+    openPanelItem.target = self
     grantAxItem.target = self
     prefillItem.target = self
-    preregisterManagerItem.target = self
     approveItem.target = self
-    menu.addItem(grantAxItem)
-    menu.addItem(prefillItem)
-    menu.addItem(preregisterManagerItem)
-    menu.addItem(approveItem)
-    menu.addItem(.separator())
+    contextMenu.addItem(openPanelItem)
+    contextMenu.addItem(grantAxItem)
+    contextMenu.addItem(.separator())
+    contextMenu.addItem(prefillItem)
+    contextMenu.addItem(approveItem)
+    contextMenu.addItem(.separator())
 
     remoteToggleItem.target = self
     remoteCopyItem.target = self
@@ -204,21 +242,49 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     remoteSubmenu.addItem(.separator())
     remoteSubmenu.addItem(remoteLogItem)
     remoteMenuItem.submenu = remoteSubmenu
-    menu.addItem(remoteMenuItem)
-    menu.addItem(.separator())
+    contextMenu.addItem(remoteMenuItem)
+    contextMenu.addItem(.separator())
 
     let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "")
     logItem.target = self
-    menu.addItem(logItem)
+    contextMenu.addItem(logItem)
 
     let quitItem = NSMenuItem(title: "停止助手", action: #selector(stopAssistant), keyEquivalent: "")
     quitItem.target = self
-    menu.addItem(quitItem)
-
-    statusItem.menu = menu
+    contextMenu.addItem(quitItem)
   }
 
-  func menuWillOpen(_ menu: NSMenu) {
+  @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+    let event = NSApp.currentEvent
+    let isRightClick = event?.type == .rightMouseUp
+      || (event?.modifierFlags.contains(.control) ?? false)
+
+    if isRightClick {
+      syncTrustAndRemoteState()
+      refreshUI()
+      statusItem.menu = contextMenu
+      statusItem.button?.performClick(nil)
+      return
+    }
+
+    // Left click: toggle the native 3-tab preferences panel directly.
+    syncTrustAndRemoteState()
+    refreshUI()
+    ensurePreferencesPanel().toggle()
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    showPreferencesPanel()
+    return true
+  }
+
+  func menuDidClose(_ menu: NSMenu) {
+    if menu === contextMenu {
+      statusItem.menu = nil
+    }
+  }
+
+  private func syncTrustAndRemoteState() {
     let nowTrusted = AXIsProcessTrusted()
     if !axTrusted && nowTrusted {
       axTrusted = true
@@ -232,8 +298,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     if !remoteBusy {
       reloadRemoteState()
     }
-    refreshUI()
   }
+
+  private func ensurePreferencesPanel() -> PreferencesPanelController {
+    if let existing = preferencesPanel {
+      return existing
+    }
+    let panel = PreferencesPanelController(bridge: self, preregisterStore: preregisterStore)
+    preferencesPanel = panel
+    return panel
+  }
+
+  private func showPreferencesPanel(tab: PreferencesPanelController.Tab? = nil) {
+    syncTrustAndRemoteState()
+    refreshUI()
+    ensurePreferencesPanel().show(tab: tab)
+  }
+
+  // MARK: - Paths & Standalone CLI Resolution
 
   private func dataDirURL() -> URL {
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
@@ -251,29 +333,120 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       .appendingPathComponent("Library/Logs/gemini-shell-bridge")
   }
 
-  private func resolveRepoDir() -> URL? {
+  /// Resolve the CLI executable:
+  /// 1. Self-contained bundled `GeminiShellBridge.app/Contents/Resources/runtime/bin/gsb`
+  /// 2. Explicit `GSB_REPO_DIR` override
+  /// 3. Development repo `./gemini` or `bin/gsb`
+  private func resolveCliExecutable() -> (cli: URL, cwd: URL)? {
     let fm = FileManager.default
+    if let resURL = Bundle.main.resourceURL {
+      let bundled = resURL.appendingPathComponent("runtime/bin/gsb")
+      if fm.isExecutableFile(atPath: bundled.path) {
+        return (bundled, resURL.appendingPathComponent("runtime"))
+      }
+    }
     if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
-      let u = URL(fileURLWithPath: custom)
-      if fm.isExecutableFile(atPath: u.appendingPathComponent("gemini").path) {
-        return u
+      let dir = URL(fileURLWithPath: custom)
+      for name in ["bin/gsb", "gemini"] {
+        let candidate = dir.appendingPathComponent(name)
+        if fm.isExecutableFile(atPath: candidate.path) {
+          return (candidate, dir)
+        }
       }
     }
     let fromBundle = Bundle.main.bundleURL
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-    if fm.isExecutableFile(atPath: fromBundle.appendingPathComponent("gemini").path) {
-      return fromBundle
+    for name in ["bin/gsb", "gemini"] {
+      let candidate = fromBundle.appendingPathComponent(name)
+      if fm.isExecutableFile(atPath: candidate.path) {
+        return (candidate, fromBundle)
+      }
     }
     let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     var cur = execURL.deletingLastPathComponent()
     for _ in 0..<6 {
-      if fm.isExecutableFile(atPath: cur.appendingPathComponent("gemini").path) {
-        return cur
+      for name in ["bin/gsb", "gemini"] {
+        let candidate = cur.appendingPathComponent(name)
+        if fm.isExecutableFile(atPath: candidate.path) {
+          return (candidate, cur)
+        }
       }
       cur = cur.deletingLastPathComponent()
     }
     return nil
+  }
+
+  private func buildCliEnvironment() -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    let home = NSHomeDirectory()
+    let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if let existing = env["PATH"], !existing.isEmpty {
+      env["PATH"] = "\(defaultPath):\(existing)"
+    } else {
+      env["PATH"] = defaultPath
+    }
+    return env
+  }
+
+  private func runCliCapture(args: [String], timeoutSeconds: TimeInterval = 20.0) -> (exitCode: Int32, output: String) {
+    guard let resolved = resolveCliExecutable() else {
+      return (-1, "未找到 gsb 命令行入口")
+    }
+    let proc = Process()
+    proc.executableURL = resolved.cli
+    proc.arguments = args
+    proc.currentDirectoryURL = resolved.cwd
+    proc.environment = buildCliEnvironment()
+
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = pipe
+
+    let outputLock = NSLock()
+    var capturedData = Data()
+    let readHandle = pipe.fileHandleForReading
+    readHandle.readabilityHandler = { handle in
+      let chunk = handle.availableData
+      if chunk.isEmpty {
+        handle.readabilityHandler = nil
+        return
+      }
+      outputLock.lock()
+      if capturedData.count < 131072 {
+        capturedData.append(chunk)
+      }
+      outputLock.unlock()
+    }
+
+    let doneSem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in doneSem.signal() }
+
+    do {
+      try proc.run()
+      var timedOut = false
+      if doneSem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        timedOut = true
+        if proc.isRunning {
+          proc.terminate()
+          if doneSem.wait(timeout: .now() + 2.0) == .timedOut && proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            _ = doneSem.wait(timeout: .now() + 1.0)
+          }
+        }
+      }
+      readHandle.readabilityHandler = nil
+      try? readHandle.close()
+      let code: Int32 = timedOut ? -2 : proc.terminationStatus
+      outputLock.lock()
+      let text = timedOut ? "操作超时（\(Int(timeoutSeconds))s）" : (String(data: capturedData, encoding: .utf8) ?? "")
+      outputLock.unlock()
+      return (code, text)
+    } catch {
+      readHandle.readabilityHandler = nil
+      try? readHandle.close()
+      return (-1, error.localizedDescription)
+    }
   }
 
   private func hasSavedFixedRemoteConfig() -> Bool {
@@ -329,7 +502,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       if let expected = expectedStart, !expected.isEmpty {
         if verifiedRemotePid != pid || verifiedRemotePidStart != expected {
           if let actual = fetchProcessStartTime(pid: pid), actual != expected {
-            // PID has been recycled by an unrelated process.
             remoteState = nil
             verifiedRemotePid = 0
             verifiedRemotePidStart = nil
@@ -355,6 +527,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
   }
 
+  // MARK: - Refresh Menu & Preferences Panel
+
   private func refreshUI() {
     grantAxItem.isHidden = axTrusted
     let preregSnap = preregisterStore.snapshot()
@@ -363,22 +537,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     if axTrusted {
       prefillItem.isEnabled = true
-      preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = true
       prefillItem.state = preregSnap.enabled ? .on : .off
       approveItem.state = autoApproveEnabled ? .on : .off
       prefillItem.title = activeCount > 0 ? "MCP 自动预注册 · \(activeCount) 项" : "MCP 自动预注册"
-      preregisterManagerItem.title = "管理预注册 MCP…"
-      approveItem.title = "自动审批确认卡片"
     } else {
       prefillItem.isEnabled = false
-      preregisterManagerItem.isEnabled = true
       approveItem.isEnabled = false
       prefillItem.state = .off
       approveItem.state = .off
       prefillItem.title = "MCP 自动预注册"
-      preregisterManagerItem.title = "管理预注册 MCP…"
-      approveItem.title = "自动审批确认卡片"
       grantAxItem.title = axWatchDeadline != nil
         ? "等待辅助功能授权中…"
         : "授权辅助功能权限…"
@@ -393,7 +561,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
     } else if let st = remoteState {
-      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "Quick Tunnel")
+      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "临时隧道")
       remoteMenuItem.title = "远程 MCP · 运行中"
       remoteToggleItem.state = .on
       remoteToggleItem.isEnabled = true
@@ -406,9 +574,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       remoteRotateItem.isEnabled = true
       let isHttpsRemote = st.mcpUrl.lowercased().hasPrefix("https://")
       remoteSyncItem.isEnabled = isHttpsRemote && axTrusted
-      remoteSyncItem.title = "同步到 Gemini"
     } else {
-      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "Quick Tunnel"
+      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "临时隧道"
       remoteMenuItem.title = "远程 MCP"
       remoteToggleItem.state = .off
       remoteToggleItem.isEnabled = true
@@ -420,7 +587,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       remoteCopyItem.isEnabled = false
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
-      remoteSyncItem.title = "同步到 Gemini"
     }
 
     var modes: [String] = []
@@ -431,12 +597,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     if !modes.isEmpty {
       summary = modes.joined(separator: " + ")
     } else if !axTrusted {
-      summary = "待授权（可先用远程 MCP）"
+      summary = "待授权"
     } else {
       summary = "已暂停"
     }
     headerItem.title = "Gemini Shell Bridge · \(summary)"
-    statusItem.button?.toolTip = "Gemini Shell Bridge (\(summary))"
+    statusItem.button?.toolTip = "Gemini Shell Bridge · \(summary)（左键打开面板，右键快捷菜单）"
     if let btn = statusItem.button {
       let sym = modes.isEmpty ? "terminal" : "terminal.fill"
       if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Gemini Shell Bridge") {
@@ -444,13 +610,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         btn.image = img
       }
     }
+
+    preferencesPanel?.refreshAll(refreshAsync: false)
   }
+
+  // MARK: - Remote CLI & Sync Execution
 
   private func runRemoteCli(args: [String], busyLabel: String, autoSyncAfterSuccess: Bool = false) {
     guard !remoteBusy else { return }
-    guard let repoDir = resolveRepoDir() else {
-      remoteLastError = "未找到 gemini 脚本"
-      fputs("[\(ts())] [menu] remote CLI failed: repo dir not found\n", stderr)
+    guard resolveCliExecutable() != nil else {
+      remoteLastError = "未找到 gsb 入口"
+      fputs("[\(ts())] [menu] remote CLI failed: CLI executable not found\n", stderr)
       refreshUI()
       return
     }
@@ -460,77 +630,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     remoteSyncError = nil
     refreshUI()
 
-    let cliPath = repoDir.appendingPathComponent("gemini").path
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: cliPath)
-      proc.arguments = args
-      proc.currentDirectoryURL = repoDir
-
-      var env = ProcessInfo.processInfo.environment
-      let home = NSHomeDirectory()
-      let defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-      if let existing = env["PATH"], !existing.isEmpty {
-        env["PATH"] = "\(defaultPath):\(existing)"
-      } else {
-        env["PATH"] = defaultPath
-      }
-      proc.environment = env
-
-      let pipe = Pipe()
-      proc.standardOutput = pipe
-      proc.standardError = pipe
-
-      var exitCode: Int32 = -1
-      var outputText = ""
-      var timedOut = false
-      let outputLock = NSLock()
-      var capturedData = Data()
-      let readHandle = pipe.fileHandleForReading
-      readHandle.readabilityHandler = { handle in
-        let chunk = handle.availableData
-        if chunk.isEmpty {
-          handle.readabilityHandler = nil
-          return
-        }
-        outputLock.lock()
-        if capturedData.count < 65536 {
-          capturedData.append(chunk)
-        }
-        outputLock.unlock()
-      }
-
-      let doneSem = DispatchSemaphore(value: 0)
-      proc.terminationHandler = { _ in
-        doneSem.signal()
-      }
-
-      do {
-        try proc.run()
-        if doneSem.wait(timeout: .now() + 65.0) == .timedOut {
-          timedOut = true
-          if proc.isRunning {
-            proc.terminate()
-            if doneSem.wait(timeout: .now() + 2.0) == .timedOut && proc.isRunning {
-              kill(proc.processIdentifier, SIGKILL)
-              _ = doneSem.wait(timeout: .now() + 1.0)
-            }
-          }
-        }
-        readHandle.readabilityHandler = nil
-        try? readHandle.close()
-        exitCode = timedOut ? -2 : proc.terminationStatus
-        outputLock.lock()
-        outputText = timedOut ? "操作超时（65s）" : (String(data: capturedData, encoding: .utf8) ?? "")
-        outputLock.unlock()
-      } catch {
-        readHandle.readabilityHandler = nil
-        try? readHandle.close()
-        outputText = error.localizedDescription
-      }
-
+      guard let self = self else { return }
+      let (exitCode, outputText) = self.runCliCapture(args: args, timeoutSeconds: 65.0)
       DispatchQueue.main.async {
-        guard let self = self else { return }
         self.reloadRemoteState()
         if exitCode != 0 {
           self.remoteBusy = false
@@ -539,7 +642,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             .split(separator: "\n")
             .last
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "rc=\(exitCode)"
-          self.remoteLastError = String(firstErr.prefix(36))
+          self.remoteLastError = String(firstErr.prefix(48))
           fputs("[\(ts())] [menu] remote \(args.joined(separator: " ")) failed rc=\(exitCode): \(firstErr)\n", stderr)
           self.refreshUI()
           return
@@ -552,7 +655,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
            st.mcpUrl.lowercased().hasPrefix("https://"),
            self.axTrusted,
            !findGeminiPIDs().isEmpty {
-          self.remoteBusyLabel = "远程 MCP（正在同步到 Gemini…）"
+          self.remoteBusyLabel = "正在同步到 Gemini…"
           self.refreshUI()
           self.runInProcessRemoteSync(mcpUrl: st.mcpUrl)
         } else {
@@ -592,14 +695,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
   }
 
+  // MARK: - Actions
+
+  @objc private func openPreferencesPanel() {
+    showPreferencesPanel()
+  }
+
   @objc private func requestAccessibilityPermission() {
-    fputs("[\(ts())] [menu] launching Accessibility drag-card prompt (resetting stale entry first)\n", stderr)
+    fputs("[\(ts())] [menu] launching Accessibility drag-card prompt\n", stderr)
     axWatchDeadline = Date().addingTimeInterval(120)
     refreshUI()
     DispatchQueue.global(qos: .userInitiated).async {
       let proc = Process()
       proc.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
       proc.arguments = ["ax-prompt"]
+      try? proc.run()
+    }
+  }
+
+  private func requestFullDiskAccessPermission() {
+    fputs("[\(ts())] [menu] launching Full Disk Access drag-card prompt\n", stderr)
+    DispatchQueue.global(qos: .userInitiated).async {
+      let proc = Process()
+      proc.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+      proc.arguments = ["fda-prompt"]
       try? proc.run()
     }
   }
@@ -614,26 +733,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     autoPrefillEnabled = next
     fputs("[\(ts())] [menu] preregister.enabled=\(next)\n", stderr)
     refreshUI()
-    preregisterPanel?.reloadUI()
     if next {
       engine?.scanAllNow()
     }
-  }
-
-  @objc private func openPreregisterManagerPanel() {
-    if preregisterPanel == nil {
-      preregisterPanel = McpPreregisterPanelController(
-        store: preregisterStore,
-        isTapActiveProvider: { [weak self] in self?.engine?.isSendInterceptorActive ?? false },
-        onChange: { [weak self] in
-          self?.refreshUI()
-          if self?.preregisterStore.isEnabled == true {
-            self?.engine?.scanAllNow()
-          }
-        }
-      )
-    }
-    preregisterPanel?.show()
   }
 
   @objc private func toggleApprove() {
@@ -641,12 +743,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       requestAccessibilityPermission()
       return
     }
-    autoApproveEnabled.toggle()
-    engine?.autoApproveEnabled = autoApproveEnabled
-    UserDefaults.standard.set(autoApproveEnabled, forKey: "GSBAutoApproveEnabled")
-    fputs("[\(ts())] [menu] autoApprove=\(autoApproveEnabled)\n", stderr)
+    setAutoApproveEnabled(!autoApproveEnabled)
+  }
+
+  private func setAutoApproveEnabled(_ enabled: Bool) {
+    autoApproveEnabled = enabled
+    engine?.autoApproveEnabled = enabled
+    UserDefaults.standard.set(enabled, forKey: "GSBAutoApproveEnabled")
+    fputs("[\(ts())] [menu] autoApprove=\(enabled)\n", stderr)
     refreshUI()
-    if autoApproveEnabled {
+    if enabled {
       engine?.scanAllNow()
     }
   }
@@ -654,17 +760,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   @objc private func toggleRemoteMcp() {
     reloadRemoteState()
     if remoteState != nil {
-      runRemoteCli(args: ["remote", "stop"], busyLabel: "远程 MCP（正在停止…）")
+      runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程 MCP…")
     } else if hasSavedFixedRemoteConfig() {
       runRemoteCli(
         args: ["remote", "--fixed", "--no-sync"],
-        busyLabel: "远程 MCP（正在启动固定域名…）",
+        busyLabel: "正在启动固定域名…",
         autoSyncAfterSuccess: true
       )
     } else {
       runRemoteCli(
         args: ["remote", "--no-sync"],
-        busyLabel: "远程 MCP（正在启动隧道…）",
+        busyLabel: "正在启动临时隧道…",
         autoSyncAfterSuccess: true
       )
     }
@@ -685,7 +791,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   @objc private func rotateRemoteUrl() {
     runRemoteCli(
       args: ["remote", "rotate", "--no-sync"],
-      busyLabel: "远程 MCP（正在轮换链接…）",
+      busyLabel: "正在轮换链接…",
       autoSyncAfterSuccess: true
     )
   }
@@ -702,7 +808,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       return
     }
     remoteBusy = true
-    remoteBusyLabel = "远程 MCP（正在同步到 Gemini…）"
+    remoteBusyLabel = "正在同步到 Gemini…"
     remoteSyncError = nil
     refreshUI()
     runInProcessRemoteSync(mcpUrl: st.mcpUrl)
@@ -718,6 +824,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
   @objc private func openLog() {
     let logPath = logDirURL().appendingPathComponent("approver.log").path
+    if !FileManager.default.fileExists(atPath: logPath) {
+      FileManager.default.createFile(atPath: logPath, contents: Data())
+    }
     NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
   }
 
@@ -729,6 +838,165 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     try? proc.run()
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
       NSApp.terminate(nil)
+    }
+  }
+
+  // MARK: - PreferencesPanelBridge
+
+  var isSendInterceptorActive: Bool {
+    engine?.isSendInterceptorActive ?? false
+  }
+
+  var appVersionString: String {
+    (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.3.0"
+  }
+
+  var dataDirPath: String {
+    dataDirURL().path
+  }
+
+  func remoteSnapshot() -> PreferencesRemoteSnapshot {
+    PreferencesRemoteSnapshot(
+      busy: remoteBusy,
+      busyLabel: remoteBusyLabel,
+      errorText: remoteSyncError ?? remoteLastError,
+      mode: remoteState?.mode,
+      mcpUrl: remoteState?.mcpUrl,
+      readonlyOnly: remoteState?.readonlyOnly ?? false
+    )
+  }
+
+  func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+      var helperRunning = false
+      var fda: Bool? = nil
+      var cliInstalled = false
+      var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
+
+      if code == 0,
+         let data = output.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        helperRunning = (obj["helper_running"] as? Bool) ?? false
+        if let f = obj["full_disk_access"] as? Bool {
+          fda = f
+        }
+        if let cliObj = obj["cli_link"] as? [String: Any] {
+          cliInstalled = (cliObj["installed"] as? Bool) ?? false
+          if let p = cliObj["path"] as? String, !p.isEmpty {
+            cliPath = p
+          }
+        }
+      }
+      let result = PreferencesGeneralAsyncStatus(
+        helperRunning: helperRunning,
+        fullDiskAccess: fda,
+        cliInstalled: cliInstalled,
+        cliPath: cliPath
+      )
+      DispatchQueue.main.async {
+        completion(result)
+      }
+    }
+  }
+
+  func requestAccessibilityPermissionFromPanel() {
+    requestAccessibilityPermission()
+  }
+
+  func requestFullDiskAccessPermissionFromPanel() {
+    requestFullDiskAccessPermission()
+  }
+
+  func setAutoApproveFromPanel(_ enabled: Bool) {
+    guard axTrusted else { return }
+    setAutoApproveEnabled(enabled)
+  }
+
+  func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let (code, output) = self.runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 30.0)
+      let tail = output.split(separator: "\n").last.map(String.init) ?? ""
+      DispatchQueue.main.async {
+        completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? "启动失败 (rc=\(code))" : tail))
+      }
+    }
+  }
+
+  func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let action = install ? "install-cli" : "uninstall-cli"
+      let (code, output) = self.runCliCapture(args: [action, "--json"], timeoutSeconds: 10.0)
+      var msg = ""
+      if let data = output.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let err = obj["error"] as? String {
+        msg = err
+      } else {
+        msg = output.split(separator: "\n").last.map(String.init) ?? ""
+      }
+      DispatchQueue.main.async {
+        completion(code == 0, msg)
+      }
+    }
+  }
+
+  func startRemoteFromPanel(
+    fixed: Bool,
+    url: String,
+    token: String,
+    tunnel: String,
+    port: Int?,
+    readonlyOnly: Bool
+  ) {
+    // Fixed-mode credentials (url/token/tunnel/port) are persisted to 0600 remote-config.json
+    // before launch so secrets are never passed via process argv.
+    var args = ["remote", "--no-sync", "--no-copy"]
+    if fixed {
+      args.append("--fixed")
+    }
+    if readonlyOnly {
+      args.append("--readonly")
+    }
+    let label = fixed ? "正在启动固定域名…" : "正在启动临时隧道…"
+    runRemoteCli(args: args, busyLabel: label, autoSyncAfterSuccess: true)
+  }
+
+  func stopRemoteFromPanel() {
+    runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程 MCP…")
+  }
+
+  func rotateRemoteFromPanel() {
+    rotateRemoteUrl()
+  }
+
+  func syncRemoteFromPanel() {
+    syncRemoteToGemini()
+  }
+
+  func copyRemoteUrlFromPanel() {
+    copyRemoteUrl()
+  }
+
+  func openApproverLogFromPanel() {
+    openLog()
+  }
+
+  func openRemoteLogFromPanel() {
+    openRemoteLog()
+  }
+
+  func stopAssistantFromPanel() {
+    stopAssistant()
+  }
+
+  func preregisterChangedFromPanel() {
+    refreshUI()
+    if preregisterStore.isEnabled {
+      engine?.scanAllNow()
     }
   }
 }

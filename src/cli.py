@@ -136,8 +136,54 @@ def installed_app_meta() -> tuple[str | None, str | None]:
         return None, None
 
 
+def installed_app_runtime_sha() -> str | None:
+    if not config.APP_INFO_PLIST.is_file():
+        return None
+    try:
+        with open(config.APP_INFO_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+        val = pl.get("GSBRuntimeSHA256")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
+def compute_runtime_sha(root: Path | None = None) -> str | None:
+    """Deterministic SHA-256 over the runtime files bundled into GeminiShellBridge.app."""
+    base = root or config.REPO_DIR
+    rel_paths: list[str] = []
+    src_dir = base / "src"
+    if src_dir.is_dir():
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            if "__pycache__" in p.parts or p.suffix == ".pyc":
+                continue
+            rel_paths.append(p.relative_to(base).as_posix())
+    for rel in ("bin/gemini-shell-bridge-mcp", "bin/gsb"):
+        if (base / rel).is_file():
+            rel_paths.append(rel)
+    tpl_dir = base / "templates"
+    if tpl_dir.is_dir():
+        for p in sorted(tpl_dir.glob("*.plist")):
+            if p.is_file():
+                rel_paths.append(p.relative_to(base).as_posix())
+    if not rel_paths:
+        return None
+    h = hashlib.sha256()
+    for rel in sorted(set(rel_paths)):
+        p = base / rel
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def app_update_reason() -> str | None:
     """Return a human-readable reason if GeminiShellBridge.app needs re-assembly, or None if up to date."""
+    if config.IS_BUNDLED_APP:
+        return None
     if not config.APP_BIN.exists():
         return "missing"
     inst_ver, inst_sha = installed_app_meta()
@@ -146,6 +192,12 @@ def app_update_reason() -> str | None:
     prebuilt_sha = file_sha256(config.PREBUILT_BIN)
     if prebuilt_sha and inst_sha != prebuilt_sha:
         return "prebuilt binary updated"
+    if not config.APP_CLI_ENTRYPOINT.is_file():
+        return "bundled runtime missing"
+    repo_rt_sha = compute_runtime_sha()
+    inst_rt_sha = installed_app_runtime_sha()
+    if repo_rt_sha and inst_rt_sha != repo_rt_sha:
+        return "bundled runtime updated"
     return None
 
 
@@ -851,7 +903,129 @@ def cmd_stop() -> int:
     return 0
 
 
-def cmd_status() -> int:
+def resolve_cli_link_target() -> Path:
+    """Prefer the self-contained bundled gsb entrypoint inside GeminiShellBridge.app when present."""
+    if config.APP_CLI_ENTRYPOINT.is_file() and os.access(config.APP_CLI_ENTRYPOINT, os.X_OK):
+        return config.APP_CLI_ENTRYPOINT
+    return config.CLI_ENTRYPOINT
+
+
+def inspect_cli_link(link_dir: Path | None = None) -> dict:
+    dest_dir = link_dir or config.DEFAULT_CLI_LINK_DIR
+    link_path = dest_dir / "gsb"
+    exists = link_path.exists() or link_path.is_symlink()
+    is_symlink = link_path.is_symlink()
+    target = ""
+    valid = False
+    if is_symlink:
+        try:
+            target = str(link_path.resolve())
+            valid = Path(target).is_file() and os.access(target, os.X_OK)
+        except OSError:
+            target = os.readlink(link_path)
+            valid = False
+    in_path = str(dest_dir) in (os.environ.get("PATH") or "").split(":")
+    return {
+        "path": str(link_path),
+        "installed": bool(is_symlink and valid),
+        "exists": exists,
+        "is_symlink": is_symlink,
+        "target": target,
+        "in_path": in_path,
+    }
+
+
+def cmd_install_cli(target_dir: str | None = None, *, as_json: bool = False) -> int:
+    dest_dir = Path(target_dir).expanduser() if target_dir else config.DEFAULT_CLI_LINK_DIR
+    link_path = dest_dir / "gsb"
+    src_target = resolve_cli_link_target()
+    if not src_target.is_file():
+        msg = f"gsb entrypoint not found ({src_target})"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        os.chmod(src_target, 0o755)
+    except OSError:
+        pass
+    if link_path.exists() and not link_path.is_symlink():
+        msg = f"refusing to overwrite existing non-symlink file: {link_path}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp_link = dest_dir / f".gsb.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        os.symlink(str(src_target), str(tmp_link))
+        os.replace(str(tmp_link), str(link_path))
+    finally:
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink(missing_ok=True)
+    info = inspect_cli_link(dest_dir)
+    if as_json:
+        print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+    else:
+        print(f"cli       : installed {link_path} -> {src_target}")
+        if not info["in_path"]:
+            print(f"note      : add '{dest_dir}' to your PATH (e.g. export PATH=\"{dest_dir}:$PATH\")")
+    return 0
+
+
+def cmd_uninstall_cli(target_dir: str | None = None, *, as_json: bool = False) -> int:
+    dest_dir = Path(target_dir).expanduser() if target_dir else config.DEFAULT_CLI_LINK_DIR
+    link_path = dest_dir / "gsb"
+    if not (link_path.exists() or link_path.is_symlink()):
+        if as_json:
+            print(json.dumps({"ok": True, "removed": False, "path": str(link_path)}, ensure_ascii=False))
+        else:
+            print(f"cli       : not installed ({link_path})")
+        return 0
+    if not link_path.is_symlink():
+        msg = f"refusing to remove non-symlink file: {link_path}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    raw_target = os.readlink(link_path)
+    if "gemini-shell-bridge" not in raw_target.lower() and "geminishellbridge" not in raw_target.lower() and not raw_target.endswith("/bin/gsb"):
+        msg = f"refusing to remove unrelated symlink: {link_path} -> {raw_target}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    link_path.unlink(missing_ok=True)
+    if as_json:
+        print(json.dumps({"ok": True, "removed": True, "path": str(link_path)}, ensure_ascii=False))
+    else:
+        print(f"cli       : removed {link_path}")
+    return 0
+
+
+def cmd_panel() -> int:
+    """Open or bring forward the native 3-tab GeminiShellBridge preferences panel."""
+    if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
+        print(f"error: {config.APP_BUNDLE_NAME} not built; run './gemini install' first", file=sys.stderr)
+        return 1
+    if not agent_running(config.APPROVER_LABEL) and config.APPROVER_PLIST.exists():
+        try:
+            bootstrap_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
+            time.sleep(0.35)
+        except Exception:
+            pass
+    res = run(["open", "-n", "-a", str(config.APP_BUNDLE)])
+    if res.returncode != 0:
+        print(f"error: failed to open panel: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_status(*, as_json: bool = False) -> int:
     reg = registrar.inspect_registration()
     helper_ok = agent_running(config.HELPER_LABEL)
     approver_ok = agent_running(config.APPROVER_LABEL)
@@ -870,8 +1044,48 @@ def cmd_status() -> int:
             else ("untrusted (launchd)" if trusted is False else "unknown (not yet launched)")
         )
     )
+    rem = bridge_http.get_running_remote_state()
+    prereg = load_preregister_config(strict=False)
+    cli_link = inspect_cli_link()
 
-    print(f"repo      : {config.REPO_DIR}")
+    if as_json:
+        info = (ping.get("info") or {}) if sock_ok else {}
+        payload = {
+            "version": inst_ver or config.APP_VERSION,
+            "bundled": config.IS_BUNDLED_APP,
+            "repo_dir": str(config.REPO_DIR),
+            "app_bundle": str(config.APP_BUNDLE),
+            "app_installed": config.APP_BIN.exists(),
+            "helper_running": helper_ok,
+            "socket_reachable": sock_ok,
+            "full_disk_access": fda,
+            "approver_running": approver_ok,
+            "ax_trusted": trusted,
+            "sessions": {
+                "active": info.get("activeSessions", 0),
+                "max": info.get("maxSessions", 32),
+            } if sock_ok else None,
+            "connector": reg,
+            "remote": {
+                "running": bool(rem),
+                "mode": rem.get("mode") if rem else None,
+                "readonly_only": bool(rem.get("readonly_only")) if rem else False,
+                "mcp_url": rem.get("mcp_url") if rem else None,
+                "pid": rem.get("pid") if rem else None,
+                "expires_at": rem.get("expires_at") if rem else None,
+            },
+            "preregister": {
+                "enabled": bool(prereg.get("enabled", True)),
+                "mode": prereg.get("mode", "on_send"),
+                "mcps": prereg.get("mcps") or [],
+                "tracked_conversations": len(prereg.get("conversations") or {}),
+            },
+            "cli_link": cli_link,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"repo      : {config.REPO_DIR}{' (bundled)' if config.IS_BUNDLED_APP else ''}")
     print(f"app       : {f'v{inst_ver} ({config.APP_BUNDLE})' if config.APP_BIN.exists() else 'not built'}")
     print(f"helper    : {'running' if helper_ok else 'stopped'}")
     print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
@@ -893,12 +1107,15 @@ def cmd_status() -> int:
         print(f"full acc  : {reg['full_access']} (ops={reg['ops_bytes']}B, tools={tools_text}, mode={mode_note})")
     else:
         print("connector : not registered")
-    rem = bridge_http.get_running_remote_state()
     if rem:
         ro = ", readonly" if rem.get("readonly_only") else ""
         print(f"remote    : running ({rem.get('mode')}{ro}) -> {rem.get('mcp_url')}")
     else:
         print("remote    : off")
+    if cli_link["installed"]:
+        print(f"cli       : {cli_link['path']} -> {cli_link['target']}")
+    else:
+        print("cli       : not installed (run 'install-cli' or enable in Preferences)")
     return 0
 
 
@@ -1154,6 +1371,23 @@ def cmd_remote(args: argparse.Namespace) -> int:
 
     if action == "status":
         st = bridge_http.get_running_remote_state()
+        as_json = bool(getattr(args, "json_out", False))
+        if as_json:
+            cfg = bridge_http.load_remote_config()
+            payload = {
+                "running": bool(st),
+                "state": st,
+                "saved_config": {
+                    "mode": cfg.get("mode"),
+                    "url": cfg.get("url"),
+                    "port": cfg.get("port"),
+                    "has_token": bool(cfg.get("token")),
+                    "tunnel": cfg.get("tunnel"),
+                    "readonly_only": bool(cfg.get("readonly_only", False)),
+                } if cfg else None,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
         if not st:
             print("remote    : off")
             cfg = bridge_http.load_remote_config()
@@ -1548,8 +1782,10 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    invoked = os.path.basename(sys.argv[0]) if sys.argv else ""
+    prog_name = "gsb" if invoked == "gsb" else "./gemini"
     p = argparse.ArgumentParser(
-        prog="./gemini",
+        prog=prog_name,
         description="Launch Gemini Mac App with an unsandboxed local shell MCP bridge.",
     )
     p.add_argument(
@@ -1623,8 +1859,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
     sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
-    sub.add_parser("status", help="Show current runtime status.")
+    p_status = sub.add_parser("status", help="Show current runtime status.")
+    p_status.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
+    sub.add_parser("panel", help="Open the native GeminiShellBridge 3-tab preferences panel.")
+    p_icli = sub.add_parser("install-cli", help="Symlink the companion 'gsb' CLI into ~/.local/bin (or --dir).")
+    p_icli.add_argument("--dir", dest="cli_dir", default=None, help="Target bin directory (default: ~/.local/bin).")
+    p_icli.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON result.")
+    p_ucli = sub.add_parser("uninstall-cli", help="Remove the installed 'gsb' CLI symlink.")
+    p_ucli.add_argument("--dir", dest="cli_dir", default=None, help="Target bin directory (default: ~/.local/bin).")
+    p_ucli.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON result.")
 
     p_remote = sub.add_parser(
         "remote",
@@ -1652,6 +1896,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
     p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote MCP URL to Gemini Mac & Web without prompting.")
     p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt after starting/rotating.")
+    p_remote.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON (for 'remote status').")
 
     p_pre = sub.add_parser(
         "preregister",
@@ -1688,9 +1933,21 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "stop":
             return cmd_stop()
         if cmd == "status":
-            return cmd_status()
+            return cmd_status(as_json=bool(getattr(args, "json_out", False)))
         if cmd == "doctor":
             return cmd_doctor()
+        if cmd == "panel":
+            return cmd_panel()
+        if cmd == "install-cli":
+            return cmd_install_cli(
+                target_dir=getattr(args, "cli_dir", None),
+                as_json=bool(getattr(args, "json_out", False)),
+            )
+        if cmd == "uninstall-cli":
+            return cmd_uninstall_cli(
+                target_dir=getattr(args, "cli_dir", None),
+                as_json=bool(getattr(args, "json_out", False)),
+            )
         if cmd == "install":
             return cmd_install(
                 rebuild=bool(getattr(args, "rebuild", False)),
