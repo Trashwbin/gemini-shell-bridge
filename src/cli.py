@@ -1361,6 +1361,143 @@ def cmd_doctor() -> int:
     return 0 if issues == 0 else 1
 
 
+def _clean_mcp_name(raw: str) -> str:
+    text = str(raw or "").strip()
+    while text.startswith("@"):
+        text = text[1:].strip()
+    return text
+
+
+def load_preregister_config(path: Path | None = None) -> dict:
+    target = path or config.MCP_PREREGISTER_FILE
+    default = {
+        "version": 1,
+        "enabled": True,
+        "mode": "on_send",
+        "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
+        "conversations": {},
+        "conversation_updated_at": {},
+    }
+    if not target.exists():
+        return default
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default
+    except (OSError, json.JSONDecodeError):
+        return default
+    merged = dict(default)
+    merged.update(data)
+    if not isinstance(merged.get("mcps"), list):
+        merged["mcps"] = default["mcps"]
+    if not isinstance(merged.get("conversations"), dict):
+        merged["conversations"] = {}
+    if not isinstance(merged.get("conversation_updated_at"), dict):
+        merged["conversation_updated_at"] = {}
+    return merged
+
+
+def save_preregister_config(data: dict, path: Path | None = None) -> None:
+    target = path or config.MCP_PREREGISTER_FILE
+    bridge_http.write_private_json(target, data)
+
+
+def cmd_preregister(args: argparse.Namespace) -> int:
+    action = getattr(args, "prereg_action", None) or "status"
+    name_arg = _clean_mcp_name(" ".join(getattr(args, "target", []) or []))
+    cfg = load_preregister_config()
+
+    if action == "status":
+        print(f"enabled       : {cfg.get('enabled', True)}")
+        print(f"mode          : {cfg.get('mode', 'on_send')}")
+        print(f"config file   : {config.MCP_PREREGISTER_FILE}")
+        print(f"conversations : {len(cfg.get('conversations') or {})} tracked")
+        mcps = cfg.get("mcps") or []
+        if not mcps:
+            print("mcps          : (none)")
+        else:
+            print("mcps          :")
+            for item in mcps:
+                mark = "ON " if item.get("enabled", True) else "OFF"
+                print(f"  [{mark}] @{item.get('name', '')}  (epoch=v{item.get('epoch', 1)})")
+        return 0
+
+    if action == "add":
+        if not name_arg:
+            print("error: provide an MCP name (e.g. ./gemini preregister add 'Keenable Web Search')", file=sys.stderr)
+            return 2
+        mcps = cfg["mcps"]
+        for item in mcps:
+            if str(item.get("name", "")).lower() == name_arg.lower():
+                item["enabled"] = True
+                save_preregister_config(cfg)
+                print(f"preregister   : enabled @{item['name']} (epoch=v{item.get('epoch', 1)})")
+                return 0
+        mcps.append({"name": name_arg, "enabled": True, "epoch": 1})
+        save_preregister_config(cfg)
+        print(f"preregister   : added @{name_arg} (epoch=v1)")
+        return 0
+
+    if action == "remove":
+        if not name_arg:
+            print("error: provide an MCP name to remove", file=sys.stderr)
+            return 2
+        before = len(cfg["mcps"])
+        cfg["mcps"] = [m for m in cfg["mcps"] if str(m.get("name", "")).lower() != name_arg.lower()]
+        if len(cfg["mcps"]) == before:
+            print(f"preregister   : not found (@{name_arg})")
+            return 1
+        save_preregister_config(cfg)
+        print(f"preregister   : removed @{name_arg}")
+        return 0
+
+    if action == "toggle":
+        if not name_arg:
+            cfg["enabled"] = not bool(cfg.get("enabled", True))
+            save_preregister_config(cfg)
+            print(f"preregister   : enabled={cfg['enabled']}")
+            return 0
+        for item in cfg["mcps"]:
+            if str(item.get("name", "")).lower() == name_arg.lower():
+                item["enabled"] = not bool(item.get("enabled", True))
+                save_preregister_config(cfg)
+                print(f"preregister   : @{item['name']} enabled={item['enabled']}")
+                return 0
+        print(f"preregister   : not found (@{name_arg}); use 'add' first", file=sys.stderr)
+        return 1
+
+    if action == "mode":
+        if name_arg not in ("on_send", "prefill"):
+            print("error: mode must be 'on_send' or 'prefill'", file=sys.stderr)
+            return 2
+        cfg["mode"] = name_arg
+        save_preregister_config(cfg)
+        print(f"preregister   : mode={name_arg}")
+        return 0
+
+    if action == "bump":
+        bumped: list[str] = []
+        for item in cfg["mcps"]:
+            if not name_arg or str(item.get("name", "")).lower() == name_arg.lower():
+                item["epoch"] = max(1, int(item.get("epoch", 1))) + 1
+                bumped.append(f"@{item['name']}:v{item['epoch']}")
+        if not bumped:
+            print(f"preregister   : no matching MCP found ({name_arg})", file=sys.stderr)
+            return 1
+        save_preregister_config(cfg)
+        print(f"preregister   : bumped {', '.join(bumped)}")
+        return 0
+
+    if action == "clear":
+        cfg["conversations"] = {}
+        cfg["conversation_updated_at"] = {}
+        save_preregister_config(cfg)
+        print("preregister   : cleared tracked conversation records")
+        return 0
+
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="./gemini",
@@ -1466,6 +1603,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
     p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote MCP URL to Gemini Mac & Web without prompting.")
     p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt after starting/rotating.")
+
+    p_pre = sub.add_parser(
+        "preregister",
+        aliases=["prereg"],
+        help="Configure automatic per-conversation MCP pre-registration (epoch model).",
+    )
+    p_pre.add_argument(
+        "prereg_action",
+        nargs="?",
+        choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
+        default="status",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode <on_send|prefill>, bump [name], clear.",
+    )
+    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
     return p
 
 
@@ -1499,6 +1650,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if cmd in ("remote", "remotemcp"):
             return cmd_remote(args)
+        if cmd in ("preregister", "prereg"):
+            return cmd_preregister(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:

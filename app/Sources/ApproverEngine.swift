@@ -22,6 +22,8 @@ final class ApproverEngine {
   }
 
   private let heartbeat: Heartbeat
+  let preregisterStore: McpPreregisterStore
+  private let sendInterceptor: SendInterceptor
   private var observers: [pid_t: AXObserver] = [:]
   private var pendingScans: [pid_t: DispatchWorkItem] = [:]
   private var approvedCount = 0
@@ -40,19 +42,28 @@ final class ApproverEngine {
   private var trustRevokedLogged = false
 
   var autoApproveEnabled: Bool
-  var autoPrefillEnabled: Bool
+  var autoPrefillEnabled: Bool {
+    get { preregisterStore.isEnabled }
+    set { preregisterStore.setEnabled(newValue) }
+  }
   var prefillText: String
+  var isSendInterceptorActive: Bool { sendInterceptor.isRunning }
 
   init(
     heartbeat: Heartbeat,
+    preregisterStore: McpPreregisterStore = .shared,
     autoApproveEnabled: Bool = true,
-    autoPrefillEnabled: Bool = true,
+    autoPrefillEnabled: Bool? = nil,
     prefillText: String = "@Gemini Shell Bridge "
   ) {
     self.heartbeat = heartbeat
+    self.preregisterStore = preregisterStore
+    self.sendInterceptor = SendInterceptor(store: preregisterStore)
     self.autoApproveEnabled = autoApproveEnabled
-    self.autoPrefillEnabled = autoPrefillEnabled
     self.prefillText = prefillText
+    if let explicit = autoPrefillEnabled {
+      preregisterStore.setEnabled(explicit)
+    }
   }
 
   func start() {
@@ -78,6 +89,9 @@ final class ApproverEngine {
       self?.detachObserver(for: app.processIdentifier)
     }
     workspaceTokens = [launchToken, termToken]
+
+    // Start CGEventTap pre-send interceptor for silent on_send MCP pre-registration.
+    _ = sendInterceptor.start()
 
     let livePids = syncObservers()
     for pid in livePids {
@@ -192,7 +206,15 @@ final class ApproverEngine {
       prefilledNewChatWindows.remove(winKey)
       return
     }
-    guard autoPrefillEnabled, !prefillText.isEmpty else { return }
+    let snap = preregisterStore.snapshot()
+    guard snap.enabled else { return }
+    // In on_send mode with an active CGEventTap, stay completely out of the user's way while typing.
+    if snap.mode == .onSend && sendInterceptor.isRunning {
+      return
+    }
+    let dynamicPrefix = preregisterStore.activeDefaultPrefix()
+    let targetPrefix = dynamicPrefix.isEmpty ? prefillText : dynamicPrefix
+    guard !targetPrefix.isEmpty else { return }
     if prefilledNewChatWindows.contains(winKey) { return }
 
     let currentVal = attr(composer, kAXValueAttribute)
@@ -200,10 +222,10 @@ final class ApproverEngine {
       let setErr = AXUIElementSetAttributeValue(
         composer,
         kAXValueAttribute as CFString,
-        prefillText as CFTypeRef
+        targetPrefix as CFTypeRef
       )
       if setErr == .success {
-        var endRange = CFRange(location: prefillText.utf16.count, length: 0)
+        var endRange = CFRange(location: targetPrefix.utf16.count, length: 0)
         if let rangeVal = AXValueCreate(.cfRange, &endRange) {
           _ = AXUIElementSetAttributeValue(
             composer,
@@ -214,7 +236,7 @@ final class ApproverEngine {
         prefilledNewChatWindows.insert(winKey)
         prefillCount += 1
         fputs(
-          "[\(ts())] [prefill #\(prefillCount)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(prefillText)]\n",
+          "[\(ts())] [prefill #\(prefillCount)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(targetPrefix)]\n",
           stderr
         )
       }
@@ -475,7 +497,10 @@ final class ApproverEngine {
     if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
        frontPid == pid {
       let draft = attr(activeComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-      let defaultPrefix = prefillText.trimmingCharacters(in: .whitespacesAndNewlines)
+      let dynamicDefault = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+      let defaultPrefix = dynamicDefault.isEmpty
+        ? prefillText.trimmingCharacters(in: .whitespacesAndNewlines)
+        : dynamicDefault
       if !draft.isEmpty && draft != defaultPrefix {
         return
       }

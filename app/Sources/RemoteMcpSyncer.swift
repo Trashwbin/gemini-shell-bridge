@@ -578,6 +578,10 @@ enum RemoteMcpSyncer {
       didExpandMore: &didExpandMore
     )
 
+    // New URL is confirmed live & saved — bump epoch for configured remote MCP so existing
+    // conversations lazily re-register the new connector ID on their next message.
+    _ = McpPreregisterStore.shared.bumpEpochIfConfigured(name: serverName)
+
     let suffix = removedCount > 0 ? " (removed \(removedCount) old)" : ""
     return RemoteMcpSyncResult(
       ok: true,
