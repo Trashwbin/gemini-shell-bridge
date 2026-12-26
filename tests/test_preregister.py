@@ -93,6 +93,92 @@ class TestMcpPreregisterCli(unittest.TestCase):
         )
         self.assertFalse(cli._is_stable_designated_requirement(""))
 
+    def test_preregister_edge_cases_and_corrupted_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "mcp-preregister.json"
+            with mock.patch.object(config, "MCP_PREREGISTER_FILE", cfg_path):
+                # Empty / '@' only names return 2
+                self.assertEqual(cli.main(["preregister", "add", "@@@"]), 2)
+                self.assertEqual(cli.main(["preregister", "remove", "   "]), 2)
+
+                # Status command works cleanly
+                self.assertEqual(cli.main(["preregister", "status"]), 0)
+
+                # Add, bump, disable, then re-add should re-enable and preserve epoch
+                self.assertEqual(cli.main(["preregister", "add", "Keenable Web Search"]), 0)
+                self.assertEqual(cli.main(["preregister", "bump", "Keenable", "Web", "Search"]), 0)
+                self.assertEqual(cli.main(["preregister", "toggle", "Keenable", "Web", "Search"]), 0)
+                snap = cli.load_preregister_config()
+                keenable = [m for m in snap["mcps"] if m["name"] == "Keenable Web Search"][0]
+                self.assertFalse(keenable["enabled"])
+                self.assertEqual(keenable["epoch"], 2)
+
+                self.assertEqual(cli.main(["preregister", "add", "keenable web search"]), 0)
+                snap2 = cli.load_preregister_config()
+                keenable2 = [m for m in snap2["mcps"] if m["name"] == "Keenable Web Search"][0]
+                self.assertTrue(keenable2["enabled"])
+                self.assertEqual(keenable2["epoch"], 2)
+
+                # Toggle / bump on non-existent MCP returns 1
+                self.assertEqual(cli.main(["preregister", "toggle", "MissingMCP"]), 1)
+                self.assertEqual(cli.main(["preregister", "bump", "MissingMCP"]), 1)
+
+                # Corrupted JSON: write operations MUST fail (rc=1) and NOT overwrite the file
+                corrupted = "{not valid json"
+                cfg_path.write_text(corrupted, encoding="utf-8")
+                self.assertEqual(cli.main(["preregister", "add", "Linear"]), 1)
+                self.assertEqual(cli.main(["preregister", "toggle"]), 1)
+                self.assertEqual(cli.main(["preregister", "bump"]), 1)
+                self.assertEqual(cli.main(["preregister", "mode", "prefill"]), 1)
+                self.assertEqual(cli.main(["preregister", "clear"]), 1)
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), corrupted)
+                # Read-only status remains resilient
+                self.assertEqual(cli.main(["preregister", "status"]), 0)
+
+    def test_cmd_install_stable_certificate_preserves_tcc_vs_adhoc_resets(self) -> None:
+        stable_req = 'identifier "com.gemini-shell-bridge.app" and certificate leaf = H"628c13cf712198ccfc3f20a10a7c38ac07ec2735"'
+        adhoc_req_old = 'cdhash H"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+        adhoc_req_new = 'cdhash H"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"'
+
+        for label, reqs, expect_tcc_reset in (
+            ("stable_cert", [stable_req, stable_req], False),
+            ("adhoc_changed", [adhoc_req_old, adhoc_req_new], True),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_entry = td_path / "bridge_mcp.py"
+                fake_entry.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+                run_calls: list[list[str]] = []
+
+                def fake_run(cmd, check=False):
+                    run_calls.append(list(cmd))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch.object(config, "DATA_DIR", td_path / "data"), \
+                     mock.patch.object(config, "LOG_DIR", td_path / "logs"), \
+                     mock.patch.object(config, "LAUNCH_AGENTS_DIR", td_path / "agents"), \
+                     mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry), \
+                     mock.patch.object(config, "APPROVER_LOG", td_path / "logs" / "approver.log"), \
+                     mock.patch.object(config, "LEGACY_APPROVER_PLIST", td_path / "agents" / "legacy.plist"), \
+                     mock.patch.object(cli, "agent_running", return_value=False), \
+                     mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None), \
+                     mock.patch.object(cli, "bootout_agent"), \
+                     mock.patch.object(cli, "app_update_reason", return_value="version changed"), \
+                     mock.patch.object(cli, "_read_designated_requirement", side_effect=reqs), \
+                     mock.patch.object(cli, "run", side_effect=fake_run), \
+                     mock.patch.object(cli, "render_template"), \
+                     mock.patch.object(cli, "bootstrap_agent"), \
+                     mock.patch.object(cli, "wait_for_helper_socket", return_value=True), \
+                     mock.patch.object(cli, "_restore_remote_after_install"):
+                    rc = cli.cmd_install(rebuild=False, skip_fda=True)
+                    self.assertEqual(rc, 0, msg=label)
+                    tcc_cmds = [c for c in run_calls if c and c[0] == "tccutil"]
+                    if expect_tcc_reset:
+                        self.assertEqual(len(tcc_cmds), 1, msg=label)
+                        self.assertEqual(tcc_cmds[0][:3], ["tccutil", "reset", "Accessibility"])
+                    else:
+                        self.assertEqual(tcc_cmds, [], msg=label)
+
 
 if __name__ == "__main__":
     unittest.main()

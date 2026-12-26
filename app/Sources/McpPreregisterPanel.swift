@@ -19,8 +19,10 @@ struct DiscoveredMcpItem: Equatable {
 enum McpDiscoveryScanner {
   private static let localStorePath =
     NSHomeDirectory() + "/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
+  private static let ioQueue = DispatchQueue(label: "com.gemini-shell-bridge.discovery-io", qos: .utility)
   private static let mtimeLock = NSLock()
   private static var lastCheckedStoreMtime: Date?
+  private static var isSyncingLocal = false
 
   private static func dataDirURL() -> URL {
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
@@ -31,7 +33,8 @@ enum McpDiscoveryScanner {
   }
 
   /// Zero-overhead mtime-gated watcher: when Gemini's local MCP store changes (e.g. after `./gemini install`
-  /// updates tool schemas/commands), automatically sync fingerprints and bump epochs on changed MCPs.
+  /// updates tool schemas/commands), automatically sync fingerprints on a background serial queue
+  /// and bump epochs on changed MCPs. Only updates `lastCheckedStoreMtime` when SQLite read succeeds.
   static func syncLocalFingerprintsIfChanged(store: McpPreregisterStore = .shared, force: Bool = false) {
     let fm = FileManager.default
     guard fm.fileExists(atPath: localStorePath) else { return }
@@ -42,22 +45,33 @@ enum McpDiscoveryScanner {
     let newest = max(mainMtime, walMtime)
 
     mtimeLock.lock()
-    if !force, let prev = lastCheckedStoreMtime, newest <= prev {
+    if isSyncingLocal || (!force && lastCheckedStoreMtime != nil && newest <= lastCheckedStoreMtime!) {
       mtimeLock.unlock()
       return
     }
-    lastCheckedStoreMtime = newest
+    isSyncingLocal = true
     mtimeLock.unlock()
 
-    let rows = readGeminiLocalStoreRows(path: localStorePath)
-    var fps: [String: String] = [:]
-    for row in rows {
-      fps[row.name] = row.fingerprint
+    ioQueue.async {
+      defer {
+        mtimeLock.lock()
+        isSyncingLocal = false
+        mtimeLock.unlock()
+      }
+      let res = readGeminiLocalStoreRows(path: localStorePath)
+      guard res.ok else { return }
+      mtimeLock.lock()
+      lastCheckedStoreMtime = newest
+      mtimeLock.unlock()
+      var fps: [String: String] = [:]
+      for row in res.rows {
+        fps[row.name] = row.fingerprint
+      }
+      store.syncFingerprints(fps)
     }
-    store.syncFingerprints(fps)
   }
 
-  /// Scan only Gemini Mac App's own custom MCPs:
+  /// Scan only Gemini Mac App's own custom MCPs (safe to run on background `ioQueue`):
   /// - Local: non-bundled entries in Gemini's SwiftData store (`custom-local-mcp-servers.store`)
   /// - Remote: cached cloud connectors from Gemini's Connected Apps + local GSB remote tunnel if configured
   static func scanGeminiCustomMcps(
@@ -84,13 +98,15 @@ enum McpDiscoveryScanner {
       }
     }
 
-    let localRows = readGeminiLocalStoreRows(path: localStorePath)
-    var localFps: [String: String] = [:]
-    for row in localRows {
-      appendLocal(row.name)
-      localFps[row.name] = row.fingerprint
+    let localRes = readGeminiLocalStoreRows(path: localStorePath)
+    if localRes.ok {
+      var localFps: [String: String] = [:]
+      for row in localRes.rows {
+        appendLocal(row.name)
+        localFps[row.name] = row.fingerprint
+      }
+      store.syncFingerprints(localFps)
     }
-    store.syncFingerprints(localFps)
 
     let snap = store.snapshot()
     for name in snap.discoveredRemoteMcps {
@@ -107,16 +123,30 @@ enum McpDiscoveryScanner {
     return (localItems, remoteItems)
   }
 
-  private static func readGeminiLocalStoreRows(path: String) -> [(name: String, fingerprint: String)] {
-    guard FileManager.default.fileExists(atPath: path) else { return [] }
+  static func scanGeminiCustomMcpsAsync(
+    store: McpPreregisterStore = .shared,
+    completion: @escaping (_ local: [DiscoveredMcpItem], _ remote: [DiscoveredMcpItem]) -> Void
+  ) {
+    ioQueue.async {
+      let res = scanGeminiCustomMcps(store: store)
+      DispatchQueue.main.async {
+        completion(res.local, res.remote)
+      }
+    }
+  }
+
+  private static func readGeminiLocalStoreRows(
+    path: String
+  ) -> (ok: Bool, rows: [(name: String, fingerprint: String)]) {
+    guard FileManager.default.fileExists(atPath: path) else { return (false, []) }
     var db: OpaquePointer?
     let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
     guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let handle = db else {
       if let d = db { sqlite3_close(d) }
-      return []
+      return (false, [])
     }
     defer { sqlite3_close(handle) }
-    sqlite3_busy_timeout(handle, 500)
+    sqlite3_busy_timeout(handle, 150)
 
     let sql = """
       SELECT ZNAME, ZID, ZCOMMAND, ZSUPPORTEDOPERATIONSDATA
@@ -126,44 +156,53 @@ enum McpDiscoveryScanner {
       """
     var stmt: OpaquePointer?
     guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else {
-      return []
+      return (false, [])
     }
     defer { sqlite3_finalize(s) }
 
     var results: [(String, String)] = []
-    while sqlite3_step(s) == SQLITE_ROW {
-      let nameStr: String = {
-        if let ptr = sqlite3_column_text(s, 0) {
-          return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+    var stepRc: Int32 = SQLITE_OK
+    while true {
+      stepRc = sqlite3_step(s)
+      if stepRc == SQLITE_ROW {
+        let nameStr: String = {
+          if let ptr = sqlite3_column_text(s, 0) {
+            return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+          return ""
+        }()
+        let idStr: String = {
+          if let ptr = sqlite3_column_text(s, 1) {
+            return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+          return ""
+        }()
+        let cmdStr: String = {
+          if let ptr = sqlite3_column_text(s, 2) {
+            return String(cString: ptr)
+          }
+          return ""
+        }()
+        var payload = Data("local|\(idStr)|\(cmdStr)|".utf8)
+        if let blob = sqlite3_column_blob(s, 3) {
+          let len = Int(sqlite3_column_bytes(s, 3))
+          if len > 0 {
+            payload.append(Data(bytes: blob, count: len))
+          }
         }
-        return ""
-      }()
-      let idStr: String = {
-        if let ptr = sqlite3_column_text(s, 1) {
-          return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: payload).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let picked = !nameStr.isEmpty ? nameStr : idStr
+        if !picked.isEmpty {
+          results.append((picked, "local:\(digest)"))
         }
-        return ""
-      }()
-      let cmdStr: String = {
-        if let ptr = sqlite3_column_text(s, 2) {
-          return String(cString: ptr)
-        }
-        return ""
-      }()
-      var payload = Data("local|\(idStr)|\(cmdStr)|".utf8)
-      if let blob = sqlite3_column_blob(s, 3) {
-        let len = Int(sqlite3_column_bytes(s, 3))
-        if len > 0 {
-          payload.append(Data(bytes: blob, count: len))
-        }
-      }
-      let digest = SHA256.hash(data: payload).prefix(8).map { String(format: "%02x", $0) }.joined()
-      let picked = !nameStr.isEmpty ? nameStr : idStr
-      if !picked.isEmpty {
-        results.append((picked, "local:\(digest)"))
+      } else {
+        break
       }
     }
-    return results
+    if stepRc != SQLITE_DONE {
+      return (false, [])
+    }
+    return (true, results)
   }
 }
 
@@ -184,6 +223,9 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
 
   private var isScanningRemote = false
   private var noticeText: String?
+  private var cachedLocalItems: [DiscoveredMcpItem] = []
+  private var cachedRemoteItems: [DiscoveredMcpItem] = []
+  private var scanGeneration: Int = 0
 
   init(
     store: McpPreregisterStore = .shared,
@@ -220,7 +262,6 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     win.delegate = self
 
     let root = NSView(frame: win.contentRect(forFrameRect: win.frame))
-    root.translatesAutoresizingMaskIntoConstraints = false
     win.contentView = root
 
     // Top bar: enable switch + mode segment
@@ -385,8 +426,19 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
       footerStatusLabel.stringValue = "已记录 \(snap.conversations.count) 个会话"
     }
 
-    let discovered = McpDiscoveryScanner.scanGeminiCustomMcps(store: store)
-    rebuildUnifiedList(snap: snap, local: discovered.local, remote: discovered.remote)
+    // Render immediately from cached discovery to keep main thread lock-free, then refresh async.
+    rebuildUnifiedList(snap: snap, local: cachedLocalItems, remote: cachedRemoteItems)
+    scanGeneration &+= 1
+    let gen = scanGeneration
+    McpDiscoveryScanner.scanGeminiCustomMcpsAsync(store: store) { [weak self] local, remote in
+      guard let self = self, self.window != nil, self.scanGeneration == gen else { return }
+      let changed = (local != self.cachedLocalItems) || (remote != self.cachedRemoteItems)
+      self.cachedLocalItems = local
+      self.cachedRemoteItems = remote
+      if changed {
+        self.rebuildUnifiedList(snap: self.store.snapshot(), local: local, remote: remote)
+      }
+    }
   }
 
   private func rebuildUnifiedList(
@@ -400,7 +452,8 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
     }
 
     let configuredMap: [String: McpPreregisterEntry] = Dictionary(
-      uniqueKeysWithValues: snap.mcps.map { ($0.name.lowercased(), $0) }
+      snap.mcps.map { ($0.name.lowercased(), $0) },
+      uniquingKeysWith: { first, _ in first }
     )
     let discoveredKeys = Set(
       local.map { $0.name.lowercased() } + remote.map { $0.name.lowercased() }
@@ -498,11 +551,7 @@ final class McpPreregisterPanelController: NSObject, NSWindowDelegate {
 
   @objc private func toggleMcpRow(_ sender: NSButton) {
     guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
-    if sender.state == .on {
-      store.addOrEnableMcp(name: name)
-    } else {
-      store.toggleMcp(name: name)
-    }
+    store.setMcpEnabled(name: name, enabled: sender.state == .on)
     noticeText = nil
     onChange()
     reloadUI()

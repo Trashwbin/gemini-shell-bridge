@@ -11,15 +11,17 @@ import Darwin
 ///
 /// Safety guards:
 /// - Only active when `com.google.GeminiMacOS` is the frontmost application.
+/// - Yields whenever cross-process UI automation (`UiAutomationLock`) is active.
 /// - Never intercepts Shift/Cmd/Opt/Ctrl+Return, IME composition (marked text),
-///   `@mention` autocomplete popovers, empty drafts, or plain "Ask Gemini" new chats.
-/// - Never interferes with conversations whose recorded per-MCP epochs already match config.
+///   `@mention` autocomplete popovers (even mid-draft), empty drafts, or plain "Ask Gemini" new chats.
+/// - Never blocks `CFRunLoopGetMain()` with `usleep`; retries send via non-blocking `asyncAfter`.
 final class SendInterceptor {
   private let store: McpPreregisterStore
   private var eventTap: CFMachPort?
   private var runLoopSource: CFRunLoopSource?
   private var isInjecting = false
-  private var suppressLeftMouseUpUntil: Date = .distantPast
+  private var suppressNextLeftMouseUp = false
+  private var suppressLeftMouseUpDeadline: Date = .distantPast
   private var active = false
 
   var isRunning: Bool { active }
@@ -92,15 +94,19 @@ final class SendInterceptor {
     }
 
     if type == .leftMouseUp {
-      if Date() < suppressLeftMouseUpUntil {
-        suppressLeftMouseUpUntil = .distantPast
-        return nil
+      if suppressNextLeftMouseUp {
+        suppressNextLeftMouseUp = false
+        if Date() < suppressLeftMouseUpDeadline {
+          suppressLeftMouseUpDeadline = .distantPast
+          return nil
+        }
+        suppressLeftMouseUpDeadline = .distantPast
       }
       return Unmanaged.passUnretained(event)
     }
 
     // Fast-path exit (<0.02ms) when not in Gemini, injecting, or disabled.
-    if isInjecting || ApproverEngine.externalUiBusy {
+    if isInjecting || UiAutomationLock.shared.isBusy() {
       return Unmanaged.passUnretained(event)
     }
     let snap = store.snapshot()
@@ -131,7 +137,8 @@ final class SendInterceptor {
 
     if type == .leftMouseDown {
       if tryInterceptSendButtonClick(pid: pid, location: event.location) {
-        suppressLeftMouseUpUntil = Date().addingTimeInterval(0.35)
+        suppressNextLeftMouseUp = true
+        suppressLeftMouseUpDeadline = Date().addingTimeInterval(2.0)
         return nil
       }
       return Unmanaged.passUnretained(event)
@@ -144,7 +151,7 @@ final class SendInterceptor {
 
   private func tryInterceptReturn(pid: pid_t) -> Bool {
     let axApp = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(axApp, 0.25)
+    AXUIElementSetMessagingTimeout(axApp, 0.15)
 
     var focusedRaw: CFTypeRef?
     guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRaw) == .success,
@@ -152,6 +159,7 @@ final class SendInterceptor {
       return false
     }
     let focused = unsafeBitCast(focusedObj, to: AXUIElement.self)
+    AXUIElementSetMessagingTimeout(focused, 0.15)
     guard AXSupport.axRole(focused) == (kAXTextAreaRole as String) else {
       return false
     }
@@ -174,9 +182,10 @@ final class SendInterceptor {
     guard let window = enclosingWindow(of: focused, fallbackApp: axApp) else {
       return false
     }
+    AXUIElementSetMessagingTimeout(window, 0.15)
 
-    // Never hijack Return while an @mention / skill autocomplete popover is open.
-    if hasOpenAutocompletePopover(in: window, draft: draft) {
+    // Never hijack Return while an @mention / skill autocomplete popover is open (including mid-draft).
+    if hasOpenAutocompletePopover(in: window, composer: focused, draft: draft) {
       return false
     }
 
@@ -187,7 +196,6 @@ final class SendInterceptor {
     }
 
     return dispatchSilentInjection(
-      pid: pid,
       window: window,
       composer: focused,
       sendButton: sendBtn,
@@ -200,35 +208,41 @@ final class SendInterceptor {
 
   private func tryInterceptSendButtonClick(pid: pid_t, location: CGPoint) -> Bool {
     let axApp = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(axApp, 0.25)
+    AXUIElementSetMessagingTimeout(axApp, 0.15)
 
-    // Prefer direct window -> send_button frame hit-testing over AXUIElementCopyElementAtPosition,
-    // because SwiftUI overlays often return an outer container/scrollview instead of send_button.
+    // Step 1: Fast O(1) element-at-position probe first so clicks elsewhere in Gemini never pay BFS cost.
     var matchedWindow: AXUIElement? = nil
     var matchedSendBtn: AXUIElement? = nil
-    for win in AXSupport.axWindows(pid: pid) {
-      if let wf = AXSupport.axFrame(win), !wf.insetBy(dx: -4, dy: -4).contains(location) {
-        continue
-      }
-      if let btn = findSendButton(in: win),
-         AXSupport.axEnabled(btn),
-         let bf = AXSupport.axFrame(btn),
-         bf.insetBy(dx: -6, dy: -6).contains(location) {
-        matchedWindow = win
-        matchedSendBtn = btn
-        break
-      }
-    }
-
-    if matchedSendBtn == nil {
-      var hitEl: AXUIElement?
-      if AXUIElementCopyElementAtPosition(axApp, Float(location.x), Float(location.y), &hitEl) == .success,
-         let startEl = hitEl,
-         let btn = findEnclosingSendButton(from: startEl),
+    var hitEl: AXUIElement?
+    if AXUIElementCopyElementAtPosition(axApp, Float(location.x), Float(location.y), &hitEl) == .success,
+       let startEl = hitEl {
+      AXUIElementSetMessagingTimeout(startEl, 0.15)
+      if let btn = findEnclosingSendButton(from: startEl),
          AXSupport.axEnabled(btn),
          let win = enclosingWindow(of: btn, fallbackApp: axApp) {
+        AXUIElementSetMessagingTimeout(win, 0.15)
         matchedWindow = win
         matchedSendBtn = btn
+      } else {
+        // Step 2: SwiftUI hit-testing sometimes returns an outer container/scrollview instead of send_button.
+        // Only pay the pruned BFS cost when the click actually lands in the lower half of the window
+        // (where Gemini's composer submit button lives) and the hit element is a non-text container.
+        let hitRole = AXSupport.axRole(startEl)
+        let couldBeSwiftUIOverlay = hitRole == "AXGroup" || hitRole == "AXScrollArea"
+          || hitRole == "AXImage" || hitRole == "AXButton" || hitRole == "AXUnknown"
+        if couldBeSwiftUIOverlay,
+           let win = enclosingWindow(of: startEl, fallbackApp: axApp) {
+          AXUIElementSetMessagingTimeout(win, 0.15)
+          if let wf = AXSupport.axFrame(win),
+             location.y >= wf.minY + wf.height * 0.45,
+             let btn = findSendButton(in: win),
+             AXSupport.axEnabled(btn),
+             let bf = AXSupport.axFrame(btn),
+             bf.insetBy(dx: -6, dy: -6).contains(location) {
+            matchedWindow = win
+            matchedSendBtn = btn
+          }
+        }
       }
     }
 
@@ -239,6 +253,7 @@ final class SendInterceptor {
     guard let (composer, desc) = findActiveComposer(in: window) else {
       return false
     }
+    AXUIElementSetMessagingTimeout(composer, 0.15)
     guard shouldInterceptComposer(desc: desc) else {
       return false
     }
@@ -249,7 +264,6 @@ final class SendInterceptor {
     }
 
     return dispatchSilentInjection(
-      pid: pid,
       window: window,
       composer: composer,
       sendButton: sendBtn,
@@ -258,10 +272,9 @@ final class SendInterceptor {
     )
   }
 
-  // MARK: - Shared Injection & Accounting
+  // MARK: - Shared Injection & Accounting (Non-Blocking on Main RunLoop)
 
   private func dispatchSilentInjection(
-    pid: pid_t,
     window: AXUIElement,
     composer: AXUIElement,
     sendButton: AXUIElement,
@@ -273,10 +286,7 @@ final class SendInterceptor {
     switch view {
     case .conversation(let id):
       convId = id
-    case .newChat:
-      convId = nil
-    case .connectors, .unknown:
-      // Unknown view: treat conservatively — only inject if composer explicitly says Assign task / What's next.
+    case .newChat, .connectors, .unknown:
       convId = nil
     }
 
@@ -292,7 +302,12 @@ final class SendInterceptor {
             stderr
           )
         } else {
-          scheduleNewConversationAccounting(pid: pid, entries: eval.manualMatches)
+          let existingIds = AXSupport.collectVisibleConversationIds(in: window)
+          scheduleNewConversationAccounting(
+            window: window,
+            existingIds: existingIds,
+            entries: eval.manualMatches
+          )
         }
       }
       return false
@@ -301,11 +316,15 @@ final class SendInterceptor {
     let prefix = store.formatPrefix(for: eval.missing)
     let updatedDraft = prefix + draft
     let allEntriesToRecord = eval.missing + eval.manualMatches
+    let existingIdsBeforeSend: Set<String> = convId == nil
+      ? AXSupport.collectVisibleConversationIds(in: window)
+      : []
 
     isInjecting = true
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
-      defer { self.isInjecting = false }
+      AXUIElementSetMessagingTimeout(composer, 0.25)
+      AXUIElementSetMessagingTimeout(window, 0.25)
 
       let setErr = AXUIElementSetAttributeValue(
         composer,
@@ -315,47 +334,123 @@ final class SendInterceptor {
       guard setErr == .success else {
         fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
         _ = AXSupport.press(sendButton)
+        self.isInjecting = false
         return
       }
 
-      // Give SwiftUI a brief beat if send_button toggles enabled state after AXValue mutation.
-      let readyBtn = AXSupport.waitFor(timeout: 0.45, pollMs: 25) { () -> AXUIElement? in
-        if AXSupport.axEnabled(sendButton) { return sendButton }
-        if let fresh = self.findSendButton(in: window),
-           AXSupport.axEnabled(fresh) {
-          return fresh
-        }
-        return nil
-      } ?? sendButton
-
-      let pressErr = AXUIElementPerformAction(readyBtn, kAXPressAction as CFString)
-      let mcpSummary = eval.missing.map { "\($0.name):v\($0.epoch)" }.joined(separator: ", ")
-      fputs(
-        "[\(ts())] [preregister] trigger=\(trigger) conv=\(convId ?? "<new-chat>") injected=[\(mcpSummary)] press_err=\(pressErr.rawValue)\n",
-        stderr
+      self.pressSendButtonAsync(
+        window: window,
+        composer: composer,
+        initialButton: sendButton,
+        convId: convId,
+        existingIdsBeforeSend: existingIdsBeforeSend,
+        missing: eval.missing,
+        allEntriesToRecord: allEntriesToRecord,
+        trigger: trigger,
+        attempt: 0
       )
-
-      if let cid = convId {
-        self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)
-      } else {
-        self.scheduleNewConversationAccounting(pid: pid, entries: allEntriesToRecord)
-      }
     }
 
     return true
   }
 
-  /// After sending the first message in a brand-new chat, poll briefly for the newly created
-  /// sidebar conversation ID (`sidebar.conversation.c_<hex>`) and bind the injected MCP epochs to it.
-  private func scheduleNewConversationAccounting(pid: pid_t, entries: [McpPreregisterEntry]) {
+  /// Non-blocking retry loop on main queue so `CGEventTap` (attached to main RunLoop) is never stalled by `usleep`.
+  private func pressSendButtonAsync(
+    window: AXUIElement,
+    composer: AXUIElement,
+    initialButton: AXUIElement,
+    convId: String?,
+    existingIdsBeforeSend: Set<String>,
+    missing: [McpPreregisterEntry],
+    allEntriesToRecord: [McpPreregisterEntry],
+    trigger: String,
+    attempt: Int
+  ) {
+    let maxAttempts = 10
+    let readyBtn: AXUIElement?
+    if AXSupport.axEnabled(initialButton) {
+      readyBtn = initialButton
+    } else if let fresh = findSendButton(in: window), AXSupport.axEnabled(fresh) {
+      readyBtn = fresh
+    } else {
+      readyBtn = nil
+    }
+
+    if readyBtn == nil && attempt < maxAttempts {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+        self?.pressSendButtonAsync(
+          window: window,
+          composer: composer,
+          initialButton: initialButton,
+          convId: convId,
+          existingIdsBeforeSend: existingIdsBeforeSend,
+          missing: missing,
+          allEntriesToRecord: allEntriesToRecord,
+          trigger: trigger,
+          attempt: attempt + 1
+        )
+      }
+      return
+    }
+
+    let targetBtn = readyBtn ?? initialButton
+    AXUIElementSetMessagingTimeout(targetBtn, 0.25)
+    let pressErr = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
+    isInjecting = false
+
+    let mcpSummary = missing.map { "\($0.name):v\($0.epoch)" }.joined(separator: ", ")
+    fputs(
+      "[\(ts())] [preregister] trigger=\(trigger) conv=\(convId ?? "<new-chat>") injected=[\(mcpSummary)] press_err=\(pressErr.rawValue)\n",
+      stderr
+    )
+
+    // Verify send actually succeeded before committing epoch accounting (tolerate SwiftUI's spurious -25200/-25205
+    // only if the composer clears shortly after).
+    let hardFailure = pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205
+    if hardFailure {
+      return
+    }
+
+    let recordAfterVerify = { [weak self] in
+      guard let self = self else { return }
+      if let cid = convId {
+        self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)
+      } else {
+        self.scheduleNewConversationAccounting(
+          window: window,
+          existingIds: existingIdsBeforeSend,
+          entries: allEntriesToRecord
+        )
+      }
+    }
+
+    if pressErr == .success {
+      recordAfterVerify()
+    } else {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        let remaining = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if remaining.isEmpty {
+          recordAfterVerify()
+        }
+      }
+    }
+  }
+
+  /// After sending the first message in a brand-new chat, poll the exact target `window` for a newly
+  /// created sidebar conversation ID that was NOT present in `existingIds` before send.
+  private func scheduleNewConversationAccounting(
+    window: AXUIElement,
+    existingIds: Set<String>,
+    entries: [McpPreregisterEntry]
+  ) {
     let delays: [TimeInterval] = [0.8, 1.8, 3.2]
     var recorded = false
     for delay in delays {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
         guard let self = self, !recorded else { return }
-        guard let win = AXSupport.axWindows(pid: pid).first else { return }
-        let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: win)
-        if case .conversation(let newId) = view {
+        AXUIElementSetMessagingTimeout(window, 0.25)
+        let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+        if case .conversation(let newId) = view, !existingIds.contains(newId) {
           recorded = true
           self.store.markInjected(conversationId: newId, entries: entries)
           fputs(
@@ -393,19 +488,40 @@ final class SendInterceptor {
     return false
   }
 
-  private func hasOpenAutocompletePopover(in window: AXUIElement, draft: String) -> Bool {
-    // Fast check: only inspect for popovers if the draft contains '@' near the end.
+  private func hasOpenAutocompletePopover(
+    in window: AXUIElement,
+    composer: AXUIElement,
+    draft: String
+  ) -> Bool {
     guard draft.contains("@") else { return false }
-    let trimmedEnd = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    let hasTrailingAtToken: Bool = {
-      if let lastAt = trimmedEnd.lastIndex(of: "@") {
-        let after = trimmedEnd[trimmedEnd.index(after: lastAt)...]
-        return !after.contains("\n") && after.count <= 40
+
+    // Inspect up to 40 UTF-16 code units before the current caret so mid-draft @mention popovers are caught too.
+    let prefixBeforeCaret: String = {
+      var selRaw: CFTypeRef?
+      if AXUIElementCopyAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, &selRaw) == .success,
+         let raw = selRaw,
+         CFGetTypeID(raw) == AXValueGetTypeID() {
+        let axVal = unsafeBitCast(raw, to: AXValue.self)
+        var range = CFRange(location: 0, length: 0)
+        if AXValueGetType(axVal) == .cfRange, AXValueGetValue(axVal, .cfRange, &range) {
+          let utf16 = draft.utf16
+          let caret = max(0, min(range.location, utf16.count))
+          let startOffset = max(0, caret - 40)
+          let startIdx = utf16.index(utf16.startIndex, offsetBy: startOffset)
+          let endIdx = utf16.index(utf16.startIndex, offsetBy: caret)
+          if let s = String(utf16[startIdx..<endIdx]) {
+            return s
+          }
+        }
       }
-      return false
+      return String(draft.suffix(40))
     }()
-    guard hasTrailingAtToken else { return false }
-    return findInChatArea(in: window, maxNodes: 200, matching: { el in
+
+    guard let lastAt = prefixBeforeCaret.lastIndex(of: "@") else { return false }
+    let afterAt = prefixBeforeCaret[prefixBeforeCaret.index(after: lastAt)...]
+    guard !afterAt.contains("\n") else { return false }
+
+    return AXSupport.findInChatAreaPruned(in: window, maxNodes: 200, matching: { el in
       let role = AXSupport.axRole(el)
       return role == "AXPopover" || role == "AXMenu"
     }) != nil
@@ -415,6 +531,7 @@ final class SendInterceptor {
     var cur: AXUIElement? = el
     for _ in 0..<4 {
       guard let node = cur else { break }
+      AXUIElementSetMessagingTimeout(node, 0.15)
       if AXSupport.axId(node) == "send_button" { return node }
       if AXSupport.axRole(node) == (kAXButtonRole as String) {
         let desc = attr(node, kAXDescriptionAttribute)
@@ -443,41 +560,14 @@ final class SendInterceptor {
     return nil
   }
 
-  /// Shallow BFS over chat content that prunes AXOutline / AXMenuBar / AXToolbar so we never
-  /// trigger sidebar re-materialization jitter during send interception.
-  private func findInChatArea(
-    in root: AXUIElement,
-    maxNodes: Int = 260,
-    matching predicate: (AXUIElement) -> Bool
-  ) -> AXUIElement? {
-    var queue: [AXUIElement] = [root]
-    var head = 0
-    while head < queue.count && head < maxNodes {
-      let cur = queue[head]
-      head += 1
-      if head > 1 {
-        let role = AXSupport.axRole(cur)
-        if role == "AXOutline" || role == "AXMenuBar" || role == "AXToolbar" {
-          continue
-        }
-        if predicate(cur) { return cur }
-        if role == "AXStaticText" || role == "AXImage" { continue }
-      }
-      for child in AXSupport.axChildren(cur) {
-        queue.append(child)
-      }
-    }
-    return nil
-  }
-
   private func findSendButton(in window: AXUIElement) -> AXUIElement? {
-    findInChatArea(in: window, maxNodes: 260, matching: { el in
+    AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: { el in
       AXSupport.axId(el) == "send_button"
     })
   }
 
   private func findActiveComposer(in window: AXUIElement) -> (AXUIElement, String)? {
-    guard let el = findInChatArea(in: window, maxNodes: 260, matching: { node in
+    guard let el = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: { node in
       guard AXSupport.axRole(node) == (kAXTextAreaRole as String) else { return false }
       return isComposerDescription(attr(node, kAXDescriptionAttribute))
     }) else {

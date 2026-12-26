@@ -919,7 +919,7 @@ def _sync_remote_to_gemini(
     mcp_url: str,
     *,
     server_name: str = config.REMOTE_SERVER_NAME,
-    timeout: float = 55.0,
+    timeout: float = 75.0,
 ) -> tuple[bool, str]:
     """Invoke GeminiShellBridge.app via LaunchServices so it keeps its Accessibility TCC grant."""
     if not str(mcp_url or "").lower().startswith("https://"):
@@ -943,6 +943,8 @@ def _sync_remote_to_gemini(
         mcp_url,
         "--name",
         server_name,
+        "--timeout",
+        "55",
         "--result-file",
         str(result_file),
     ]
@@ -1113,7 +1115,7 @@ def _start_remote_gateway(
             start_new_session=True,
         )
 
-    deadline = time.monotonic() + (45.0 if mode == "quick" else 25.0)
+    deadline = time.monotonic() + (60.0 if mode == "quick" else 35.0)
     state: dict | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -1398,7 +1400,7 @@ def _clean_mcp_name(raw: str) -> str:
     return text
 
 
-def load_preregister_config(path: Path | None = None) -> dict:
+def load_preregister_config(path: Path | None = None, *, strict: bool = False) -> dict:
     target = path or config.MCP_PREREGISTER_FILE
     default = {
         "version": 1,
@@ -1415,8 +1417,12 @@ def load_preregister_config(path: Path | None = None) -> dict:
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
+            if strict:
+                raise ValueError(f"preregister config is not a JSON object ({target})")
             return default
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"preregister config is corrupted ({target}): {exc}") from exc
         return default
     merged = dict(default)
     merged.update(data)
@@ -1441,7 +1447,14 @@ def save_preregister_config(data: dict, path: Path | None = None) -> None:
 def cmd_preregister(args: argparse.Namespace) -> int:
     action = getattr(args, "prereg_action", None) or "status"
     name_arg = _clean_mcp_name(" ".join(getattr(args, "target", []) or []))
-    cfg = load_preregister_config()
+    if action == "status":
+        cfg = load_preregister_config(strict=False)
+    else:
+        try:
+            cfg = load_preregister_config(strict=True)
+        except ValueError as exc:
+            print(f"error: {exc}; fix or remove the file before modifying", file=sys.stderr)
+            return 1
 
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")

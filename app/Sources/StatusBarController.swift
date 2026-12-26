@@ -79,7 +79,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   private var remoteBusy = false
   private var remoteBusyLabel = ""
   private var remoteLastError: String?
+  private var remoteSyncError: String?
   private var remoteState: RemoteState?
+  private var verifiedRemotePid: pid_t = 0
+  private var verifiedRemotePidStart: String?
   private var refreshTimer: Timer?
 
   init(autoApproveEnabled: Bool, autoPrefillEnabled: Bool, prefillText: String, axTrusted: Bool) {
@@ -285,7 +288,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     return !url.isEmpty && (!token.isEmpty || !tunnel.isEmpty)
   }
 
+  private func fetchProcessStartTime(pid: pid_t) -> String? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+    proc.arguments = ["-o", "lstart=", "-p", String(pid)]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      guard proc.terminationStatus == 0 else { return nil }
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return str.isEmpty ? nil : str
+    } catch {
+      return nil
+    }
+  }
+
   private func reloadRemoteState() {
+    let prevUrl = remoteState?.mcpUrl
     let stateURL = dataDirURL().appendingPathComponent("remote-state.json")
     guard let data = try? Data(contentsOf: stateURL),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -294,16 +317,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
           let mcpUrl = obj["mcp_url"] as? String,
           !mcpUrl.isEmpty else {
       remoteState = nil
+      verifiedRemotePid = 0
+      verifiedRemotePidStart = nil
+      remoteSyncError = nil
       return
     }
     let pid = pid_t(pidNum)
     if kill(pid, 0) == 0 || errno == EPERM {
+      let expectedStart = (obj["pid_start_time"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if let expected = expectedStart, !expected.isEmpty {
+        if verifiedRemotePid != pid || verifiedRemotePidStart != expected {
+          if let actual = fetchProcessStartTime(pid: pid), actual != expected {
+            // PID has been recycled by an unrelated process.
+            remoteState = nil
+            verifiedRemotePid = 0
+            verifiedRemotePidStart = nil
+            remoteSyncError = nil
+            return
+          }
+          verifiedRemotePid = pid
+          verifiedRemotePidStart = expected
+        }
+      }
       let mode = (obj["mode"] as? String) ?? "quick"
       let ro = (obj["readonly_only"] as? Bool) ?? false
       remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, readonlyOnly: ro)
       remoteLastError = nil
+      if prevUrl != nil && prevUrl != mcpUrl {
+        remoteSyncError = nil
+      }
     } else {
       remoteState = nil
+      verifiedRemotePid = 0
+      verifiedRemotePidStart = nil
+      remoteSyncError = nil
     }
   }
 
@@ -349,7 +397,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       remoteMenuItem.title = "远程 MCP · 运行中"
       remoteToggleItem.state = .on
       remoteToggleItem.isEnabled = true
-      if let err = remoteLastError {
+      if let err = remoteSyncError ?? remoteLastError {
         remoteToggleItem.title = "停止 · \(modeText) · \(err)"
       } else {
         remoteToggleItem.title = "停止 · \(modeText)"
@@ -409,6 +457,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     remoteBusy = true
     remoteBusyLabel = busyLabel
     remoteLastError = nil
+    remoteSyncError = nil
     refreshUI()
 
     let cliPath = repoDir.appendingPathComponent("gemini").path
@@ -458,7 +507,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
       do {
         try proc.run()
-        if doneSem.wait(timeout: .now() + 45.0) == .timedOut {
+        if doneSem.wait(timeout: .now() + 65.0) == .timedOut {
           timedOut = true
           if proc.isRunning {
             proc.terminate()
@@ -472,7 +521,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         try? readHandle.close()
         exitCode = timedOut ? -2 : proc.terminationStatus
         outputLock.lock()
-        outputText = timedOut ? "操作超时（45s）" : (String(data: capturedData, encoding: .utf8) ?? "")
+        outputText = timedOut ? "操作超时（65s）" : (String(data: capturedData, encoding: .utf8) ?? "")
         outputLock.unlock()
       } catch {
         readHandle.readabilityHandler = nil
@@ -521,12 +570,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
   private func runInProcessRemoteSync(mcpUrl: String) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      ApproverEngine.externalUiBusy = true
-      defer { ApproverEngine.externalUiBusy = false }
       let result = RemoteMcpSyncer.sync(
         targetUrl: mcpUrl,
         serverName: "Gemini Shell Bridge Remote",
-        timeoutSeconds: 40.0
+        timeoutSeconds: 55.0
       )
       DispatchQueue.main.async {
         guard let self = self else { return }
@@ -534,10 +581,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         self.remoteBusyLabel = ""
         self.reloadRemoteState()
         if result.ok {
-          self.remoteLastError = nil
+          self.remoteSyncError = nil
           fputs("[\(ts())] [menu] remote auto-sync \(result.status): \(result.message)\n", stderr)
         } else {
-          self.remoteLastError = "同步失败"
+          self.remoteSyncError = "同步失败"
           fputs("[\(ts())] [menu] remote auto-sync failed: \(result.message)\n", stderr)
         }
         self.refreshUI()
@@ -656,7 +703,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
     remoteBusy = true
     remoteBusyLabel = "远程 MCP（正在同步到 Gemini…）"
-    remoteLastError = nil
+    remoteSyncError = nil
     refreshUI()
     runInProcessRemoteSync(mcpUrl: st.mcpUrl)
   }

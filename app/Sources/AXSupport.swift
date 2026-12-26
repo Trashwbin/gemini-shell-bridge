@@ -90,6 +90,82 @@ struct AttentionConversationItem {
   let button: AXUIElement
 }
 
+/// Cross-process + in-process UI automation lock so CLI `sync-remote-mcp`, menubar remote sync,
+/// remote discovery, ApproverEngine, and SendInterceptor never fight over Gemini's UI.
+final class UiAutomationLock {
+  static let shared = UiAutomationLock()
+
+  private let lock = NSLock()
+  private var localHolders = 0
+  private var heldFd: Int32 = -1
+
+  private var lockFilePath: String {
+    let dir: String
+    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+      dir = custom
+    } else {
+      dir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
+    }
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    return dir + "/ui-automation.lock"
+  }
+
+  /// Acquire exclusive cross-process UI automation ownership (waits up to `timeout` seconds).
+  func acquire(timeout: TimeInterval = 5.0) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while true {
+      lock.lock()
+      if localHolders == 0 {
+        let fd = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+          if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            heldFd = fd
+            localHolders = 1
+            lock.unlock()
+            return true
+          }
+          close(fd)
+        }
+      }
+      lock.unlock()
+      if Date() >= deadline { return false }
+      usleep(60_000)
+    }
+  }
+
+  func release() {
+    lock.lock()
+    defer { lock.unlock() }
+    guard localHolders > 0 else { return }
+    localHolders -= 1
+    if localHolders == 0 && heldFd >= 0 {
+      _ = flock(heldFd, LOCK_UN)
+      close(heldFd)
+      heldFd = -1
+    }
+  }
+
+  /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
+  /// thread or external CLI process (`sync-remote-mcp`) currently owns Gemini UI automation.
+  func isBusy() -> Bool {
+    lock.lock()
+    if localHolders > 0 {
+      lock.unlock()
+      return true
+    }
+    lock.unlock()
+
+    let fd = open(lockFilePath, O_RDONLY)
+    if fd < 0 { return false }
+    defer { close(fd) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+      _ = flock(fd, LOCK_UN)
+      return false
+    }
+    return errno == EWOULDBLOCK || errno == EAGAIN
+  }
+}
+
 enum AXSupport {
   static func axId(_ el: AXUIElement) -> String { attr(el, "AXIdentifier") }
   static func axRole(_ el: AXUIElement) -> String { attr(el, kAXRoleAttribute as String) }
@@ -567,18 +643,57 @@ enum AXSupport {
     }
   }
 
+  static func collectVisibleConversationIds(in window: AXUIElement) -> Set<String> {
+    guard let outline = findOutlineShallow(in: window) else { return [] }
+    var ids = Set<String>()
+    for row in axVisibleRows(outline) {
+      if let btn = findFirst(in: row, maxNodes: 16, matching: { el in
+        axRole(el) == "AXButton" && axId(el).hasPrefix("sidebar.conversation.")
+      }) {
+        ids.insert(axId(btn))
+      }
+    }
+    return ids
+  }
+
+  /// Shallow BFS over chat content that prunes AXOutline / AXMenuBar / AXToolbar so callers
+  /// never force virtualized sidebar rows to re-materialize.
+  static func findInChatAreaPruned(
+    in root: AXUIElement,
+    maxNodes: Int = 260,
+    matching predicate: (AXUIElement) -> Bool
+  ) -> AXUIElement? {
+    var queue: [AXUIElement] = [root]
+    var head = 0
+    while head < queue.count && head < maxNodes {
+      let cur = queue[head]
+      head += 1
+      if head > 1 {
+        let role = axRole(cur)
+        if role == "AXOutline" || role == "AXMenuBar" || role == "AXToolbar" {
+          continue
+        }
+        if predicate(cur) { return cur }
+        if role == "AXStaticText" || role == "AXImage" { continue }
+      }
+      for child in axChildren(cur) {
+        queue.append(child)
+      }
+    }
+    return nil
+  }
+
   /// Pure-background restore after millisecond background approval sweep (never steals focus).
   /// Verifies the target conversation actually switched back (tolerating SwiftUI's spurious -25200/-25205 AXPress codes).
   static func restoreActiveViewInBackground(window: AXUIElement, saved: SavedGeminiView) {
     func findVisibleConvBtn(_ convId: String) -> AXUIElement? {
-      if let outline = findOutlineShallow(in: window) {
-        for row in axVisibleRows(outline) {
-          if let btn = findFirst(in: row, maxNodes: 16, matching: { axId($0) == convId }) {
-            return btn
-          }
+      guard let outline = findOutlineShallow(in: window) else { return nil }
+      for row in axVisibleRows(outline) {
+        if let btn = findFirst(in: row, maxNodes: 16, matching: { axId($0) == convId }) {
+          return btn
         }
       }
-      return findById(convId, in: window)
+      return nil
     }
 
     switch saved {
@@ -595,13 +710,21 @@ enum AXSupport {
       }
     case .newChat:
       for attempt in 0..<2 {
-        if let newBtn = findNewChatButton(in: window) {
+        if let newBtn = findInChatAreaPruned(in: window, maxNodes: 160, matching: { el in
+          guard axRole(el) == "AXButton" else { return false }
+          let lbl = axLabel(el)
+          let low = lbl.lowercased()
+          if lbl == "Gemini" || low == "gemini" { return false }
+          return lbl == "发起新对话" || low == "new chat"
+        }) {
           _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
         }
         let restored = waitFor(timeout: 0.45, pollMs: 50) { () -> Bool? in
           let t = axTitle(window).lowercased()
           if t == "gemini - 新对话" || t == "gemini - new chat" || t == "gemini" { return true }
-          if findById("chat-input-mode-ask", in: window) != nil { return true }
+          if findInChatAreaPruned(in: window, maxNodes: 200, matching: { axId($0) == "chat-input-mode-ask" }) != nil {
+            return true
+          }
           return nil
         }
         if restored != nil || attempt == 1 { break }

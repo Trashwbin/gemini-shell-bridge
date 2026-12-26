@@ -330,7 +330,18 @@ enum RemoteMcpSyncer {
       }
 
       let currentUrl = extractDetailUrl(in: mainWin)
-      if currentUrl == targetUrl && keptRowId == nil {
+      let hasValidUrl = currentUrl.map { u in
+        let low = u.lowercased()
+        return low.hasPrefix("https://") || low.hasPrefix("http://")
+      } ?? false
+      if !hasValidUrl {
+        // Never delete when URL cannot be reliably extracted (prevents accidentally deleting the new entry).
+        inspectedIds.insert(rowId)
+        if let backBtn = AXSupport.findBackButton(in: mainWin) {
+          _ = AXSupport.press(backBtn)
+          _ = AXSupport.waitFor(timeout: 3.0) { AXSupport.findBackButton(in: mainWin) == nil ? true : nil }
+        }
+      } else if currentUrl == targetUrl && keptRowId == nil {
         if let connectBtn = AXSupport.findById("CustomizeAppDetails.ConnectButton", in: mainWin) {
           _ = AXSupport.press(connectBtn)
           _ = AXSupport.waitFor(timeout: 5.0) { AXSupport.findById("CustomizeAppDetails.DisconnectButton", in: mainWin) }
@@ -359,7 +370,7 @@ enum RemoteMcpSyncer {
   static func sync(
     targetUrl rawUrl: String,
     serverName: String = "Gemini Shell Bridge Remote",
-    timeoutSeconds: TimeInterval = 45.0
+    timeoutSeconds: TimeInterval = 55.0
   ) -> RemoteMcpSyncResult {
     let targetUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard targetUrl.lowercased().hasPrefix("https://") else {
@@ -377,6 +388,15 @@ enum RemoteMcpSyncer {
           let geminiApp = NSRunningApplication(processIdentifier: geminiPid) else {
       return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "Gemini Mac App is not running")
     }
+    guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
+      return RemoteMcpSyncResult(
+        ok: false,
+        status: "error",
+        removed: 0,
+        message: "another UI automation task is currently running; please retry shortly"
+      )
+    }
+    defer { UiAutomationLock.shared.release() }
 
     let previousFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
     defer {
@@ -567,14 +587,14 @@ enum RemoteMcpSyncer {
       )
     }
 
-    // New URL is confirmed live & saved — now safely remove any stale older entries.
+    // New URL is confirmed live & saved — now safely remove any stale older entries within shared budget.
     let removedCount = cleanupStaleRemoteEntries(
       mainWin: mainWin,
       geminiPid: geminiPid,
       geminiApp: geminiApp,
       targetUrl: targetUrl,
       serverName: serverName,
-      deadline: Date().addingTimeInterval(18.0),
+      deadline: deadline,
       didExpandMore: &didExpandMore
     )
 
@@ -598,8 +618,10 @@ enum RemoteMcpSyncer {
     guard AXIsProcessTrusted() else {
       return (false, [], "Accessibility permission required to scan Gemini Connected Apps")
     }
-    ApproverEngine.externalUiBusy = true
-    defer { ApproverEngine.externalUiBusy = false }
+    guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
+      return (false, [], "另一项 UI 同步任务正在运行，请稍后重试")
+    }
+    defer { UiAutomationLock.shared.release() }
 
     let prevFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
     guard let geminiApp = NSRunningApplication.runningApplications(
@@ -686,7 +708,7 @@ func runSyncRemoteMcpMode(args: [String]) -> Never {
   var targetUrl: String?
   var serverName = "Gemini Shell Bridge Remote"
   var resultFile: String?
-  var timeoutSec: TimeInterval = 40.0
+  var timeoutSec: TimeInterval = 55.0
 
   var i = 0
   while i < args.count {

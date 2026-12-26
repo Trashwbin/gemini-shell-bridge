@@ -59,7 +59,12 @@ if [ "$COMPILE" = "1" ]; then
   tmp_x86_64="$TMP_DIR/x86_64"
   tmp_out="$TMP_DIR/GeminiShellBridge"
   SWIFT_SRCS=("$DIR"/Sources/*.swift)
-  if swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
+  if [ "$UPDATE_PREBUILT" = "1" ]; then
+    # Maintainer prebuilt updates MUST produce a universal (arm64 + x86_64) binary; never silently downgrade.
+    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64"
+    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64"
+    lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
+  elif swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
      && swiftc -O -lsqlite3 -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64" 2>/dev/null; then
     lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
   else
@@ -84,7 +89,9 @@ if [ "$LAUNCHER_COMPILE" = "1" ]; then
     exit 1
   fi
   tmp_launcher="$TMP_DIR/gsb-pty-launcher"
-  if clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher" 2>/dev/null; then
+  if [ "$UPDATE_PREBUILT" = "1" ]; then
+    clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher"
+  elif clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher" 2>/dev/null; then
     :
   else
     clang -O2 -Wall -Wextra "$LAUNCHER_SRC" -o "$tmp_launcher"
@@ -167,15 +174,27 @@ if [ "$SIGN_ID" = "-" ]; then
   /usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
   SIGN_DESC="ad-hoc"
 else
-  if /usr/bin/codesign -s "$SIGN_ID" --force --deep "$STAGE_APP" >/dev/null 2>&1; then
+  SIGN_ERR_LOG="$TMP_DIR/codesign.err"
+  if /usr/bin/codesign -s "$SIGN_ID" --force --deep "$STAGE_APP" >/dev/null 2>"$SIGN_ERR_LOG"; then
     SIGN_DESC="$(/usr/bin/codesign -dvv "$STAGE_APP" 2>&1 | sed -nE 's/^Authority=(.+)$/\1/p' | head -n 1)"
     SIGN_DESC="${SIGN_DESC:-$SIGN_ID}"
   else
+    echo "warning: codesign with identity '$SIGN_ID' failed ($(tr '\n' ' ' < "$SIGN_ERR_LOG")); falling back to ad-hoc signing" >&2
     /usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
     SIGN_DESC="ad-hoc (fallback)"
   fi
 fi
 
-rm -rf "$APP"
-mv "$STAGE_APP" "$APP"
+OLD_APP="$DIR/.GeminiShellBridge.app.old.$$"
+if [ -d "$APP" ]; then
+  mv "$APP" "$OLD_APP"
+fi
+if ! mv "$STAGE_APP" "$APP"; then
+  if [ -d "$OLD_APP" ]; then
+    mv "$OLD_APP" "$APP" || true
+  fi
+  echo "error: failed to move staged app bundle into place ($APP)" >&2
+  exit 1
+fi
+rm -rf "$OLD_APP"
 echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12}, signed=$SIGN_DESC)"

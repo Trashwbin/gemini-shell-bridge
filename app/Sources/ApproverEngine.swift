@@ -5,32 +5,37 @@ import Darwin
 // MARK: - Approver Engine (Foreground + Background Millisecond Sweep + Auto-Prefill)
 
 final class ApproverEngine {
-  // Coordinates with RemoteMcpSyncer so background approval never fights an in-progress remote sync.
-  private static let externalBusyLock = NSLock()
-  private static var _externalUiBusy = false
+  // Coordinates with RemoteMcpSyncer (both in-process and external CLI process via flock)
+  // so background approval never fights an in-progress remote sync or discovery.
   static var externalUiBusy: Bool {
-    get {
-      externalBusyLock.lock()
-      defer { externalBusyLock.unlock() }
-      return _externalUiBusy
-    }
-    set {
-      externalBusyLock.lock()
-      _externalUiBusy = newValue
-      externalBusyLock.unlock()
-    }
+    UiAutomationLock.shared.isBusy()
   }
 
   private let heartbeat: Heartbeat
   let preregisterStore: McpPreregisterStore
   private let sendInterceptor: SendInterceptor
+  private let bgSweepQueue = DispatchQueue(label: "com.gemini-shell-bridge.bg-sweep", qos: .utility)
+  private let stateLock = NSLock()
   private var observers: [pid_t: AXObserver] = [:]
   private var pendingScans: [pid_t: DispatchWorkItem] = [:]
   private var approvedCount = 0
   private var prefillCount = 0
   private var lastPendingLog = Date.distantPast
   private var lastBgSweep = Date.distantPast
-  private var isSweepingBg = false
+  private var lastTapRetry = Date.distantPast
+  private var _isSweepingBg = false
+  private var isSweepingBg: Bool {
+    get {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return _isSweepingBg
+    }
+    set {
+      stateLock.lock()
+      _isSweepingBg = newValue
+      stateLock.unlock()
+    }
+  }
   // Maps sidebar conversation AXIdentifier -> cooldown expiration Date (prevents thrashing on non-approval prompts).
   private var bgConvCooldown: [String: Date] = [:]
   // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
@@ -128,6 +133,12 @@ final class ApproverEngine {
       return
     }
     trustRevokedLogged = false
+    if preregisterStore.mode == .onSend,
+       !sendInterceptor.isRunning,
+       Date().timeIntervalSince(lastTapRetry) >= 5.0 {
+      lastTapRetry = Date()
+      _ = sendInterceptor.start()
+    }
     McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
     let livePids = syncObservers()
     for pid in livePids {
@@ -416,7 +427,7 @@ final class ApproverEngine {
                 stderr
               )
             }
-          } else if fallback == nil || (isAlways && !(fallback?.isAlways ?? false)) {
+          } else if fallback == nil {
             fallback = FallbackCandidate(
               btn: targetBtn,
               label: targetLabel,
@@ -517,71 +528,91 @@ final class ApproverEngine {
     guard !candidates.isEmpty else { return }
 
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    isSweepingBg = true
-    pendingScans.removeValue(forKey: pid)?.cancel()
-
-    var switchedAny = false
-    defer {
-      if switchedAny {
-        heartbeat.beat()
-        AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
-        fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
-      }
-      pendingScans.removeValue(forKey: pid)?.cancel()
-      lastBgSweep = Date()
-      isSweepingBg = false
+    // Only sweep when we know how to reliably restore the user's current view (never strand from .unknown/.connectors).
+    switch savedView {
+    case .conversation, .newChat:
+      break
+    case .connectors, .unknown:
+      return
     }
 
+    isSweepingBg = true
+    pendingScans.removeValue(forKey: pid)?.cancel()
     let batch = Array(candidates.prefix(3))
-    for item in batch {
-      heartbeat.beat()
-      if ApproverEngine.externalUiBusy || !autoApproveEnabled { break }
 
-      let t0 = Date()
-      let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
-      // SwiftUI sidebar buttons frequently return spurious -25200 (failure) or -25205 (unsupported)
-      // even when the conversation actually switched; only abort on fatal/invalid element errors.
-      if pressErr != .success && pressErr.rawValue != -25205 && pressErr.rawValue != -25200 {
-        bgConvCooldown[item.id] = Date().addingTimeInterval(15.0)
-        fputs("[\(ts())] [bg-skip] conv=\(item.id) press_err=\(pressErr.rawValue)\n", stderr)
-        continue
-      }
-      switchedAny = true
+    // Run blocking poll/restore loop off the main RunLoop so CGEventTap and menu bar UI stay responsive.
+    bgSweepQueue.async { [weak self] in
+      guard let self = self else { return }
+      var switchedAny = false
+      var cooldownUpdates: [String: Date] = [:]
 
-      // Poll rapidly (~70ms intervals, up to 1.0s) for the conversation's consent card to render.
-      var approved = false
-      let pollDeadline = Date().addingTimeInterval(1.0)
-      while Date() < pollDeadline {
-        usleep(70_000)
-        heartbeat.beat()
-        let res = scanAndApproveWindow(
-          pid: pid,
-          winIdx: 0,
-          window: window,
-          now: Date(),
-          nodeBudget: 120,
-          timeBudget: 0.25,
-          allowPrefill: false,
-          logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))"
-        )
-        if res.clicked {
-          approved = true
-          usleep(120_000)
-          break
+      defer {
+        if switchedAny {
+          self.heartbeat.beat()
+          AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+          fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
+        }
+        DispatchQueue.main.async {
+          for (cid, until) in cooldownUpdates {
+            self.bgConvCooldown[cid] = until
+          }
+          self.pendingScans.removeValue(forKey: pid)?.cancel()
+          self.lastBgSweep = Date()
+          self.isSweepingBg = false
         }
       }
 
-      let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
-      if approved {
-        // Short cooldown while Gemini clears the sidebar "needs attention" badge asynchronously.
-        bgConvCooldown[item.id] = Date().addingTimeInterval(4.0)
-      } else {
-        // Not an auto-approvable tool consent card (e.g. a normal user question); back off 30s.
-        bgConvCooldown[item.id] = Date().addingTimeInterval(30.0)
-        fputs(
-          "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=no_consent_card ms=\(elapsedMs) cooldown=30s\n",
-          stderr
-        )
+      for item in batch {
+        self.heartbeat.beat()
+        if ApproverEngine.externalUiBusy || !self.autoApproveEnabled { break }
+
+        let t0 = Date()
+        let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+        // SwiftUI sidebar buttons frequently return spurious -25200 (failure) or -25205 (unsupported)
+        // even when the conversation actually switched; only abort on fatal/invalid element errors.
+        if pressErr != .success && pressErr.rawValue != -25205 && pressErr.rawValue != -25200 {
+          cooldownUpdates[item.id] = Date().addingTimeInterval(15.0)
+          fputs("[\(ts())] [bg-skip] conv=\(item.id) press_err=\(pressErr.rawValue)\n", stderr)
+          continue
+        }
+        switchedAny = true
+
+        // Poll rapidly (~70ms intervals, up to 1.0s) for the conversation's consent card to render.
+        var approved = false
+        let pollDeadline = Date().addingTimeInterval(1.0)
+        while Date() < pollDeadline {
+          usleep(70_000)
+          self.heartbeat.beat()
+          if ApproverEngine.externalUiBusy || !self.autoApproveEnabled { break }
+          let res = self.scanAndApproveWindow(
+            pid: pid,
+            winIdx: 0,
+            window: window,
+            now: Date(),
+            nodeBudget: 120,
+            timeBudget: 0.25,
+            allowPrefill: false,
+            logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))"
+          )
+          if res.clicked {
+            approved = true
+            usleep(120_000)
+            break
+          }
+        }
+
+        let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+        if approved {
+          // Short cooldown while Gemini clears the sidebar "needs attention" badge asynchronously.
+          cooldownUpdates[item.id] = Date().addingTimeInterval(4.0)
+        } else {
+          // Not an auto-approvable tool consent card (e.g. a normal user question); back off 30s.
+          cooldownUpdates[item.id] = Date().addingTimeInterval(30.0)
+          fputs(
+            "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=no_consent_card ms=\(elapsedMs) cooldown=30s\n",
+            stderr
+          )
+        }
       }
     }
   }

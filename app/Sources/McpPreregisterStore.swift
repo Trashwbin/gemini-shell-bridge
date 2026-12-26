@@ -64,9 +64,24 @@ struct McpPreregisterConfig: Codable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
     enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-    mode = try c.decodeIfPresent(McpPreregisterMode.self, forKey: .mode) ?? .onSend
-    mcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
+    if let rawMode = try c.decodeIfPresent(String.self, forKey: .mode),
+       let parsed = McpPreregisterMode(rawValue: rawMode) {
+      mode = parsed
+    } else {
+      mode = .onSend
+    }
+    let rawMcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
       ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)]
+    var seen = Set<String>()
+    var deduped: [McpPreregisterEntry] = []
+    for entry in rawMcps {
+      let clean = McpPreregisterStore.cleanMcpName(entry.name)
+      guard !clean.isEmpty else { continue }
+      if seen.insert(clean.lowercased()).inserted {
+        deduped.append(McpPreregisterEntry(name: clean, enabled: entry.enabled, epoch: entry.epoch))
+      }
+    }
+    mcps = deduped
     conversations = try c.decodeIfPresent([String: [String: Int]].self, forKey: .conversations) ?? [:]
     conversationUpdatedAt = try c.decodeIfPresent([String: Double].self, forKey: .conversationUpdatedAt) ?? [:]
     discoveredRemoteMcps = try c.decodeIfPresent([String].self, forKey: .discoveredRemoteMcps) ?? []
@@ -78,9 +93,16 @@ final class McpPreregisterStore {
   static let shared = McpPreregisterStore()
   private static let maxTrackedConversations = 500
 
+  private struct FileStatSignature: Equatable {
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let inode: UInt64
+    let size: Int64
+  }
+
   private let lock = NSLock()
   private var config: McpPreregisterConfig
-  private var lastLoadedMtime: Date?
+  private var lastLoadedStat: FileStatSignature?
 
   let fileURL: URL
 
@@ -105,20 +127,33 @@ final class McpPreregisterStore {
     loadFromDiskLocked(createIfMissing: true)
   }
 
-  private func currentFileMtime() -> Date? {
-    let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-    return attrs?[.modificationDate] as? Date
+  private func currentFileStat() -> FileStatSignature? {
+    let fd = Darwin.open(fileURL.path, O_RDONLY | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    var st = Darwin.stat()
+    guard Darwin.fstat(fd, &st) == 0 else { return nil }
+    return FileStatSignature(
+      mtimeSec: st.st_mtimespec.tv_sec,
+      mtimeNsec: st.st_mtimespec.tv_nsec,
+      inode: UInt64(st.st_ino),
+      size: Int64(st.st_size)
+    )
   }
 
   private func loadFromDiskLocked(createIfMissing: Bool) {
     let fm = FileManager.default
     if fm.fileExists(atPath: fileURL.path) {
-      if let data = try? Data(contentsOf: fileURL),
-         let decoded = try? JSONDecoder().decode(McpPreregisterConfig.self, from: data) {
+      do {
+        let data = try Data(contentsOf: fileURL)
+        let decoded = try JSONDecoder().decode(McpPreregisterConfig.self, from: data)
         self.config = decoded
-        self.lastLoadedMtime = currentFileMtime()
-        return
+        self.lastLoadedStat = currentFileStat()
+      } catch {
+        // Never overwrite an existing config file on decode/read error.
+        fputs("[\(ts())] [preregister] warning: failed to decode \(fileURL.path): \(error); preserving file on disk\n", stderr)
       }
+      return
     }
     if createIfMissing {
       saveToDiskLocked()
@@ -126,8 +161,8 @@ final class McpPreregisterStore {
   }
 
   private func reloadIfChangedLocked() {
-    guard let mtime = currentFileMtime() else { return }
-    if let prev = lastLoadedMtime, mtime <= prev { return }
+    guard let cur = currentFileStat() else { return }
+    if let prev = lastLoadedStat, cur == prev { return }
     loadFromDiskLocked(createIfMissing: false)
   }
 
@@ -159,7 +194,7 @@ final class McpPreregisterStore {
         try fm.moveItem(at: tmpURL, to: fileURL)
       }
       try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-      lastLoadedMtime = currentFileMtime()
+      lastLoadedStat = currentFileStat()
     } catch {
       try? fm.removeItem(at: tmpURL)
     }
@@ -211,6 +246,21 @@ final class McpPreregisterStore {
       config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
     }
     saveToDiskLocked()
+  }
+
+  func setMcpEnabled(name: String, enabled: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    reloadIfChangedLocked()
+    let trimmed = Self.cleanMcpName(name)
+    guard !trimmed.isEmpty else { return }
+    if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+      config.mcps[idx].enabled = enabled
+      saveToDiskLocked()
+    } else if enabled {
+      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
+      saveToDiskLocked()
+    }
   }
 
   func addOrEnableMcp(name: String) {
@@ -333,28 +383,68 @@ final class McpPreregisterStore {
     return s
   }
 
-  /// Check whether `text` already mentions `mcpName` (handling prefix overlaps like
-  /// "Gemini Shell Bridge" vs "Gemini Shell Bridge Remote").
-  static func textAlreadyMentions(_ text: String, mcpName: String) -> Bool {
+  /// Check whether `text` already mentions `mcpName`, enforcing both left and right token boundaries
+  /// and avoiding false positives when a longer configured MCP name shares `mcpName` as a prefix
+  /// (e.g., "@Gemini Shell Bridge Remote" or "@My MCP Pro").
+  static func textAlreadyMentions(
+    _ text: String,
+    mcpName: String,
+    allConfiguredNames: [String] = []
+  ) -> Bool {
     let lowerText = text.lowercased()
     let lowerName = cleanMcpName(mcpName).lowercased()
     guard !lowerName.isEmpty else { return false }
 
-    func hasStandaloneToken(_ token: String, disallowFollowingRemote: Bool) -> Bool {
+    func isWordChar(_ c: Character) -> Bool {
+      c.isLetter || c.isNumber || c == "_" || c == "-"
+    }
+
+    var longerPrefixes: [String] = []
+    for other in allConfiguredNames {
+      let o = cleanMcpName(other).lowercased()
+      if o.count > lowerName.count && o.hasPrefix(lowerName) {
+        longerPrefixes.append("@" + o)
+      }
+    }
+    if !lowerName.contains("remote") {
+      let implicitRemote = "@" + lowerName + " remote"
+      if !longerPrefixes.contains(implicitRemote) {
+        longerPrefixes.append(implicitRemote)
+      }
+    }
+
+    func hasStandaloneToken(_ token: String, checkLongerPrefixes: Bool) -> Bool {
       var searchStart = lowerText.startIndex
       while let range = lowerText.range(of: token, range: searchStart..<lowerText.endIndex) {
+        // Left boundary check prevents email addresses like dev@linear.app from matching @linear.
+        let leftOk: Bool
+        if range.lowerBound == lowerText.startIndex {
+          leftOk = true
+        } else {
+          let prev = lowerText[lowerText.index(before: range.lowerBound)]
+          leftOk = !isWordChar(prev) && prev != "."
+        }
+
         let afterIdx = range.upperBound
-        let boundaryOk: Bool
+        let rightOk: Bool
         if afterIdx == lowerText.endIndex {
-          boundaryOk = true
+          rightOk = true
         } else {
           let nextChar = lowerText[afterIdx]
-          boundaryOk = !nextChar.isLetter && !nextChar.isNumber && nextChar != "_" && nextChar != "-"
+          rightOk = !isWordChar(nextChar) && nextChar != "."
         }
-        if boundaryOk {
-          if disallowFollowingRemote {
-            let tail = lowerText[afterIdx...].trimmingCharacters(in: .whitespaces)
-            if tail.hasPrefix("remote") {
+
+        if leftOk && rightOk {
+          if checkLongerPrefixes {
+            let tailSlice = lowerText[range.lowerBound...]
+            let shadowedByLonger = longerPrefixes.contains { longer in
+              guard tailSlice.hasPrefix(longer) else { return false }
+              let endIdx = lowerText.index(range.lowerBound, offsetBy: longer.count)
+              if endIdx == lowerText.endIndex { return true }
+              let c = lowerText[endIdx]
+              return !isWordChar(c) && c != "."
+            }
+            if shadowedByLonger {
               searchStart = range.upperBound
               continue
             }
@@ -366,13 +456,12 @@ final class McpPreregisterStore {
       return false
     }
 
-    let disallowRemote = !lowerName.contains("remote")
-    if hasStandaloneToken("@" + lowerName, disallowFollowingRemote: disallowRemote) {
+    if hasStandaloneToken("@" + lowerName, checkLongerPrefixes: true) {
       return true
     }
     // Also recognize explicit server ID for our local bridge if user typed it directly.
     if lowerName == "gemini shell bridge",
-       hasStandaloneToken("gemini-shell-bridge", disallowFollowingRemote: false) {
+       hasStandaloneToken("gemini-shell-bridge", checkLongerPrefixes: false) {
       return true
     }
     return false
@@ -390,12 +479,17 @@ final class McpPreregisterStore {
     guard config.enabled else { return ([], []) }
 
     let convMap = conversationId.flatMap { config.conversations[$0] } ?? [:]
+    let allNames = config.mcps.map(\.name) + config.discoveredRemoteMcps
     var missing: [McpPreregisterEntry] = []
     var manualMatches: [McpPreregisterEntry] = []
 
     for entry in config.mcps where entry.enabled {
       let recordedEpoch = convMap[entry.name] ?? 0
-      let mentionedInDraft = Self.textAlreadyMentions(draftText, mcpName: entry.name)
+      let mentionedInDraft = Self.textAlreadyMentions(
+        draftText,
+        mcpName: entry.name,
+        allConfiguredNames: allNames
+      )
       if mentionedInDraft {
         if recordedEpoch < entry.epoch {
           manualMatches.append(entry)

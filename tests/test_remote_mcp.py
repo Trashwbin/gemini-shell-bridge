@@ -70,22 +70,75 @@ class TestRemoteHelpers(unittest.TestCase):
             bridge_http.normalize_public_origin("ftp://mcp.example.com")
 
     def test_wait_for_public_mcp_ready_accepts_405_and_retries(self) -> None:
-        calls = {"n": 0}
+        # 1) Plain http:// short-circuits immediately
+        ok_http, ms_http = bridge_http.wait_for_public_mcp_ready("http://127.0.0.1:8765/sec/mcp")
+        self.assertTrue(ok_http)
+        self.assertEqual(ms_http, 0)
 
-        def fake_urlopen(req, timeout=3.5):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise OSError("TLS not ready yet")
-            raise bridge_http.urllib.error.HTTPError(
-                req.full_url, 405, "Method Not Allowed", {"Allow": "POST, DELETE, OPTIONS"}, None
-            )
+        # 2) Retries transient network / 502 / 200 / 405-without-POST and accepts 405 with Allow: POST
+        calls = {"n": 0, "closed": 0}
 
-        with mock.patch.object(bridge_http.urllib.request, "urlopen", side_effect=fake_urlopen):
+        class TrackedHTTPError(bridge_http.urllib.error.HTTPError):
+            def close(self) -> None:
+                calls["closed"] += 1
+                super().close()
+
+        class FakeResp:
+            def __init__(self, status: int, headers: dict[str, str]):
+                self.status = status
+                self.headers = headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=3.5):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("TLS not ready yet")
+                if calls["n"] == 2:
+                    raise TrackedHTTPError(req.full_url, 530, "Origin DNS", {}, None)
+                if calls["n"] == 3:
+                    return FakeResp(200, {})
+                if calls["n"] == 4:
+                    raise TrackedHTTPError(req.full_url, 405, "Method Not Allowed", {"Allow": "GET"}, None)
+                raise TrackedHTTPError(
+                    req.full_url, 405, "Method Not Allowed", {"Allow": "POST, DELETE, OPTIONS"}, None
+                )
+
+        with mock.patch.object(bridge_http.urllib.request, "build_opener", return_value=FakeOpener()):
             ok, _ = bridge_http.wait_for_public_mcp_ready(
                 "https://demo.trycloudflare.com/sec/mcp", timeout_sec=2.0, interval_sec=0.01
             )
             self.assertTrue(ok)
-            self.assertEqual(calls["n"], 2)
+            self.assertEqual(calls["n"], 5)
+            self.assertEqual(calls["closed"], 3)
+
+        # 3) Timeout returns (False, elapsed_ms) and closes every HTTPError
+        to_calls = {"closed": 0}
+
+        class Always502Opener:
+            def open(self, req, timeout=3.5):
+                err = TrackedHTTPError(req.full_url, 502, "Bad Gateway", {}, None)
+                orig_close = err.close
+
+                def _counted_close():
+                    to_calls["closed"] += 1
+                    orig_close()
+
+                err.close = _counted_close  # type: ignore[method-assign]
+                raise err
+
+        with mock.patch.object(bridge_http.urllib.request, "build_opener", return_value=Always502Opener()):
+            ok_to, ms_to = bridge_http.wait_for_public_mcp_ready(
+                "https://demo.trycloudflare.com/sec/mcp", timeout_sec=0.12, interval_sec=0.02
+            )
+            self.assertFalse(ok_to)
+            self.assertGreaterEqual(ms_to, 100)
+            self.assertGreaterEqual(to_calls["closed"], 1)
 
     def test_build_clean_tunnel_env_strips_proxies_and_sets_no_proxy(self) -> None:
         dirty = {
@@ -599,6 +652,58 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
              mock.patch.object(cli, "_sync_remote_to_gemini", return_value=(True, "synced")) as mock_sync:
             self.assertEqual(cli.cmd_remote(parser.parse_args(["remote", "sync"])), 0)
             mock_sync.assert_called_once_with(sample_state["mcp_url"])
+
+    def test_sync_remote_to_gemini_edge_cases(self) -> None:
+        # 1) Rejects non-https URLs immediately
+        ok, msg = cli._sync_remote_to_gemini("http://127.0.0.1:8765/sec/mcp")
+        self.assertFalse(ok)
+        self.assertIn("https://", msg)
+
+        # 2) Rejects when Gemini is not running
+        with mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.registrar, "gemini_running", return_value=False):
+            ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp")
+            self.assertFalse(ok)
+            self.assertIn("not running", msg)
+
+        # 3) Timeout cleans up temporary result file
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            def fake_timeout(cmd, capture_output=True, text=True, timeout=75.0):
+                rf = Path(cmd[cmd.index("--result-file") + 1])
+                rf.write_text('{"ok": false}', encoding="utf-8")
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+            with mock.patch.object(cli.config, "DATA_DIR", td_path), \
+                 mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
+                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+                 mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=fake_timeout):
+                ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp", timeout=5.0)
+                self.assertFalse(ok)
+                self.assertIn("timed out", msg)
+                self.assertEqual(list(td_path.glob(".sync-result-*.json")), [])
+
+        # 4) Successful result JSON is parsed and temp file cleaned up
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            def fake_success(cmd, capture_output=True, text=True, timeout=75.0):
+                rf = Path(cmd[cmd.index("--result-file") + 1])
+                rf.write_text('{"ok": true, "status": "synced", "removed": 1, "message": "synced ok"}', encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(cli.config, "DATA_DIR", td_path), \
+                 mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
+                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+                 mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=fake_success):
+                ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp")
+                self.assertTrue(ok)
+                self.assertEqual(msg, "synced ok")
+                self.assertEqual(list(td_path.glob(".sync-result-*.json")), [])
 
 
 if __name__ == "__main__":
