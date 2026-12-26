@@ -1873,42 +1873,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote = sub.add_parser(
         "remote",
         aliases=["remotemcp"],
-        help="Start or manage remote Streamable HTTP MCP over Cloudflare Tunnel (background by default).",
+        help="Start or manage remote terminal access over Cloudflare Tunnel (background by default).",
     )
     p_remote.add_argument(
         "remote_action",
         nargs="?",
         choices=["start", "status", "stop", "rotate", "sync", "logs"],
         default="start",
-        help="Action: start (default), status, stop, rotate secret path, sync to Gemini, or logs.",
+        help="Action: start (default), status, stop, rotate, sync, or logs.",
     )
     p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
     p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
     p_remote.add_argument("--tunnel", default="", help="Local cloudflared Named Tunnel name (implies --fixed).")
-    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help="Run local HTTP MCP only without spawning cloudflared.")
+    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help=argparse.SUPPRESS)
     p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
     p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
     p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
-    p_remote.add_argument("--rotate", action="store_true", help="Rotate the 256-bit random path secret (invalidates old URL immediately).")
+    p_remote.add_argument("--rotate", action="store_true", help=argparse.SUPPRESS)
     p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
-    p_remote.add_argument("--readonly", action="store_true", help="Expose only read-only system.info tool.")
-    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in foreground instead of background.")
-    p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy MCP URL to clipboard via pbcopy.")
-    p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote MCP URL to Gemini Mac & Web without prompting.")
-    p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt after starting/rotating.")
+    p_remote.add_argument("--readonly", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy URL to clipboard.")
+    p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote URL to Gemini Mac & Web without prompting.")
+    p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt.")
     p_remote.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON (for 'remote status').")
 
     p_pre = sub.add_parser(
         "preregister",
         aliases=["prereg"],
-        help="Configure automatic per-conversation MCP pre-registration (epoch model).",
+        help="Manage automatic per-conversation MCP pre-registration.",
     )
     p_pre.add_argument(
         "prereg_action",
         nargs="?",
         choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], mode <on_send|prefill>, bump [name], clear.",
+        help="Action: status, add <name>, remove <name>, toggle [name], or clear.",
     )
     p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
     return p

@@ -46,13 +46,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     keyEquivalent: ""
   )
   private let remoteMenuItem = NSMenuItem(
-    title: "远程 MCP",
+    title: "远程终端",
     action: nil,
     keyEquivalent: ""
   )
-  private let remoteSubmenu = NSMenu(title: "远程 MCP")
+  private let remoteSubmenu = NSMenu(title: "远程终端")
   private let remoteToggleItem = NSMenuItem(
-    title: "开启远程 MCP",
+    title: "开启远程终端",
     action: #selector(toggleRemoteMcp),
     keyEquivalent: ""
   )
@@ -553,7 +553,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     if remoteBusy {
-      remoteMenuItem.title = remoteBusyLabel.isEmpty ? "远程 MCP · 处理中…" : remoteBusyLabel
+      remoteMenuItem.title = remoteBusyLabel.isEmpty ? "远程终端 · 处理中…" : remoteBusyLabel
       remoteToggleItem.state = .mixed
       remoteToggleItem.isEnabled = false
       remoteToggleItem.title = remoteBusyLabel.isEmpty ? "处理中…" : remoteBusyLabel
@@ -562,7 +562,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       remoteSyncItem.isEnabled = false
     } else if let st = remoteState {
       let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "临时隧道")
-      remoteMenuItem.title = "远程 MCP · 运行中"
+      remoteMenuItem.title = "远程终端 · 运行中"
       remoteToggleItem.state = .on
       remoteToggleItem.isEnabled = true
       if let err = remoteSyncError ?? remoteLastError {
@@ -576,7 +576,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       remoteSyncItem.isEnabled = isHttpsRemote && axTrusted
     } else {
       let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "临时隧道"
-      remoteMenuItem.title = "远程 MCP"
+      remoteMenuItem.title = "远程终端"
       remoteToggleItem.state = .off
       remoteToggleItem.isEnabled = true
       if let err = remoteLastError {
@@ -592,7 +592,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     var modes: [String] = []
     if axTrusted && autoPrefillEnabled { modes.append("MCP 预注册") }
     if axTrusted && autoApproveEnabled { modes.append("自动审批") }
-    if remoteState != nil { modes.append("远程 MCP") }
+    if remoteState != nil { modes.append("远程终端") }
     let summary: String
     if !modes.isEmpty {
       summary = modes.joined(separator: " + ")
@@ -760,7 +760,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   @objc private func toggleRemoteMcp() {
     reloadRemoteState()
     if remoteState != nil {
-      runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程 MCP…")
+      runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程终端…")
     } else if hasSavedFixedRemoteConfig() {
       runRemoteCli(
         args: ["remote", "--fixed", "--no-sync"],
@@ -1065,7 +1065,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func stopRemoteFromPanel() {
-    runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程 MCP…")
+    runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程终端…")
   }
 
   func rotateRemoteFromPanel() {

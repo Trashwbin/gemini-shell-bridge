@@ -449,7 +449,7 @@ private final class RemoteMcpTabView: NSView {
     // Optional cloudflared missing banner (hidden completely when cloudflared is installed)
     let cfDot = makeStatusDot()
     cfDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-    let cfLabel = NSTextField(labelWithString: "需安装 cloudflared 才能开启公网隧道")
+    let cfLabel = NSTextField(labelWithString: "需安装 cloudflared 才能开启远程终端")
     cfLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
 
     cfInstallBtn = NSButton(title: "一键安装", target: self, action: #selector(onInstallCloudflared))
@@ -810,7 +810,7 @@ private final class RemoteMcpTabView: NSView {
     bridge?.installCloudflaredFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isInstallingCf = false
-      self.noticeText = ok ? "cloudflared 安装完成，可开启远程 MCP" : msg
+      self.noticeText = ok ? "cloudflared 安装完成，可开启远程终端" : msg
       self.reloadUI()
     }
   }
@@ -831,7 +831,7 @@ private final class RemoteMcpTabView: NSView {
 
   @objc private func onCopyUrl() {
     bridge?.copyRemoteUrlFromPanel()
-    noticeText = "已复制远程 MCP 链接"
+    noticeText = "已复制远程终端链接"
     reloadUI()
   }
 
@@ -1017,7 +1017,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       switch self {
       case .general: return "通用"
       case .preregister: return "MCP 预注册"
-      case .remote: return "远程 MCP"
+      case .remote: return "远程终端"
       }
     }
   }
