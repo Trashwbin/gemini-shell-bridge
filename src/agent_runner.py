@@ -894,7 +894,7 @@ def close_task(
         if del_ok and del_status in {"deleted", "already_gone"}:
             t["cleaned_at"] = now
             t["status"] = "cleaned"
-        elif del_status == "skipped_selected":
+        elif del_status in {"skipped_selected", "skipped_foreground"}:
             t["delete_after"] = now + 60.0
     mutate_ledger(_mark)
 
@@ -961,7 +961,7 @@ def cleanup_tasks(
         res = close_task(task_id=tid, purge_files=purge_files, allow_selected=False)
         if res.get("ok"):
             cleaned.append(res)
-        elif res.get("delete_status") == "skipped_selected":
+        elif res.get("delete_status") in {"skipped_selected", "skipped_foreground"}:
             skipped.append(res)
         else:
             errors.append(res)

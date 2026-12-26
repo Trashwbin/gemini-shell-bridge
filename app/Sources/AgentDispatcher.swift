@@ -393,6 +393,7 @@ enum AgentDispatcher {
       )
     }
 
+    let defaultPrefix = McpPreregisterStore.shared.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
     let composer = AXSupport.waitFor(timeout: 3.5, pollMs: 80) { () -> AXUIElement? in
       let curView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
       if case .conversation = curView {
@@ -402,7 +403,8 @@ enum AgentDispatcher {
       guard let c = findComposer(in: window) else { return nil }
       let curVal = AXSupport.axValueStr(c).trimmingCharacters(in: .whitespacesAndNewlines)
       let desc = AXSupport.axDesc(c)
-      if isNewTaskComposerDescription(desc) || (curVal.isEmpty && curView == .newChat) {
+      let emptyOrDefault = curVal.isEmpty || (!defaultPrefix.isEmpty && curVal == defaultPrefix)
+      if isNewTaskComposerDescription(desc) || (emptyOrDefault && curView == .newChat) {
         return c
       }
       return nil
@@ -603,6 +605,7 @@ enum AgentDispatcher {
   static func deleteConversation(
     convId: String,
     allowSelected: Bool = false,
+    allowForeground: Bool = false,
     acquireLock: Bool = true
   ) -> AgentActionResult {
     guard AXIsProcessTrusted() else {
@@ -614,6 +617,17 @@ enum AgentDispatcher {
     guard let (pid, _, window) = findGeminiMainWindow() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
+    if !allowForeground && !allowSelected {
+      let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+      if frontPid == pid {
+        return AgentActionResult(
+          ok: false,
+          conv_id: convId,
+          status: "skipped_foreground",
+          message: "Gemini is frontmost; deferred background delete"
+        )
+      }
+    }
     if acquireLock {
       guard UiAutomationLock.shared.acquire(timeout: 15.0) else {
         return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
@@ -621,6 +635,18 @@ enum AgentDispatcher {
     }
     defer {
       if acquireLock { UiAutomationLock.shared.release() }
+    }
+    // Re-check foreground after acquiring lock to avoid TOCTOU interruption.
+    if !allowForeground && !allowSelected {
+      let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+      if frontPid == pid {
+        return AgentActionResult(
+          ok: false,
+          conv_id: convId,
+          status: "skipped_foreground",
+          message: "Gemini became frontmost; deferred background delete"
+        )
+      }
     }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
@@ -668,18 +694,29 @@ enum AgentDispatcher {
 
     // Re-fetch button handle after any view adjustment.
     guard let targetBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) else {
-      return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
+      if isSidebarFullyVisible(in: window) {
+        return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
+      }
+      return AgentActionResult(
+        ok: false,
+        conv_id: convId,
+        status: "not_visible",
+        message: "Conversation no longer in top visible sidebar rows after view adjustment"
+      )
     }
 
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 1.5)
     let targetFrame = AXSupport.axFrame(targetBtn)
 
-    // Dismiss any stale *delete confirmation* sheet left open from an earlier interrupted delete
+    // Dismiss any stale *delete confirmation* sheet/dialog across all Gemini windows before starting
     // (never dismiss unrelated user dialogs).
-    if let staleCancel = findDeleteSheetCancelButton(in: window) {
-      _ = AXUIElementPerformAction(staleCancel, kAXPressAction as CFString)
-      usleep(180_000)
+    for root in AXSupport.axWindows(pid: pid) + [window] {
+      if let staleCancel = findDeleteSheetCancelButton(in: root) {
+        _ = AXUIElementPerformAction(staleCancel, kAXPressAction as CFString)
+        usleep(180_000)
+        break
+      }
     }
 
     let preExistingMenuWinNumbers = currentPopupWindowNumbers(pid: pid)
@@ -781,11 +818,17 @@ enum AgentDispatcher {
     } ?? false
 
     if !gone {
-      // Clean up any lingering delete confirmation sheet or context menu on failure.
-      if let cancelBtn = findDeleteSheetCancelButton(in: window) {
-        _ = AXUIElementPerformAction(cancelBtn, kAXPressAction as CFString)
-        usleep(120_000)
-      } else if let menu = findOpenContextMenu(
+      // Clean up any lingering delete confirmation sheet/dialog or context menu across all Gemini windows.
+      var dismissedSheet = false
+      for root in AXSupport.axWindows(pid: pid) + [window] {
+        if let cancelBtn = findDeleteSheetCancelButton(in: root) {
+          _ = AXUIElementPerformAction(cancelBtn, kAXPressAction as CFString)
+          usleep(120_000)
+          dismissedSheet = true
+          break
+        }
+      }
+      if !dismissedSheet, let menu = findOpenContextMenu(
         pid: pid,
         axApp: axApp,
         near: targetFrame,
@@ -883,16 +926,32 @@ enum AgentDispatcher {
     return nil
   }
 
+  private static func findDeleteDialogContainer(in root: AXUIElement) -> AXUIElement? {
+    // Check if root itself is a modal dialog window (e.g. AXDialog / AXSystemDialog subrole).
+    let rootRole = AXSupport.axRole(root)
+    let rootSubrole = attr(root, kAXSubroleAttribute)
+    if rootRole == (kAXSheetRole as String)
+        || rootRole == "AXDialog"
+        || rootSubrole == (kAXDialogSubrole as String)
+        || rootSubrole == "AXSystemDialog" {
+      return root
+    }
+    return AXSupport.findFirst(in: root, maxNodes: 350) { el in
+      let role = AXSupport.axRole(el)
+      if role == (kAXSheetRole as String) || role == "AXDialog" { return true }
+      let subrole = attr(el, kAXSubroleAttribute)
+      return subrole == (kAXDialogSubrole as String) || subrole == "AXSystemDialog"
+    }
+  }
+
   /// Only returns a Cancel button if the sheet/dialog is actually a delete confirmation dialog
-  /// (verified by presence of a Delete confirm button inside the same sheet).
+  /// (verified by presence of a Delete confirm button inside the same dialog container).
   private static func findDeleteSheetCancelButton(in root: AXUIElement) -> AXUIElement? {
-    guard findDeleteConfirmButton(in: root) != nil else { return nil }
-    guard let sheet = AXSupport.findFirst(in: root, maxNodes: 300, matching: {
-      AXSupport.axRole($0) == (kAXSheetRole as String) || AXSupport.axRole($0) == "AXDialog"
-    }) else {
+    guard let dialog = findDeleteDialogContainer(in: root),
+          findDeleteConfirmButton(in: dialog) != nil else {
       return nil
     }
-    return AXSupport.findFirst(in: sheet, maxNodes: 100) { el in
+    return AXSupport.findFirst(in: dialog, maxNodes: 120) { el in
       guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
       let lbl = AXSupport.axLabel(el).lowercased()
       return lbl == "取消" || lbl == "cancel"
@@ -901,13 +960,7 @@ enum AgentDispatcher {
 
   private static func findDeleteConfirmButton(in root: AXUIElement) -> AXUIElement? {
     // Only search inside sheets, dialogs, or modal alert containers so we never click unrelated buttons.
-    let container = AXSupport.findFirst(in: root, maxNodes: 350) { el in
-      let role = AXSupport.axRole(el)
-      if role == (kAXSheetRole as String) || role == "AXDialog" { return true }
-      let subrole = attr(el, kAXSubroleAttribute)
-      return subrole == (kAXDialogSubrole as String) || subrole == "AXSystemDialog"
-    }
-    guard let dialog = container else { return nil }
+    guard let dialog = findDeleteDialogContainer(in: root) else { return nil }
 
     if let primary = AXSupport.findFirst(in: dialog, maxNodes: 120, matching: { el in
       guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
@@ -1042,10 +1095,13 @@ enum AgentDispatcher {
         guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
           continue
         }
-        let res = deleteConversation(convId: item.convId, allowSelected: false, acquireLock: false)
+        let res = deleteConversation(convId: item.convId, allowSelected: false, allowForeground: false, acquireLock: false)
         if res.ok && (res.status == "deleted" || res.status == "already_gone") {
           cleanedIds.append(item.taskId)
           fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
+        } else if res.status == "skipped_foreground" {
+          fputs("[\(ts())] [agent-gc] paused pass (Gemini became frontmost)\n", stderr)
+          break
         } else if res.status == "skipped_selected" {
           fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (currently selected)\n", stderr)
         }
@@ -1058,7 +1114,7 @@ enum AgentDispatcher {
 
   private static func writePrivateAtomic(data: Data, to dstURL: URL, in dirPath: String) {
     let tmpPath = dirPath + "/.agent-tasks.\(getpid()).\(UUID().uuidString).tmp"
-    let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else { return }
     let writeOk: Bool = data.withUnsafeBytes { buf in
       guard let base = buf.baseAddress else { return true }
@@ -1066,7 +1122,11 @@ enum AgentDispatcher {
       var offset = 0
       while remaining > 0 {
         let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-        if written <= 0 { return false }
+        if written < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        if written == 0 { return false }
         offset += written
         remaining -= written
       }
@@ -1211,7 +1271,13 @@ func runAgentDeleteMode(args: [String]) -> Never {
   let resultFile = parseFlagValue(args, flag: "--result-file")
   let convId = parseFlagValue(args, flag: "--conv-id") ?? ""
   let allowSelected = args.contains("--allow-selected")
-  let res = AgentDispatcher.deleteConversation(convId: convId, allowSelected: allowSelected, acquireLock: true)
+  let allowForeground = args.contains("--allow-foreground")
+  let res = AgentDispatcher.deleteConversation(
+    convId: convId,
+    allowSelected: allowSelected,
+    allowForeground: allowForeground,
+    acquireLock: true
+  )
   emitJsonResult(res, resultFile: resultFile)
   exit(res.ok ? 0 : 1)
 }
