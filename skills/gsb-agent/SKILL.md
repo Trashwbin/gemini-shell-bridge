@@ -17,4 +17,4 @@ Use the `gsb-agent` MCP server (or `gsb agent` CLI) to offload self-contained wo
    - Multi-turn dev work that may need follow-ups -> omit `cleanup` (defaults to `ttl:30m`).
 2. **Never spin-poll**: `spawn` and `send` return `status: "running"` in ~3s. Continue parallel work or schedule a ~60s check before calling `status(task_id)`. Never re-spawn a running task.
 3. **Follow up (`send`)**: Use `send(task_id, message)` to iterate in the same conversation while it is uncleaned.
-4. **Clean up promptly (`close`)**: Once you have reviewed the result and no further follow-up is needed, call `close(task_id)` to remove the temporary conversation from Gemini's sidebar (on-disk `~/.gsb/tasks/<task_id>/result.md` is preserved by default).
+4. **Clean up promptly (`close` / `cleanup`)**: Once you have reviewed the result and no further follow-up is needed, call `close(task_id)` to remove the temporary conversation from Gemini's sidebar (on-disk `~/.gsb/tasks/<task_id>/result.md` is preserved by default). Use `cleanup(all_done=true)` to batch-remove finished tasks anytime.

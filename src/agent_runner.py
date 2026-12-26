@@ -109,15 +109,35 @@ def _write_private_json_atomic(path: Path, data: dict[str, Any]) -> None:
     raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, raw)
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    finally:
-        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _write_private_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    raw = content.encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     os.replace(tmp, path)
     try:
         os.chmod(path, 0o600)
@@ -198,26 +218,39 @@ def save_agent_config(updates: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-def _read_ledger_unlocked() -> dict[str, Any]:
-    if config.AGENT_TASKS_FILE.is_file():
-        try:
-            raw = json.loads(config.AGENT_TASKS_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("tasks"), dict):
-                return {"version": int(raw.get("version") or LEDGER_VERSION), "tasks": dict(raw["tasks"])}
-        except Exception:
-            pass
-    return {"version": LEDGER_VERSION, "tasks": {}}
+def _read_ledger_unlocked(*, strict: bool = False) -> dict[str, Any]:
+    if not config.AGENT_TASKS_FILE.exists():
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    try:
+        text = config.AGENT_TASKS_FILE.read_text(encoding="utf-8")
+        if not text.strip():
+            return {"version": LEDGER_VERSION, "tasks": {}}
+        raw = json.loads(text)
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(
+                f"agent ledger is corrupted or unreadable ({config.AGENT_TASKS_FILE}): {exc}; "
+                "refusing to overwrite existing records"
+            ) from exc
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), dict):
+        if strict:
+            raise RuntimeError(
+                f"agent ledger has invalid schema ({config.AGENT_TASKS_FILE}); refusing to overwrite"
+            )
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    return {"version": int(raw.get("version") or LEDGER_VERSION), "tasks": dict(raw["tasks"])}
 
 
 def load_ledger() -> dict[str, Any]:
     with ledger_lock():
-        return _read_ledger_unlocked()
+        return _read_ledger_unlocked(strict=False)
 
 
 def mutate_ledger(fn) -> Any:
-    """Atomically mutate `agent-tasks.json` under `agent-tasks.lock`."""
+    """Atomically mutate `agent-tasks.json` under `agent-tasks.lock` (strict against corruption)."""
     with ledger_lock():
-        ledger = _read_ledger_unlocked()
+        ledger = _read_ledger_unlocked(strict=True)
         result = fn(ledger["tasks"])
         _write_private_json_atomic(config.AGENT_TASKS_FILE, ledger)
         return result
@@ -558,6 +591,7 @@ def spawn_task(
     ax_res = invoke_app_subcommand("agent-dispatch", ax_args, timeout=45.0)
     if not ax_res.get("ok"):
         err_msg = str(ax_res.get("message") or "agent-dispatch failed")
+        partial_conv_id = str(ax_res.get("conv_id") or "")
         fail_ts = time.time()
         def _mark_fail(tasks: dict[str, Any]) -> None:
             t = tasks.get(task_id, dict(entry))
@@ -565,16 +599,18 @@ def spawn_task(
             t["error"] = err_msg
             t["finished_at"] = fail_ts
             t["last_active_at"] = fail_ts
+            if partial_conv_id:
+                t["conv_id"] = partial_conv_id
             if t.get("conv_id"):
                 t["delete_after"] = compute_delete_after(policy, fail_ts)
             tasks[task_id] = t
         mutate_ledger(_mark_fail)
-        _write_private_json_atomic(meta_path, {**entry, "status": "failed", "error": err_msg})
+        _write_private_json_atomic(meta_path, {**entry, "conv_id": partial_conv_id, "status": "failed", "error": err_msg})
         return {
             "ok": False,
             "status": "failed",
             "task_id": task_id,
-            "conv_id": "",
+            "conv_id": partial_conv_id,
             "result_path": str(result_path),
             "error": err_msg,
         }
@@ -648,30 +684,30 @@ def send_followup(
     if not conv_id.startswith("sidebar.conversation."):
         return {"ok": False, "status": "error", "task_id": task_id, "error": "task has no valid conv_id"}
 
-    # Stop any previous monitor cleanly before starting the new turn.
-    _stop_monitor_pid(task.get("runner_pid"))
+    eff_timeout = int(timeout_min if timeout_min is not None else (task.get("timeout_min") or DEFAULT_TIMEOUT_MIN))
+    if eff_timeout < 1 or eff_timeout > 120:
+        raise ValueError("timeout_min must be between 1 and 120")
 
     tdir = ensure_task_dir(task_id)
     result_path = Path(str(task.get("result_path") or (tdir / "result.md")))
     prev_turn = int(task.get("turn") or 1)
     next_turn = prev_turn + 1
-
-    # Archive previous turn's result.md so monitor waits cleanly for the new turn's DONE sentinel.
-    if result_path.is_file():
-        archive = tdir / f"result.turn-{prev_turn}.md"
-        try:
-            shutil.copy2(result_path, archive)
-        except OSError:
-            pass
-        try:
-            result_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    archive_path = tdir / f"result.turn-{prev_turn}.md"
 
     followup_file = tdir / f"followup.turn-{next_turn}.md"
     composed = compose_followup_prompt(message=message, result_path=result_path)
     followup_file.write_text(composed, encoding="utf-8")
     os.chmod(followup_file, 0o600)
+
+    # Archive previous turn's result.md before sending, and restore it cleanly if agent-send fails.
+    archived_prev = False
+    if result_path.is_file():
+        try:
+            shutil.copy2(result_path, archive_path)
+            result_path.unlink(missing_ok=True)
+            archived_prev = True
+        except OSError:
+            archived_prev = False
 
     ax_res = invoke_app_subcommand(
         "agent-send",
@@ -679,6 +715,11 @@ def send_followup(
         timeout=45.0,
     )
     if not ax_res.get("ok"):
+        if archived_prev and archive_path.is_file() and not result_path.exists():
+            try:
+                shutil.copy2(archive_path, result_path)
+            except OSError:
+                pass
         return {
             "ok": False,
             "status": str(ax_res.get("status") or "error"),
@@ -687,8 +728,10 @@ def send_followup(
             "error": str(ax_res.get("message") or "agent-send failed"),
         }
 
+    # Stop any previous monitor only after the new follow-up message was actually sent.
+    _stop_monitor_pid(task.get("runner_pid"))
+
     now = time.time()
-    eff_timeout = int(timeout_min if timeout_min is not None else (task.get("timeout_min") or DEFAULT_TIMEOUT_MIN))
     def _reset_running(tasks: dict[str, Any]) -> None:
         t = tasks.get(task_id)
         if not t:
@@ -698,6 +741,7 @@ def send_followup(
         t["error"] = None
         t["turn"] = next_turn
         t["nudge_count"] = 0
+        t["nudge_sent_at"] = None
         t["timeout_min"] = eff_timeout
         t["finished_at"] = None
         t["delete_after"] = None
@@ -752,12 +796,21 @@ def get_status(*, task_id: str | None = None, include_all: bool = False) -> dict
         entry = tasks.get(task_id)
         if not isinstance(entry, dict):
             return {"ok": False, "status": "not_found", "task_id": task_id, "error": f"unknown task_id: {task_id}"}
-        # If monitor already saw DONE on disk before ledger flush, sync status cleanly.
+        # Only finalize directly in get_status() when no live monitor owns finalization
+        # (prevents racing `_monitor` and skipping `after_done` sidebar deletion / `--on-done` hook).
         if entry.get("status") == "running":
             rpath = Path(str(entry.get("result_path") or ""))
             parsed = parse_result_file(rpath)
             if parsed["ready"]:
-                entry = _finalize_task_completed(task_id, parsed["outcome"] or "ok") or entry
+                if not _pid_alive(entry.get("runner_pid")):
+                    entry = _finalize_task_completed(task_id, parsed["outcome"] or "ok") or entry
+                else:
+                    # Surface the ready result immediately in the response without stripping monitor ownership.
+                    enriched = _enrich_task_view(entry, include_result=True)
+                    enriched["status"] = "completed"
+                    enriched["outcome"] = parsed["outcome"] or "ok"
+                    enriched["finalizing"] = True
+                    return {"ok": True, **enriched}
         enriched = _enrich_task_view(entry, include_result=True)
         return {"ok": True, **enriched}
 
@@ -867,6 +920,7 @@ def cleanup_tasks(
     all_done: bool = False,
     older_than: str | None = None,
     purge_files: bool = False,
+    include_keep: bool = False,
 ) -> dict[str, Any]:
     """Batch clean finished/expired tracked subagent conversations from Gemini sidebar."""
     now = time.time()
@@ -883,6 +937,8 @@ def cleanup_tasks(
         if status not in {"completed", "failed", "timed_out", "cancelled"}:
             continue
         policy = str(entry.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+        if policy == "keep" and not include_keep:
+            continue
         finished_at = float(entry.get("finished_at") or entry.get("last_active_at") or entry.get("created_at") or 0)
         delete_after = entry.get("delete_after")
 
@@ -892,7 +948,7 @@ def cleanup_tasks(
         elif all_done:
             eligible = True
         else:
-            eligible = (policy != "keep") and (delete_after is not None) and (now >= float(delete_after))
+            eligible = (delete_after is not None) and (now >= float(delete_after))
 
         if eligible:
             candidates.append(tid)
@@ -961,6 +1017,72 @@ def _run_on_done_hook(on_done_cmd: str, task: dict[str, Any]) -> None:
         pass
 
 
+def _finalize_monitor_terminal(
+    *,
+    task_id: str,
+    conv_id: str,
+    meta_path: Path,
+    on_done_cmd: str,
+    status: str,
+    outcome: str | None = None,
+    error: str | None = None,
+) -> None:
+    """Unified terminal finalizer for `_monitor`: updates ledger, executes L1 after_done deletion,
+    writes meta.json, and fires optional CLI `--on-done` callback."""
+    now = time.time()
+
+    def _set_terminal(tasks: dict[str, Any]) -> dict[str, Any] | None:
+        t = tasks.get(task_id)
+        if not isinstance(t, dict):
+            return None
+        if t.get("status") in {"cancelled", "cleaned"}:
+            t["runner_pid"] = None
+            return dict(t)
+        t["status"] = status
+        if outcome is not None:
+            t["outcome"] = outcome
+        if error is not None:
+            t["error"] = error
+        t["finished_at"] = t.get("finished_at") or now
+        t["last_active_at"] = now
+        policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+        t["delete_after"] = compute_delete_after(policy, float(t["finished_at"]))
+        return dict(t)
+
+    final_task = mutate_ledger(_set_terminal)
+    if not isinstance(final_task, dict):
+        return
+
+    policy = str(final_task.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+    if (
+        policy == "after_done"
+        and final_task.get("cleaned_at") is None
+        and conv_id.startswith("sidebar.conversation.")
+    ):
+        del_res = invoke_app_subcommand("agent-delete", ["--conv-id", conv_id], timeout=25.0)
+        del_ok = bool(del_res.get("ok"))
+        del_st = str(del_res.get("status") or "")
+
+        def _post_del(tasks: dict[str, Any]) -> None:
+            t = tasks.get(task_id)
+            if not isinstance(t, dict):
+                return
+            t["runner_pid"] = None
+            if del_ok and del_st in {"deleted", "already_gone"}:
+                t["cleaned_at"] = time.time()
+                t["status"] = "cleaned"
+            else:
+                t["delete_after"] = time.time() + 60.0
+
+        mutate_ledger(_post_del)
+    else:
+        mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", None) if task_id in tasks else None)
+
+    refreshed = load_ledger()["tasks"].get(task_id, final_task)
+    _write_private_json_atomic(meta_path, refreshed)
+    _run_on_done_hook(on_done_cmd, refreshed)
+
+
 def run_monitor(task_id: str) -> int:
     """Background monitor: caffeinate keep-alive, heartbeat, DONE sentinel, 1x idle nudge, L1 cleanup."""
     ledger = load_ledger()
@@ -1002,47 +1124,49 @@ def run_monitor(task_id: str) -> int:
     last_heartbeat = 0.0
     last_probe = 0.0
     idle_streak = 0
-    nudge_sent_at: float | None = None
+    missing_streak = 0
+    raw_nudge_at = task.get("nudge_sent_at")
+    nudge_sent_at: float | None = float(raw_nudge_at) if raw_nudge_at is not None else None
     nudge_count = int(task.get("nudge_count") or 0)
 
     try:
         while not stop_requested:
             now = time.time()
 
-            # Check if task was externally cancelled/closed or moved to another turn.
+            # Check if task was externally cancelled/closed or moved to another monitor.
             cur_task = load_ledger()["tasks"].get(task_id)
             if not isinstance(cur_task, dict):
                 return 0
-            if cur_task.get("status") != "running":
-                return 0
+            cur_status = str(cur_task.get("status") or "")
             if cur_task.get("runner_pid") not in (None, os.getpid()):
+                return 0
+            if cur_status in {"cancelled", "cleaned", "failed", "timed_out"}:
+                return 0
+            if cur_status == "completed":
+                # Task was marked completed while we still own runner_pid -> run L1 finalizer cleanly.
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="completed",
+                    outcome=str(cur_task.get("outcome") or "ok"),
+                )
+                return 0
+            if cur_status != "running":
                 return 0
 
             # 1. Check DONE sentinel in result.md.
             parsed = parse_result_file(result_path)
             if parsed["ready"]:
-                final_task = _finalize_task_completed(task_id, parsed["outcome"] or "ok") or cur_task
-                policy = str(final_task.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
-                if policy == "after_done" and conv_id.startswith("sidebar.conversation."):
-                    del_res = invoke_app_subcommand("agent-delete", ["--conv-id", conv_id], timeout=25.0)
-                    del_ok = bool(del_res.get("ok"))
-                    del_st = str(del_res.get("status") or "")
-                    def _post_del(tasks: dict[str, Any]) -> None:
-                        t = tasks.get(task_id)
-                        if not isinstance(t, dict):
-                            return
-                        t["runner_pid"] = None
-                        if del_ok and del_st in {"deleted", "already_gone"}:
-                            t["cleaned_at"] = time.time()
-                            t["status"] = "cleaned"
-                        else:
-                            t["delete_after"] = time.time() + 60.0
-                    mutate_ledger(_post_del)
-                else:
-                    mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", None) if task_id in tasks else None)
-                refreshed = load_ledger()["tasks"].get(task_id, final_task)
-                _write_private_json_atomic(meta_path, refreshed)
-                _run_on_done_hook(on_done_cmd, refreshed)
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="completed",
+                    outcome=parsed["outcome"] or "ok",
+                )
                 return 0
 
             # 2. Refresh heartbeat every 15s.
@@ -1053,27 +1177,52 @@ def run_monitor(task_id: str) -> int:
                 except OSError:
                     pass
 
-            # 3. Check hard timeout.
+            # 3. Check hard timeout (stop active Gemini generation before finalizing).
             if now >= deadline:
-                def _mark_timeout(tasks: dict[str, Any]) -> dict[str, Any]:
-                    t = tasks[task_id]
-                    t["status"] = "timed_out"
-                    t["finished_at"] = now
-                    t["last_active_at"] = now
-                    t["runner_pid"] = None
-                    t["error"] = f"timed out after {timeout_sec // 60}m without DONE sentinel"
-                    t["delete_after"] = compute_delete_after(str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY), now)
-                    return dict(t)
-                timed_task = mutate_ledger(_mark_timeout)
-                _write_private_json_atomic(meta_path, timed_task)
-                _run_on_done_hook(on_done_cmd, timed_task)
+                if conv_id.startswith("sidebar.conversation."):
+                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="timed_out",
+                    outcome="blocked",
+                    error=f"timed out after {timeout_sec // 60}m without DONE sentinel",
+                )
                 return 0
 
             # 4. Read-only sidebar probe every 15s (starting 25s after turn start) to detect idle-without-DONE.
             if conv_id.startswith("sidebar.conversation.") and (now - turn_started) >= 25.0 and (now - last_probe) >= 15.0:
                 last_probe = now
                 probe = invoke_app_subcommand("agent-probe", ["--conv-id", conv_id], timeout=12.0)
-                if probe.get("ok") and probe.get("exists"):
+                if probe.get("ok") and not probe.get("exists"):
+                    missing_streak += 1
+                    if missing_streak >= 3:
+                        # Re-check result.md before giving up in case conversation was deleted after DONE.
+                        late = parse_result_file(result_path)
+                        if late["ready"]:
+                            _finalize_monitor_terminal(
+                                task_id=task_id,
+                                conv_id=conv_id,
+                                meta_path=meta_path,
+                                on_done_cmd=on_done_cmd,
+                                status="completed",
+                                outcome=late["outcome"] or "ok",
+                            )
+                        else:
+                            _finalize_monitor_terminal(
+                                task_id=task_id,
+                                conv_id=conv_id,
+                                meta_path=meta_path,
+                                on_done_cmd=on_done_cmd,
+                                status="failed",
+                                outcome="blocked",
+                                error="tracked conversation disappeared from Gemini sidebar before DONE",
+                            )
+                        return 0
+                elif probe.get("ok") and probe.get("exists"):
+                    missing_streak = 0
                     p_state = str(probe.get("state") or "")
                     if p_state in {"ready", "idle"}:
                         idle_streak += 1
@@ -1094,56 +1243,74 @@ def run_monitor(task_id: str) -> int:
                                 ["--conv-id", conv_id, "--prompt-file", str(nudge_file)],
                                 timeout=30.0,
                             )
-                            nudge_count += 1
-                            nudge_sent_at = time.time()
                             idle_streak = 0
-                            mutate_ledger(
-                                lambda tasks: tasks[task_id].__setitem__("nudge_count", nudge_count)
-                                if task_id in tasks
-                                else None
-                            )
-                            if not nudge_res.get("ok"):
-                                # Couldn't nudge; keep waiting until timeout or result.md appears.
-                                pass
+                            if nudge_res.get("ok"):
+                                nudge_count += 1
+                                nudge_sent_at = time.time()
+                                def _record_nudge(tasks: dict[str, Any]) -> None:
+                                    t = tasks.get(task_id)
+                                    if isinstance(t, dict):
+                                        t["nudge_count"] = nudge_count
+                                        t["nudge_sent_at"] = nudge_sent_at
+                                mutate_ledger(_record_nudge)
                         elif nudge_sent_at is not None and (now - nudge_sent_at) >= 45.0:
-                            # Already nudged once and Gemini stayed idle for 45s+ without writing DONE.
+                            # Already nudged once and Gemini stayed idle for 45s+; check DONE first!
                             partial = parse_result_file(result_path)
-                            def _mark_idle_end(tasks: dict[str, Any]) -> dict[str, Any]:
-                                t = tasks[task_id]
-                                t["finished_at"] = now
-                                t["last_active_at"] = now
-                                t["runner_pid"] = None
-                                t["delete_after"] = compute_delete_after(
-                                    str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY), now
+                            if partial["ready"]:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="completed",
+                                    outcome=partial["outcome"] or "ok",
                                 )
-                                if partial["bytes"] > 0:
-                                    t["status"] = "completed"
-                                    t["outcome"] = "partial"
-                                    t["error"] = "completed without DONE sentinel after nudge"
-                                else:
-                                    t["status"] = "failed"
-                                    t["outcome"] = "blocked"
-                                    t["error"] = "Gemini became idle without writing result.md"
-                                return dict(t)
-                            ended = mutate_ledger(_mark_idle_end)
-                            _write_private_json_atomic(meta_path, ended)
-                            _run_on_done_hook(on_done_cmd, ended)
+                            elif partial["bytes"] > 0:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="completed",
+                                    outcome="partial",
+                                    error="completed without DONE sentinel after nudge",
+                                )
+                            else:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="failed",
+                                    outcome="blocked",
+                                    error="Gemini became idle without writing result.md",
+                                )
                             return 0
 
             time.sleep(4.0)
     finally:
-        if caffeinate_proc is not None and caffeinate_proc.poll() is None:
+        if caffeinate_proc is not None:
+            if caffeinate_proc.poll() is None:
+                try:
+                    caffeinate_proc.terminate()
+                except OSError:
+                    pass
             try:
-                caffeinate_proc.terminate()
-            except OSError:
-                pass
+                caffeinate_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    caffeinate_proc.kill()
+                    caffeinate_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
     return 0
 
 
 # MARK: - Multi-Harness One-Command Setup (`gsb agent setup`)
 
 def _resolve_gsb_command_path() -> str:
-    if config.DEFAULT_CLI_LINK.is_symlink() or config.DEFAULT_CLI_LINK.is_file():
+    # Use is_file() (follows symlinks) so dangling ~/.local/bin/gsb symlinks are skipped safely.
+    if config.DEFAULT_CLI_LINK.is_file():
         return str(config.DEFAULT_CLI_LINK)
     if config.APP_CLI_ENTRYPOINT.is_file():
         return str(config.APP_CLI_ENTRYPOINT)
@@ -1210,26 +1377,45 @@ def _update_json_mcp_config(
     return True, f"registered {server_key} in {path}"
 
 
+def _validate_toml_if_supported(content: str, label: str) -> tuple[bool, str]:
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return True, ""
+    try:
+        tomllib.loads(content)
+        return True, ""
+    except Exception as exc:
+        return False, f"invalid TOML in {label}: {exc}"
+
+
+_CODEX_GSB_SECTION_RE = re.compile(
+    r"(?ms)^\[mcp_servers\.(?:\"gsb-agent\"|'gsb-agent'|gsb-agent)(?:\.[^\]]+)?\][^\n]*\n.*?(?=^\[|\Z)"
+)
+
+
 def _update_codex_toml_config(
     path: Path,
     *,
     command: str,
     remove: bool,
 ) -> tuple[bool, str]:
-    """Safely insert/update or remove `[mcp_servers.gsb-agent]` in Codex `config.toml`."""
-    section_re = re.compile(
-        r"(?ms)^\[mcp_servers\.(?:\"gsb-agent\"|gsb-agent)\][^\n]*\n.*?(?=^\[|\Z)"
-    )
+    """Safely insert/update or remove `[mcp_servers."gsb-agent"]` (and any subtables) in Codex `config.toml`."""
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if existing.strip():
+        ok_orig, err_orig = _validate_toml_if_supported(existing, str(path))
+        if not ok_orig:
+            return False, f"refused to modify {err_orig}"
 
     if remove:
-        if not path.exists() or not section_re.search(existing):
+        if not path.exists() or not _CODEX_GSB_SECTION_RE.search(existing):
             return True, f"not registered ({path})"
-        cleaned = section_re.sub("", existing).rstrip() + "\n"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(cleaned, encoding="utf-8")
-        os.replace(tmp, path)
+        cleaned = _CODEX_GSB_SECTION_RE.sub("", existing).rstrip()
+        cleaned = (cleaned + "\n") if cleaned else ""
+        ok_new, err_new = _validate_toml_if_supported(cleaned, str(path))
+        if not ok_new:
+            return False, f"aborted write ({err_new})"
+        _write_private_text_atomic(path, cleaned)
         return True, f"removed [mcp_servers.gsb-agent] from {path}"
 
     escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
@@ -1238,16 +1424,41 @@ def _update_codex_toml_config(
         f'command = "{escaped_cmd}"\n'
         'args = ["agent", "mcp"]\n'
     )
-    if section_re.search(existing):
-        updated = section_re.sub(block + "\n", existing)
+    if _CODEX_GSB_SECTION_RE.search(existing):
+        replaced = {"done": False}
+        def _repl(_match: re.Match) -> str:
+            if not replaced["done"]:
+                replaced["done"] = True
+                return block + "\n"
+            return ""
+        updated = _CODEX_GSB_SECTION_RE.sub(_repl, existing)
     else:
         sep = "\n\n" if existing.strip() else ""
         updated = existing.rstrip() + sep + block
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(updated.rstrip() + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    return True, f"registered [mcp_servers.\"gsb-agent\"] in {path}"
+    updated = updated.rstrip() + "\n"
+    ok_new, err_new = _validate_toml_if_supported(updated, str(path))
+    if not ok_new:
+        return False, f"aborted write ({err_new})"
+    _write_private_text_atomic(path, updated)
+    return True, f'registered [mcp_servers."gsb-agent"] in {path}'
+
+
+def _client_has_gsb_agent_mcp(spec: dict[str, Any]) -> bool:
+    mcp_path: Path = spec["mcp_path"]
+    if not mcp_path.is_file():
+        return False
+    try:
+        raw = mcp_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if spec["mcp_kind"] == "json":
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            return isinstance(servers, dict) and "gsb-agent" in servers
+        except Exception:
+            return False
+    return bool(_CODEX_GSB_SECTION_RE.search(raw))
 
 
 def _sync_skill_file(dest_skill: Path, *, remove: bool) -> tuple[bool, str]:
@@ -1258,7 +1469,7 @@ def _sync_skill_file(dest_skill: Path, *, remove: bool) -> tuple[bool, str]:
         return True, f"skill already absent ({dest_skill})"
     src = _skill_source_path()
     dest_skill.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest_skill.with_name(f".SKILL.{os.getpid()}.tmp")
+    tmp = dest_skill.with_name(f".SKILL.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     shutil.copy2(src, tmp)
     os.replace(tmp, dest_skill)
     return True, f"installed skill at {dest_skill}"
@@ -1321,25 +1532,39 @@ def setup_harnesses(
     synced_skills: set[Path] = set()
     all_ok = True
 
+    # First pass: update/remove all selected MCP configs so shared-skill checks see post-update state.
+    mcp_outcomes: dict[str, tuple[bool, str]] = {}
     for name in selected:
         spec = all_targets[name]
         if spec["mcp_kind"] == "json":
-            mcp_ok, mcp_msg = _update_json_mcp_config(
+            mcp_outcomes[name] = _update_json_mcp_config(
                 spec["mcp_path"],
                 server_key="gsb-agent",
                 server_entry=server_entry,
                 remove=remove,
             )
         else:
-            mcp_ok, mcp_msg = _update_codex_toml_config(
+            mcp_outcomes[name] = _update_codex_toml_config(
                 spec["mcp_path"],
                 command=cmd_path,
                 remove=remove,
             )
 
+    # Second pass: sync/remove Skill files, preserving shared skill directories if another client still uses them.
+    for name in selected:
+        spec = all_targets[name]
+        mcp_ok, mcp_msg = mcp_outcomes[name]
         skill_path: Path = spec["skill_path"]
         if skill_path in synced_skills:
             skill_ok, skill_msg = True, f"shared skill already updated ({skill_path})"
+        elif remove and any(
+            other_name != name
+            and other_spec["skill_path"] == skill_path
+            and _client_has_gsb_agent_mcp(other_spec)
+            for other_name, other_spec in all_targets.items()
+        ):
+            skill_ok, skill_msg = True, f"kept shared skill {skill_path} (still used by another client)"
+            synced_skills.add(skill_path)
         else:
             try:
                 skill_ok, skill_msg = _sync_skill_file(skill_path, remove=remove)

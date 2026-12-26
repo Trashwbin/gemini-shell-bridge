@@ -77,7 +77,7 @@ func findGeminiPIDs() -> [pid_t] {
   return Array(pids)
 }
 
-enum SavedGeminiView {
+enum SavedGeminiView: Equatable {
   case connectors
   case newChat
   case conversation(id: String)

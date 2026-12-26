@@ -138,7 +138,8 @@ chmod +x "$RUNTIME/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gsb"
 cp "$REPO_ROOT"/templates/*.plist "$RUNTIME/templates/"
 if [ -d "$REPO_ROOT/skills" ]; then
   mkdir -p "$RUNTIME/skills"
-  cp -R "$REPO_ROOT"/skills/* "$RUNTIME/skills/"
+  cp -R "$REPO_ROOT/skills/." "$RUNTIME/skills/"
+  find "$RUNTIME/skills" -name ".DS_Store" -delete 2>/dev/null || true
 fi
 
 RUNTIME_SHA="$(python3 - "$RUNTIME" <<'PY'

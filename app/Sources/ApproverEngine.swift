@@ -26,8 +26,10 @@ final class ApproverEngine {
   private var lastBgCloudReload = Date.distantPast
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
+  private var pendingHintReload = false
   private var activeRemoteHintUntil = Date.distantPast
   private let remoteHintPath: String
+  private let remoteStatePath: String
   private var _isSweepingBg = false
   private var isSweepingBg: Bool {
     get {
@@ -43,8 +45,8 @@ final class ApproverEngine {
   }
   // Maps sidebar conversation AXIdentifier -> cooldown expiration Date (prevents thrashing on non-approval prompts).
   private var bgConvCooldown: [String: Date] = [:]
-  // Tracks consecutive no_consent_card misses per conversation for progressive backoff (5s -> 12s -> 30s).
-  private var bgConvMissStreak: [String: Int] = [:]
+  // Tracks consecutive no_consent_card misses per conversation with TTL so old streaks expire cleanly.
+  private var bgConvMissStreak: [String: (streak: Int, updatedAt: Date)] = [:]
   // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
   private var recentClicks: [String: (date: Date, streak: Int)] = [:]
   // Tracks windows already prefilled on their current new-chat visit so we never fight the user if they delete it.
@@ -88,6 +90,7 @@ final class ApproverEngine {
       dataDir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
     }
     self.remoteHintPath = dataDir + "/remote-approval-hint"
+    self.remoteStatePath = dataDir + "/remote-state.json"
     self.lastSeenRemoteHintMtime = Self.readFileMtime(self.remoteHintPath)
   }
 
@@ -177,10 +180,14 @@ final class ApproverEngine {
     }
   }
 
-  /// L3 background GC: every 5 minutes, silently delete expired terminal `gsb agent` sidebar
-  /// conversations recorded in `agent-tasks.json` (never touches user-created or currently selected rows).
+  /// L3 background GC: every 5 minutes (only when Gemini is NOT frontmost), silently delete expired
+  /// terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
   private func maybeRunAgentGc(livePids: [pid_t]) {
     guard !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.GeminiMacOS" {
+      // Defer background GC while the user is actively interacting with Gemini in the foreground.
+      return
+    }
     let now = Date()
     let interval: TimeInterval
     if let raw = ProcessInfo.processInfo.environment["GSB_AGENT_GC_INTERVAL"],
@@ -198,48 +205,67 @@ final class ApproverEngine {
   }
 
   /// When Gemini Mac App sits idle in the background, cloud/mobile/web conversations do not always
-  /// push into its sidebar promptly. Trigger a non-focus-stealing View -> Reload when:
+  /// push into its sidebar promptly. Trigger a non-focus-stealing View -> Reload ONLY when:
   ///   1) Remote HTTP MCP touched `remote-approval-hint` (tools/list without immediate tools/call), or
-  ///   2) Periodic 25s background sync while auto-approve is enabled and Gemini is NOT frontmost.
+  ///   2) Remote gateway is actively running (`remote-state.json` present) and 45s elapsed since last reload,
+  /// AND Gemini is NOT frontmost, NOT on Connectors/Settings, and has no unsent user draft.
   private func maybeTriggerBackgroundCloudReload(livePids: [pid_t]) {
     guard autoApproveEnabled, !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else {
       return
     }
     let now = Date()
     let hintMtime = Self.readFileMtime(remoteHintPath)
-    var triggeredByHint = false
     if hintMtime > lastSeenRemoteHintMtime {
       lastSeenRemoteHintMtime = hintMtime
       if now.timeIntervalSince1970 - hintMtime < 25.0 {
         activeRemoteHintUntil = now.addingTimeInterval(20.0)
-        triggeredByHint = true
+        pendingHintReload = true
       }
+    }
+    if pendingHintReload && now >= activeRemoteHintUntil {
+      pendingHintReload = false
     }
 
     let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-    let geminiInForeground = (frontBundle == "com.google.GeminiMacOS")
-    if geminiInForeground {
-      // Never disturb the user while they are actively looking at or typing in Gemini Mac App.
+    if frontBundle == "com.google.GeminiMacOS" {
+      // Never disturb the user while Gemini is frontmost; keep `pendingHintReload` intact until backgrounded.
       return
     }
 
-    let minGap: TimeInterval = triggeredByHint ? 4.0 : 25.0
+    let hasHint = pendingHintReload
+    let remoteActive = FileManager.default.fileExists(atPath: remoteStatePath)
+    if !hasHint && !remoteActive {
+      return
+    }
+
+    let minGap: TimeInterval = hasHint ? 4.0 : 45.0
     guard now.timeIntervalSince(lastBgCloudReload) >= minGap else { return }
 
+    let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
     var reloadedAny = false
     for pid in livePids {
-      let windows = AXSupport.axWindows(pid: pid)
-      guard let win = windows.first, !AXSupport.isOnConnectorsOrDetailPage(window: win) else {
+      guard let win = AgentDispatcher.findMainWindow(for: pid),
+            !AXSupport.isOnConnectorsOrDetailPage(window: win) else {
         continue
+      }
+      // Never reload over an unsent user draft in the composer.
+      if let comp = AXSupport.findInChatAreaPruned(in: win, maxNodes: 160, matching: {
+        AXSupport.axRole($0) == (kAXTextAreaRole as String) && isComposerDescription(AXSupport.axDesc($0))
+      }) {
+        let draft = attr(comp, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !draft.isEmpty && draft != defaultPrefix {
+          continue
+        }
       }
       if AXSupport.triggerMenuReloadInBackground(pid: pid) {
         reloadedAny = true
-        let reason = triggeredByHint ? "remote-hint" : "periodic"
+        let reason = hasHint ? "remote-hint" : "remote-periodic"
         fputs("[\(ts())] [bg-reload] triggered silent Reload pid=\(pid) reason=\(reason)\n", stderr)
       }
     }
     if reloadedAny {
       lastBgCloudReload = now
+      pendingHintReload = false
       // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep.
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
         guard let self = self, !self.isSweepingBg, !ApproverEngine.externalUiBusy else { return }
@@ -384,6 +410,7 @@ final class ApproverEngine {
         return now.timeIntervalSince(entry.date) < ttl
       }
       bgConvCooldown = bgConvCooldown.filter { _, until in until > now }
+      bgConvMissStreak = bgConvMissStreak.filter { _, entry in now.timeIntervalSince(entry.updatedAt) < 600.0 }
 
       let axApp = AXUIElementCreateApplication(pid)
       AXUIElementSetMessagingTimeout(axApp, 1.5)
@@ -608,9 +635,12 @@ final class ApproverEngine {
     window: AXUIElement,
     activeComposer: AXUIElement?
   ) {
-    // Never interrupt while user is actively typing a non-default draft in frontmost Gemini.
+    // Never interrupt while user is actively typing a non-default draft in frontmost Gemini,
+    // and never bypass draft protection when Gemini is frontmost but composer wasn't found.
     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    if let frontPid = frontPid, frontPid == pid, let composer = activeComposer {
+    let geminiInForeground = (frontPid == pid)
+    if geminiInForeground {
+      guard let composer = activeComposer else { return }
       let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
       let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
       if !draft.isEmpty && draft != defaultPrefix {
@@ -626,7 +656,7 @@ final class ApproverEngine {
     )
     // If a fresh remote approval hint is active and Gemini is in the background, silently scroll
     // the sidebar to top once in case the user previously scrolled down past recent cloud chats.
-    if candidates.isEmpty, now < activeRemoteHintUntil, frontPid != pid {
+    if candidates.isEmpty, now < activeRemoteHintUntil, !geminiInForeground {
       AXSupport.scrollSidebarOutlineToTopSilently(window: window)
       candidates = AXSupport.findNeedsAttentionBackgroundConversations(
         in: window,
@@ -647,22 +677,37 @@ final class ApproverEngine {
 
     isSweepingBg = true
     pendingScans.removeValue(forKey: pid)?.cancel()
-    let batch = Array(candidates.prefix(3))
+    // Keep foreground sweeps ultra-brief (1 conv, 0.9s max); allow longer 2.8s hydration only in background.
+    let batch = Array(candidates.prefix(geminiInForeground ? 1 : 3))
+    let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
     let existingMissStreaks = bgConvMissStreak
 
     // Run blocking poll/restore loop off the main RunLoop so CGEventTap and menu bar UI stay responsive.
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
+      // Hold cross-process UiAutomationLock for the entire switch/approve/restore sequence so external
+      // CLI commands (`agent-dispatch`/`agent-send`/`agent-delete`/`sync-remote-mcp`) never race us.
+      let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25)
+      if !acquiredLock {
+        DispatchQueue.main.async {
+          self.lastBgSweep = Date()
+          self.isSweepingBg = false
+        }
+        return
+      }
+
       var switchedAny = false
       var cooldownUpdates: [String: Date] = [:]
       var streakUpdates: [String: Int] = [:]
 
       defer {
-        if switchedAny && !ApproverEngine.externalUiBusy {
+        if switchedAny {
           self.heartbeat.beat()
           AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
           fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
         }
+        UiAutomationLock.shared.release()
+        let doneAt = Date()
         DispatchQueue.main.async {
           for (cid, until) in cooldownUpdates {
             self.bgConvCooldown[cid] = until
@@ -671,18 +716,18 @@ final class ApproverEngine {
             if streak <= 0 {
               self.bgConvMissStreak.removeValue(forKey: cid)
             } else {
-              self.bgConvMissStreak[cid] = streak
+              self.bgConvMissStreak[cid] = (streak, doneAt)
             }
           }
           self.pendingScans.removeValue(forKey: pid)?.cancel()
-          self.lastBgSweep = Date()
+          self.lastBgSweep = doneAt
           self.isSweepingBg = false
         }
       }
 
       for item in batch {
         self.heartbeat.beat()
-        if ApproverEngine.externalUiBusy || !self.autoApproveEnabled { break }
+        if !self.autoApproveEnabled { break }
 
         let t0 = Date()
         let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
@@ -695,15 +740,15 @@ final class ApproverEngine {
         }
         switchedAny = true
 
-        // Poll rapidly at first (70ms), then slightly slower (110ms) up to 2.8s so cloud/mobile
+        // Poll rapidly at first (70ms), then slightly slower (110ms) up to pollTimeout so cloud/mobile
         // conversations that take 1.2-2.5s to hydrate their consent card are approved on the first pass.
         var approved = false
-        let pollDeadline = Date().addingTimeInterval(2.8)
+        let pollDeadline = Date().addingTimeInterval(pollTimeout)
         let fastPhaseEnd = Date().addingTimeInterval(0.7)
         while Date() < pollDeadline {
           usleep(Date() < fastPhaseEnd ? 70_000 : 110_000)
           self.heartbeat.beat()
-          if ApproverEngine.externalUiBusy || !self.autoApproveEnabled { break }
+          if !self.autoApproveEnabled { break }
           let res = self.scanAndApproveWindow(
             pid: pid,
             winIdx: 0,
@@ -729,7 +774,7 @@ final class ApproverEngine {
         } else {
           // Progressive backoff (5s -> 12s -> 30s) so slow cloud card hydration retries quickly
           // without thrashing normal non-approval user questions.
-          let nextStreak = (existingMissStreaks[item.id] ?? 0) + 1
+          let nextStreak = (existingMissStreaks[item.id]?.streak ?? 0) + 1
           let backoffSec: TimeInterval = nextStreak == 1 ? 5.0 : (nextStreak == 2 ? 12.0 : 30.0)
           cooldownUpdates[item.id] = Date().addingTimeInterval(backoffSec)
           streakUpdates[item.id] = nextStreak

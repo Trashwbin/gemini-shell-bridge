@@ -171,7 +171,7 @@ def compute_runtime_sha(root: Path | None = None) -> str | None:
     skill_dir = base / "skills"
     if skill_dir.is_dir():
         for p in sorted(skill_dir.rglob("*")):
-            if p.is_file():
+            if p.is_file() and p.name != ".DS_Store":
                 rel_paths.append(p.relative_to(base).as_posix())
     if not rel_paths:
         return None
@@ -1989,9 +1989,15 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
     if action == "setup":
         # Ensure ~/.local/bin/gsb exists when installing from standalone .app or repo if absent.
-        if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.exists():
+        if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.is_file():
             try:
-                cmd_install_cli(as_json=False)
+                if as_json:
+                    import contextlib
+                    import io as _io
+                    with contextlib.redirect_stdout(_io.StringIO()):
+                        cmd_install_cli(as_json=True)
+                else:
+                    cmd_install_cli(as_json=False)
             except Exception:
                 pass
         clients = getattr(args, "clients", None)

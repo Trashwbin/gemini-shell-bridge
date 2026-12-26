@@ -392,5 +392,255 @@ class TestRemoteApprovalHint(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertTrue((REPO_DIR / "skills" / "gsb-agent" / "SKILL.md").is_file())
 
 
+class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def test_corrupted_ledger_refuses_overwrite(self) -> None:
+        config.AGENT_TASKS_FILE.write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            agent_runner.mutate_ledger(lambda tasks: tasks.__setitem__("x", {"task_id": "x"}))
+        self.assertEqual(config.AGENT_TASKS_FILE.read_text(encoding="utf-8"), "{corrupt json")
+
+    def test_get_status_does_not_steal_live_monitor_ownership(self) -> None:
+        tdir = agent_runner.ensure_task_dir("t_race")
+        rpath = tdir / "result.md"
+        rpath.write_text("status: ok\nReady!\nDONE\n", encoding="utf-8")
+        now = time.time()
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_race",
+                {
+                    "task_id": "t_race",
+                    "conv_id": "sidebar.conversation.c_race",
+                    "status": "running",
+                    "cleanup_policy": "after_done",
+                    "created_at": now - 10,
+                    "last_active_at": now - 10,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),  # alive monitor PID
+                },
+            )
+        )
+        st = agent_runner.get_status(task_id="t_race")
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["status"], "completed")
+        self.assertTrue(st.get("finalizing"))
+        self.assertIn("Ready!", st["result"])
+        # Ledger must remain 'running' so the live monitor finishes L1 after_done deletion.
+        self.assertEqual(agent_runner.load_ledger()["tasks"]["t_race"]["status"], "running")
+
+    def test_run_monitor_after_done_and_timeout_stops_conversation(self) -> None:
+        tdir = agent_runner.ensure_task_dir("t_mon_ok")
+        rpath = tdir / "result.md"
+        rpath.write_text("status: ok\nDone!\nDONE\n", encoding="utf-8")
+        now = time.time()
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_mon_ok",
+                {
+                    "task_id": "t_mon_ok",
+                    "conv_id": "sidebar.conversation.c_mon1",
+                    "status": "running",
+                    "cleanup_policy": "after_done",
+                    "timeout_min": 5,
+                    "created_at": now - 5,
+                    "last_active_at": now - 5,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        calls: list[str] = []
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            calls.append(subcmd)
+            return {"ok": True, "conv_id": "sidebar.conversation.c_mon1", "status": "deleted", "message": "deleted"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch("os.path.isfile", return_value=False):
+            rc = agent_runner.run_monitor("t_mon_ok")
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["agent-delete"])
+        entry = agent_runner.load_ledger()["tasks"]["t_mon_ok"]
+        self.assertEqual(entry["status"], "cleaned")
+        self.assertIsNotNone(entry["cleaned_at"])
+        self.assertTrue((tdir / "meta.json").is_file())
+
+        # Timeout path stops generation first and runs after_done deletion too.
+        tdir2 = agent_runner.ensure_task_dir("t_mon_to")
+        rpath2 = tdir2 / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_mon_to",
+                {
+                    "task_id": "t_mon_to",
+                    "conv_id": "sidebar.conversation.c_mon2",
+                    "status": "running",
+                    "cleanup_policy": "after_done",
+                    "timeout_min": 1,
+                    "created_at": now - 120,
+                    "last_active_at": now - 120,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath2),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        calls.clear()
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch("os.path.isfile", return_value=False):
+            rc2 = agent_runner.run_monitor("t_mon_to")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(calls, ["agent-stop", "agent-delete"])
+
+    def test_send_followup_validates_timeout_and_restores_result_on_failure(self) -> None:
+        tdir = agent_runner.ensure_task_dir("t_fu")
+        rpath = tdir / "result.md"
+        rpath.write_text("status: ok\nTurn 1 output\nDONE\n", encoding="utf-8")
+        now = time.time()
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_fu",
+                {
+                    "task_id": "t_fu",
+                    "conv_id": "sidebar.conversation.c_fu",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "turn": 1,
+                    "created_at": now - 30,
+                    "last_active_at": now - 10,
+                    "finished_at": now - 10,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": None,
+                },
+            )
+        )
+        with self.assertRaises(ValueError):
+            agent_runner.send_followup(task_id="t_fu", message="retry", timeout_min=0, start_monitor=False)
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={"ok": False, "status": "error", "message": "send failed"},
+        ):
+            res = agent_runner.send_followup(task_id="t_fu", message="retry", start_monitor=False)
+        self.assertFalse(res["ok"])
+        self.assertTrue(rpath.is_file())
+        self.assertIn("Turn 1 output", rpath.read_text(encoding="utf-8"))
+
+    def test_codex_toml_backslash_single_quote_subtable_and_shared_skill_remove(self) -> None:
+        fake_home = self.root / "home_shared"
+        (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+        (fake_home / ".codex").mkdir(parents=True)
+        codex_cfg = fake_home / ".codex" / "config.toml"
+        codex_cfg.write_text(
+            "model = \"gpt-5\"\n\n"
+            "[mcp_servers.'gsb-agent']\n"
+            "command = \"/old/gsb\"\n"
+            "args = [\"agent\", \"mcp\"]\n\n"
+            "[mcp_servers.'gsb-agent'.env]\n"
+            "FOO = \"1\"\n",
+            encoding="utf-8",
+        )
+        res = agent_runner.setup_harnesses(
+            clients=["antigravity", "codex"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command=r"/tmp/dir\1/gsb",
+        )
+        self.assertTrue(res["ok"])
+        toml_text = codex_cfg.read_text(encoding="utf-8")
+        self.assertIn(r'command = "/tmp/dir\\1/gsb"', toml_text)
+        self.assertNotIn("[mcp_servers.'gsb-agent'.env]", toml_text)
+        self.assertEqual(stat.S_IMODE(codex_cfg.stat().st_mode), 0o600)
+
+        # Removing only codex MUST preserve shared ~/.agents/skills/gsb-agent/SKILL.md for antigravity.
+        rem_codex = agent_runner.setup_harnesses(
+            clients=["codex"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command=r"/tmp/dir\1/gsb",
+        )
+        self.assertTrue(rem_codex["ok"])
+        self.assertTrue((fake_home / ".agents" / "skills" / "gsb-agent" / "SKILL.md").is_file())
+        self.assertIn("kept shared skill", rem_codex["clients"]["codex"]["skill"])
+
+        # Removing antigravity afterward removes the shared skill cleanly.
+        rem_agy = agent_runner.setup_harnesses(
+            clients=["antigravity"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command=r"/tmp/dir\1/gsb",
+        )
+        self.assertTrue(rem_agy["ok"])
+        self.assertFalse((fake_home / ".agents" / "skills" / "gsb-agent" / "SKILL.md").exists())
+
+    def test_mcp_logging_set_level_and_jsonrpc_edge_cases(self) -> None:
+        buf = io.StringIO()
+        server = agent_mcp.AgentMcpServer(stdout_stream=buf, watcher_interval=0.05)
+
+        ok_lvl = server.handle_message(
+            {"jsonrpc": "2.0", "id": 10, "method": "logging/setLevel", "params": {"level": "warning"}}
+        )
+        assert ok_lvl is not None
+        self.assertEqual(ok_lvl["result"], {})
+
+        bad_lvl = server.handle_message(
+            {"jsonrpc": "2.0", "id": 11, "method": "logging/setLevel", "params": {"level": "bogus"}}
+        )
+        assert bad_lvl is not None
+        self.assertEqual(bad_lvl["error"]["code"], -32602)
+
+        # Explicit "id": null with missing method returns -32600 instead of being dropped as notification.
+        missing_method = server.handle_message({"jsonrpc": "2.0", "id": None})
+        assert missing_method is not None
+        self.assertEqual(missing_method["error"]["code"], -32600)
+
+        # Notification (omits "id") returns None.
+        self.assertIsNone(server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+    def test_cli_agent_setup_json_clean_stdout(self) -> None:
+        fake_home = self.root / "home_cli"
+        (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+        missing_link = self.root / "missing-bin" / "gsb"
+        buf = io.StringIO()
+        orig_setup = agent_runner.setup_harnesses
+        with mock.patch.object(config, "DEFAULT_CLI_LINK", missing_link), \
+             mock.patch.object(cli, "cmd_install_cli", side_effect=lambda **kw: print("NOISY_TEXT") or 0), \
+             mock.patch.object(
+                 agent_runner,
+                 "setup_harnesses",
+                 side_effect=lambda **kw: orig_setup(
+                     clients=kw.get("clients"),
+                     remove=kw.get("remove", False),
+                     home_dir=fake_home,
+                     gsb_command="/usr/local/bin/gsb",
+                 ),
+             ):
+            from contextlib import redirect_stdout
+            with redirect_stdout(buf):
+                rc = cli.main(["agent", "setup", "--client", "antigravity", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertNotIn("NOISY_TEXT", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

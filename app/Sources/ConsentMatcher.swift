@@ -176,8 +176,6 @@ func isNeedsAttentionSidebarLabel(_ text: String) -> Bool {
   return text.contains("需要注意")
     || text.contains("需要批准")
     || text.contains("等待批准")
-    || text.contains("等待你输入")
-    || text.contains("等待输入")
     || lower.contains("needs attention")
     || lower.contains("needs approval")
     || lower.contains("waiting for approval")

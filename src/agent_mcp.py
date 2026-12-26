@@ -193,11 +193,23 @@ def get_agent_tools() -> list[dict[str, Any]]:
 class AgentMcpServer:
     """Stateless stdio JSON-RPC MCP server with background completion notifications."""
 
+    LOG_LEVEL_RANK = {
+        "debug": 0,
+        "info": 1,
+        "notice": 2,
+        "warning": 3,
+        "error": 4,
+        "critical": 5,
+        "alert": 6,
+        "emergency": 7,
+    }
+
     def __init__(self, *, stdout_stream=None, watcher_interval: float = 3.0) -> None:
         self._out = stdout_stream or sys.stdout
         self._write_lock = threading.Lock()
         self._watch_lock = threading.Lock()
         self._watched_tasks: dict[str, int] = {}  # task_id -> watched turn
+        self._min_log_rank = self.LOG_LEVEL_RANK["info"]
         self._stop_event = threading.Event()
         self._watcher_interval = watcher_interval
         self._watcher_thread: threading.Thread | None = None
@@ -233,10 +245,18 @@ class AgentMcpServer:
                     continue
                 status = str(entry.get("status") or "")
                 cur_turn = int(entry.get("turn") or 1)
+                if cur_turn > watched_turn:
+                    # Task was advanced to a newer turn externally; drop stale watch entry.
+                    with self._watch_lock:
+                        if self._watched_tasks.get(tid) == watched_turn:
+                            self._watched_tasks.pop(tid, None)
+                    continue
                 if cur_turn == watched_turn and status in agent_runner.TERMINAL_STATUSES:
                     with self._watch_lock:
                         if self._watched_tasks.get(tid) == watched_turn:
                             self._watched_tasks.pop(tid, None)
+                    if self.LOG_LEVEL_RANK["info"] < self._min_log_rank:
+                        continue
                     finished_notifs.append(
                         {
                             "jsonrpc": "2.0",
@@ -270,6 +290,9 @@ class AgentMcpServer:
 
     def stop_watcher(self) -> None:
         self._stop_event.set()
+        t = self._watcher_thread
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=2.0)
 
     def _tool_reply(self, payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
         return {
@@ -278,13 +301,21 @@ class AgentMcpServer:
         }
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-        method = msg.get("method")
+        has_id = "id" in msg
         mid = msg.get("id")
+        method = msg.get("method")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
-        # Notifications carry no id and expect no reply.
-        if mid is None:
+        # Notifications omit "id" entirely and expect no reply.
+        if not has_id:
             return None
+
+        if not isinstance(method, str) or not method:
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
 
         if method == "initialize":
             req_ver = params.get("protocolVersion")
@@ -312,6 +343,17 @@ class AgentMcpServer:
             }
 
         if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
+
+        if method == "logging/setLevel":
+            level = str(params.get("level") or "").strip().lower()
+            if level not in self.LOG_LEVEL_RANK:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": f"Invalid log level: {level!r}"},
+                }
+            self._min_log_rank = self.LOG_LEVEL_RANK[level]
             return {"jsonrpc": "2.0", "id": mid, "result": {}}
 
         if method == "tools/list":
@@ -418,6 +460,8 @@ class AgentMcpServer:
                 reply = self.handle_message(msg)
                 if reply is not None:
                     self._emit(reply)
+        except BrokenPipeError:
+            return 0
         finally:
             self.stop_watcher()
         return 0

@@ -315,23 +315,26 @@ class RemoteMcpRuntime:
         self._hint_timers.clear()
 
     def _touch_remote_approval_hint(self, expected_after_mono: float) -> None:
-        if self.shutdown_event.is_set():
-            return
         with self._hint_lock:
-            if self._last_tools_call_mono >= expected_after_mono:
+            if self.shutdown_event.is_set() or self._last_tools_call_mono >= expected_after_mono:
                 return
+        tmp: Path | None = None
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = config.REMOTE_APPROVAL_HINT_FILE.with_suffix(f".{os.getpid()}.tmp")
+            tmp = config.REMOTE_APPROVAL_HINT_FILE.with_name(
+                f".{config.REMOTE_APPROVAL_HINT_FILE.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+            )
             payload = f"{time.time():.3f}\n".encode("utf-8")
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(payload)
             os.replace(tmp, config.REMOTE_APPROVAL_HINT_FILE)
         except OSError:
-            pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def note_remote_tools_list(self) -> None:
         """Schedule lightweight approval hints if tools/list is not followed quickly by tools/call.
@@ -341,10 +344,10 @@ class RemoteMcpRuntime:
         Touching REMOTE_APPROVAL_HINT_FILE signals the local ApproverEngine to silently reload the
         background Gemini Mac App sidebar and approve the card within seconds.
         """
-        if self.shutdown_event.is_set():
-            return
         now_mono = time.monotonic()
         with self._hint_lock:
+            if self.shutdown_event.is_set():
+                return
             self._cancel_hint_timers_locked()
             for delay in (1.5, 6.5):
                 t = threading.Timer(delay, self._touch_remote_approval_hint, args=(now_mono,))
@@ -880,10 +883,8 @@ def run_gateway(
     pid = os.getpid()
 
     def _request_stop(signum=None, frame=None) -> None:
-        if stop_event.is_set():
-            return
+        # Keep signal handlers lock-free; finally block performs runtime.shutdown_sockets().
         stop_event.set()
-        runtime.shutdown_sockets()
 
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
