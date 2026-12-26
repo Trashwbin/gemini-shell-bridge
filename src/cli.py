@@ -483,6 +483,26 @@ def render_template(template_name: str, dest: Path) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
+def _read_designated_requirement(app_path: Path) -> str:
+    if not app_path.exists():
+        return ""
+    res = run(["/usr/bin/codesign", "-dr", "-", str(app_path)])
+    if res.returncode != 0:
+        return ""
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        if "designated =>" in line:
+            return line.split("designated =>", 1)[1].strip()
+    return ""
+
+
+def _is_stable_designated_requirement(req: str) -> bool:
+    """Return True when the app is signed with a persistent certificate (not cdhash ad-hoc)."""
+    low = req.lower()
+    if not low or "cdhash" in low:
+        return False
+    return ("certificate leaf" in low) or ("anchor apple generic" in low)
+
+
 def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda: bool = False) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
@@ -502,6 +522,7 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
 
     reason = "forced --rebuild" if rebuild else app_update_reason()
     if reason is not None:
+        old_req = _read_designated_requirement(config.APP_BUNDLE)
         build_cmd = [str(config.APP_BUILD_SCRIPT)]
         if rebuild:
             build_cmd.append("--compile")
@@ -515,12 +536,21 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
                     pass
             return 1
         run([LSREGISTER, "-f", str(config.APP_BUNDLE)])
+        new_req = _read_designated_requirement(config.APP_BUNDLE)
+        stable_preserved = (
+            bool(old_req)
+            and old_req == new_req
+            and _is_stable_designated_requirement(new_req)
+        )
         print(f"app      : built ({config.APP_BUNDLE}, {reason})")
         if reason != "missing":
-            run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
-            config.APPROVER_LOG.unlink(missing_ok=True)
-            print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
-            print("           note: if Full Disk Access was previously granted, remove the old entry with '-' and re-add")
+            if stable_preserved:
+                print("           preserved Accessibility & Full Disk Access grants (stable certificate signature)")
+            else:
+                run(["tccutil", "reset", "Accessibility", config.APP_BUNDLE_ID])
+                config.APPROVER_LOG.unlink(missing_ok=True)
+                print("           cleared stale Accessibility entry; re-grant when running --dangerously-skip-permissions")
+                print("           note: if Full Disk Access was previously granted, remove the old entry with '-' and re-add")
     else:
         print(f"app      : up to date v{config.APP_VERSION} ({config.APP_BUNDLE})")
 

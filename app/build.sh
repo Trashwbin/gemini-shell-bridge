@@ -129,7 +129,53 @@ if [ -f "$DIR/AppIcon.icns" ]; then
   cp "$DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
 
-/usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
+resolve_codesign_identity() {
+  # 1. Explicit env override (set GSB_CODESIGN_IDENTITY=- to force ad-hoc)
+  if [ -n "${GSB_CODESIGN_IDENTITY:-}" ]; then
+    echo "$GSB_CODESIGN_IDENTITY"
+    return 0
+  fi
+  # 2. User-saved preferred identity in GSB data dir
+  local data_dir="${GSB_DATA_DIR:-$HOME/Library/Application Support/gemini-shell-bridge}"
+  local id_file="$data_dir/codesign-identity"
+  if [ -f "$id_file" ]; then
+    local saved
+    saved="$(head -n 1 "$id_file" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ -n "$saved" ]; then
+      echo "$saved"
+      return 0
+    fi
+  fi
+  # 3. Auto-detect trusted local code-signing cert (avoids TCC reset across rebuilds)
+  local identities
+  identities="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null || true)"
+  local candidate
+  for candidate in "GeminiShellBridge Local" "Bridge Local Developer"; do
+    local hash
+    hash="$(printf '%s\n' "$identities" | grep -F "\"$candidate\"" | head -n 1 | awk '{print $2}')"
+    if [ -n "$hash" ]; then
+      echo "$hash"
+      return 0
+    fi
+  done
+  # 4. Fallback to ad-hoc signing
+  echo "-"
+}
+
+SIGN_ID="$(resolve_codesign_identity)"
+if [ "$SIGN_ID" = "-" ]; then
+  /usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
+  SIGN_DESC="ad-hoc"
+else
+  if /usr/bin/codesign -s "$SIGN_ID" --force --deep "$STAGE_APP" >/dev/null 2>&1; then
+    SIGN_DESC="$(/usr/bin/codesign -dvv "$STAGE_APP" 2>&1 | sed -nE 's/^Authority=(.+)$/\1/p' | head -n 1)"
+    SIGN_DESC="${SIGN_DESC:-$SIGN_ID}"
+  else
+    /usr/bin/codesign -s - --force --deep "$STAGE_APP" >/dev/null
+    SIGN_DESC="ad-hoc (fallback)"
+  fi
+fi
+
 rm -rf "$APP"
 mv "$STAGE_APP" "$APP"
-echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12})"
+echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12}, signed=$SIGN_DESC)"

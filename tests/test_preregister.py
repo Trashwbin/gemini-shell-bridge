@@ -75,6 +75,24 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 )
                 self.assertEqual(cli.main(["preregister", "remove", "DoesNotExist"]), 1)
 
+    def test_stable_designated_requirement_detection(self) -> None:
+        self.assertTrue(
+            cli._is_stable_designated_requirement(
+                'identifier "com.gemini-shell-bridge.app" and certificate leaf = H"628c13cf712198ccfc3f20a10a7c38ac07ec2735"'
+            )
+        )
+        self.assertTrue(
+            cli._is_stable_designated_requirement(
+                'identifier "com.gemini-shell-bridge.app" and anchor apple generic and certificate leaf[subject.OU] = ABCDE12345'
+            )
+        )
+        self.assertFalse(
+            cli._is_stable_designated_requirement(
+                'cdhash H"7f6dad555ad04f8af3b26a675b80e6497bec36f1" or cdhash H"5d6a8807404592ff541c65ff10fdb2f5f45d6197"'
+            )
+        )
+        self.assertFalse(cli._is_stable_designated_requirement(""))
+
 
 if __name__ == "__main__":
     unittest.main()
