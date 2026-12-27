@@ -116,23 +116,26 @@ enum SessionManager {
 
   static func rowHasPinCue(row: AXUIElement, button: AXUIElement, rawLabel: String) -> Bool {
     let lowerLabel = rawLabel.lowercased()
-    if rawLabel.contains("置顶") || rawLabel.contains("已固定") || rawLabel.contains("固定") || lowerLabel.contains("pinned") {
+    if rawLabel.contains("置顶") || rawLabel.contains("已固定") || rawLabel.contains("取消固定") || lowerLabel.contains("pinned") {
       return true
     }
     let help = AXSupport.axHelp(button).lowercased()
-    if help.contains("置顶") || help.contains("固定") || help.contains("pinned") || help.contains("unpin") {
+    if help.contains("置顶") || help.contains("已固定") || help.contains("取消固定") || help.contains("pinned") || help.contains("unpin") {
       return true
     }
     var found = false
     AXSupport.walk(root: row, maxNodes: 20, pruneOutline: false, pruneToolbar: true) { el in
+      if CFEqual(el, button) { return true }
       let role = AXSupport.axRole(el)
-      if role == (kAXImageRole as String) || role == (kAXStaticTextRole as String) || role == (kAXButtonRole as String) {
+      // Only inspect pin icon images and secondary action buttons (never conversation title static text).
+      if role == (kAXImageRole as String) || role == (kAXButtonRole as String) {
         let id = AXSupport.axId(el).lowercased()
         let desc = AXSupport.axDesc(el).lowercased()
         let title = AXSupport.axTitle(el).lowercased()
         let helpStr = AXSupport.axHelp(el).lowercased()
-        if id.contains("pin") || desc.contains("pin") || desc.contains("置顶") || desc.contains("固定")
-            || title.contains("pin") || title.contains("置顶") || title.contains("固定")
+        if id.contains("pin")
+            || desc.contains("pin") || desc.contains("置顶") || desc.contains("已固定") || desc.contains("取消固定") || (role == (kAXImageRole as String) && desc.contains("固定"))
+            || title.contains("置顶") || title.contains("已固定") || title.contains("取消固定")
             || helpStr.contains("pin") || helpStr.contains("置顶") || helpStr.contains("固定") {
           found = true
           return false
@@ -207,11 +210,9 @@ enum SessionManager {
     var stripped = true
     while stripped {
       stripped = false
-      let lower = text.lowercased()
       for token in sortedTokens {
-        let lowerToken = token.lowercased()
-        guard lower.hasPrefix(lowerToken) else { continue }
-        let afterIdx = text.index(text.startIndex, offsetBy: token.count)
+        guard let range = text.range(of: token, options: [.anchored, .caseInsensitive]) else { continue }
+        let afterIdx = range.upperBound
         if afterIdx == text.endIndex {
           text = ""
           stripped = true

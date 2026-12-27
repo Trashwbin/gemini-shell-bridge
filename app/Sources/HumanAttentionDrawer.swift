@@ -139,18 +139,21 @@ private final class HumanAttentionRowView: NSView {
     trackingArea = area
   }
 
+  override func resetCursorRects() {
+    super.resetCursorRects()
+    addCursorRect(bounds, cursor: .pointingHand)
+  }
+
   override func mouseEntered(with event: NSEvent) {
     isHovered = true
     layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
     dismissBtn.contentTintColor = NSColor.white.withAlphaComponent(0.82)
-    NSCursor.pointingHand.set()
   }
 
   override func mouseExited(with event: NSEvent) {
     isHovered = false
     layer?.backgroundColor = NSColor.clear.cgColor
     dismissBtn.contentTintColor = NSColor.white.withAlphaComponent(0.45)
-    NSCursor.arrow.set()
   }
 
   override func mouseUp(with event: NSEvent) {
@@ -169,8 +172,6 @@ private final class HumanAttentionRowView: NSView {
 
 final class HumanAttentionDrawerView: NSView {
   private let stack = NSStackView()
-  private var onSelect: ((String) -> Void)?
-  private var onDismiss: ((String) -> Void)?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -208,8 +209,6 @@ final class HumanAttentionDrawerView: NSView {
     onSelect: @escaping (String) -> Void,
     onDismiss: @escaping (String) -> Void
   ) {
-    self.onSelect = onSelect
-    self.onDismiss = onDismiss
     for v in stack.arrangedSubviews {
       stack.removeArrangedSubview(v)
       v.removeFromSuperview()

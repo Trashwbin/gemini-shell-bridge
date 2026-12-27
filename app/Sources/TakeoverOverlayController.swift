@@ -509,18 +509,23 @@ private final class TakeoverCapsuleView: NSView {
     trackingArea = area
   }
 
+  override func resetCursorRects() {
+    super.resetCursorRects()
+    if isInteractive {
+      addCursorRect(bounds, cursor: .pointingHand)
+    }
+  }
+
   override func mouseEntered(with event: NSEvent) {
     guard isInteractive else { return }
     isHovered = true
     updateVisualColors()
-    NSCursor.pointingHand.set()
   }
 
   override func mouseExited(with event: NSEvent) {
     if isHovered {
       isHovered = false
       updateVisualColors()
-      NSCursor.arrow.set()
     }
   }
 
@@ -634,6 +639,7 @@ private final class TakeoverCapsuleView: NSView {
   }
 
   func setTakeoverMode(statusText: String) {
+    let wasInteractive = isInteractive
     let modeChanged = isInteractive || !countPillBg.isHidden || !chevronView.isHidden || brandLabel.isHidden
     isInteractive = false
     isHovered = false
@@ -651,6 +657,9 @@ private final class TakeoverCapsuleView: NSView {
     }
     if modeChanged {
       updateVisualColors()
+      if wasInteractive {
+        window?.invalidateCursorRects(for: self)
+      }
       invalidateIntrinsicContentSize()
       needsLayout = true
     }
@@ -658,6 +667,7 @@ private final class TakeoverCapsuleView: NSView {
 
   func setAttentionMode(items: [HumanAttentionItem], expanded: Bool) {
     guard let first = items.first else { return }
+    let wasInteractive = isInteractive
     let countStr = "\(items.count)"
     let titleText = first.title
     let modeChanged = !isInteractive || countPillBg.isHidden || chevronView.isHidden || !brandLabel.isHidden || isExpanded != expanded
@@ -682,6 +692,9 @@ private final class TakeoverCapsuleView: NSView {
     if modeChanged {
       updateChevronSymbol(expanded: expanded)
       updateVisualColors()
+      if !wasInteractive {
+        window?.invalidateCursorRects(for: self)
+      }
       invalidateIntrinsicContentSize()
       needsLayout = true
     }
@@ -760,6 +773,12 @@ final class TakeoverOverlayController {
       self._enabled = true
     } else {
       self._enabled = UserDefaults.standard.bool(forKey: Self.defaultsKey)
+    }
+  }
+
+  deinit {
+    if Thread.isMainThread {
+      removeClickOutsideMonitorOnMain()
     }
   }
 
@@ -1139,9 +1158,21 @@ final class TakeoverOverlayController {
 
   private func handleSelectAttentionItemOnMain(convId: String) {
     collapseAttentionDrawerOnMain()
+    let removed = humanAttentionItems.first(where: { $0.convId == convId })
     humanAttentionItems.removeAll { $0.convId == convId }
-    DispatchQueue.global(qos: .userInitiated).async {
-      _ = SessionManager.openSession(convId: convId)
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let opened = SessionManager.openSession(convId: convId)
+      if !opened, let restore = removed {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, !self.dismissedAttentionIds.contains(convId) else { return }
+          if !self.humanAttentionItems.contains(where: { $0.convId == convId }) {
+            self.humanAttentionItems.insert(restore, at: 0)
+            if self.isEnabled {
+              self.ensureRenderLoopOnMain()
+            }
+          }
+        }
+      }
     }
   }
 

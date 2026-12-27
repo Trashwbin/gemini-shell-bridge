@@ -1002,10 +1002,10 @@ enum AXSupport {
     }
     let visibleRows = axVisibleRows(outline)
     var visibleIds = Set<String>()
+    var pinnedIds = Set<String>()
     var attentionIds = Set<String>()
     var attentionItems: [AttentionConversationItem] = []
     var selectedId: String? = nil
-    var pinnedCount = 0
 
     for row in visibleRows {
       guard let btn = findFirst(in: row, maxNodes: 16, matching: { el in
@@ -1021,7 +1021,7 @@ enum AXSupport {
       }
       let label = axLabel(btn)
       if SessionManager.rowHasPinCue(row: row, button: btn, rawLabel: label) {
-        pinnedCount += 1
+        pinnedIds.insert(id)
       }
       if isNeedsAttentionSidebarLabel(label) {
         attentionIds.insert(id)
@@ -1030,6 +1030,7 @@ enum AXSupport {
         }
       }
     }
+    let pinnedCount = pinnedIds.count
     let mostlyPinned = !visibleIds.isEmpty && (
       pinnedCount == visibleIds.count || (pinnedCount >= 4 && pinnedCount >= visibleIds.count - 2)
     )

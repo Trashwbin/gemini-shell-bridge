@@ -53,11 +53,14 @@ final class ApproverEngine {
   private var lastBgCloudReload = Date.distantPast
   private var lastRemotePeekScroll = Date.distantPast
   private var lastHiddenSidebarPeek = Date.distantPast
+  private var lastHiddenPeekHintMtime: Double = 0
+  private var hiddenPeekCountForHint: Int = 0
   private var lastKnownSidebarScroll: Double? = nil
   private var lastManualSidebarScrollAt = Date.distantPast
   private var lastSidebarAutoRestAt = Date.distantPast
   private var cachedSidebarNavRowsToSkip: Int = 8
   private var cachedOptimalSidebarScroll: Double? = nil
+  private var cachedSidebarViewportHeight: CGFloat = 0
   private var pinnedCrowdsTop: Bool = false
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
@@ -382,16 +385,23 @@ final class ApproverEngine {
     let now = Date()
     let frontState = sendInterceptor.cachedFrontmostState()
     let hintMtime = Self.readFileMtime(remoteHintPath)
+    var shouldWakeBackoff = false
+    stateLock.lock()
     if hintMtime > lastSeenRemoteHintMtime {
       lastSeenRemoteHintMtime = hintMtime
       if now.timeIntervalSince1970 - hintMtime < 120.0 {
         activeRemoteHintUntil = now.addingTimeInterval(120.0)
         pendingHintReload = true
-        wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
+        shouldWakeBackoff = true
       }
     }
     if pendingHintReload && now >= activeRemoteHintUntil {
       pendingHintReload = false
+    }
+    let needsReload = pendingHintReload
+    stateLock.unlock()
+    if shouldWakeBackoff {
+      wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
     }
 
     if frontState.geminiFrontmost {
@@ -401,7 +411,7 @@ final class ApproverEngine {
 
     // Event-driven only: trigger background silent Reload strictly on a real `remote-approval-hint`.
     // Never run an unconditional 45s periodic reload when idle, which would jitter the sidebar list.
-    guard pendingHintReload else { return }
+    guard needsReload else { return }
 
     let minGap: TimeInterval = 4.0
     guard now.timeIntervalSince(lastBgCloudReload) >= minGap else { return }
@@ -429,7 +439,9 @@ final class ApproverEngine {
     if reloadedAny {
       // Keep silent cloud reload completely visual-free so it never flashes the border on side monitors.
       lastBgCloudReload = now
+      stateLock.lock()
       pendingHintReload = false
+      stateLock.unlock()
       // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep on axWorkQueue.
       axWorkQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
         guard let self = self, !self.isSweepingBg, !ApproverEngine.externalUiBusy else { return }
@@ -1053,12 +1065,16 @@ final class ApproverEngine {
     now: Date,
     geminiInForeground: Bool
   ) -> Bool {
-    guard let curScroll = AXSupport.sidebarVerticalScrollValue(in: window) else { return false }
+    guard !ApproverEngine.externalUiBusy,
+          let curScroll = AXSupport.sidebarVerticalScrollValue(in: window) else {
+      return false
+    }
 
+    let sidebarFrame = AXSupport.sidebarScrollAreaFrame(in: window)
     if geminiInForeground,
-       let sidebarFrame = AXSupport.sidebarScrollAreaFrame(in: window),
+       let sf = sidebarFrame,
        let cursorPt = CGEvent(source: nil)?.location,
-       sidebarFrame.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+       sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
       stateLock.lock()
       lastManualSidebarScrollAt = now
       lastKnownSidebarScroll = curScroll
@@ -1075,6 +1091,12 @@ final class ApproverEngine {
     } else {
       lastKnownSidebarScroll = curScroll
     }
+    if let sf = sidebarFrame, sf.height > 100 {
+      if cachedSidebarViewportHeight > 0 && abs(sf.height - cachedSidebarViewportHeight) > 20.0 {
+        cachedOptimalSidebarScroll = nil
+      }
+      cachedSidebarViewportHeight = sf.height
+    }
     if curScroll <= 0.02 {
       pinnedCrowdsTop = sidebarSnap.allVisiblePinned
     } else if sidebarSnap.allVisiblePinned && curScroll <= 0.20 {
@@ -1082,7 +1104,7 @@ final class ApproverEngine {
     }
     let crowdsTop = pinnedCrowdsTop
     var navRowsToSkip = cachedSidebarNavRowsToSkip
-    let cachedTarget = cachedOptimalSidebarScroll
+    var cachedTarget = cachedOptimalSidebarScroll
     stateLock.unlock()
 
     // Auto-calibrate how many nav rows sit above "全部" whenever the sidebar is near the top.
@@ -1091,7 +1113,11 @@ final class ApproverEngine {
       if let idx = firstConvIdx, idx >= 2 {
         let calibrated = min(12, max(0, idx - 1))
         stateLock.lock()
-        cachedSidebarNavRowsToSkip = calibrated
+        if calibrated != cachedSidebarNavRowsToSkip {
+          cachedSidebarNavRowsToSkip = calibrated
+          cachedOptimalSidebarScroll = nil
+          cachedTarget = nil
+        }
         stateLock.unlock()
         navRowsToSkip = calibrated
       }
@@ -1103,6 +1129,7 @@ final class ApproverEngine {
     let sinceLastRest = now.timeIntervalSince(lastSidebarAutoRestAt)
     stateLock.unlock()
     guard sinceManual >= idleCooldown, sinceLastRest >= 4.0 else { return false }
+    guard !ApproverEngine.externalUiBusy else { return false }
 
     // Case 1: Pinned rows do NOT crowd the top — keep top nav visible; only return from deep history.
     if !crowdsTop {
@@ -1152,21 +1179,40 @@ final class ApproverEngine {
 
     // If not yet calibrated (or if nav rows are still showing at top), nudge cleanly until firstConvIdx <= 1.
     var actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? targetScroll
+    var calibratedCleanly = cachedTarget != nil
     if cachedTarget == nil {
       for _ in 0..<3 {
+        if geminiInForeground,
+           let sf = sidebarFrame,
+           let cursorPt = CGEvent(source: nil)?.location,
+           sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+          break
+        }
         let (firstIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
-        guard let idx = firstIdx, idx >= 2 else { break }
+        if let idx = firstIdx, idx <= 1 {
+          calibratedCleanly = true
+          break
+        }
+        // If firstIdx == nil (all visible rows still nav) or idx >= 2, nudge down further.
         let nudged = min(0.35, actual + 0.03)
         guard nudged > actual + 0.002, AXSupport.setSidebarVerticalScrollValue(nudged, in: window) else { break }
         usleep(50_000)
         actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? nudged
+      }
+      if !calibratedCleanly {
+        let (finalIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
+        if let idx = finalIdx, idx <= 1 {
+          calibratedCleanly = true
+        }
       }
     }
 
     stateLock.lock()
     lastSidebarAutoRestAt = now
     lastKnownSidebarScroll = actual
-    cachedOptimalSidebarScroll = actual
+    if calibratedCleanly {
+      cachedOptimalSidebarScroll = actual
+    }
     stateLock.unlock()
     fputs(
       "[\(ts())] [bg-sidebar] auto-rested to conversation top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) skipNav=\(navRowsToSkip) fg=\(geminiInForeground))\n",
@@ -1192,29 +1238,18 @@ final class ApproverEngine {
     }
 
     let now = Date()
+    stateLock.lock()
     let hasRemoteHint = now < activeRemoteHintUntil
+    let curHintMtime = lastSeenRemoteHintMtime
+    let sinceHiddenPeek = now.timeIntervalSince(lastHiddenSidebarPeek)
+    let peeksForThisHint = (curHintMtime == lastHiddenPeekHintMtime) ? hiddenPeekCountForHint : 0
+    stateLock.unlock()
 
     // If the user collapsed the sidebar, stay out of their way during normal foreground/idle ticks.
     // Only when a fresh remote/mobile hint arrives AND Gemini is in the background, silently expand
-    // the sidebar long enough to inspect/approve and immediately collapse it back afterwards.
+    // the sidebar long enough to inspect/approve (at most 2 times per hint) and immediately collapse back.
     var didTempExpandSidebar = false
-    if !AXSupport.isSidebarVisible(in: window) {
-      guard hasRemoteHint,
-            !geminiInForeground,
-            now.timeIntervalSince(lastHiddenSidebarPeek) >= 12.0,
-            let toggle = AXSupport.findSidebarToggle(in: window) else {
-        return
-      }
-      lastHiddenSidebarPeek = now
-      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
-      let expanded = AXSupport.waitFor(timeout: 1.5, pollMs: 60) {
-        AXSupport.isSidebarVisible(in: window) ? true : nil
-      } ?? false
-      guard expanded else { return }
-      didTempExpandSidebar = true
-      fputs("[\(ts())] [bg-sidebar] temporarily expanded hidden sidebar for remote hint\n", stderr)
-    }
-
+    var handedOffToBgQueue = false
     func collapseTempSidebarIfNeeded() {
       guard didTempExpandSidebar else { return }
       didTempExpandSidebar = false
@@ -1222,6 +1257,38 @@ final class ApproverEngine {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
         fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\n", stderr)
       }
+    }
+    defer {
+      if !handedOffToBgQueue {
+        collapseTempSidebarIfNeeded()
+      }
+    }
+
+    if !AXSupport.isSidebarVisible(in: window) {
+      guard hasRemoteHint,
+            !geminiInForeground,
+            !ApproverEngine.externalUiBusy,
+            peeksForThisHint < 2,
+            sinceHiddenPeek >= 12.0,
+            let toggle = AXSupport.findSidebarToggle(in: window) else {
+        return
+      }
+      stateLock.lock()
+      lastHiddenSidebarPeek = now
+      if curHintMtime != lastHiddenPeekHintMtime {
+        lastHiddenPeekHintMtime = curHintMtime
+        hiddenPeekCountForHint = 1
+      } else {
+        hiddenPeekCountForHint += 1
+      }
+      stateLock.unlock()
+      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+      let expanded = AXSupport.waitFor(timeout: 1.5, pollMs: 60) {
+        AXSupport.isSidebarVisible(in: window) ? true : nil
+      } ?? false
+      guard expanded else { return }
+      didTempExpandSidebar = true
+      fputs("[\(ts())] [bg-sidebar] temporarily expanded hidden sidebar for remote hint\n", stderr)
     }
 
     var sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
@@ -1268,11 +1335,29 @@ final class ApproverEngine {
 
     var savedScrollToRestore: Double? = nil
     let peekInterval: TimeInterval = hasRemoteHint ? 6.0 : (geminiInForeground ? 20.0 : 12.0)
+    stateLock.lock()
+    let sinceLastPeek = now.timeIntervalSince(lastRemotePeekScroll)
+    let sinceManualForPeek = now.timeIntervalSince(lastManualSidebarScrollAt)
+    stateLock.unlock()
+    let fgIdleCooldown: TimeInterval = geminiInForeground ? 25.0 : 8.0
+    var cursorOverSidebar = false
+    if geminiInForeground,
+       let sf = AXSupport.sidebarScrollAreaFrame(in: window),
+       let cursorPt = CGEvent(source: nil)?.location,
+       sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+      cursorOverSidebar = true
+    }
+    let userNotInteractingWithSidebar = (!geminiInForeground && hasRemoteHint)
+      || (!cursorOverSidebar && sinceManualForPeek >= fgIdleCooldown)
     let shouldPeekPastPinned = eligible.isEmpty
+      && !ApproverEngine.externalUiBusy
+      && userNotInteractingWithSidebar
       && (hasRemoteHint || sidebarSnap.allVisiblePinned)
-      && now.timeIntervalSince(lastRemotePeekScroll) >= peekInterval
+      && sinceLastPeek >= peekInterval
     if shouldPeekPastPinned {
+      stateLock.lock()
       lastRemotePeekScroll = now
+      stateLock.unlock()
       let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
       let visCount = AXSupport.findOutlineShallow(in: window).map { max(1, AXSupport.axVisibleRows($0).count) } ?? 10
       let totalHint = AXSupport.sidebarOutlineRowCount(in: window)
@@ -1298,6 +1383,7 @@ final class ApproverEngine {
       // section (first non-pinned screen) or find an eligible attention item (max 4 steps).
       var stepsTaken = 0
       while eligible.isEmpty && stepsTaken < 4 {
+        if ApproverEngine.externalUiBusy { break }
         // Stop once we've already seen non-pinned rows (so we don't scan deep history).
         if stepsTaken > 0 && !sidebarSnap.allVisiblePinned {
           break
@@ -1329,8 +1415,10 @@ final class ApproverEngine {
         if eligible.isEmpty {
           if let orig = origScroll {
             _ = AXSupport.setSidebarVerticalScrollValue(orig, in: window)
+            usleep(45_000)
+            let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? orig
             stateLock.lock()
-            lastKnownSidebarScroll = AXSupport.sidebarVerticalScrollValue(in: window) ?? orig
+            lastKnownSidebarScroll = restored
             stateLock.unlock()
           }
         } else {
@@ -1339,7 +1427,6 @@ final class ApproverEngine {
       }
     }
     guard !eligible.isEmpty else {
-      collapseTempSidebarIfNeeded()
       return
     }
 
@@ -1351,7 +1438,14 @@ final class ApproverEngine {
     case .newChat:
       break
     case .connectors, .unknown:
-      collapseTempSidebarIfNeeded()
+      if let orig = savedScrollToRestore {
+        _ = AXSupport.setSidebarVerticalScrollValue(orig, in: window)
+        usleep(45_000)
+        let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? orig
+        stateLock.lock()
+        lastKnownSidebarScroll = restored
+        stateLock.unlock()
+      }
       return
     }
 
@@ -1365,17 +1459,34 @@ final class ApproverEngine {
     let batch = Array(eligible.prefix(geminiInForeground ? 1 : 3))
     let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
     let shouldRecollapseSidebar = didTempExpandSidebar
+    handedOffToBgQueue = true
 
     bgSweepQueue.async { [weak self] in
-      guard let self = self else { return }
+      let restoreScrollAndSidebar = { (reasonSuffix: String) in
+        if let origScroll = savedScrollToRestore {
+          _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
+          usleep(45_000)
+          let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? origScroll
+          if let engine = self {
+            engine.stateLock.lock()
+            engine.lastKnownSidebarScroll = restored
+            engine.stateLock.unlock()
+          }
+        }
+        if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
+           let toggle = AXSupport.findSidebarToggle(in: window) {
+          _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+          fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\(reasonSuffix)\n", stderr)
+        }
+      }
+      guard let self = self else {
+        restoreScrollAndSidebar(" (engine released)")
+        return
+      }
       autoreleasepool {
         let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
-          if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
-             let toggle = AXSupport.findSidebarToggle(in: window) {
-            _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
-            fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar (lock busy)\n", stderr)
-          }
+          restoreScrollAndSidebar(" (lock busy)")
           self.stateLock.lock()
           self.lastBgSweep = Date()
           self._isSweepingBg = false
@@ -1392,18 +1503,7 @@ final class ApproverEngine {
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
           }
-          if let origScroll = savedScrollToRestore {
-            _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
-            let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? origScroll
-            self.stateLock.lock()
-            self.lastKnownSidebarScroll = restored
-            self.stateLock.unlock()
-          }
-          if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
-             let toggle = AXSupport.findSidebarToggle(in: window) {
-            _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
-            fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\n", stderr)
-          }
+          restoreScrollAndSidebar("")
           UiAutomationLock.shared.release()
           let doneAt = Date()
           self.stateLock.lock()
