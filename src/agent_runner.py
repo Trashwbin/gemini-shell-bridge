@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,7 +32,21 @@ LEDGER_VERSION = 1
 DEFAULT_CLEANUP_POLICY = "ttl:30m"
 DEFAULT_TIMEOUT_MIN = 15
 DEFAULT_DISK_RETENTION_DAYS = 7
+DEFAULT_CLEANUP_IDLE_SECONDS = 180
 SUGGESTED_POLL_SECONDS = 60
+
+DEFERRED_DELETE_STATUSES = frozenset({
+    "skipped_foreground",
+    "skipped_selected",
+    "skipped_user_active",
+    "skipped_fullscreen",
+    "skipped_media_active",
+    "skipped_locked",
+})
+ADOPTED_DELETE_STATUSES = frozenset({
+    "skipped_adopted",
+    "skipped_human_adopted",
+})
 
 INLINE_RESULT_MAX_BYTES = 24 * 1024
 TRUNCATED_RESULT_BYTES = 16 * 1024
@@ -51,6 +66,7 @@ DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "default_timeout_min": DEFAULT_TIMEOUT_MIN,
     "auto_gc_enabled": True,
     "disk_retention_days": DEFAULT_DISK_RETENTION_DAYS,
+    "cleanup_idle_seconds": DEFAULT_CLEANUP_IDLE_SECONDS,
 }
 
 
@@ -196,6 +212,14 @@ def load_agent_config() -> dict[str, Any]:
         cfg["disk_retention_days"] = max(1, min(days, 365))
     except (TypeError, ValueError):
         cfg["disk_retention_days"] = DEFAULT_DISK_RETENTION_DAYS
+    raw_idle = cfg.get("cleanup_idle_seconds", DEFAULT_CLEANUP_IDLE_SECONDS)
+    if isinstance(raw_idle, bool):
+        cfg["cleanup_idle_seconds"] = DEFAULT_CLEANUP_IDLE_SECONDS
+    else:
+        try:
+            cfg["cleanup_idle_seconds"] = max(0, int(raw_idle))
+        except (TypeError, ValueError):
+            cfg["cleanup_idle_seconds"] = DEFAULT_CLEANUP_IDLE_SECONDS
     return cfg
 
 
@@ -218,8 +242,26 @@ def save_agent_config(updates: dict[str, Any]) -> dict[str, Any]:
         if days < 1 or days > 365:
             raise ValueError("disk_retention_days must be between 1 and 365")
         cfg["disk_retention_days"] = days
+    if "cleanup_idle_seconds" in updates and updates["cleanup_idle_seconds"] is not None:
+        raw_idle = updates["cleanup_idle_seconds"]
+        if isinstance(raw_idle, bool):
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        if isinstance(raw_idle, float) and not math.isfinite(raw_idle):
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        try:
+            idle_val = int(raw_idle)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer") from exc
+        if isinstance(raw_idle, float) and raw_idle != idle_val:
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        if idle_val < 0:
+            raise ValueError("cleanup_idle_seconds must be >= 0")
+        cfg["cleanup_idle_seconds"] = idle_val
     _write_private_json_atomic(config.AGENT_CONFIG_FILE, cfg)
     return cfg
+
+
+update_agent_config = save_agent_config
 
 
 def _read_ledger_unlocked(*, strict: bool = False) -> dict[str, Any]:
@@ -840,6 +882,7 @@ def send_followup(
 
 def _enrich_task_view(task: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
     out = dict(task)
+    out["human_adopted"] = bool(out.get("human_adopted"))
     now = time.time()
     created = float(out.get("created_at") or now)
     finished = out.get("finished_at")
@@ -919,9 +962,25 @@ def _finalize_task_completed(task_id: str, outcome: str) -> dict[str, Any] | Non
         t["finished_at"] = now
         t["last_active_at"] = now
         policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
-        t["delete_after"] = compute_delete_after(policy, now)
+        t["delete_after"] = None if bool(t.get("human_adopted")) else compute_delete_after(policy, now)
         return dict(t)
     return mutate_ledger(_update)
+
+
+def _delete_conversation_via_ax(
+    conv_id: str,
+    *,
+    allow_selected: bool = False,
+    respect_idle: bool = False,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Invoke Swift `agent-delete` subcommand with optional foreground/idle safety flags."""
+    del_args = ["--conv-id", conv_id]
+    if allow_selected:
+        del_args.append("--allow-selected")
+    if respect_idle:
+        del_args.append("--respect-idle")
+    return invoke_app_subcommand("agent-delete", del_args, timeout=timeout)
 
 
 def close_task(
@@ -929,12 +988,23 @@ def close_task(
     task_id: str,
     purge_files: bool = False,
     allow_selected: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Explicitly stop (if running) and delete a tracked subagent conversation from Gemini sidebar."""
     ledger = load_ledger()
     task = ledger["tasks"].get(task_id)
     if not isinstance(task, dict):
         return {"ok": False, "status": "not_found", "task_id": task_id, "error": f"unknown task_id: {task_id}"}
+
+    if bool(task.get("human_adopted")) and not force:
+        return {
+            "ok": False,
+            "task_id": task_id,
+            "conv_id": str(task.get("conv_id") or ""),
+            "delete_status": "skipped_adopted",
+            "purged_files": False,
+            "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+        }
 
     was_running = task.get("status") in {"running", "dispatching"}
     conv_id = str(task.get("conv_id") or "")
@@ -947,13 +1017,19 @@ def close_task(
     del_ok = True
     del_msg = "already cleaned"
     if task.get("cleaned_at") is None and conv_id.startswith("sidebar.conversation."):
-        del_args = ["--conv-id", conv_id]
-        if allow_selected:
-            del_args.append("--allow-selected")
-        del_res = invoke_app_subcommand("agent-delete", del_args, timeout=25.0)
+        del_res = _delete_conversation_via_ax(
+            conv_id,
+            allow_selected=allow_selected,
+            timeout=25.0,
+        )
         del_ok = bool(del_res.get("ok"))
         del_status = str(del_res.get("status") or ("deleted" if del_ok else "error"))
         del_msg = str(del_res.get("message") or del_status)
+
+    is_adopted_skip = del_status in ADOPTED_DELETE_STATUSES
+    if is_adopted_skip:
+        del_ok = False
+        del_status = "skipped_adopted"
 
     now = time.time()
     def _mark(tasks: dict[str, Any]) -> None:
@@ -967,8 +1043,10 @@ def close_task(
         if del_ok and del_status in {"deleted", "already_gone"}:
             t["cleaned_at"] = now
             t["status"] = "cleaned"
-        elif del_status in {"skipped_selected", "skipped_foreground"}:
-            t["delete_after"] = now + 60.0
+        elif is_adopted_skip or bool(t.get("human_adopted")):
+            t["delete_after"] = None
+        elif del_status in DEFERRED_DELETE_STATUSES:
+            t["delete_after"] = now
     mutate_ledger(_mark)
 
     purged = False
@@ -1000,6 +1078,10 @@ def cleanup_tasks(
     older_sec = parse_duration_seconds(older_than) if older_than else None
     ledger = load_ledger()
     candidates: list[str] = []
+    cleaned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    adopted_skipped = 0
 
     for tid, entry in ledger["tasks"].items():
         if not isinstance(entry, dict):
@@ -1008,6 +1090,19 @@ def cleanup_tasks(
             continue
         status = str(entry.get("status") or "")
         if status not in {"completed", "failed", "timed_out", "cancelled"}:
+            continue
+        if bool(entry.get("human_adopted")):
+            adopted_skipped += 1
+            skipped.append(
+                {
+                    "ok": False,
+                    "task_id": tid,
+                    "conv_id": str(entry.get("conv_id") or ""),
+                    "delete_status": "skipped_adopted",
+                    "purged_files": False,
+                    "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+                }
+            )
             continue
         policy = str(entry.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
         if policy == "keep" and not include_keep:
@@ -1026,15 +1121,15 @@ def cleanup_tasks(
         if eligible:
             candidates.append(tid)
 
-    cleaned: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-
     for tid in candidates:
         res = close_task(task_id=tid, purge_files=purge_files, allow_selected=False)
-        if res.get("ok"):
+        if res.get("delete_status") in ADOPTED_DELETE_STATUSES:
+            res = dict(res)
+            res["delete_status"] = "skipped_adopted"
+            skipped.append(res)
+        elif res.get("ok"):
             cleaned.append(res)
-        elif res.get("delete_status") in {"skipped_selected", "skipped_foreground"}:
+        elif res.get("delete_status") in DEFERRED_DELETE_STATUSES:
             skipped.append(res)
         else:
             errors.append(res)
@@ -1044,7 +1139,7 @@ def cleanup_tasks(
 
     return {
         "ok": len(errors) == 0,
-        "checked": len(candidates),
+        "checked": len(candidates) + adopted_skipped,
         "cleaned_count": len(cleaned),
         "skipped_count": len(skipped),
         "error_count": len(errors),
@@ -1120,20 +1215,30 @@ def _finalize_monitor_terminal(
         t["finished_at"] = t.get("finished_at") or now
         t["last_active_at"] = now
         policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
-        t["delete_after"] = compute_delete_after(policy, float(t["finished_at"]))
+        t["delete_after"] = None if bool(t.get("human_adopted")) else compute_delete_after(policy, float(t["finished_at"]))
         return dict(t)
 
     final_task = mutate_ledger(_set_terminal)
     if not isinstance(final_task, dict):
         return
 
-    policy = str(final_task.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+    latest_task = load_ledger()["tasks"].get(task_id, final_task)
+    if not isinstance(latest_task, dict):
+        latest_task = final_task
+    policy = str(latest_task.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
     if (
         policy == "after_done"
-        and final_task.get("cleaned_at") is None
+        and not bool(latest_task.get("human_adopted"))
+        and latest_task.get("cleaned_at") is None
         and conv_id.startswith("sidebar.conversation.")
     ):
-        del_res = invoke_app_subcommand("agent-delete", ["--conv-id", conv_id], timeout=25.0)
+        cfg = load_agent_config()
+        idle_seconds = int(cfg.get("cleanup_idle_seconds", DEFAULT_CLEANUP_IDLE_SECONDS))
+        del_res = _delete_conversation_via_ax(
+            conv_id,
+            respect_idle=idle_seconds > 0,
+            timeout=25.0,
+        )
         del_ok = bool(del_res.get("ok"))
         del_st = str(del_res.get("status") or "")
 
@@ -1145,6 +1250,10 @@ def _finalize_monitor_terminal(
             if del_ok and del_st in {"deleted", "already_gone"}:
                 t["cleaned_at"] = time.time()
                 t["status"] = "cleaned"
+            elif del_st in ADOPTED_DELETE_STATUSES or bool(t.get("human_adopted")):
+                t["delete_after"] = None
+            elif del_st in DEFERRED_DELETE_STATUSES:
+                t["delete_after"] = time.time()
             else:
                 t["delete_after"] = time.time() + 60.0
 

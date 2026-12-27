@@ -13,7 +13,7 @@ import Darwin
 //   GeminiShellBridge sync-remote-mcp <url>  Auto-sync remote HTTP MCP URL to Gemini Mac & Web
 //   GeminiShellBridge agent-dispatch         Dispatch a new clean subagent task via AX
 //   GeminiShellBridge agent-send             Send a follow-up to an existing subagent conversation
-//   GeminiShellBridge agent-delete           Delete a tracked subagent conversation via AXShowMenu
+//   GeminiShellBridge agent-delete           Delete a tracked subagent conversation via AXShowMenu [--respect-idle]
 //   GeminiShellBridge agent-probe            Read-only probe of a sidebar conversation's status
 //   GeminiShellBridge agent-stop             Stop an active subagent generation
 //   GeminiShellBridge --check                Report Accessibility trust status and exit

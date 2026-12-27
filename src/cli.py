@@ -2139,8 +2139,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print(f"error: {res.get('error')}", file=sys.stderr)
             return 1
         if tid:
+            adopted_s = " [adopted]" if res.get("human_adopted") else ""
             print(f"task_id     : {res.get('task_id')}")
-            print(f"status      : {res.get('status')} (outcome={res.get('outcome') or '-'})")
+            print(f"status      : {res.get('status')} (outcome={res.get('outcome') or '-'}){adopted_s}")
             print(f"conv_id     : {res.get('conv_id') or '-'}")
             print(f"role        : {res.get('role') or '-'}")
             print(f"dir         : {res.get('dir') or '-'}")
@@ -2159,9 +2160,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
             else:
                 for it in items:
                     role_s = f" [{it['role']}]" if it.get("role") else ""
+                    adopted_s = " [adopted]" if it.get("human_adopted") else ""
                     print(
                         f"- {it['task_id']}  {it.get('status'):<10}  "
-                        f"cleanup={it.get('cleanup_policy'):<10}  elapsed={it.get('elapsed_seconds')}s{role_s}"
+                        f"cleanup={it.get('cleanup_policy'):<10}  elapsed={it.get('elapsed_seconds')}s{role_s}{adopted_s}"
                     )
         return 0
 
@@ -2170,10 +2172,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if not tid:
             print("error: usage: gsb agent close <task_id>", file=sys.stderr)
             return 2
+        force_close = bool(getattr(args, "force", False))
         res = agent_runner.close_task(
             task_id=tid,
             purge_files=bool(getattr(args, "purge_files", False)),
-            allow_selected=bool(getattr(args, "force", False)),
+            allow_selected=force_close,
+            force=force_close,
         )
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2212,6 +2216,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             updates["auto_gc_enabled"] = args.auto_gc == "on"
         if getattr(args, "disk_retention_days", None) is not None:
             updates["disk_retention_days"] = args.disk_retention_days
+        if getattr(args, "idle_seconds", None) is not None:
+            updates["cleanup_idle_seconds"] = args.idle_seconds
         cfg = agent_runner.save_agent_config(updates) if updates else agent_runner.load_agent_config()
         if as_json:
             print(json.dumps(cfg, ensure_ascii=False, indent=2))
@@ -2222,6 +2228,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print(f"timeout_min     : {cfg['default_timeout_min']}m")
             print(f"auto_gc_enabled : {'on' if cfg['auto_gc_enabled'] else 'off'}")
             print(f"disk_retention  : {cfg['disk_retention_days']}d")
+            print(f"idle_seconds    : {cfg['cleanup_idle_seconds']}s")
         return 0
 
     if action == "setup":
@@ -2428,7 +2435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aclose = agent_sub.add_parser("close", help="Stop (if running) and delete a subagent conversation from sidebar.")
     p_aclose.add_argument("task_id", help="Task ID to close.")
     p_aclose.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove ~/.gsb/tasks/<task_id>/.")
-    p_aclose.add_argument("--force", action="store_true", help="Allow deleting even if currently selected in Gemini.")
+    p_aclose.add_argument("--force", action="store_true", help="Allow deleting even if currently selected or user-adopted.")
     p_aclose.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     p_aclean = agent_sub.add_parser("cleanup", help="Batch delete finished/expired temporary subagent conversations.")
@@ -2443,6 +2450,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_acfg.add_argument("--default-timeout-min", dest="default_timeout_min", type=int, default=None, help="Default timeout in minutes.")
     p_acfg.add_argument("--auto-gc", dest="auto_gc", choices=["on", "off"], default=None, help="Enable or disable 5-minute background GC.")
     p_acfg.add_argument("--disk-retention-days", dest="disk_retention_days", type=int, default=None, help="Days to retain on-disk task logs.")
+    p_acfg.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=None, help="Idle seconds before after_done auto-cleanup (0 disables idle/fullscreen/media gating).")
     p_acfg.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     agent_sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server ('gsb-agent').")

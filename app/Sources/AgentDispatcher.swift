@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreAudio
 import CoreGraphics
 import Darwin
 
@@ -323,6 +324,237 @@ enum AgentDispatcher {
     return false
   }
 
+  // MARK: - Cross-Process Dispatch Queue Handoff
+
+  private static let dispatchSavedViewMaxAgeSeconds: Double = 45.0
+  private static let dispatchQueueStaleSeconds: Double = 60.0
+  private static let dispatchQueueHandoffSpinMs: Int = 150
+  private static let dispatchQueueHandoffPollUs: useconds_t = 25_000
+
+  private static func dispatchQueueDirPath() -> String {
+    resolveDataDir() + "/dispatch-queue"
+  }
+
+  private static func dispatchSavedViewFilePath() -> String {
+    resolveDataDir() + "/dispatch-saved-view.json"
+  }
+
+  private static func ensureQueueDirectory(at path: String) -> Bool {
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    if fm.fileExists(atPath: path, isDirectory: &isDir) {
+      if !isDir.boolValue { return false }
+    } else {
+      do {
+        try fm.createDirectory(
+          atPath: path,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+      } catch {
+        return false
+      }
+    }
+    _ = Darwin.chmod(path, 0o700)
+    return true
+  }
+
+  private static func isProcessAlive(_ pid: pid_t) -> Bool {
+    guard pid > 0 else { return false }
+    if Darwin.kill(pid, 0) == 0 {
+      return true
+    }
+    return errno == EPERM
+  }
+
+  private static func parsePidFromTicketName(_ name: String) -> pid_t? {
+    guard name.hasSuffix(".wait"), let dash = name.firstIndex(of: "-") else {
+      return nil
+    }
+    let prefix = name[..<dash]
+    guard let val = Int32(prefix), val > 0 else { return nil }
+    return pid_t(val)
+  }
+
+  private static func registerDispatchQueueTicket() -> URL? {
+    let dirPath = dispatchQueueDirPath()
+    guard ensureQueueDirectory(at: dirPath) else { return nil }
+    let pid = getpid()
+    let name = "\(pid)-\(UUID().uuidString).wait"
+    let dstURL = URL(fileURLWithPath: dirPath + "/" + name)
+    let payload: [String: Any] = [
+      "pid": Int(pid),
+      "ts": Date().timeIntervalSince1970
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+    let ok = writePrivateAtomic(data: data, to: dstURL, in: dirPath, tmpPrefix: ".dispatch-wait")
+    return ok ? dstURL : nil
+  }
+
+  private static func removeDispatchQueueTicket(_ ticketURL: URL?) {
+    guard let url = ticketURL else { return }
+    _ = Darwin.unlink(url.path)
+  }
+
+  /// Scans `DATA_DIR/dispatch-queue/`, removes stale (>60s) or dead-PID zombie tickets,
+  /// and returns true if any *other* live queued waiter exists.
+  private static func scanOtherLiveDispatchWaiters(excluding excludedName: String?) -> Bool {
+    let dirPath = dispatchQueueDirPath()
+    let fm = FileManager.default
+    guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return false }
+    let now = Date().timeIntervalSince1970
+    var hasLiveOther = false
+
+    for name in entries {
+      let fullPath = dirPath + "/" + name
+      let attrs = try? fm.attributesOfItem(atPath: fullPath)
+      let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0.0
+      let fileAge = mtime > 0.0 ? (now - mtime) : dispatchQueueStaleSeconds + 1.0
+
+      if !name.hasSuffix(".wait") {
+        if fileAge > dispatchQueueStaleSeconds {
+          _ = Darwin.unlink(fullPath)
+        }
+        continue
+      }
+
+      if let excluded = excludedName, name == excluded {
+        continue
+      }
+
+      var ticketTs = mtime
+      var ticketPid = parsePidFromTicketName(name)
+      if let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let ts = obj["ts"] as? Double {
+          ticketTs = ts
+        } else if let tsNum = obj["ts"] as? NSNumber {
+          ticketTs = tsNum.doubleValue
+        }
+        if ticketPid == nil {
+          if let p = obj["pid"] as? Int, p > 0 {
+            ticketPid = pid_t(p)
+          } else if let pNum = obj["pid"] as? NSNumber, pNum.int32Value > 0 {
+            ticketPid = pid_t(pNum.int32Value)
+          }
+        }
+      }
+
+      let age = ticketTs > 0.0 ? (now - ticketTs) : fileAge
+      let expired = age > dispatchQueueStaleSeconds || age < -dispatchQueueStaleSeconds
+      let alive = ticketPid.map { isProcessAlive($0) } ?? false
+
+      if expired || !alive {
+        _ = Darwin.unlink(fullPath)
+        continue
+      }
+
+      hasLiveOther = true
+    }
+
+    return hasLiveOther
+  }
+
+  /// Polls up to ~150ms for a back-to-back serial shell command or concurrent MCP waiter.
+  /// Exits immediately as soon as a live waiter is detected.
+  private static func hasLiveDispatchWaiter(
+    excluding excludedName: String?,
+    spinMs: Int = dispatchQueueHandoffSpinMs
+  ) -> Bool {
+    if scanOtherLiveDispatchWaiters(excluding: excludedName) {
+      return true
+    }
+    guard spinMs > 0 else { return false }
+    let deadline = Date().addingTimeInterval(Double(spinMs) / 1000.0)
+    while Date() < deadline {
+      usleep(dispatchQueueHandoffPollUs)
+      if scanOtherLiveDispatchWaiters(excluding: excludedName) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func serializeSavedView(_ view: SavedGeminiView) -> [String: Any] {
+    switch view {
+    case .connectors:
+      return ["kind": "connectors"]
+    case .newChat:
+      return ["kind": "new_chat"]
+    case .conversation(let id):
+      return ["kind": "conversation", "id": id]
+    case .unknown:
+      return ["kind": "unknown"]
+    }
+  }
+
+  private static func deserializeSavedView(_ raw: Any?) -> SavedGeminiView? {
+    guard let dict = raw as? [String: Any],
+          let kind = dict["kind"] as? String else {
+      return nil
+    }
+    switch kind {
+    case "connectors":
+      return .connectors
+    case "new_chat":
+      return .newChat
+    case "conversation":
+      guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
+      return .conversation(id: id)
+    case "unknown":
+      return .unknown
+    default:
+      return nil
+    }
+  }
+
+  private static func clearDispatchSavedView() {
+    _ = Darwin.unlink(dispatchSavedViewFilePath())
+  }
+
+  private static func acquireOrReuseDispatchSavedView(window: AXUIElement, pid: pid_t) -> SavedGeminiView {
+    let dataDir = resolveDataDir()
+    let path = dispatchSavedViewFilePath()
+    let now = Date().timeIntervalSince1970
+
+    if FileManager.default.fileExists(atPath: path) {
+      var reused: SavedGeminiView? = nil
+      if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let view = deserializeSavedView(obj["saved_view"]),
+         let windowPidNum = obj["window_pid"] as? NSNumber,
+         let tsNum = obj["ts"] as? NSNumber {
+        let savedPid = pid_t(windowPidNum.int32Value)
+        let age = now - tsNum.doubleValue
+        if savedPid == pid && age >= -5.0 && age < dispatchSavedViewMaxAgeSeconds {
+          reused = view
+        }
+      }
+      if let valid = reused {
+        return valid
+      }
+      // Corrupt, unparseable, expired, or window PID mismatch: unlink and re-capture.
+      clearDispatchSavedView()
+    }
+
+    let captured = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+    let payload: [String: Any] = [
+      "saved_view": serializeSavedView(captured),
+      "ts": now,
+      "window_pid": Int(pid)
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+      _ = writePrivateAtomic(
+        data: data,
+        to: URL(fileURLWithPath: path),
+        in: dataDir,
+        tmpPrefix: ".dispatch-saved-view"
+      )
+    }
+    return captured
+  }
+
   // MARK: - Core Operations
 
   static func dispatch(
@@ -343,6 +575,9 @@ enum AgentDispatcher {
         message: "Gemini Mac App is not running or has no open window"
       )
     }
+    let queueTicket = registerDispatchQueueTicket()
+    defer { removeDispatchQueueTicket(queueTicket) }
+
     guard UiAutomationLock.shared.acquire(timeout: 20.0) else {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",
@@ -352,7 +587,7 @@ enum AgentDispatcher {
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
-    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    let savedView = acquireOrReuseDispatchSavedView(window: window, pid: pid)
 
     // Ensure sidebar is visible long enough to snapshot existingIds and capture the new conv_id.
     var didExpandSidebar = false
@@ -363,8 +598,14 @@ enum AgentDispatcher {
     }
 
     defer {
-      AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
-      if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
+      // Drop our own ticket before scanning so we hand off only to other live waiters.
+      removeDispatchQueueTicket(queueTicket)
+      let hasNextWaiter = hasLiveDispatchWaiter(excluding: queueTicket?.lastPathComponent)
+      if !hasNextWaiter {
+        AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+        clearDispatchSavedView()
+      }
+      if !hasNextWaiter, didExpandSidebar, AXSupport.isSidebarVisible(in: window),
          let toggle = AXSupport.findById("sidebar_toggle", in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
@@ -500,16 +741,19 @@ enum AgentDispatcher {
     guard convId.hasPrefix("sidebar.conversation.") else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Invalid conv_id")
     }
-    guard let (_, _, window) = findGeminiMainWindow() else {
+    guard let (pid, _, window) = findGeminiMainWindow() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
+    let queueTicket = registerDispatchQueueTicket()
+    defer { removeDispatchQueueTicket(queueTicket) }
+
     guard UiAutomationLock.shared.acquire(timeout: 20.0) else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
     }
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
-    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    let savedView = acquireOrReuseDispatchSavedView(window: window, pid: pid)
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
@@ -517,8 +761,14 @@ enum AgentDispatcher {
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
     }
     defer {
-      AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
-      if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
+      // Drop our own ticket before scanning so we hand off only to other live waiters.
+      removeDispatchQueueTicket(queueTicket)
+      let hasNextWaiter = hasLiveDispatchWaiter(excluding: queueTicket?.lastPathComponent)
+      if !hasNextWaiter {
+        AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+        clearDispatchSavedView()
+      }
+      if !hasNextWaiter, didExpandSidebar, AXSupport.isSidebarVisible(in: window),
          let toggle = AXSupport.findById("sidebar_toggle", in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
@@ -598,6 +848,278 @@ enum AgentDispatcher {
     return AgentActionResult(ok: true, conv_id: convId, status: "idle", message: "No active generation to stop")
   }
 
+  // MARK: - Anti-Disturbance Gates & Human Adoption
+
+  private static let mediaOrMeetingBundleIds: Set<String> = [
+    "com.google.Chrome",
+    "com.apple.Safari",
+    "company.thebrowser.Browser",
+    "org.mozilla.firefox",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "com.vivaldi.Vivaldi",
+    "com.colliderli.iina",
+    "org.videolan.vlc",
+    "com.apple.QuickTimePlayerX",
+    "com.firecore.infuse",
+    "com.tencent.meeting",
+    "us.zoom.xos",
+    "com.microsoft.teams2",
+    "com.electron.lark",
+    "com.bytedance.feishu",
+    "com.alibaba.DingTalkMac",
+    "tv.danmaku.bili",
+  ]
+
+  private static let mediaOrMeetingBundleSegments: Set<String> = [
+    "chrome", "safari", "firefox", "edge", "brave", "arc",
+    "iina", "vlc", "quicktime", "meeting", "zoom", "teams",
+    "feishu", "lark", "bilibili", "youtube",
+  ]
+
+  private static func resolveDataDir() -> String {
+    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+      return custom
+    }
+    return NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
+  }
+
+  private static func readCleanupIdleSeconds() -> Double {
+    let defaultIdle = 180.0
+    let configPath = resolveDataDir() + "/agent-config.json"
+    guard let cfgData = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+          let cfgObj = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any],
+          let raw = cfgObj["cleanup_idle_seconds"] else {
+      return defaultIdle
+    }
+    guard let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+      return defaultIdle
+    }
+    let val = num.doubleValue
+    guard val.isFinite, val >= 0 else {
+      return defaultIdle
+    }
+    return val
+  }
+
+  private static func isScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+      return false
+    }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+      return locked
+    }
+    if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+      return num.boolValue
+    }
+    return false
+  }
+
+  private static func isDefaultAudioOutputRunning() -> Bool {
+    var deviceID = AudioObjectID(kAudioObjectUnknown)
+    var deviceSize = UInt32(MemoryLayout<AudioObjectID>.size)
+    var defaultOutputAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    let devStatus = AudioObjectGetPropertyData(
+      AudioObjectID(kAudioObjectSystemObject),
+      &defaultOutputAddr,
+      0,
+      nil,
+      &deviceSize,
+      &deviceID
+    )
+    guard devStatus == noErr, deviceID != AudioObjectID(kAudioObjectUnknown) else {
+      return false
+    }
+    var isRunning: UInt32 = 0
+    var runningSize = UInt32(MemoryLayout<UInt32>.size)
+    var runningAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    let runStatus = AudioObjectGetPropertyData(
+      deviceID,
+      &runningAddr,
+      0,
+      nil,
+      &runningSize,
+      &isRunning
+    )
+    guard runStatus == noErr else {
+      return false
+    }
+    return isRunning != 0
+  }
+
+  private static func isMediaOrMeetingBundle(_ bundleId: String) -> Bool {
+    if mediaOrMeetingBundleIds.contains(bundleId) {
+      return true
+    }
+    let segments = bundleId.lowercased().split(separator: ".")
+    return segments.contains { mediaOrMeetingBundleSegments.contains(String($0)) }
+  }
+
+  private static func isFrontmostAppFullscreen(pid: pid_t) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]] else {
+      return false
+    }
+    var bestRect: CGRect? = nil
+    var bestArea: CGFloat = 0
+    for info in list {
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid else { continue }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            let rect = CGRect(dictionaryRepresentation: boundsDict),
+            rect.width > 100, rect.height > 100 else { continue }
+      let area = rect.width * rect.height
+      if area > bestArea {
+        bestArea = area
+        bestRect = rect
+      }
+    }
+    guard let winRect = bestRect else { return false }
+    let screenFrames: [CGRect] = AXSupport.runOnMainSync {
+      NSScreen.screens.map { $0.frame }
+    }
+    guard let primaryHeight = screenFrames.first(where: { $0.origin == .zero })?.height ?? screenFrames.first?.height else { return false }
+    let winCenter = CGPoint(x: winRect.midX, y: winRect.midY)
+    for sf in screenFrames {
+      // Convert AppKit bottom-left frame to Quartz top-left coordinates for screen matching.
+      let quartzFrame = CGRect(
+        x: sf.minX,
+        y: primaryHeight - sf.maxY,
+        width: sf.width,
+        height: sf.height
+      )
+      if quartzFrame.contains(winCenter) {
+        return abs(winRect.width - sf.width) <= 6.0 && abs(winRect.height - sf.height) <= 6.0
+      }
+    }
+    return false
+  }
+
+  /// 4-layer anti-disturbance gate for background context-menu deletion.
+  /// Returns `(status, message)` when blocked, or `nil` when safe to proceed.
+  static func checkBackgroundDeleteAllowed(
+    geminiPid: pid_t? = nil,
+    minIdleSeconds: Double? = nil
+  ) -> (status: String, message: String)? {
+    if isScreenLocked() {
+      return ("skipped_locked", "Screen is locked; deferred background delete")
+    }
+    let frontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
+    if let front = frontApp {
+      if let gPid = geminiPid, front.processIdentifier == gPid {
+        return ("skipped_foreground", "Gemini is frontmost; deferred background delete")
+      }
+      if front.bundleIdentifier == "com.google.GeminiMacOS" {
+        return ("skipped_foreground", "Gemini is frontmost; deferred background delete")
+      }
+    }
+    let effectiveMinIdle = minIdleSeconds ?? readCleanupIdleSeconds()
+    if effectiveMinIdle > 0 {
+      let idleSeconds = CGEventSource.secondsSinceLastEventType(
+        .combinedSessionState,
+        eventType: CGEventType(rawValue: ~0)!
+      )
+      if idleSeconds < effectiveMinIdle {
+        return (
+          "skipped_user_active",
+          String(format: "User active (idle %.1fs < %.1fs); deferred background delete", idleSeconds, effectiveMinIdle)
+        )
+      }
+      if let front = frontApp {
+        if isFrontmostAppFullscreen(pid: front.processIdentifier) {
+          return ("skipped_fullscreen", "Frontmost app is fullscreen; deferred background delete")
+        }
+        if let bundleId = front.bundleIdentifier,
+           isMediaOrMeetingBundle(bundleId),
+           isDefaultAudioOutputRunning() {
+          return ("skipped_media_active", "Audio active in \(bundleId); deferred background delete")
+        }
+      }
+    }
+    return nil
+  }
+
+  private static func restorePreviousFrontAppIfStolen(_ prevFrontApp: NSRunningApplication?) {
+    guard let prev = prevFrontApp, !prev.isTerminated else { return }
+    AXSupport.runOnMainSync {
+      guard !prev.isTerminated,
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.GeminiMacOS" else {
+        return
+      }
+      _ = prev.activate()
+    }
+  }
+
+  private static func isConversationHumanAdopted(convId: String) -> Bool {
+    let tasksPath = resolveDataDir() + "/agent-tasks.json"
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tasks = root["tasks"] as? [String: [String: Any]] else {
+      return false
+    }
+    for (_, entry) in tasks {
+      guard (entry["status"] as? String) != "cleaned" else { continue }
+      guard (entry["conv_id"] as? String) == convId else { continue }
+      if (entry["human_adopted"] as? Bool) == true {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Thread-safe adoption marker when a human sends a message inside a tracked subagent conversation.
+  /// Acquires ONLY `agent-tasks.lock` — never call while holding `UiAutomationLock`.
+  static func adoptConversationIfTracked(convId: String) {
+    guard !convId.isEmpty else { return }
+    let dataDir = resolveDataDir()
+    let tasksPath = dataDir + "/agent-tasks.json"
+    guard FileManager.default.fileExists(atPath: tasksPath) else { return }
+
+    let lockPath = dataDir + "/agent-tasks.lock"
+    let lockFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard lockFd >= 0 else { return }
+    defer {
+      _ = flock(lockFd, LOCK_UN)
+      close(lockFd)
+    }
+    guard flock(lockFd, LOCK_EX) == 0 else { return }
+
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          var root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          var tasks = root["tasks"] as? [String: [String: Any]] else {
+      return
+    }
+    var changed = false
+    for (tid, var entry) in tasks {
+      guard (entry["status"] as? String) != "cleaned" else { continue }
+      guard (entry["conv_id"] as? String) == convId else { continue }
+      guard (entry["human_adopted"] as? Bool) != true else { continue }
+      entry["human_adopted"] = true
+      entry["cleanup_policy"] = "keep"
+      entry["delete_after"] = NSNull()
+      tasks[tid] = entry
+      changed = true
+      fputs("[\(ts())] [agent-adopt] user took over conv=\(convId) task=\(tid) -> policy=keep\n", stderr)
+    }
+    guard changed else { return }
+    root["tasks"] = tasks
+    guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) else {
+      return
+    }
+    writePrivateAtomic(data: out, to: URL(fileURLWithPath: tasksPath), in: dataDir)
+  }
+
   /// Delete a single sidebar conversation by exact `sidebar.conversation.c_...` identifier via AXShowMenu.
   /// Safety invariants:
   /// - Rejects any non-`sidebar.conversation.` identifier (never fuzzy-matches by title).
@@ -606,7 +1128,10 @@ enum AgentDispatcher {
     convId: String,
     allowSelected: Bool = false,
     allowForeground: Bool = false,
-    acquireLock: Bool = true
+    acquireLock: Bool = true,
+    respectIdle: Bool = false,
+    restoreViewAfterDelete: Bool = true,
+    restoreFrontAppAfterDelete: Bool = true
   ) -> AgentActionResult {
     guard AXIsProcessTrusted() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Accessibility not trusted")
@@ -614,10 +1139,22 @@ enum AgentDispatcher {
     guard convId.hasPrefix("sidebar.conversation."), convId.count > "sidebar.conversation.".count else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Refused invalid conv_id")
     }
+    if !allowForeground && isConversationHumanAdopted(convId: convId) {
+      return AgentActionResult(
+        ok: false,
+        conv_id: convId,
+        status: "skipped_adopted",
+        message: "Conversation adopted by user; refused background delete"
+      )
+    }
     guard let (pid, _, window) = findGeminiMainWindow() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
-    if !allowForeground && !allowSelected {
+    if respectIdle && !allowForeground {
+      if let blocked = checkBackgroundDeleteAllowed(geminiPid: pid) {
+        return AgentActionResult(ok: false, conv_id: convId, status: blocked.status, message: blocked.message)
+      }
+    } else if !allowForeground && !allowSelected {
       let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
       if frontPid == pid {
         return AgentActionResult(
@@ -636,8 +1173,12 @@ enum AgentDispatcher {
     defer {
       if acquireLock { UiAutomationLock.shared.release() }
     }
-    // Re-check foreground after acquiring lock to avoid TOCTOU interruption.
-    if !allowForeground && !allowSelected {
+    // Re-check gate/foreground after acquiring lock to avoid TOCTOU interruption.
+    if respectIdle && !allowForeground {
+      if let blocked = checkBackgroundDeleteAllowed(geminiPid: pid) {
+        return AgentActionResult(ok: false, conv_id: convId, status: blocked.status, message: blocked.message)
+      }
+    } else if !allowForeground && !allowSelected {
       let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
       if frontPid == pid {
         return AgentActionResult(
@@ -719,6 +1260,19 @@ enum AgentDispatcher {
       }
     }
 
+    let prevFrontApp: NSRunningApplication? = restoreFrontAppAfterDelete ? AXSupport.runOnMainSync {
+      guard let app = NSWorkspace.shared.frontmostApplication,
+            app.bundleIdentifier != "com.google.GeminiMacOS" else {
+        return nil
+      }
+      return app
+    } : nil
+    defer {
+      if restoreFrontAppAfterDelete {
+        restorePreviousFrontAppIfStolen(prevFrontApp)
+      }
+    }
+
     let preExistingMenuWinNumbers = currentPopupWindowNumbers(pid: pid)
 
     // Trigger native context menu on the exact sidebar conversation button (retry once on transient -25204).
@@ -750,7 +1304,7 @@ enum AgentDispatcher {
     // Locate the newly opened popup NSMenu (layer >= 100, near targetBtn) via AXUIElementCopyElementAtPosition
     // so we strictly inspect only this conversation's context menu and never touch the top menu bar.
     var openedMenu: AXUIElement? = nil
-    let deleteMenuItem = AXSupport.waitFor(timeout: 2.0, pollMs: 70) { () -> AXUIElement? in
+    let deleteMenuItem = AXSupport.waitFor(timeout: 2.0, pollMs: 35) { () -> AXUIElement? in
       guard let menu = findOpenContextMenu(
         pid: pid,
         axApp: axApp,
@@ -797,7 +1351,7 @@ enum AgentDispatcher {
     let confirmDeadline = Date().addingTimeInterval(2.5)
     var confirmedSheet = false
     while Date() < confirmDeadline {
-      usleep(90_000)
+      usleep(35_000)
       if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
         break
       }
@@ -813,7 +1367,7 @@ enum AgentDispatcher {
       }
     }
 
-    let gone = AXSupport.waitFor(timeout: 2.5, pollMs: 100) { () -> Bool? in
+    let gone = AXSupport.waitFor(timeout: 2.5, pollMs: 50) { () -> Bool? in
       findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil ? true : nil
     } ?? false
 
@@ -838,7 +1392,7 @@ enum AgentDispatcher {
       }
     }
 
-    if case .conversation(let origId) = savedView, origId != convId {
+    if restoreViewAfterDelete, case .conversation(let origId) = savedView, origId != convId {
       AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
     }
 
@@ -1068,6 +1622,7 @@ enum AgentDispatcher {
       let terminalStatuses: Set<String> = ["completed", "failed", "timed_out", "cancelled"]
 
       func isEntryDue(_ entry: [String: Any], now: Double) -> Bool {
+        if (entry["human_adopted"] as? Bool) == true { return false }
         guard let status = entry["status"] as? String, terminalStatuses.contains(status) else { return false }
         if entry["cleaned_at"] != nil && !(entry["cleaned_at"] is NSNull) { return false }
         guard let policy = entry["cleanup_policy"] as? String, policy != "keep" else { return false }
@@ -1109,28 +1664,73 @@ enum AgentDispatcher {
 
       // Keep UiAutomationLock strictly scoped to UI deletion — release it BEFORE acquiring agent-tasks.lock.
       var cleanedIds: [String] = []
-      if !dueTasks.isEmpty, UiAutomationLock.shared.acquire(timeout: 3.0) {
-        defer { UiAutomationLock.shared.release() }
-        for item in dueTasks.prefix(5) {
-          var shouldStop = false
-          autoreleasepool {
-            // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
-            let freshDue = snapshotDueAndPrunable().due
-            guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
-              return
-            }
-            let res = deleteConversation(convId: item.convId, allowSelected: false, allowForeground: false, acquireLock: false)
-            if res.ok && (res.status == "deleted" || res.status == "already_gone") {
-              cleanedIds.append(item.taskId)
-              fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
-            } else if res.status == "skipped_foreground" {
-              fputs("[\(ts())] [agent-gc] paused pass (Gemini became frontmost)\n", stderr)
-              shouldStop = true
-            } else if res.status == "skipped_selected" {
-              fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (currently selected)\n", stderr)
-            }
+      if !dueTasks.isEmpty {
+        if let blocked = checkBackgroundDeleteAllowed() {
+          fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status))\n", stderr)
+        } else if UiAutomationLock.shared.acquire(timeout: 3.0) {
+          defer { UiAutomationLock.shared.release() }
+          let batchWindow = findGeminiMainWindow()?.window
+          let batchSavedView: SavedGeminiView? = batchWindow.map {
+            AXSupport.captureActiveViewWithoutTogglingSidebar(window: $0)
           }
-          if shouldStop { break }
+          let batchPrevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app.bundleIdentifier != "com.google.GeminiMacOS" else {
+              return nil
+            }
+            return app
+          }
+          var attemptedUiDelete = false
+          var deletedConvIds: Set<String> = []
+          defer {
+            if attemptedUiDelete,
+               let win = batchWindow,
+               let saved = batchSavedView,
+               case .conversation(let origId) = saved,
+               !deletedConvIds.contains(origId) {
+              AXSupport.restoreActiveViewInBackground(window: win, saved: saved)
+            }
+            restorePreviousFrontAppIfStolen(batchPrevFrontApp)
+          }
+          for item in dueTasks.prefix(5) {
+            var shouldStop = false
+            autoreleasepool {
+              // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
+              let freshDue = snapshotDueAndPrunable().due
+              guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
+                return
+              }
+              let res = deleteConversation(
+                convId: item.convId,
+                allowSelected: false,
+                allowForeground: false,
+                acquireLock: false,
+                respectIdle: true,
+                restoreViewAfterDelete: false,
+                restoreFrontAppAfterDelete: false
+              )
+              if res.status != "skipped_selected"
+                  && res.status != "skipped_adopted"
+                  && !res.status.hasPrefix("skipped_")
+                  && res.status != "already_gone"
+                  && res.status != "not_visible" {
+                attemptedUiDelete = true
+              }
+              if res.ok && res.status == "deleted" {
+                deletedConvIds.insert(item.convId)
+              }
+              if res.ok && (res.status == "deleted" || res.status == "already_gone") {
+                cleanedIds.append(item.taskId)
+                fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
+              } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
+                fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
+                shouldStop = true
+              } else if res.status == "skipped_selected" || res.status == "skipped_adopted" {
+                fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (\(res.status))\n", stderr)
+              }
+            }
+            if shouldStop { break }
+          }
         }
       }
 
@@ -1145,10 +1745,16 @@ enum AgentDispatcher {
     }
   }
 
-  private static func writePrivateAtomic(data: Data, to dstURL: URL, in dirPath: String) {
-    let tmpPath = dirPath + "/.agent-tasks.\(getpid()).\(UUID().uuidString).tmp"
+  @discardableResult
+  private static func writePrivateAtomic(
+    data: Data,
+    to dstURL: URL,
+    in dirPath: String,
+    tmpPrefix: String = ".agent-tasks"
+  ) -> Bool {
+    let tmpPath = dirPath + "/\(tmpPrefix).\(getpid()).\(UUID().uuidString).tmp"
     let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { return }
+    guard fd >= 0 else { return false }
     let writeOk: Bool = data.withUnsafeBytes { buf in
       guard let base = buf.baseAddress else { return true }
       var remaining = buf.count
@@ -1168,11 +1774,13 @@ enum AgentDispatcher {
     Darwin.close(fd)
     guard writeOk else {
       _ = Darwin.unlink(tmpPath)
-      return
+      return false
     }
     if Darwin.rename(tmpPath, dstURL.path) != 0 {
       _ = Darwin.unlink(tmpPath)
+      return false
     }
+    return true
   }
 
   private static func pruneCleanedTasksLocked(
@@ -1355,11 +1963,13 @@ func runAgentDeleteMode(args: [String]) -> Never {
   let convId = parseFlagValue(args, flag: "--conv-id") ?? ""
   let allowSelected = args.contains("--allow-selected")
   let allowForeground = args.contains("--allow-foreground")
+  let respectIdle = args.contains("--respect-idle")
   let res = AgentDispatcher.deleteConversation(
     convId: convId,
     allowSelected: allowSelected,
     allowForeground: allowForeground,
-    acquireLock: true
+    acquireLock: true,
+    respectIdle: respectIdle
   )
   emitJsonResult(res, resultFile: resultFile)
   exit(res.ok ? 0 : 1)

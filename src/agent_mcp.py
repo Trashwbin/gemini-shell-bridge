@@ -151,6 +151,7 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "close",
             "description": (
                 "Stop a subagent (if still running) and immediately delete its temporary conversation from the Gemini sidebar. "
+                "Automatically skips user-adopted conversations (use CLI `--force` to override). "
                 "Call promptly once results are reviewed and no follow-up is needed; preserves on-disk `result.md` "
                 "by default unless `purge_files` is true."
             ),
@@ -175,7 +176,7 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "cleanup",
             "description": (
                 "Batch delete finished or expired temporary `gsb agent` sidebar conversations "
-                "(strictly limited to ledger-tracked conversations; never touches user or currently selected chats). "
+                "(strictly limited to ledger-tracked conversations; automatically skips user-adopted chats and defers cleanup during foreground/video/active periods). "
                 "Use `all_done=true` after a parallel batch completes."
             ),
             "inputSchema": {

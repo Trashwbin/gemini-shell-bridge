@@ -157,6 +157,9 @@ final class ApproverEngine {
 
     sendInterceptor.onUserSentInConversation = { [weak self] cid in
       self?.unparkConversationOnUserInteraction(cid, reason: "user_sent")
+      self?.bgSweepQueue.async {
+        AgentDispatcher.adoptConversationIfTracked(convId: cid)
+      }
     }
 
     let nc = NSWorkspace.shared.notificationCenter
@@ -332,8 +335,8 @@ final class ApproverEngine {
     }
   }
 
-  /// L3 background GC: every 5 minutes (only when Gemini is NOT frontmost), silently delete expired
-  /// terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
+  /// L3 background GC: every 60 seconds (only when Gemini is NOT frontmost and anti-disturbance gates pass),
+  /// silently delete expired terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
   private func maybeRunAgentGc(livePids: [pid_t]) {
     guard !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
     if sendInterceptor.cachedFrontmostState().geminiFrontmost {
@@ -345,7 +348,7 @@ final class ApproverEngine {
        let parsed = Double(raw), parsed >= 10.0 {
       interval = parsed
     } else {
-      interval = 300.0
+      interval = 60.0
     }
     guard now.timeIntervalSince(lastAgentGc) >= interval else { return }
     lastAgentGc = now

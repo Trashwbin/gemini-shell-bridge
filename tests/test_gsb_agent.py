@@ -642,5 +642,380 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertNotIn("NOISY_TEXT", buf.getvalue())
 
 
+    def test_cleanup_idle_seconds_config_and_cli(self) -> None:
+        self.assertEqual(agent_runner.DEFAULT_AGENT_CONFIG["cleanup_idle_seconds"], 180)
+        cfg = agent_runner.load_agent_config()
+        self.assertEqual(cfg["cleanup_idle_seconds"], 180)
+
+        # Valid updates via update_agent_config (including 0 to disable idle gating).
+        self.assertEqual(agent_runner.update_agent_config({"cleanup_idle_seconds": 45})["cleanup_idle_seconds"], 45)
+        self.assertEqual(agent_runner.update_agent_config({"cleanup_idle_seconds": 0})["cleanup_idle_seconds"], 0)
+        self.assertEqual(agent_runner.load_agent_config()["cleanup_idle_seconds"], 0)
+
+        # Invalid updates must raise ValueError.
+        for bad in (-1, True, False, "abc", 1.5):
+            with self.assertRaises(ValueError):
+                agent_runner.update_agent_config({"cleanup_idle_seconds": bad})
+
+        # CLI `gsb agent config --idle-seconds` updates and displays value.
+        from contextlib import redirect_stdout
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc = cli.main(["agent", "config", "--idle-seconds", "15", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf_json.getvalue())["cleanup_idle_seconds"], 15)
+
+        buf_txt = io.StringIO()
+        with redirect_stdout(buf_txt):
+            rc2 = cli.main(["agent", "config"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("idle_seconds    : 15s", buf_txt.getvalue())
+
+    def test_monitor_after_done_respect_idle_and_deferred_statuses(self) -> None:
+        now = time.time()
+        agent_runner.update_agent_config({"cleanup_idle_seconds": 30})
+
+        def _seed(tid: str, cid: str) -> Path:
+            tdir = agent_runner.ensure_task_dir(tid)
+            rpath = tdir / "result.md"
+            rpath.write_text("status: ok\nDone!\nDONE\n", encoding="utf-8")
+            agent_runner.mutate_ledger(
+                lambda tasks: tasks.__setitem__(
+                    tid,
+                    {
+                        "task_id": tid,
+                        "conv_id": cid,
+                        "status": "running",
+                        "cleanup_policy": "after_done",
+                        "timeout_min": 5,
+                        "created_at": now - 5,
+                        "last_active_at": now - 5,
+                        "finished_at": None,
+                        "delete_after": None,
+                        "cleaned_at": None,
+                        "result_path": str(rpath),
+                        "runner_pid": os.getpid(),
+                    },
+                )
+            )
+            return tdir
+
+        for tid, deferred_status in (
+            ("t_def_user", "skipped_user_active"),
+            ("t_def_media", "skipped_media_active"),
+        ):
+            _seed(tid, f"sidebar.conversation.c_{tid}")
+            seen_args: list[list[str]] = []
+
+            def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0, st: str = deferred_status) -> dict:
+                self.assertEqual(subcmd, "agent-delete")
+                seen_args.append(list(extra_args))
+                return {"ok": False, "status": st, "message": st}
+
+            t_before = time.time()
+            with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+                 mock.patch("os.path.isfile", return_value=False):
+                rc = agent_runner.run_monitor(tid)
+            t_after = time.time()
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_args), 1)
+            self.assertIn("--respect-idle", seen_args[0])
+            entry = agent_runner.load_ledger()["tasks"][tid]
+            self.assertEqual(entry["status"], "completed")
+            self.assertIsNone(entry.get("error"))
+            self.assertIsNone(entry.get("cleaned_at"))
+            self.assertIsNotNone(entry.get("delete_after"))
+            self.assertGreaterEqual(entry["delete_after"], t_before - 1.0)
+            self.assertLessEqual(entry["delete_after"], t_after + 1.0)
+
+        # When cleanup_idle_seconds == 0, --respect-idle must NOT be passed.
+        agent_runner.update_agent_config({"cleanup_idle_seconds": 0})
+        _seed("t_idle_off", "sidebar.conversation.c_idle_off")
+        seen_off: list[list[str]] = []
+
+        def fake_ax_off(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            seen_off.append(list(extra_args))
+            return {"ok": True, "status": "deleted", "message": "deleted"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax_off), \
+             mock.patch("os.path.isfile", return_value=False):
+            rc_off = agent_runner.run_monitor("t_idle_off")
+        self.assertEqual(rc_off, 0)
+        self.assertEqual(len(seen_off), 1)
+        self.assertNotIn("--respect-idle", seen_off[0])
+        self.assertEqual(agent_runner.load_ledger()["tasks"]["t_idle_off"]["status"], "cleaned")
+
+    def test_human_adopted_guards_and_status_output(self) -> None:
+        now = time.time()
+        tdir_mon = agent_runner.ensure_task_dir("t_ad_mon")
+        rpath_mon = tdir_mon / "result.md"
+        rpath_mon.write_text("status: ok\nDone!\nDONE\n", encoding="utf-8")
+
+        def seed(tasks: dict) -> None:
+            tasks["t_ad_mon"] = {
+                "task_id": "t_ad_mon",
+                "conv_id": "sidebar.conversation.c_ad_mon",
+                "status": "running",
+                "cleanup_policy": "after_done",
+                "human_adopted": True,
+                "timeout_min": 5,
+                "created_at": now - 10,
+                "last_active_at": now - 10,
+                "finished_at": None,
+                "delete_after": None,
+                "cleaned_at": None,
+                "result_path": str(rpath_mon),
+                "runner_pid": os.getpid(),
+            }
+            tasks["t_ad_done"] = {
+                "task_id": "t_ad_done",
+                "conv_id": "sidebar.conversation.c_ad_done",
+                "status": "completed",
+                "cleanup_policy": "after_done",
+                "human_adopted": True,
+                "role": "Reviewer",
+                "created_at": now - 20,
+                "finished_at": now - 5,
+                "last_active_at": now - 5,
+                "delete_after": now - 1,
+                "cleaned_at": None,
+                "result_path": str(config.AGENT_TASKS_ROOT / "t_ad_done" / "result.md"),
+            }
+            tasks["t_normal_done"] = {
+                "task_id": "t_normal_done",
+                "conv_id": "sidebar.conversation.c_norm_done",
+                "status": "completed",
+                "cleanup_policy": "ttl:1m",
+                "created_at": now - 20,
+                "finished_at": now - 5,
+                "last_active_at": now - 5,
+                "delete_after": now - 1,
+                "cleaned_at": None,
+                "result_path": str(config.AGENT_TASKS_ROOT / "t_normal_done" / "result.md"),
+            }
+
+        agent_runner.mutate_ledger(seed)
+
+        # 1. _monitor must skip after_done deletion for adopted conversation.
+        with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax, \
+             mock.patch("os.path.isfile", return_value=False):
+            rc = agent_runner.run_monitor("t_ad_mon")
+        self.assertEqual(rc, 0)
+        mock_ax.assert_not_called()
+        self.assertEqual(agent_runner.load_ledger()["tasks"]["t_ad_mon"]["status"], "completed")
+
+        # 2. get_status() exposes human_adopted bool and CLI prints [adopted].
+        st_one = agent_runner.get_status(task_id="t_ad_done")
+        self.assertTrue(st_one["human_adopted"])
+        st_norm = agent_runner.get_status(task_id="t_normal_done")
+        self.assertFalse(st_norm["human_adopted"])
+        st_list = agent_runner.get_status()
+        by_id = {it["task_id"]: it for it in st_list["tasks"]}
+        self.assertTrue(by_id["t_ad_done"]["human_adopted"])
+        self.assertFalse(by_id["t_normal_done"]["human_adopted"])
+
+        from contextlib import redirect_stdout
+        buf_list = io.StringIO()
+        with redirect_stdout(buf_list):
+            self.assertEqual(cli.main(["agent", "status"]), 0)
+        self.assertIn("[adopted]", buf_list.getvalue())
+
+        buf_one = io.StringIO()
+        with redirect_stdout(buf_one):
+            self.assertEqual(cli.main(["agent", "status", "t_ad_done"]), 0)
+        self.assertIn("[adopted]", buf_one.getvalue())
+
+        # 3. cleanup_tasks(all_done=True) skips adopted entries as skipped_adopted.
+        deleted_cids: list[str] = []
+
+        def fake_del(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            cid = extra_args[extra_args.index("--conv-id") + 1]
+            deleted_cids.append(cid)
+            return {"ok": True, "conv_id": cid, "status": "deleted", "message": "deleted"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_del):
+            clean = agent_runner.cleanup_tasks(all_done=True)
+        self.assertTrue(clean["ok"])
+        self.assertEqual(clean["cleaned_count"], 1)
+        self.assertEqual(clean["skipped_count"], 2)  # t_ad_mon + t_ad_done
+        skipped_statuses = {item["task_id"]: item["delete_status"] for item in clean["skipped"]}
+        self.assertEqual(skipped_statuses["t_ad_mon"], "skipped_adopted")
+        self.assertEqual(skipped_statuses["t_ad_done"], "skipped_adopted")
+        self.assertEqual(deleted_cids, ["sidebar.conversation.c_norm_done"])
+
+        # 4. close_task(force=False) refuses adopted task; close_task(force=True) deletes it.
+        with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax2:
+            refused = agent_runner.close_task(task_id="t_ad_done", force=False)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["delete_status"], "skipped_adopted")
+        self.assertIn("force=True (--force)", refused["message"])
+        mock_ax2.assert_not_called()
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_del):
+            forced = agent_runner.close_task(task_id="t_ad_done", force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(forced["delete_status"], "deleted")
+        self.assertEqual(agent_runner.load_ledger()["tasks"]["t_ad_done"]["status"], "cleaned")
+
+    def test_adopted_status_alignment_and_zero_pollution(self) -> None:
+        now = time.time()
+
+        for suffix, swift_status in (
+            ("adopted", "skipped_adopted"),
+            ("human_adopted", "skipped_human_adopted"),
+        ):
+            mon_tid = f"t_mon_{suffix}"
+            cls_tid = f"t_cls_{suffix}"
+            cln_tid = f"t_cln_{suffix}"
+            tdir = agent_runner.ensure_task_dir(mon_tid)
+            meta_path = tdir / "meta.json"
+
+            def seed(tasks: dict, _mon=mon_tid, _cls=cls_tid, _cln=cln_tid) -> None:
+                tasks[_mon] = {
+                    "task_id": _mon,
+                    "conv_id": f"sidebar.conversation.{_mon}",
+                    "status": "running",
+                    "cleanup_policy": "after_done",
+                    "human_adopted": False,
+                    "created_at": now - 10,
+                    "last_active_at": now - 10,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(tdir / "result.md"),
+                    "runner_pid": os.getpid(),
+                }
+                tasks[_cls] = {
+                    "task_id": _cls,
+                    "conv_id": f"sidebar.conversation.{_cls}",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:1m",
+                    "human_adopted": False,
+                    "created_at": now - 20,
+                    "finished_at": now - 5,
+                    "last_active_at": now - 5,
+                    "delete_after": now - 1,
+                    "cleaned_at": None,
+                    "result_path": str(config.AGENT_TASKS_ROOT / _cls / "result.md"),
+                }
+                tasks[_cln] = {
+                    "task_id": _cln,
+                    "conv_id": f"sidebar.conversation.{_cln}",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:1m",
+                    "human_adopted": False,
+                    "created_at": now - 20,
+                    "finished_at": now - 5,
+                    "last_active_at": now - 5,
+                    "delete_after": now - 1,
+                    "cleaned_at": None,
+                    "result_path": str(config.AGENT_TASKS_ROOT / _cln / "result.md"),
+                }
+
+            agent_runner.mutate_ledger(seed)
+
+            # _finalize_monitor_terminal: must not set retry delete_after on adopted skip.
+            with mock.patch.object(
+                agent_runner,
+                "invoke_app_subcommand",
+                return_value={"ok": False, "status": swift_status, "message": "adopted"},
+            ):
+                agent_runner._finalize_monitor_terminal(
+                    task_id=mon_tid,
+                    conv_id=f"sidebar.conversation.{mon_tid}",
+                    meta_path=meta_path,
+                    on_done_cmd="",
+                    status="completed",
+                    outcome="ok",
+                )
+            mon_entry = agent_runner.load_ledger()["tasks"][mon_tid]
+            self.assertEqual(mon_entry["status"], "completed")
+            self.assertIsNone(mon_entry["delete_after"])
+            self.assertIsNone(mon_entry["cleaned_at"])
+
+            # close_task: normalizes to skipped_adopted and clears delete_after to None.
+            with mock.patch.object(
+                agent_runner,
+                "invoke_app_subcommand",
+                return_value={"ok": False, "status": swift_status, "message": "adopted"},
+            ):
+                closed = agent_runner.close_task(task_id=cls_tid)
+            self.assertFalse(closed["ok"])
+            self.assertEqual(closed["delete_status"], "skipped_adopted")
+            cls_entry = agent_runner.load_ledger()["tasks"][cls_tid]
+            self.assertIsNone(cls_entry["delete_after"])
+            self.assertIsNone(cls_entry["cleaned_at"])
+
+            # cleanup_tasks: routes adopted skip to skipped (normalized), never errors.
+            with mock.patch.object(
+                agent_runner,
+                "invoke_app_subcommand",
+                return_value={"ok": False, "status": swift_status, "message": "adopted"},
+            ):
+                clean = agent_runner.cleanup_tasks(all_done=True)
+            self.assertTrue(clean["ok"])
+            self.assertEqual(clean["error_count"], 0)
+            skipped_by_id = {item["task_id"]: item["delete_status"] for item in clean["skipped"]}
+            self.assertEqual(skipped_by_id[cln_tid], "skipped_adopted")
+            self.assertIsNone(agent_runner.load_ledger()["tasks"][cln_tid]["delete_after"])
+
+    def test_idle_seconds_rejects_non_finite_floats(self) -> None:
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                agent_runner.save_agent_config({"cleanup_idle_seconds": bad})
+
+    def test_finalize_task_completed_forces_none_delete_after_when_adopted(self) -> None:
+        now = time.time()
+        tid = "t_ad_fin_policy"
+        tid_mon = "t_ad_mon_policy"
+        tdir = agent_runner.ensure_task_dir(tid_mon)
+
+        def seed(tasks: dict) -> None:
+            tasks[tid] = {
+                "task_id": tid,
+                "conv_id": "sidebar.conversation.c_ad_fin_policy",
+                "status": "running",
+                "cleanup_policy": "ttl:1m",
+                "human_adopted": True,
+                "created_at": now - 10,
+                "last_active_at": now - 10,
+                "finished_at": None,
+                "delete_after": now + 60,
+                "cleaned_at": None,
+                "result_path": str(config.AGENT_TASKS_ROOT / tid / "result.md"),
+            }
+            tasks[tid_mon] = {
+                "task_id": tid_mon,
+                "conv_id": "sidebar.conversation.c_ad_mon_policy",
+                "status": "running",
+                "cleanup_policy": "ttl:1m",
+                "human_adopted": True,
+                "created_at": now - 10,
+                "last_active_at": now - 10,
+                "finished_at": None,
+                "delete_after": now + 60,
+                "cleaned_at": None,
+                "result_path": str(tdir / "result.md"),
+            }
+
+        agent_runner.mutate_ledger(seed)
+        done = agent_runner._finalize_task_completed(tid, "ok")
+        self.assertIsNotNone(done)
+        self.assertEqual(done["status"], "completed")
+        self.assertIsNone(done["delete_after"])
+        self.assertIsNone(agent_runner.load_ledger()["tasks"][tid]["delete_after"])
+
+        agent_runner._finalize_monitor_terminal(
+            task_id=tid_mon,
+            conv_id="sidebar.conversation.c_ad_mon_policy",
+            meta_path=tdir / "meta.json",
+            on_done_cmd="",
+            status="completed",
+            outcome="ok",
+        )
+        mon_entry = agent_runner.load_ledger()["tasks"][tid_mon]
+        self.assertEqual(mon_entry["status"], "completed")
+        self.assertIsNone(mon_entry["delete_after"])
+
 if __name__ == "__main__":
     unittest.main()

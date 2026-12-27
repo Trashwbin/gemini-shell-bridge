@@ -640,7 +640,17 @@ final class SendInterceptor {
     // Fast path ONLY after confirming focused composer, no IME/popover, and unchanged live convId.
     if cacheFresh, let g = geo, let cid = liveConvId, cid == g.activeConvId, !g.needsInjectionForActiveConv {
       if let onSent = onUserSentInConversation {
-        injectionQueue.async { onSent(cid) }
+        let sendEnabled: Bool
+        if g.sendButtonEnabled {
+          sendEnabled = true
+        } else if let btn = findSendButton(in: window, maxNodes: 140) {
+          sendEnabled = AXSupport.axEnabled(btn)
+        } else {
+          sendEnabled = false
+        }
+        if sendEnabled {
+          injectionQueue.async { onSent(cid) }
+        }
       }
       return false
     }
@@ -842,7 +852,10 @@ final class SendInterceptor {
         guard setErr == .success else {
           fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
           if let btn = initialBtn {
-            _ = AXSupport.press(btn)
+            let pressed = AXSupport.press(btn)
+            if pressed, let cid = convId {
+              self.onUserSentInConversation?(cid)
+            }
           }
           self.setInjecting(false)
           return
