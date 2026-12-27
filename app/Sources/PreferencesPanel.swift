@@ -174,6 +174,8 @@ private func makeRowSeparator() -> NSBox {
 
 private func makeFlexSpacer() -> NSView {
   let v = NSView()
+  v.translatesAutoresizingMaskIntoConstraints = false
+  v.heightAnchor.constraint(equalToConstant: 1).isActive = true
   v.setContentHuggingPriority(.defaultLow, for: .horizontal)
   v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
   return v
@@ -354,9 +356,18 @@ private final class GeneralTabView: NSView {
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
+    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
 
-    let mainStack = NSStackView(views: [permCard, behaviorCard, cliCard, NSView(), footerRow])
+    let vSpacer = NSView()
+    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    for fixed in [permCard, behaviorCard, cliCard, footerRow] {
+      fixed.setContentHuggingPriority(.required, for: .vertical)
+    }
+
+    let mainStack = NSStackView(views: [permCard, behaviorCard, cliCard, vSpacer, footerRow])
     mainStack.orientation = .vertical
+    mainStack.distribution = .fill
     mainStack.alignment = .leading
     mainStack.spacing = 12
     mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -769,9 +780,18 @@ private final class RemoteMcpTabView: NSView {
     let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
+    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
 
-    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, NSView(), footerRow])
+    let vSpacer = NSView()
+    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    for fixed in [cfMissingCard!, statusCard, cfgCard, footerRow] {
+      fixed.setContentHuggingPriority(.required, for: .vertical)
+    }
+
+    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, vSpacer, footerRow])
     mainStack.orientation = .vertical
+    mainStack.distribution = .fill
     mainStack.alignment = .leading
     mainStack.spacing = 12
     mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1281,6 +1301,7 @@ private final class PanelAlertBanner: NSView {
     row.orientation = .horizontal
     row.alignment = .centerY
     row.spacing = 8
+    row.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
     row.translatesAutoresizingMaskIntoConstraints = false
 
     let card = makeGlassCard(
@@ -1351,12 +1372,14 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   enum Tab: Int, CaseIterable {
     case general = 0
     case preregister = 1
-    case remote = 2
+    case sessions = 2
+    case remote = 3
 
     var title: String {
       switch self {
       case .general: return "通用"
       case .preregister: return "MCP 预注册"
+      case .sessions: return "会话管理"
       case .remote: return "远程终端"
       }
     }
@@ -1370,6 +1393,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private var sharedBanner: PanelAlertBanner!
   private var generalTab: GeneralTabView!
   private var preregisterTab: McpPreregisterTabView!
+  private var sessionTab: SessionManagerTabView!
   private var remoteTab: RemoteMcpTabView!
   private var currentTab: Tab = .general
 
@@ -1449,6 +1473,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     guard window != nil else { return }
     generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
     preregisterTab.reloadUI()
+    sessionTab.reloadUI()
     remoteTab.reloadUI()
     updateSharedBanner()
   }
@@ -1606,6 +1631,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
     let bodyStack = NSStackView(views: [sharedBanner, contentHost])
     bodyStack.orientation = .vertical
+    bodyStack.distribution = .fill
     bodyStack.alignment = .leading
     bodyStack.spacing = 10
     bodyStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1628,9 +1654,18 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         self?.window?.orderFrontRegardless()
       }
     )
+    sessionTab = SessionManagerTabView(
+      geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
+      onBanner: bannerCallback,
+      onRequestBringToFront: { [weak self] in
+        NSApp.activate()
+        self?.window?.makeKeyAndOrderFront(nil)
+        self?.window?.orderFrontRegardless()
+      }
+    )
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
 
-    for v in [generalTab!, preregisterTab!, remoteTab!] {
+    for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
       contentHost.addSubview(v)
       NSLayoutConstraint.activate([
@@ -1652,6 +1687,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       tabBar.topAnchor.constraint(equalTo: safeTopAnchor, constant: 10),
       tabBar.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
       tabBar.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+      tabBar.heightAnchor.constraint(equalToConstant: 34),
 
       bodyStack.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 12),
       bodyStack.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
@@ -1671,6 +1707,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     tabBar.setSelectedIndex(tab.rawValue, animated: animated)
     generalTab.isHidden = (tab != .general)
     preregisterTab.isHidden = (tab != .preregister)
+    sessionTab.isHidden = (tab != .sessions)
     remoteTab.isHidden = (tab != .remote)
     refreshAll(refreshAsync: refreshAsync)
   }

@@ -788,15 +788,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if axTrusted && autoPrefillEnabled { modes.append("MCP 预注册") }
     if axTrusted && autoApproveEnabled { modes.append("自动审批") }
     if remoteState != nil { modes.append("远程终端") }
-    let summary: String
-    if !modes.isEmpty {
-      summary = modes.joined(separator: " + ")
-    } else if !axTrusted {
-      summary = "待授权"
-    } else {
-      summary = "已暂停"
-    }
-    headerItem.title = "Gemini Shell Bridge · \(summary)"
+    headerItem.title = "Gemini Shell Bridge"
     statusItem.button?.toolTip = "Gemini Shell Bridge"
     if let btn = statusItem.button {
       btn.image = makeMenuBarTemplateIcon(active: !modes.isEmpty)

@@ -269,11 +269,14 @@ final class McpPreregisterTabView: NSView {
     modeSegment.controlSize = .small
 
     let topSpacer = NSView()
+    topSpacer.translatesAutoresizingMaskIntoConstraints = false
+    topSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
     topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
     let topRow = NSStackView(views: [enableLabel, enabledSwitch, topSpacer, modeSegment])
     topRow.orientation = .horizontal
     topRow.alignment = .centerY
     topRow.spacing = 8
+    topRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
     topRow.translatesAutoresizingMaskIntoConstraints = false
     let topCard = makeGlassCard(content: topRow)
 
@@ -288,6 +291,8 @@ final class McpPreregisterTabView: NSView {
     scanRemoteButton.toolTip = "从 Gemini「自定义 → 关联应用」拉取远端 MCP 列表"
 
     let hdrSpacer = NSView()
+    hdrSpacer.translatesAutoresizingMaskIntoConstraints = false
+    hdrSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
     hdrSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
     let listHeaderRow = NSStackView(views: [listTitle, hdrSpacer, scanRemoteButton])
     listHeaderRow.orientation = .horizontal
@@ -304,14 +309,34 @@ final class McpPreregisterTabView: NSView {
 
     let scroll = makeScrollContainer(documentStack: listStack)
 
-    let listCardStack = NSStackView(views: [listHeaderRow, makeSeparator(), scroll])
-    listCardStack.orientation = .vertical
-    listCardStack.alignment = .leading
-    listCardStack.spacing = 8
-    listCardStack.translatesAutoresizingMaskIntoConstraints = false
-    listHeaderRow.widthAnchor.constraint(equalTo: listCardStack.widthAnchor).isActive = true
-    scroll.widthAnchor.constraint(equalTo: listCardStack.widthAnchor).isActive = true
-    let listCard = makeGlassCard(content: listCardStack)
+    let listSep = makeSeparator()
+    listHeaderRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
+    listHeaderRow.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    listHeaderRow.setContentCompressionResistancePriority(.required, for: .vertical)
+    listSep.setContentHuggingPriority(.required, for: .vertical)
+    scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+    scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+    let listCardContent = NSView()
+    listCardContent.translatesAutoresizingMaskIntoConstraints = false
+    listCardContent.addSubview(listHeaderRow)
+    listCardContent.addSubview(listSep)
+    listCardContent.addSubview(scroll)
+    NSLayoutConstraint.activate([
+      listHeaderRow.topAnchor.constraint(equalTo: listCardContent.topAnchor),
+      listHeaderRow.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
+      listHeaderRow.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
+
+      listSep.topAnchor.constraint(equalTo: listHeaderRow.bottomAnchor, constant: 8),
+      listSep.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
+      listSep.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
+
+      scroll.topAnchor.constraint(equalTo: listSep.bottomAnchor, constant: 8),
+      scroll.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
+      scroll.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
+      scroll.bottomAnchor.constraint(equalTo: listCardContent.bottomAnchor),
+    ])
+    let listCard = makeGlassCard(content: listCardContent)
 
     // Manual add row
     customNameField = NSTextField(string: "")
@@ -326,6 +351,9 @@ final class McpPreregisterTabView: NSView {
     addRow.orientation = .horizontal
     addRow.alignment = .centerY
     addRow.spacing = 8
+    addRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
+    addRow.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    addRow.setContentCompressionResistancePriority(.required, for: .vertical)
     addRow.translatesAutoresizingMaskIntoConstraints = false
 
     // Compact footer: status only
@@ -333,35 +361,36 @@ final class McpPreregisterTabView: NSView {
     footerStatusLabel.font = NSFont.systemFont(ofSize: 11)
     footerStatusLabel.textColor = .secondaryLabelColor
     footerStatusLabel.lineBreakMode = .byTruncatingTail
+    footerStatusLabel.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    footerStatusLabel.setContentCompressionResistancePriority(.required, for: .vertical)
     footerStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    let footerRow = NSStackView(views: [footerStatusLabel, NSView()])
-    footerRow.orientation = .horizontal
-    footerRow.alignment = .centerY
-    footerRow.translatesAutoresizingMaskIntoConstraints = false
+    topCard.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    topCard.setContentCompressionResistancePriority(.required, for: .vertical)
+    listCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+    listCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-    let mainStack = NSStackView(views: [
-      topCard,
-      listCard,
-      addRow,
-      footerRow,
-    ])
-    mainStack.orientation = .vertical
-    mainStack.alignment = .leading
-    mainStack.spacing = 12
-    mainStack.translatesAutoresizingMaskIntoConstraints = false
-
-    addSubview(mainStack)
+    addSubview(topCard)
+    addSubview(listCard)
+    addSubview(addRow)
+    addSubview(footerStatusLabel)
     NSLayoutConstraint.activate([
-      mainStack.topAnchor.constraint(equalTo: topAnchor),
-      mainStack.leadingAnchor.constraint(equalTo: leadingAnchor),
-      mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
-      mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+      topCard.topAnchor.constraint(equalTo: topAnchor),
+      topCard.leadingAnchor.constraint(equalTo: leadingAnchor),
+      topCard.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-      topCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      listCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      addRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      listCard.topAnchor.constraint(equalTo: topCard.bottomAnchor, constant: 12),
+      listCard.leadingAnchor.constraint(equalTo: leadingAnchor),
+      listCard.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+      addRow.topAnchor.constraint(equalTo: listCard.bottomAnchor, constant: 12),
+      addRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+      addRow.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+      footerStatusLabel.topAnchor.constraint(equalTo: addRow.bottomAnchor, constant: 10),
+      footerStatusLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+      footerStatusLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
+      footerStatusLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
     ])
   }
 
@@ -476,8 +505,13 @@ final class McpPreregisterTabView: NSView {
       check.state = isOn ? .on : .off
       check.identifier = NSUserInterfaceItemIdentifier(name)
       check.font = NSFont.systemFont(ofSize: 13, weight: isOn ? .medium : .regular)
+      check.alignment = .left
+      check.setContentHuggingPriority(.defaultLow, for: .horizontal)
+      check.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      check.translatesAutoresizingMaskIntoConstraints = false
+      check.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
 
-      var rowViews: [NSView] = [check, NSView()]
+      var rowViews: [NSView] = [check]
 
       if allowDelete {
         let delBtn = NSButton(title: "×", target: self, action: #selector(deleteCustomRow(_:)))
@@ -485,16 +519,19 @@ final class McpPreregisterTabView: NSView {
         delBtn.controlSize = .small
         delBtn.identifier = NSUserInterfaceItemIdentifier(name)
         delBtn.toolTip = "移除"
+        delBtn.setContentHuggingPriority(.required, for: .horizontal)
+        delBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         rowViews.append(delBtn)
       }
 
       let row = NSStackView(views: rowViews)
       row.orientation = .horizontal
+      row.distribution = .fill
       row.alignment = .centerY
       row.spacing = 6
       row.translatesAutoresizingMaskIntoConstraints = false
       listStack.addArrangedSubview(row)
-      row.widthAnchor.constraint(equalTo: listStack.widthAnchor, constant: -24).isActive = true
+      row.widthAnchor.constraint(equalTo: listStack.widthAnchor, constant: -8).isActive = true
     }
 
     addSectionHeader("本地")

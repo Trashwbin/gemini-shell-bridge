@@ -74,10 +74,12 @@ enum AgentDispatcher {
     return nil
   }
 
-  private static func findConversationButton(
+  static func findConversationButton(
     convId: String,
     in window: AXUIElement,
-    allowScrollTopRetry: Bool = false
+    allowScrollTopRetry: Bool = false,
+    scrollHint: Double? = nil,
+    allowScrollSearch: Bool = false
   ) -> AXUIElement? {
     guard convId.hasPrefix("sidebar.conversation.") else { return nil }
     func scanVisible() -> AXUIElement? {
@@ -92,6 +94,41 @@ enum AgentDispatcher {
       return nil
     }
     if let hit = scanVisible() { return hit }
+
+    if allowScrollSearch {
+      if let hint = scrollHint {
+        let probes = [hint, max(0.0, hint - 0.04), min(1.0, hint + 0.04), max(0.0, hint - 0.10), min(1.0, hint + 0.10)]
+        for pos in probes {
+          if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
+            usleep(75_000)
+            if let hit = scanVisible() { return hit }
+          }
+        }
+      }
+      // Fallback sweep across the sidebar vertical scrollbar in overlapping steps.
+      guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
+      let visCount = max(1, AXSupport.axVisibleRows(outline).count)
+      let totalRows = AXSupport.sidebarOutlineRowCount(in: window) ?? (visCount * 4)
+      let step: Double
+      if totalRows > visCount {
+        step = max(0.03, min(0.16, Double(max(1, visCount - 2)) / Double(max(1, totalRows - visCount))))
+      } else {
+        step = 0.25
+      }
+      var pos = 0.0
+      var iterations = 0
+      while iterations < 48 {
+        iterations += 1
+        if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
+          usleep(65_000)
+          if let hit = scanVisible() { return hit }
+        }
+        if pos >= 1.0 { break }
+        pos = min(1.0, pos + step)
+      }
+      return nil
+    }
+
     if allowScrollTopRetry {
       AXSupport.scrollSidebarOutlineToTopSilently(window: window)
       usleep(120_000)
@@ -583,7 +620,7 @@ enum AgentDispatcher {
     let queueTicket = registerDispatchQueueTicket()
     defer { removeDispatchQueueTicket(queueTicket) }
 
-    guard UiAutomationLock.shared.acquire(timeout: 20.0, reason: "agent_dispatch") else {
+    guard UiAutomationLock.shared.acquire(timeout: 60.0, reason: "agent_dispatch") else {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",
         message: "Timed out waiting for Gemini UI automation lock"
@@ -752,7 +789,7 @@ enum AgentDispatcher {
     let queueTicket = registerDispatchQueueTicket()
     defer { removeDispatchQueueTicket(queueTicket) }
 
-    guard UiAutomationLock.shared.acquire(timeout: 20.0, reason: "agent_dispatch") else {
+    guard UiAutomationLock.shared.acquire(timeout: 60.0, reason: "agent_dispatch") else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
     }
     defer { UiAutomationLock.shared.release() }
@@ -818,7 +855,7 @@ enum AgentDispatcher {
     guard let (_, _, window) = findGeminiMainWindow() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
-    guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "agent_dispatch") else {
+    guard UiAutomationLock.shared.acquire(timeout: 60.0, reason: "agent_dispatch") else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
     }
     defer { UiAutomationLock.shared.release() }
@@ -1136,7 +1173,9 @@ enum AgentDispatcher {
     acquireLock: Bool = true,
     respectIdle: Bool = false,
     restoreViewAfterDelete: Bool = true,
-    restoreFrontAppAfterDelete: Bool = true
+    restoreFrontAppAfterDelete: Bool = true,
+    scrollHint: Double? = nil,
+    allowScrollSearch: Bool = false
   ) -> AgentActionResult {
     guard AXIsProcessTrusted() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Accessibility not trusted")
@@ -1171,7 +1210,7 @@ enum AgentDispatcher {
       }
     }
     if acquireLock {
-      guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "agent_gc") else {
+      guard UiAutomationLock.shared.acquire(timeout: 60.0, reason: "agent_gc") else {
         return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
       }
     }
@@ -1218,8 +1257,14 @@ enum AgentDispatcher {
       }
     }
 
-    guard let convBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: true) else {
-      if isSidebarFullyVisible(in: window) {
+    guard let convBtn = findConversationButton(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: !allowScrollSearch,
+      scrollHint: scrollHint,
+      allowScrollSearch: allowScrollSearch
+    ) else {
+      if isSidebarFullyVisible(in: window) || allowScrollSearch {
         return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
       }
       return AgentActionResult(
@@ -1247,7 +1292,13 @@ enum AgentDispatcher {
     }
 
     // Re-fetch button handle after any view adjustment.
-    guard let targetBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) else {
+    guard let targetBtn = findConversationButton(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: false,
+      scrollHint: scrollHint,
+      allowScrollSearch: allowScrollSearch
+    ) else {
       if isSidebarFullyVisible(in: window) {
         return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
       }
@@ -1263,12 +1314,14 @@ enum AgentDispatcher {
     AXUIElementSetMessagingTimeout(axApp, 1.5)
     let targetFrame = AXSupport.axFrame(targetBtn)
 
-    // Dismiss any stale *delete confirmation* sheet/dialog across all Gemini windows before starting
+    // Dismiss any stale *delete confirmation* sheet/dialog across Gemini windows before starting
     // (never dismiss unrelated user dialogs).
-    for root in AXSupport.axWindows(pid: pid) + [window] {
+    let initialWins = AXSupport.axWindows(pid: pid)
+    for root in (initialWins.isEmpty ? [window] : initialWins) {
       if let staleCancel = findDeleteSheetCancelButton(in: root) {
+        AXUIElementSetMessagingTimeout(staleCancel, 0.25)
         _ = AXUIElementPerformAction(staleCancel, kAXPressAction as CFString)
-        usleep(180_000)
+        usleep(120_000)
         break
       }
     }
@@ -1288,26 +1341,34 @@ enum AgentDispatcher {
 
     let preExistingMenuWinNumbers = currentPopupWindowNumbers(pid: pid)
 
-    // Trigger native context menu on the exact sidebar conversation button (retry once on transient -25204).
+    // Trigger native context menu on the exact sidebar conversation button.
+    // Use a short 180ms messaging timeout on targetBtn because AppKit's AXShowMenu enters a
+    // synchronous modal NSMenu tracking loop and otherwise blocks for the full default 6s AX timeout
+    // even though the popup menu is already visible on screen within ~30ms.
+    AXUIElementSetMessagingTimeout(targetBtn, 0.18)
     var menuOpened = false
     var lastMenuErr: AXError = .success
+    var openedMenu: AXUIElement? = nil
     for attempt in 0..<2 {
       lastMenuErr = AXUIElementPerformAction(targetBtn, "AXShowMenu" as CFString)
       if lastMenuErr == .success || lastMenuErr.rawValue == -25200 || lastMenuErr.rawValue == -25205 {
         menuOpened = true
         break
       }
-      if findOpenContextMenu(
-        pid: pid,
-        axApp: axApp,
-        near: targetFrame,
-        excludeWindowNumbers: preExistingMenuWinNumbers
-      ) != nil {
+      if let menu = AXSupport.waitFor(timeout: 0.35, pollMs: 25, {
+        findOpenContextMenu(
+          pid: pid,
+          axApp: axApp,
+          near: targetFrame,
+          excludeWindowNumbers: preExistingMenuWinNumbers
+        )
+      }) {
+        openedMenu = menu
         menuOpened = true
         break
       }
       if attempt == 0 {
-        usleep(220_000)
+        usleep(120_000)
       }
     }
     guard menuOpened else {
@@ -1316,17 +1377,7 @@ enum AgentDispatcher {
 
     // Locate the newly opened popup NSMenu (layer >= 100, near targetBtn) via AXUIElementCopyElementAtPosition
     // so we strictly inspect only this conversation's context menu and never touch the top menu bar.
-    var openedMenu: AXUIElement? = nil
-    let deleteMenuItem = AXSupport.waitFor(timeout: 2.0, pollMs: 35) { () -> AXUIElement? in
-      guard let menu = findOpenContextMenu(
-        pid: pid,
-        axApp: axApp,
-        near: targetFrame,
-        excludeWindowNumbers: preExistingMenuWinNumbers
-      ) else {
-        return nil
-      }
-      openedMenu = menu
+    func extractDeleteItem(from menu: AXUIElement) -> AXUIElement? {
       for item in AXSupport.axChildren(menu) {
         guard AXSupport.axRole(item) == (kAXMenuItemRole as String) else { continue }
         let title = AXSupport.axTitle(item).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1344,6 +1395,22 @@ enum AgentDispatcher {
       return nil
     }
 
+    var deleteMenuItem: AXUIElement? = openedMenu.flatMap { extractDeleteItem(from: $0) }
+    if deleteMenuItem == nil {
+      deleteMenuItem = AXSupport.waitFor(timeout: 1.5, pollMs: 25) { () -> AXUIElement? in
+        guard let menu = findOpenContextMenu(
+          pid: pid,
+          axApp: axApp,
+          near: targetFrame,
+          excludeWindowNumbers: preExistingMenuWinNumbers
+        ) else {
+          return nil
+        }
+        openedMenu = menu
+        return extractDeleteItem(from: menu)
+      }
+    }
+
     guard let delItem = deleteMenuItem else {
       // Cancel the menu purely via AXCancel (never post a global HID Escape to the frontmost app).
       if let menu = openedMenu {
@@ -1352,8 +1419,9 @@ enum AgentDispatcher {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Delete menu item did not appear")
     }
 
+    AXUIElementSetMessagingTimeout(delItem, 0.25)
     let pressDelErr = AXUIElementPerformAction(delItem, kAXPressAction as CFString)
-    if pressDelErr != .success && pressDelErr.rawValue != -25200 && pressDelErr.rawValue != -25205 {
+    if pressDelErr != .success && pressDelErr.rawValue != -25200 && pressDelErr.rawValue != -25205 && pressDelErr.rawValue != -25204 {
       if let menu = openedMenu {
         _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
       }
@@ -1364,14 +1432,16 @@ enum AgentDispatcher {
     let confirmDeadline = Date().addingTimeInterval(2.5)
     var confirmedSheet = false
     while Date() < confirmDeadline {
-      usleep(35_000)
+      usleep(25_000)
       if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
         break
       }
       if !confirmedSheet {
-        let roots = AXSupport.axWindows(pid: pid) + [window]
+        let appWins = AXSupport.axWindows(pid: pid)
+        let roots = appWins.isEmpty ? [window] : appWins
         for root in roots {
           if let confirmBtn = findDeleteConfirmButton(in: root) {
+            AXUIElementSetMessagingTimeout(confirmBtn, 0.25)
             _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
             confirmedSheet = true
             break
@@ -1494,7 +1564,7 @@ enum AgentDispatcher {
   }
 
   private static func findDeleteDialogContainer(in root: AXUIElement) -> AXUIElement? {
-    // Check if root itself is a modal dialog window (e.g. AXDialog / AXSystemDialog subrole).
+    // Fast path 1: root itself is a modal dialog window (e.g. AXDialog / AXSystemDialog subrole).
     let rootRole = AXSupport.axRole(root)
     let rootSubrole = attr(root, kAXSubroleAttribute)
     if rootRole == (kAXSheetRole as String)
@@ -1503,7 +1573,15 @@ enum AgentDispatcher {
         || rootSubrole == "AXSystemDialog" {
       return root
     }
-    return AXSupport.findFirst(in: root, maxNodes: 350) { el in
+    // Fast path 2: macOS attaches AXSheet directly under AXWindow (O(1), avoids walking chat nodes).
+    for child in AXSupport.axChildren(root) {
+      let role = AXSupport.axRole(child)
+      if role == (kAXSheetRole as String) || role == "AXDialog" { return child }
+      let subrole = attr(child, kAXSubroleAttribute)
+      if subrole == (kAXDialogSubrole as String) || subrole == "AXSystemDialog" { return child }
+    }
+    // Shallow fallback without descending into chat messages or sidebar outline.
+    return AXSupport.findFirst(in: root, maxNodes: 60, pruneOutline: true, pruneToolbar: true) { el in
       let role = AXSupport.axRole(el)
       if role == (kAXSheetRole as String) || role == "AXDialog" { return true }
       let subrole = attr(el, kAXSubroleAttribute)
@@ -1873,6 +1951,47 @@ enum AgentDispatcher {
     if prunedCount > 0 {
       changed = true
       fputs("[\(ts())] [agent-gc] pruned \(prunedCount) old cleaned ledger record(s)\n", stderr)
+    }
+    guard changed else { return }
+    root["tasks"] = tasks
+    guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) else {
+      return
+    }
+    writePrivateAtomic(data: out, to: URL(fileURLWithPath: tasksPath), in: dataDir)
+  }
+
+  /// Mark any tracked GSB subagent tasks whose `conv_id` was manually deleted in Session Management
+  /// as `cleaned` so background GC does not redundantly probe them.
+  /// Acquires ONLY `agent-tasks.lock` — never call while holding `UiAutomationLock`.
+  static func markTasksCleanedByConvIds(_ convIds: Set<String>) {
+    guard !convIds.isEmpty else { return }
+    let dataDir = resolveDataDir()
+    let tasksPath = dataDir + "/agent-tasks.json"
+    guard FileManager.default.fileExists(atPath: tasksPath) else { return }
+
+    let lockPath = dataDir + "/agent-tasks.lock"
+    let lockFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard lockFd >= 0 else { return }
+    defer {
+      _ = flock(lockFd, LOCK_UN)
+      close(lockFd)
+    }
+    guard flock(lockFd, LOCK_EX) == 0 else { return }
+
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          var root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          var tasks = root["tasks"] as? [String: [String: Any]] else {
+      return
+    }
+    let now = Date().timeIntervalSince1970
+    var changed = false
+    for (tid, var entry) in tasks {
+      guard (entry["status"] as? String) != "cleaned" else { continue }
+      guard let cid = entry["conv_id"] as? String, convIds.contains(cid) else { continue }
+      entry["status"] = "cleaned"
+      entry["cleaned_at"] = now
+      tasks[tid] = entry
+      changed = true
     }
     guard changed else { return }
     root["tasks"] = tasks

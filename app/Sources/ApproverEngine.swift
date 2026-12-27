@@ -1103,7 +1103,7 @@ final class ApproverEngine {
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
       autoreleasepool {
-        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep")
+        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
           self.stateLock.lock()
           self.lastBgSweep = Date()

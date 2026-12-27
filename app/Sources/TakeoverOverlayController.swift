@@ -546,6 +546,9 @@ final class TakeoverOverlayController {
 
   private var sustainedActive = false
   private var pulseUntil: CFTimeInterval = 0
+  private var idleGraceUntil: CFTimeInterval = 0
+  private var graceCapUntil: CFTimeInterval = 0
+  private var lastWaiterCheckTime: CFTimeInterval = 0
   private var isCurrentlyVisible = false
   private var animationStart: CFTimeInterval = 0
   private var sweepStart: CFTimeInterval = 0
@@ -567,6 +570,9 @@ final class TakeoverOverlayController {
     case "bg_sweep": return "正在巡检待审批会话…"
     case "agent_dispatch": return "正在派发后台任务…"
     case "agent_gc": return "正在清理历史子任务…"
+    case "session_scan": return "正在扫描会话列表…"
+    case "session_delete": return "正在清理会话…"
+    case "session_open": return "正在打开会话…"
     case "preregister": return "已挂载 MCP"
     default: return "正在操作你的 Gemini"
     }
@@ -626,21 +632,42 @@ final class TakeoverOverlayController {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       let now = CACurrentMediaTime()
-      let wasActive = self.sustainedActive || (now < self.pulseUntil)
+      let wasSustained = self.sustainedActive
+      let isStillVisibleOnScreen = self.isCurrentlyVisible && self.masterAlpha >= 0.08
       self.sustainedActive = active
       if active {
+        self.idleGraceUntil = 0
+        self.graceCapUntil = 0
         if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
           self.currentStatusText = Self.displayLabel(for: reason)
-        } else if !wasActive {
+        } else if !isStillVisibleOnScreen {
           self.currentStatusText = Self.displayLabel(for: reason)
         }
         self.capsuleView?.setStatusText(self.currentStatusText)
         self.lastLockPollTime = now
-        if !wasActive || self.masterAlpha < 0.05 {
+        // Only play the bottom-up rising sweep when appearing from hidden;
+        // queued handoffs keep the glowing border continuous and only update the notch title.
+        if !isStillVisibleOnScreen {
           self.beginFreshSweepOnMain()
         }
         self.ensureRenderLoopOnMain()
+      } else if wasSustained || isStillVisibleOnScreen {
+        // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
+        // queued task takes over smoothly by updating only the notch title without blinking.
+        self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
+        self.graceCapUntil = max(self.graceCapUntil, now + 1.2)
+        self.lastWaiterCheckTime = 0
       }
+    }
+  }
+
+  /// Update the live status label inside the top-center notch while a sustained takeover is active.
+  func updateStatusText(_ text: String) {
+    guard isEnabled else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.currentStatusText = text
+      self.capsuleView?.setStatusText(text)
     }
   }
 
@@ -727,13 +754,14 @@ final class TakeoverOverlayController {
   private func triggerPulseOnMain(duration: TimeInterval, reason: String, forceFreshSweep: Bool) {
     guard isEnabled else { return }
     let now = CACurrentMediaTime()
-    let wasIdle = !sustainedActive && now >= pulseUntil && masterAlpha < 0.05
-    if !sustainedActive || forceFreshSweep {
+    let isStillVisibleOnScreen = isCurrentlyVisible && masterAlpha >= 0.08
+    let inSustainedOrGrace = sustainedActive || now < idleGraceUntil
+    if !inSustainedOrGrace || forceFreshSweep {
       currentStatusText = Self.displayLabel(for: reason)
       capsuleView?.setStatusText(currentStatusText)
     }
     pulseUntil = max(pulseUntil, now + max(0.6, duration))
-    if wasIdle || forceFreshSweep {
+    if !isStillVisibleOnScreen || forceFreshSweep {
       beginFreshSweepOnMain()
     }
     ensureRenderLoopOnMain()
@@ -869,6 +897,9 @@ final class TakeoverOverlayController {
     scrimLevel = 0
     sustainedActive = false
     pulseUntil = 0
+    idleGraceUntil = 0
+    graceCapUntil = 0
+    lastWaiterCheckTime = 0
     currentTargetWindowNumber = 0
     if isCurrentlyVisible {
       isCurrentlyVisible = false
@@ -983,17 +1014,33 @@ final class TakeoverOverlayController {
       lastLockPollTime = now
       if !UiAutomationLock.shared.isLocallyHeld && !UiAutomationLock.shared.isBusy() {
         sustainedActive = false
+        idleGraceUntil = max(idleGraceUntil, now + 0.20)
+        graceCapUntil = max(graceCapUntil, now + 1.0)
       }
     }
 
-    let wantsActive = sustainedActive || (now < pulseUntil)
+    // If another task is waiting in the FIFO queue right after a release, keep the overlay
+    // steady (up to graceCapUntil) until the next holder acquires and swaps the notch title.
+    if !sustainedActive && now >= idleGraceUntil && now < graceCapUntil && masterAlpha >= 0.08 {
+      if (now - lastWaiterCheckTime) >= 0.10 {
+        lastWaiterCheckTime = now
+        if UiAutomationLock.shared.hasOtherWaiters() {
+          idleGraceUntil = min(graceCapUntil, now + 0.22)
+        } else {
+          graceCapUntil = 0
+        }
+      }
+    }
+
+    let inGrace = now < idleGraceUntil
+    let wantsActive = sustainedActive || inGrace || (now < pulseUntil)
     if wantsActive {
       masterAlpha = min(1.0, masterAlpha + dt / 0.14)
     } else {
       masterAlpha = max(0.0, masterAlpha - dt / 0.45)
     }
 
-    let targetScrim: Float = sustainedActive ? 0.45 : 0.0
+    let targetScrim: Float = (sustainedActive || inGrace) ? 0.45 : 0.0
     if scrimLevel < targetScrim {
       scrimLevel = min(targetScrim, scrimLevel + dt / 0.35)
     } else {
