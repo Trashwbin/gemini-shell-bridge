@@ -281,9 +281,12 @@ enum AXSupport {
     AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
   }
 
+  /// Breadth-first AX traversal. Prunes `AXOutline` by default so callers never force SwiftUI's
+  /// virtualized sidebar list to materialize offscreen rows (which causes visible sidebar scroll/jitter).
   static func walk(
     root: AXUIElement,
     maxNodes: Int = 1200,
+    pruneOutline: Bool = true,
     visit: (AXUIElement) -> Bool
   ) {
     var queue: [AXUIElement] = [root]
@@ -292,7 +295,9 @@ enum AXSupport {
       let cur = queue[head]
       head += 1
       if !visit(cur) { return }
-      if axRole(cur) == "AXMenuBar" { continue }
+      let role = axRole(cur)
+      if role == "AXMenuBar" || role == "AXScrollBar" { continue }
+      if pruneOutline && role == "AXOutline" { continue }
       let kids = axChildren(cur)
       if !kids.isEmpty {
         queue.append(contentsOf: kids)
@@ -303,10 +308,11 @@ enum AXSupport {
   static func findFirst(
     in root: AXUIElement,
     maxNodes: Int = 1200,
+    pruneOutline: Bool = true,
     matching predicate: (AXUIElement) -> Bool
   ) -> AXUIElement? {
     var found: AXUIElement?
-    walk(root: root, maxNodes: maxNodes) { el in
+    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { el in
       if predicate(el) {
         found = el
         return false
@@ -319,18 +325,24 @@ enum AXSupport {
   static func findAll(
     in root: AXUIElement,
     maxNodes: Int = 1200,
+    pruneOutline: Bool = true,
     matching predicate: (AXUIElement) -> Bool
   ) -> [AXUIElement] {
     var results: [AXUIElement] = []
-    walk(root: root, maxNodes: maxNodes) { el in
+    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { el in
       if predicate(el) { results.append(el) }
       return true
     }
     return results
   }
 
-  static func findById(_ id: String, in root: AXUIElement) -> AXUIElement? {
-    findFirst(in: root) { axId($0) == id }
+  static func findById(
+    _ id: String,
+    in root: AXUIElement,
+    maxNodes: Int = 1200,
+    pruneOutline: Bool = true
+  ) -> AXUIElement? {
+    findFirst(in: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { axId($0) == id }
   }
 
   static func waitFor<T>(
@@ -471,26 +483,42 @@ enum AXSupport {
     }) != nil
   }
 
+  static func findInVisibleSidebarRows(
+    in win: AXUIElement,
+    matching predicate: (AXUIElement) -> Bool
+  ) -> AXUIElement? {
+    guard let outline = findOutlineShallow(in: win) else { return nil }
+    for row in axVisibleRows(outline) {
+      if let hit = findFirst(in: row, maxNodes: 16, matching: predicate) {
+        return hit
+      }
+    }
+    return nil
+  }
+
   static func findNewChatButton(in win: AXUIElement) -> AXUIElement? {
-    if let exact = findFirst(in: win, maxNodes: 250, matching: { el in
+    let matchExact: (AXUIElement) -> Bool = { el in
       guard axRole(el) == "AXButton" else { return false }
       let label = axLabel(el)
       return label == "发起新对话" || label == "New chat" || label == "New Chat"
-    }) {
+    }
+    if let exact = findFirst(in: win, maxNodes: 250, matching: matchExact) {
       return exact
     }
-    return findFirst(in: win, maxNodes: 250) { el in
+    let matchShortcut: (AXUIElement) -> Bool = { el in
       guard axRole(el) == "AXButton" else { return false }
       let label = axLabel(el)
       return label != "Gemini" && axHelp(el).contains("⇧⌘O")
     }
+    if let byHelp = findFirst(in: win, maxNodes: 250, matching: matchShortcut) {
+      return byHelp
+    }
+    return findInVisibleSidebarRows(in: win, matching: matchExact)
+      ?? findInVisibleSidebarRows(in: win, matching: matchShortcut)
   }
 
   static func findSidebarCustomizeButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findSidebarOutline(in: win) else {
-      return nil
-    }
-    return findFirst(in: outline, maxNodes: 200) { el in
+    findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
       let label = axLabel(el)
       return label == "自定义" || label == "Customize"
@@ -498,10 +526,7 @@ enum AXSupport {
   }
 
   static func findSidebarMoreButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findSidebarOutline(in: win) else {
-      return nil
-    }
-    return findFirst(in: outline, maxNodes: 200) { el in
+    findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
       if axHelp(el).lowercased().contains("shows more items in the sidebar") { return true }
       let label = axLabel(el)
@@ -510,10 +535,7 @@ enum AXSupport {
   }
 
   static func findSidebarLessButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findSidebarOutline(in: win) else {
-      return nil
-    }
-    return findFirst(in: outline, maxNodes: 200) { el in
+    findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
       let help = axHelp(el).lowercased()
       if help.contains("shows fewer") || help.contains("hide extra") { return true }
@@ -636,8 +658,10 @@ enum AXSupport {
     if winTitle == "Gemini"
         || winTitle == "Gemini - 新对话"
         || lowerTitle == "gemini - new chat"
-        || findById("chat-input-mode-ask", in: window) != nil
-        || findById("chat-input-mode-assign", in: window) != nil {
+        || findInChatAreaPruned(in: window, maxNodes: 160, matching: { el in
+          let id = axId(el)
+          return id == "chat-input-mode-ask" || id == "chat-input-mode-assign"
+        }) != nil {
       return .newChat
     }
     return .unknown
@@ -683,7 +707,7 @@ enum AXSupport {
 
     switch saved {
     case .conversation(let convId):
-      if let convBtn = findById(convId, in: window) {
+      if let convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId }) {
         _ = press(convBtn)
         _ = waitFor(timeout: 2.5) { findById("customize_tab_connectors", in: window) == nil ? true : nil }
       }
@@ -731,7 +755,12 @@ enum AXSupport {
       head += 1
       if head > 1 {
         let role = axRole(cur)
-        if role == "AXOutline" || role == "AXMenuBar" || role == "AXToolbar" {
+        if role == "AXOutline"
+            || role == "AXMenuBar"
+            || role == "AXToolbar"
+            || role == "AXScrollBar"
+            || role == "AXSplitter"
+            || axId(cur).hasPrefix("sidebar.") {
           continue
         }
         if predicate(cur) { return cur }
