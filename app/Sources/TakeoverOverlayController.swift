@@ -341,7 +341,6 @@ private final class TakeoverCapsuleView: NSView {
   private let iconView = NSImageView()
   private let brandLabel = NSTextField(labelWithString: "GSB")
   private let statusLabel = NSTextField(labelWithString: "正在操作你的 Gemini")
-  private let pulseDot = NSView()
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -412,23 +411,13 @@ private final class TakeoverCapsuleView: NSView {
     statusLabel.textColor = NSColor.white.withAlphaComponent(0.68)
     statusLabel.lineBreakMode = .byTruncatingTail
     statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-    statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    pulseDot.wantsLayer = true
-    pulseDot.layer?.cornerRadius = 3.0
-    pulseDot.layer?.backgroundColor = NSColor(red: 0.28, green: 0.86, blue: 1.0, alpha: 1.0).cgColor
-    pulseDot.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      pulseDot.widthAnchor.constraint(equalToConstant: 6),
-      pulseDot.heightAnchor.constraint(equalToConstant: 6),
-    ])
-
-    let row = NSStackView(views: [iconBadge, brandLabel, statusLabel, pulseDot])
+    let row = NSStackView(views: [iconBadge, brandLabel, statusLabel])
     row.orientation = .horizontal
     row.alignment = .centerY
     row.spacing = 6
     row.setCustomSpacing(5, after: brandLabel)
-    row.setCustomSpacing(7, after: statusLabel)
     row.translatesAutoresizingMaskIntoConstraints = false
     addSubview(row)
 
@@ -535,14 +524,6 @@ private final class TakeoverCapsuleView: NSView {
       invalidateIntrinsicContentSize()
       needsLayout = true
     }
-  }
-
-  func updatePulse(elapsed: Float) {
-    let wave = 0.45 + 0.55 * (0.5 + 0.5 * sin(elapsed * 4.2))
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    pulseDot.layer?.opacity = wave
-    CATransaction.commit()
   }
 }
 
@@ -827,16 +808,15 @@ final class TakeoverOverlayController {
 
   private func updateCapsuleOnMain(
     borderPanel: TakeoverOverlayPanel,
-    elapsed: Float,
     needsReorder: Bool
   ) {
     let (cp, cv) = ensureCapsulePanelOnMain()
     cv.setStatusText(currentStatusText)
-    cv.updatePulse(elapsed: elapsed)
     cv.layoutSubtreeIfNeeded()
 
     let fitSize = cv.fittingSize
-    let w = max(164.0, ceil(fitSize.width))
+    let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
+    let w = min(max(164.0, ceil(fitSize.width)), maxW)
     let h = TakeoverCapsuleView.notchHeight
 
     // Flush against the top-center inner rim of Gemini's window (never protruding above it).
@@ -1121,6 +1101,6 @@ final class TakeoverOverlayController {
     )
 
     view.render(uniforms: uniforms)
-    updateCapsuleOnMain(borderPanel: p, elapsed: elapsed, needsReorder: needsReorder)
+    updateCapsuleOnMain(borderPanel: p, needsReorder: needsReorder)
   }
 }

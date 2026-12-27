@@ -151,7 +151,6 @@ final class UiAutomationLock {
   private let lockFilePath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
-  private var currentReason: String = ""
   private var _onLocalLockChange: ((Bool, String) -> Void)?
 
   var onLocalLockChange: ((Bool, String) -> Void)? {
@@ -196,7 +195,6 @@ final class UiAutomationLock {
           if flock(fd, LOCK_EX | LOCK_NB) == 0 {
             heldFd = fd
             localHolders = 1
-            currentReason = reason
             let cb = _onLocalLockChange
             lock.unlock()
             cb?(true, reason)
@@ -230,7 +228,6 @@ final class UiAutomationLock {
       _ = flock(heldFd, LOCK_UN)
       close(heldFd)
       heldFd = -1
-      currentReason = ""
       released = true
     }
     let cb = released ? _onLocalLockChange : nil
