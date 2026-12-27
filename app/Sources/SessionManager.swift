@@ -114,24 +114,26 @@ enum SessionManager {
     return result
   }
 
-  private static func rowHasPinCue(row: AXUIElement, button: AXUIElement, rawLabel: String) -> Bool {
+  static func rowHasPinCue(row: AXUIElement, button: AXUIElement, rawLabel: String) -> Bool {
     let lowerLabel = rawLabel.lowercased()
-    if rawLabel.contains("置顶") || rawLabel.contains("已固定") || lowerLabel.contains("pinned") {
+    if rawLabel.contains("置顶") || rawLabel.contains("已固定") || rawLabel.contains("固定") || lowerLabel.contains("pinned") {
       return true
     }
     let help = AXSupport.axHelp(button).lowercased()
-    if help.contains("置顶") || help.contains("pinned") || help.contains("unpin") {
+    if help.contains("置顶") || help.contains("固定") || help.contains("pinned") || help.contains("unpin") {
       return true
     }
     var found = false
-    AXSupport.walk(root: row, maxNodes: 18, pruneOutline: false, pruneToolbar: true) { el in
+    AXSupport.walk(root: row, maxNodes: 20, pruneOutline: false, pruneToolbar: true) { el in
       let role = AXSupport.axRole(el)
-      if role == (kAXImageRole as String) || role == (kAXStaticTextRole as String) {
+      if role == (kAXImageRole as String) || role == (kAXStaticTextRole as String) || role == (kAXButtonRole as String) {
         let id = AXSupport.axId(el).lowercased()
         let desc = AXSupport.axDesc(el).lowercased()
         let title = AXSupport.axTitle(el).lowercased()
-        if id.contains("pin") || desc.contains("pin") || desc.contains("置顶")
-            || title.contains("pin") || title.contains("置顶") {
+        let helpStr = AXSupport.axHelp(el).lowercased()
+        if id.contains("pin") || desc.contains("pin") || desc.contains("置顶") || desc.contains("固定")
+            || title.contains("pin") || title.contains("置顶") || title.contains("固定")
+            || helpStr.contains("pin") || helpStr.contains("置顶") || helpStr.contains("固定") {
           found = true
           return false
         }
@@ -141,7 +143,7 @@ enum SessionManager {
     return found
   }
 
-  private static func cleanDisplayTitle(from rawLabel: String) -> String {
+  static func cleanDisplayTitle(from rawLabel: String) -> String {
     // Collapse newlines, tabs, and repeated whitespace into a single space so titles never wrap across lines.
     var text = rawLabel
       .components(separatedBy: .whitespacesAndNewlines)
@@ -598,6 +600,11 @@ enum SessionManager {
   // MARK: - Open Session in Gemini
 
   static func openSession(_ item: GeminiSessionItem) -> Bool {
+    openSession(convId: item.id, scrollHint: item.scrollHint)
+  }
+
+  @discardableResult
+  static func openSession(convId: String, scrollHint: Double? = nil) -> Bool {
     guard AXIsProcessTrusted(),
           let (pid, app, window) = AgentDispatcher.findGeminiMainWindow() else {
       return false
@@ -613,10 +620,10 @@ enum SessionManager {
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
     }
     guard let btn = AgentDispatcher.findConversationButton(
-      convId: item.id,
+      convId: convId,
       in: window,
-      allowScrollTopRetry: false,
-      scrollHint: item.scrollHint,
+      allowScrollTopRetry: scrollHint == nil,
+      scrollHint: scrollHint,
       allowScrollSearch: true
     ) else {
       return false

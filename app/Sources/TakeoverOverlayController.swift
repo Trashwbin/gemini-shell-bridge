@@ -332,15 +332,32 @@ private final class TakeoverMetalView: NSView {
 
 private final class TakeoverCapsuleView: NSView {
   static let notchHeight: CGFloat = 32.0
+  static let attentionMaxWidth: CGFloat = 276.0
   private static let shoulderRadius: CGFloat = 11.0
   private static let bottomRadius: CGFloat = 13.0
+
+  private static let takeoverFillColor = NSColor(red: 0.055, green: 0.062, blue: 0.088, alpha: 0.94).cgColor
+  private static let takeoverRimColor = NSColor(red: 0.28, green: 0.80, blue: 1.0, alpha: 0.48).cgColor
+  private static let attentionFillColor = NSColor(red: 0.068, green: 0.062, blue: 0.055, alpha: 0.95).cgColor
+  private static let attentionHoverFillColor = NSColor(red: 0.11, green: 0.095, blue: 0.075, alpha: 0.97).cgColor
+  private static let attentionRimColor = NSColor(red: 1.0, green: 0.72, blue: 0.25, alpha: 0.60).cgColor
+  private static let attentionHoverRimColor = NSColor(red: 1.0, green: 0.78, blue: 0.36, alpha: 0.85).cgColor
+
+  var onTap: (() -> Void)?
 
   private let fillLayer = CAShapeLayer()
   private let rimLayer = CAShapeLayer()
   private let iconBadge = NSView()
   private let iconView = NSImageView()
   private let brandLabel = NSTextField(labelWithString: "GSB")
+  private let countPillBg = NSView()
+  private let countLabel = NSTextField(labelWithString: "1")
   private let statusLabel = NSTextField(labelWithString: "正在操作你的 Gemini")
+  private let chevronView = NSImageView()
+  private var trackingArea: NSTrackingArea?
+  private var isInteractive = false
+  private var isHovered = false
+  private var isExpanded = false
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -355,12 +372,12 @@ private final class TakeoverCapsuleView: NSView {
     wantsLayer = true
     autoresizingMask = [.width, .height]
 
-    fillLayer.fillColor = NSColor(red: 0.055, green: 0.062, blue: 0.088, alpha: 0.94).cgColor
+    fillLayer.fillColor = Self.takeoverFillColor
     fillLayer.strokeColor = nil
     layer?.addSublayer(fillLayer)
 
     rimLayer.fillColor = nil
-    rimLayer.strokeColor = NSColor(red: 0.28, green: 0.80, blue: 1.0, alpha: 0.48).cgColor
+    rimLayer.strokeColor = Self.takeoverRimColor
     rimLayer.lineWidth = 1.0
     rimLayer.lineCap = .round
     rimLayer.lineJoin = .round
@@ -407,17 +424,56 @@ private final class TakeoverCapsuleView: NSView {
     brandLabel.setContentHuggingPriority(.required, for: .horizontal)
     brandLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+    countPillBg.wantsLayer = true
+    countPillBg.layer?.cornerRadius = 8
+    countPillBg.layer?.cornerCurve = .continuous
+    countPillBg.layer?.backgroundColor = NSColor(red: 1.0, green: 0.65, blue: 0.18, alpha: 0.92).cgColor
+    countPillBg.translatesAutoresizingMaskIntoConstraints = false
+    countPillBg.isHidden = true
+
+    countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+    countLabel.textColor = NSColor(red: 0.08, green: 0.06, blue: 0.04, alpha: 1.0)
+    countLabel.alignment = .center
+    countLabel.setContentHuggingPriority(.required, for: .horizontal)
+    countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    countLabel.translatesAutoresizingMaskIntoConstraints = false
+    countPillBg.addSubview(countLabel)
+
+    NSLayoutConstraint.activate([
+      countPillBg.heightAnchor.constraint(equalToConstant: 16),
+      countPillBg.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
+      countLabel.leadingAnchor.constraint(equalTo: countPillBg.leadingAnchor, constant: 4.5),
+      countLabel.trailingAnchor.constraint(equalTo: countPillBg.trailingAnchor, constant: -4.5),
+      countLabel.centerYAnchor.constraint(equalTo: countPillBg.centerYAnchor),
+    ])
+
     statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
     statusLabel.textColor = NSColor.white.withAlphaComponent(0.68)
     statusLabel.lineBreakMode = .byTruncatingTail
+    statusLabel.maximumNumberOfLines = 1
+    statusLabel.usesSingleLineMode = true
     statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
     statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    let row = NSStackView(views: [iconBadge, brandLabel, statusLabel])
+    chevronView.translatesAutoresizingMaskIntoConstraints = false
+    chevronView.imageScaling = .scaleProportionallyDown
+    chevronView.contentTintColor = NSColor.white.withAlphaComponent(0.72)
+    chevronView.setContentHuggingPriority(.required, for: .horizontal)
+    chevronView.setContentCompressionResistancePriority(.required, for: .horizontal)
+    chevronView.isHidden = true
+    updateChevronSymbol(expanded: false)
+    NSLayoutConstraint.activate([
+      chevronView.widthAnchor.constraint(equalToConstant: 12),
+      chevronView.heightAnchor.constraint(equalToConstant: 12),
+    ])
+
+    let row = NSStackView(views: [iconBadge, brandLabel, countPillBg, statusLabel, chevronView])
     row.orientation = .horizontal
     row.alignment = .centerY
     row.spacing = 6
     row.setCustomSpacing(5, after: brandLabel)
+    row.setCustomSpacing(5, after: countPillBg)
+    row.setCustomSpacing(4, after: statusLabel)
     row.translatesAutoresizingMaskIntoConstraints = false
     addSubview(row)
 
@@ -428,6 +484,65 @@ private final class TakeoverCapsuleView: NSView {
       row.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: sidePad),
       row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -sidePad),
     ])
+  }
+
+  private func updateChevronSymbol(expanded: Bool) {
+    let name = expanded ? "chevron.up" : "chevron.down"
+    if let sym = NSImage(systemSymbolName: name, accessibilityDescription: expanded ? "收起" : "展开") {
+      let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+      chevronView.image = sym.withSymbolConfiguration(cfg)
+    }
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let existing = trackingArea {
+      removeTrackingArea(existing)
+    }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    trackingArea = area
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    guard isInteractive else { return }
+    isHovered = true
+    updateVisualColors()
+    NSCursor.pointingHand.set()
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if isHovered {
+      isHovered = false
+      updateVisualColors()
+      NSCursor.arrow.set()
+    }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard isInteractive else { return }
+    let pt = convert(event.locationInWindow, from: nil)
+    guard bounds.contains(pt) else { return }
+    onTap?()
+  }
+
+  private func updateVisualColors() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if isInteractive {
+      fillLayer.fillColor = isHovered ? Self.attentionHoverFillColor : Self.attentionFillColor
+      rimLayer.strokeColor = isHovered ? Self.attentionHoverRimColor : Self.attentionRimColor
+      chevronView.contentTintColor = NSColor.white.withAlphaComponent(isHovered ? 0.96 : 0.72)
+    } else {
+      fillLayer.fillColor = Self.takeoverFillColor
+      rimLayer.strokeColor = Self.takeoverRimColor
+    }
+    CATransaction.commit()
   }
 
   override func layout() {
@@ -518,8 +633,62 @@ private final class TakeoverCapsuleView: NSView {
     CATransaction.commit()
   }
 
+  func setTakeoverMode(statusText: String) {
+    let modeChanged = isInteractive || !countPillBg.isHidden || !chevronView.isHidden || brandLabel.isHidden
+    isInteractive = false
+    isHovered = false
+    isExpanded = false
+    brandLabel.isHidden = false
+    countPillBg.isHidden = true
+    chevronView.isHidden = true
+    statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+    statusLabel.textColor = NSColor.white.withAlphaComponent(0.68)
+    toolTip = nil
+    if statusLabel.stringValue != statusText {
+      statusLabel.stringValue = statusText
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+    if modeChanged {
+      updateVisualColors()
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+  }
+
+  func setAttentionMode(items: [HumanAttentionItem], expanded: Bool) {
+    guard let first = items.first else { return }
+    let countStr = "\(items.count)"
+    let titleText = first.title
+    let modeChanged = !isInteractive || countPillBg.isHidden || chevronView.isHidden || !brandLabel.isHidden || isExpanded != expanded
+    isInteractive = true
+    isExpanded = expanded
+    brandLabel.isHidden = true
+    countPillBg.isHidden = false
+    chevronView.isHidden = false
+    statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    statusLabel.textColor = NSColor.white.withAlphaComponent(0.94)
+    if countLabel.stringValue != countStr {
+      countLabel.stringValue = countStr
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+    if statusLabel.stringValue != titleText {
+      statusLabel.stringValue = titleText
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+    toolTip = items.count == 1 ? "\(first.reasonLabel)：\(first.title)" : "有 \(items.count) 个会话待你处理，点击展开"
+    if modeChanged {
+      updateChevronSymbol(expanded: expanded)
+      updateVisualColors()
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+  }
+
   func setStatusText(_ text: String) {
-    if statusLabel.stringValue != text {
+    if !isInteractive && statusLabel.stringValue != text {
       statusLabel.stringValue = text
       invalidateIntrinsicContentSize()
       needsLayout = true
@@ -539,6 +708,10 @@ final class TakeoverOverlayController {
   private var metalView: TakeoverMetalView?
   private var capsulePanel: TakeoverOverlayPanel?
   private var capsuleView: TakeoverCapsuleView?
+  private var drawerPanel: TakeoverOverlayPanel?
+  private var drawerView: HumanAttentionDrawerView?
+  private var globalClickMonitor: Any?
+  private var localClickMonitor: Any?
   private var renderTimer: Timer?
   private var workspaceTokens: [NSObjectProtocol] = []
   private var distObserver: NSObjectProtocol?
@@ -550,6 +723,10 @@ final class TakeoverOverlayController {
   private var graceCapUntil: CFTimeInterval = 0
   private var lastWaiterCheckTime: CFTimeInterval = 0
   private var isCurrentlyVisible = false
+  private var isAttentionModeVisible = false
+  private var humanAttentionItems: [HumanAttentionItem] = []
+  private var dismissedAttentionIds: Set<String> = []
+  private var isAttentionDrawerExpanded = false
   private var animationStart: CFTimeInterval = 0
   private var sweepStart: CFTimeInterval = 0
   private var masterAlpha: Float = 0
@@ -679,6 +856,57 @@ final class TakeoverOverlayController {
     }
   }
 
+  /// Surface a conversation that requires human input/confirmation in the top-edge amber notch.
+  func upsertHumanAttentionItem(
+    convId: String,
+    title: String,
+    reasonLabel: String,
+    detail: String = ""
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if self.dismissedAttentionIds.contains(convId) { return }
+      let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+      let displayTitle = cleanTitle.isEmpty ? "待处理会话" : cleanTitle
+      let newItem = HumanAttentionItem(
+        convId: convId,
+        title: displayTitle,
+        reasonLabel: reasonLabel,
+        detail: detail,
+        detectedAt: Date()
+      )
+      if let idx = self.humanAttentionItems.firstIndex(where: { $0.convId == convId }) {
+        self.humanAttentionItems[idx] = newItem
+      } else {
+        self.humanAttentionItems.insert(newItem, at: 0)
+      }
+      if self.isAttentionDrawerExpanded {
+        self.refreshAttentionDrawerContentsOnMain()
+      }
+      if self.isEnabled {
+        self.ensureRenderLoopOnMain()
+      }
+    }
+  }
+
+  /// Remove a conversation from the top-edge amber notch (e.g. user opened/replied or badge cleared).
+  func removeHumanAttentionItem(convId: String, clearDismissed: Bool = false) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if clearDismissed {
+        self.dismissedAttentionIds.remove(convId)
+      }
+      let before = self.humanAttentionItems.count
+      self.humanAttentionItems.removeAll { $0.convId == convId }
+      guard self.humanAttentionItems.count != before else { return }
+      if self.humanAttentionItems.isEmpty {
+        self.collapseAttentionDrawerOnMain()
+      } else if self.isAttentionDrawerExpanded {
+        self.refreshAttentionDrawerContentsOnMain()
+      }
+    }
+  }
+
   // MARK: - Main-Thread Lifecycle & Observers
 
   private func installObserversOnMain() {
@@ -749,6 +977,9 @@ final class TakeoverOverlayController {
 
   private func handleFrontmostAppChanged(bundleId: String?) {
     lastFrameSyncTime = 0
+    if bundleId != "com.google.GeminiMacOS" && bundleId != Bundle.main.bundleIdentifier {
+      collapseAttentionDrawerOnMain()
+    }
   }
 
   private func triggerPulseOnMain(duration: TimeInterval, reason: String, forceFreshSweep: Bool) {
@@ -812,7 +1043,10 @@ final class TakeoverOverlayController {
     }
     let h = TakeoverCapsuleView.notchHeight
     let cv = TakeoverCapsuleView(frame: NSRect(x: 0, y: 0, width: 210, height: h))
-    cv.setStatusText(currentStatusText)
+    cv.setTakeoverMode(statusText: currentStatusText)
+    cv.onTap = { [weak self] in
+      self?.toggleAttentionDrawerOnMain()
+    }
 
     let cp = TakeoverOverlayPanel(
       contentRect: NSRect(x: 0, y: 0, width: 210, height: h),
@@ -834,21 +1068,124 @@ final class TakeoverOverlayController {
     return (cp, cv)
   }
 
-  private func updateCapsuleOnMain(
-    borderPanel: TakeoverOverlayPanel,
-    needsReorder: Bool
-  ) {
-    let (cp, cv) = ensureCapsulePanelOnMain()
-    cv.setStatusText(currentStatusText)
-    cv.layoutSubtreeIfNeeded()
+  private func ensureDrawerPanelOnMain() -> (TakeoverOverlayPanel, HumanAttentionDrawerView) {
+    if let dp = drawerPanel, let dv = drawerView {
+      return (dp, dv)
+    }
+    let dv = HumanAttentionDrawerView(frame: NSRect(x: 0, y: 0, width: 300, height: 46))
+    let dp = TakeoverOverlayPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 300, height: 46),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    dp.isOpaque = false
+    dp.backgroundColor = .clear
+    dp.hasShadow = true
+    dp.ignoresMouseEvents = false
+    dp.hidesOnDeactivate = false
+    dp.isFloatingPanel = true
+    dp.level = .floating
+    dp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    dp.contentView = dv
+    drawerPanel = dp
+    drawerView = dv
+    return (dp, dv)
+  }
 
-    let fitSize = cv.fittingSize
-    let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
-    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+  private func toggleAttentionDrawerOnMain() {
+    guard !humanAttentionItems.isEmpty else {
+      collapseAttentionDrawerOnMain()
+      return
+    }
+    if isAttentionDrawerExpanded {
+      collapseAttentionDrawerOnMain()
+    } else {
+      isAttentionDrawerExpanded = true
+      refreshAttentionDrawerContentsOnMain()
+      installClickOutsideMonitorOnMain()
+      if let cp = capsulePanel {
+        updateAttentionDrawerFrameOnMain(capsulePanel: cp, needsReorder: true)
+      }
+      capsuleView?.setAttentionMode(items: humanAttentionItems, expanded: true)
+    }
+  }
+
+  private func collapseAttentionDrawerOnMain() {
+    let wasExpanded = isAttentionDrawerExpanded
+    isAttentionDrawerExpanded = false
+    removeClickOutsideMonitorOnMain()
+    drawerPanel?.orderOut(nil)
+    if wasExpanded && !humanAttentionItems.isEmpty && isAttentionModeVisible {
+      capsuleView?.setAttentionMode(items: humanAttentionItems, expanded: false)
+    }
+  }
+
+  private func refreshAttentionDrawerContentsOnMain() {
+    let (_, dv) = ensureDrawerPanelOnMain()
+    dv.configure(
+      items: humanAttentionItems,
+      onSelect: { [weak self] convId in
+        self?.handleSelectAttentionItemOnMain(convId: convId)
+      },
+      onDismiss: { [weak self] convId in
+        self?.handleDismissAttentionItemOnMain(convId: convId)
+      }
+    )
+    if let cp = capsulePanel, isAttentionDrawerExpanded {
+      updateAttentionDrawerFrameOnMain(capsulePanel: cp, needsReorder: false)
+    }
+  }
+
+  private func handleSelectAttentionItemOnMain(convId: String) {
+    collapseAttentionDrawerOnMain()
+    humanAttentionItems.removeAll { $0.convId == convId }
+    DispatchQueue.global(qos: .userInitiated).async {
+      _ = SessionManager.openSession(convId: convId)
+    }
+  }
+
+  private func handleDismissAttentionItemOnMain(convId: String) {
+    dismissedAttentionIds.insert(convId)
+    humanAttentionItems.removeAll { $0.convId == convId }
+    if humanAttentionItems.isEmpty {
+      collapseAttentionDrawerOnMain()
+    } else {
+      refreshAttentionDrawerContentsOnMain()
+      capsuleView?.setAttentionMode(items: humanAttentionItems, expanded: isAttentionDrawerExpanded)
+    }
+  }
+
+  private func installClickOutsideMonitorOnMain() {
+    removeClickOutsideMonitorOnMain()
+    let handler: (NSEvent) -> Void = { [weak self] _ in
+      guard let self = self, self.isAttentionDrawerExpanded else { return }
+      let mouseLoc = NSEvent.mouseLocation
+      if let cp = self.capsulePanel, cp.isVisible, cp.frame.contains(mouseLoc) { return }
+      if let dp = self.drawerPanel, dp.isVisible, dp.frame.contains(mouseLoc) { return }
+      self.collapseAttentionDrawerOnMain()
+    }
+    globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: handler)
+    localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+      handler(event)
+      return event
+    }
+  }
+
+  private func removeClickOutsideMonitorOnMain() {
+    if let mon = globalClickMonitor {
+      NSEvent.removeMonitor(mon)
+      globalClickMonitor = nil
+    }
+    if let mon = localClickMonitor {
+      NSEvent.removeMonitor(mon)
+      localClickMonitor = nil
+    }
+  }
+
+  private func computeCapsuleFrame(width: CGFloat) -> NSRect {
     let h = TakeoverCapsuleView.notchHeight
-
-    // Flush against the top-center inner rim of Gemini's window (never protruding above it).
-    var x = round(currentTargetFrame.midX - w * 0.5)
+    var x = round(currentTargetFrame.midX - width * 0.5)
     var y = round(currentTargetFrame.maxY - h)
 
     let isFullscreen = targetCornerRadiusPt(for: currentTargetFrame) == 0.0
@@ -859,19 +1196,82 @@ final class TakeoverOverlayController {
       if y > maxY { y = maxY }
       if y < vf.minY + 4.0 { y = vf.minY + 4.0 }
       let minX = vf.minX + 8.0
-      let maxX = vf.maxX - w - 8.0
+      let maxX = vf.maxX - width - 8.0
       if maxX >= minX {
         x = min(max(x, minX), maxX)
       }
     }
+    return NSRect(x: x, y: y, width: width, height: h)
+  }
 
-    let targetRect = NSRect(x: x, y: y, width: w, height: h)
+  private func updateAttentionDrawerFrameOnMain(capsulePanel cp: TakeoverOverlayPanel, needsReorder: Bool) {
+    guard isAttentionDrawerExpanded, !humanAttentionItems.isEmpty else { return }
+    let (dp, _) = ensureDrawerPanelOnMain()
+    let drawerW = min(312.0, max(240.0, floor(currentTargetFrame.width - 32.0)))
+    let drawerH = HumanAttentionDrawerView.preferredHeight(for: humanAttentionItems.count)
+    var x = round(cp.frame.midX - drawerW * 0.5)
+    var y = round(cp.frame.minY - 4.0 - drawerH)
+
+    let center = NSPoint(x: currentTargetFrame.midX, y: currentTargetFrame.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main {
+      let vf = screen.visibleFrame
+      let minX = vf.minX + 8.0
+      let maxX = vf.maxX - drawerW - 8.0
+      if maxX >= minX {
+        x = min(max(x, minX), maxX)
+      }
+      if y < vf.minY + 8.0 { y = vf.minY + 8.0 }
+    }
+    let targetRect = NSRect(x: x, y: y, width: drawerW, height: drawerH)
+    if dp.frame != targetRect {
+      dp.setFrame(targetRect, display: true)
+    }
+    if !dp.isVisible || needsReorder {
+      dp.order(.above, relativeTo: cp.windowNumber)
+    }
+  }
+
+  private func updateCapsuleOnMain(
+    borderPanel: TakeoverOverlayPanel,
+    needsReorder: Bool
+  ) {
+    let (cp, cv) = ensureCapsulePanelOnMain()
+    cp.ignoresMouseEvents = true
+    cv.setTakeoverMode(statusText: currentStatusText)
+    cv.layoutSubtreeIfNeeded()
+
+    let fitSize = cv.fittingSize
+    let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
+    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let targetRect = computeCapsuleFrame(width: w)
     if cp.frame != targetRect {
       cp.setFrame(targetRect, display: true)
     }
     cp.alphaValue = CGFloat(min(max(masterAlpha, 0.0), 1.0))
     if !cp.isVisible || needsReorder {
       cp.order(.above, relativeTo: borderPanel.windowNumber)
+    }
+  }
+
+  private func updateAttentionNotchOnMain(needsReorder: Bool) {
+    let (cp, cv) = ensureCapsulePanelOnMain()
+    cp.ignoresMouseEvents = false
+    cv.setAttentionMode(items: humanAttentionItems, expanded: isAttentionDrawerExpanded)
+    cv.layoutSubtreeIfNeeded()
+
+    let fitSize = cv.fittingSize
+    let maxW = min(TakeoverCapsuleView.attentionMaxWidth, max(164.0, floor(currentTargetFrame.width - 32.0)))
+    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let targetRect = computeCapsuleFrame(width: w)
+    if cp.frame != targetRect {
+      cp.setFrame(targetRect, display: true)
+    }
+    cp.alphaValue = 1.0
+    if !cp.isVisible || needsReorder {
+      cp.orderFrontRegardless()
+    }
+    if isAttentionDrawerExpanded {
+      updateAttentionDrawerFrameOnMain(capsulePanel: cp, needsReorder: needsReorder)
     }
   }
 
@@ -901,10 +1301,13 @@ final class TakeoverOverlayController {
     graceCapUntil = 0
     lastWaiterCheckTime = 0
     currentTargetWindowNumber = 0
-    if isCurrentlyVisible {
+    collapseAttentionDrawerOnMain()
+    if isCurrentlyVisible || isAttentionModeVisible {
       isCurrentlyVisible = false
+      isAttentionModeVisible = false
       fputs("[\(ts())] [overlay] hidden (idle)\n", stderr)
     }
+    capsulePanel?.ignoresMouseEvents = true
     capsulePanel?.orderOut(nil)
     panel?.orderOut(nil)
   }
@@ -1034,6 +1437,7 @@ final class TakeoverOverlayController {
 
     let inGrace = now < idleGraceUntil
     let wantsActive = sustainedActive || inGrace || (now < pulseUntil)
+    let hasAttention = !humanAttentionItems.isEmpty
     if wantsActive {
       masterAlpha = min(1.0, masterAlpha + dt / 0.14)
     } else {
@@ -1048,8 +1452,52 @@ final class TakeoverOverlayController {
     }
 
     if !wantsActive && masterAlpha <= 0.002 {
+      if hasAttention {
+        // Zero GPU render: hide Metal border while keeping the interactive amber top-edge notch docked.
+        if isCurrentlyVisible {
+          isCurrentlyVisible = false
+          panel?.orderOut(nil)
+        }
+        let syncInterval: CFTimeInterval = isAttentionDrawerExpanded ? 0.032 : 0.10
+        var needsReorder = false
+        if (now - lastFrameSyncTime) >= syncInterval || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+          lastFrameSyncTime = now
+          if let found = currentGeminiMainWindowCocoaFrame() {
+            if currentTargetFrame != found.frame {
+              currentTargetFrame = found.frame
+            }
+            if currentTargetWindowNumber != found.windowNumber {
+              currentTargetWindowNumber = found.windowNumber
+              needsReorder = true
+            }
+          } else {
+            collapseAttentionDrawerOnMain()
+            capsulePanel?.orderOut(nil)
+            isAttentionModeVisible = false
+            return
+          }
+        }
+        guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
+          collapseAttentionDrawerOnMain()
+          capsulePanel?.orderOut(nil)
+          isAttentionModeVisible = false
+          return
+        }
+        if !isAttentionModeVisible {
+          isAttentionModeVisible = true
+          needsReorder = true
+        }
+        updateAttentionNotchOnMain(needsReorder: needsReorder)
+        return
+      }
       stopRenderAndHide()
       return
+    }
+
+    // Takeover animation active: collapse drawer so it never overlaps takeover.
+    if isAttentionModeVisible || isAttentionDrawerExpanded {
+      isAttentionModeVisible = false
+      collapseAttentionDrawerOnMain()
     }
 
     guard let (p, view) = ensurePanelOnMain() else {
