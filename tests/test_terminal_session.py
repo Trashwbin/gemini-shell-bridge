@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -705,70 +706,76 @@ class TestRingQuotaAndCursorDropped(unittest.TestCase):
     def test_finished_sessions_are_reclaimed_to_keep_registry_bounded(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gsb_cap_") as td:
             root = Path(td)
-            mgr = TerminalManager(
-                data_dir=root / "data",
-                session_log_dir=root / "logs" / "sessions",
-                socket_path=root / "data" / "exec.sock",
-                max_sessions=2,
-            )
-            try:
-                mgr.acquire_single_instance_and_recover()
-                ids = []
-                for _ in range(3):
-                    res = mgr.start_session(
-                        argv=["/bin/echo", "ok"], display_command="/bin/echo ok",
-                        cwd=str(root), env=dict(os.environ), yield_ms=2000,
-                    )
-                    self.assertEqual(res["status"], "exited")
-                    ids.append(res["sessionId"])
-                self.assertEqual(len(mgr._sessions), 2)
-                gone = mgr.write_session(session_id=ids[0], chars="", yield_ms=0)
-                self.assertEqual(gone.get("errorCode"), "SESSION_NOT_FOUND")
-            finally:
-                mgr.shutdown_all()
+            log_dir = root / "logs"
+            with mock.patch.object(config, "LOG_DIR", log_dir), \
+                 mock.patch.object(config, "AUDIT_LOG", log_dir / "audit.jsonl"):
+                mgr = TerminalManager(
+                    data_dir=root / "data",
+                    session_log_dir=log_dir / "sessions",
+                    socket_path=root / "data" / "exec.sock",
+                    max_sessions=2,
+                )
+                try:
+                    mgr.acquire_single_instance_and_recover()
+                    ids = []
+                    for _ in range(3):
+                        res = mgr.start_session(
+                            argv=["/bin/echo", "ok"], display_command="/bin/echo ok",
+                            cwd=str(root), env=dict(os.environ), yield_ms=2000,
+                        )
+                        self.assertEqual(res["status"], "exited")
+                        ids.append(res["sessionId"])
+                    self.assertEqual(len(mgr._sessions), 2)
+                    gone = mgr.write_session(session_id=ids[0], chars="", yield_ms=0)
+                    self.assertEqual(gone.get("errorCode"), "SESSION_NOT_FOUND")
+                finally:
+                    mgr.shutdown_all()
 
     def test_high_output_ring_eviction_log_cap_and_dropped_bytes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gsb_ring_") as td:
             root = Path(td)
-            mgr = TerminalManager(
-                data_dir=root / "data",
-                session_log_dir=root / "logs" / "sessions",
-                socket_path=root / "data" / "exec.sock",
-                max_sessions=4,
-                ring_bytes=4096,
-                session_log_bytes=8192,
-                total_log_bytes=32768,
-            )
-            try:
-                mgr.acquire_single_instance_and_recover()
-                res = mgr.start_session(
-                    argv=[sys.executable, "-c", "print('A' * 32000)"],
-                    display_command="python3 -c ...",
-                    cwd=str(root),
-                    env=dict(os.environ),
-                    yield_ms=5000,
-                    max_output_chars=2000,
+            log_dir = root / "logs"
+            with mock.patch.object(config, "LOG_DIR", log_dir), \
+                 mock.patch.object(config, "AUDIT_LOG", log_dir / "audit.jsonl"):
+                mgr = TerminalManager(
+                    data_dir=root / "data",
+                    session_log_dir=log_dir / "sessions",
+                    socket_path=root / "data" / "exec.sock",
+                    max_sessions=4,
+                    ring_bytes=4096,
+                    session_log_bytes=8192,
+                    total_log_bytes=32768,
                 )
-                self.assertTrue(res["ok"])
-                sid = res["sessionId"]
-                # Poll with advancing cursor until process exits, then read stale cursor=0.
-                cur = res["nextCursor"]
-                for _ in range(30):
-                    if res["status"] != "running":
-                        break
-                    res = mgr.write_session(session_id=sid, chars="", yield_ms=1000, cursor=cur, max_output_chars=2000)
+                try:
+                    mgr.acquire_single_instance_and_recover()
+                    res = mgr.start_session(
+                        argv=[sys.executable, "-c", "print('A' * 32000)"],
+                        display_command="python3 -c ...",
+                        cwd=str(root),
+                        env=dict(os.environ),
+                        yield_ms=5000,
+                        max_output_chars=2000,
+                    )
+                    self.assertTrue(res["ok"])
+                    sid = res["sessionId"]
+                    # Poll with advancing cursor until process exits, then read stale cursor=0.
                     cur = res["nextCursor"]
-                self.assertEqual(res["status"], "exited")
-                stale = mgr.write_session(session_id=sid, chars="", yield_ms=0, cursor=0, max_output_chars=2000)
-                self.assertGreater(stale.get("droppedBytes", 0), 0)
-                self.assertTrue(stale.get("truncated"))
-                self.assertTrue(stale.get("logCapped"))
-                log_file = Path(stale["logFile"])
-                self.assertTrue(log_file.is_file())
-                self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o600)
-                self.assertLessEqual(log_file.stat().st_size, 8192)
-            finally:
-                mgr.shutdown_all()
+                    for _ in range(30):
+                        if res["status"] != "running":
+                            break
+                        res = mgr.write_session(session_id=sid, chars="", yield_ms=1000, cursor=cur, max_output_chars=2000)
+                        cur = res["nextCursor"]
+                    self.assertEqual(res["status"], "exited")
+                    stale = mgr.write_session(session_id=sid, chars="", yield_ms=0, cursor=0, max_output_chars=2000)
+                    self.assertGreater(stale.get("droppedBytes", 0), 0)
+                    self.assertTrue(stale.get("truncated"))
+                    self.assertTrue(stale.get("logCapped"))
+                    log_file = Path(stale["logFile"])
+                    self.assertTrue(log_file.is_file())
+                    self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o600)
+                    self.assertLessEqual(log_file.stat().st_size, 8192)
+                finally:
+                    mgr.shutdown_all()
 
 
 class TestMcpStdioAndRegistrar(unittest.TestCase):

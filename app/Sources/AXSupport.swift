@@ -77,7 +77,7 @@ func findGeminiPIDs() -> [pid_t] {
   return Array(pids)
 }
 
-enum SavedGeminiView {
+enum SavedGeminiView: Equatable {
   case connectors
   case newChat
   case conversation(id: String)
@@ -90,6 +90,13 @@ struct AttentionConversationItem {
   let button: AXUIElement
 }
 
+struct SidebarAttentionSnapshot {
+  let visibleIds: Set<String>
+  let attentionItems: [AttentionConversationItem]
+  let attentionIds: Set<String>
+  let selectedId: String?
+}
+
 /// Cross-process + in-process UI automation lock so CLI `sync-remote-mcp`, menubar remote sync,
 /// remote discovery, ApproverEngine, and SendInterceptor never fight over Gemini's UI.
 final class UiAutomationLock {
@@ -99,6 +106,27 @@ final class UiAutomationLock {
   private let lockFilePath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
+  private var _onLocalLockChange: ((Bool) -> Void)?
+
+  var onLocalLockChange: ((Bool) -> Void)? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _onLocalLockChange
+    }
+    set {
+      lock.lock()
+      _onLocalLockChange = newValue
+      lock.unlock()
+    }
+  }
+
+  /// Zero-syscall in-memory check for local process lock ownership.
+  var isLocallyHeld: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return localHolders > 0
+  }
 
   private init() {
     let dir: String
@@ -122,7 +150,9 @@ final class UiAutomationLock {
           if flock(fd, LOCK_EX | LOCK_NB) == 0 {
             heldFd = fd
             localHolders = 1
+            let cb = _onLocalLockChange
             lock.unlock()
+            cb?(true)
             return true
           }
           close(fd)
@@ -136,14 +166,21 @@ final class UiAutomationLock {
 
   func release() {
     lock.lock()
-    defer { lock.unlock() }
-    guard localHolders > 0 else { return }
+    guard localHolders > 0 else {
+      lock.unlock()
+      return
+    }
     localHolders -= 1
+    var released = false
     if localHolders == 0 && heldFd >= 0 {
       _ = flock(heldFd, LOCK_UN)
       close(heldFd)
       heldFd = -1
+      released = true
     }
+    let cb = released ? _onLocalLockChange : nil
+    lock.unlock()
+    cb?(false)
   }
 
   /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
@@ -303,10 +340,10 @@ enum AXSupport {
   ) -> T? {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-      if let v = probe() { return v }
+      if let v = autoreleasepool(invoking: probe) { return v }
       usleep(pollMs * 1000)
     }
-    return probe()
+    return autoreleasepool(invoking: probe)
   }
 
   static func runOnMainSync<T>(_ body: () -> T) -> T {
@@ -406,7 +443,7 @@ enum AXSupport {
   }
 
   static func isSidebarVisible(in win: AXUIElement) -> Bool {
-    guard let outline = findFirst(in: win, maxNodes: 300, matching: { axRole($0) == "AXOutline" }) else {
+    guard let outline = findSidebarOutline(in: win) else {
       return false
     }
     if let fr = axFrame(outline) {
@@ -422,9 +459,16 @@ enum AXSupport {
   }
 
   static func isOnConnectorsOrDetailPage(window: AXUIElement) -> Bool {
-    findById("customize_tab_connectors", in: window) != nil
-      || findBackButton(in: window) != nil
-      || findById("customize_connectors_reset_mcp_button", in: window) != nil
+    findInChatAreaPruned(in: window, maxNodes: 150, matching: { el in
+      let id = axId(el)
+      if id == "customize_tab_connectors" || id == "customize_connectors_reset_mcp_button" {
+        return true
+      }
+      if id.hasPrefix("tab_stop_back_header_") && axRole(el) == "AXButton" {
+        return true
+      }
+      return false
+    }) != nil
   }
 
   static func findNewChatButton(in win: AXUIElement) -> AXUIElement? {
@@ -443,7 +487,7 @@ enum AXSupport {
   }
 
   static func findSidebarCustomizeButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findFirst(in: win, maxNodes: 300, matching: { axRole($0) == "AXOutline" }) else {
+    guard let outline = findSidebarOutline(in: win) else {
       return nil
     }
     return findFirst(in: outline, maxNodes: 200) { el in
@@ -454,7 +498,7 @@ enum AXSupport {
   }
 
   static func findSidebarMoreButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findFirst(in: win, maxNodes: 300, matching: { axRole($0) == "AXOutline" }) else {
+    guard let outline = findSidebarOutline(in: win) else {
       return nil
     }
     return findFirst(in: outline, maxNodes: 200) { el in
@@ -466,7 +510,7 @@ enum AXSupport {
   }
 
   static func findSidebarLessButton(in win: AXUIElement) -> AXUIElement? {
-    guard let outline = findFirst(in: win, maxNodes: 300, matching: { axRole($0) == "AXOutline" }) else {
+    guard let outline = findSidebarOutline(in: win) else {
       return nil
     }
     return findFirst(in: outline, maxNodes: 200) { el in
@@ -492,6 +536,10 @@ enum AXSupport {
   }
 
   /// Shallow lookup for the sidebar AXOutline without ever descending into its rows (avoids virtual list churn).
+  static func findSidebarOutline(in win: AXUIElement) -> AXUIElement? {
+    findOutlineShallow(in: win)
+  }
+
   static func findOutlineShallow(in win: AXUIElement, maxDepth: Int = 6, maxNodes: Int = 80) -> AXUIElement? {
     var queue: [(el: AXUIElement, depth: Int)] = [(win, 0)]
     var head = 0
@@ -508,18 +556,19 @@ enum AXSupport {
     return nil
   }
 
-  static func findNeedsAttentionBackgroundConversations(
-    in window: AXUIElement,
-    cooldowns: [String: Date],
-    now: Date
-  ) -> [AttentionConversationItem] {
+  /// Inspect currently visible sidebar conversation rows without materializing offscreen rows.
+  /// Returns all visible conversation IDs, all visible IDs carrying a "needs attention" badge,
+  /// the selected conversation ID (if any), and non-selected attention items ready for background sweep.
+  static func inspectVisibleSidebarConversations(in window: AXUIElement) -> SidebarAttentionSnapshot {
     guard let outline = findOutlineShallow(in: window) else {
-      return []
+      return SidebarAttentionSnapshot(visibleIds: [], attentionItems: [], attentionIds: [], selectedId: nil)
     }
-    // Only inspect currently visible rows (never query full AXChildren on AXOutline, which forces
-    // SwiftUI/AppKit virtualized outline views to re-materialize offscreen rows and jitter visually).
     let visibleRows = axVisibleRows(outline)
-    var results: [AttentionConversationItem] = []
+    var visibleIds = Set<String>()
+    var attentionIds = Set<String>()
+    var attentionItems: [AttentionConversationItem] = []
+    var selectedId: String? = nil
+
     for row in visibleRows {
       guard let btn = findFirst(in: row, maxNodes: 16, matching: { el in
         axRole(el) == "AXButton" && axId(el).hasPrefix("sidebar.conversation.")
@@ -527,14 +576,25 @@ enum AXSupport {
         continue
       }
       let id = axId(btn)
-      if let until = cooldowns[id], until > now { continue }
-      if isConversationRowSelected(btn) { continue }
+      visibleIds.insert(id)
+      let selected = isConversationRowSelected(btn)
+      if selected {
+        selectedId = id
+      }
       let label = axLabel(btn)
       if isNeedsAttentionSidebarLabel(label) {
-        results.append(AttentionConversationItem(id: id, label: label, button: btn))
+        attentionIds.insert(id)
+        if !selected {
+          attentionItems.append(AttentionConversationItem(id: id, label: label, button: btn))
+        }
       }
     }
-    return results
+    return SidebarAttentionSnapshot(
+      visibleIds: visibleIds,
+      attentionItems: attentionItems,
+      attentionIds: attentionIds,
+      selectedId: selectedId
+    )
   }
 
   static func captureActiveViewWithoutTogglingSidebar(window: AXUIElement) -> SavedGeminiView {
@@ -682,6 +742,45 @@ enum AXSupport {
       }
     }
     return nil
+  }
+
+  /// Trigger Gemini's native View -> Reload menu item purely via AX (never steals focus)
+  /// so cloud/mobile/web conversations sync immediately into the background Mac App sidebar.
+  @discardableResult
+  static func triggerMenuReloadInBackground(pid: pid_t) -> Bool {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+    var mbRaw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbRaw) == .success,
+          let mbObj = mbRaw,
+          CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+      return false
+    }
+    let menuBar = unsafeBitCast(mbObj, to: AXUIElement.self)
+    for barItem in axChildren(menuBar) {
+      let barTitle = axTitle(barItem)
+      if barTitle == "Apple" || barTitle == "帮助" || barTitle == "Help" { continue }
+      for submenu in axChildren(barItem) {
+        for mi in axChildren(submenu) {
+          let title = axTitle(mi).trimmingCharacters(in: .whitespacesAndNewlines)
+          if title == "重新加载" || title == "Reload" {
+            guard axEnabled(mi) else { return false }
+            let err = AXUIElementPerformAction(mi, kAXPressAction as CFString)
+            return err == .success || err.rawValue == -25200 || err.rawValue == -25205
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  /// Pure-AX scroll of the sidebar outline to the top without activating the app or moving the cursor.
+  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) {
+    guard let outline = findOutlineShallow(in: window) else { return }
+    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
+    if let parent = parentOf(outline), axRole(parent) == "AXScrollArea" {
+      _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
+    }
   }
 
   /// Pure-background restore after millisecond background approval sweep (never steals focus).

@@ -13,7 +13,6 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
-REMOTE_SERVER_ID = "gemini-shell-bridge-remote"
 REMOTE_SERVER_NAME = "Gemini Shell Bridge Remote"
 APP_VERSION = "1.3.0"
 SERVER_VERSION = APP_VERSION
@@ -28,7 +27,6 @@ SUPPORTED_MCP_PROTOCOL_VERSIONS = (
 # an older forwarder would otherwise interpret a yielded terminal result as final.
 HELPER_PROTOCOL_VERSION = 2
 
-GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
 GEMINI_PROC_PATTERN = "Gemini.app/Contents/MacOS/Gemini$"
 GEMINI_STORE = (
     Path.home()
@@ -66,11 +64,13 @@ APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 DATA_DIR = Path(os.environ.get("GSB_DATA_DIR") or (Path.home() / "Library/Application Support" / APP_NAME))
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = Path(os.environ.get("GSB_SOCKET_PATH") or (DATA_DIR / "exec.sock"))
-HELPER_STATE_FILE = DATA_DIR / "helper-state.json"
-HELPER_LOCK_FILE = DATA_DIR / "helper.lock"
 REMOTE_CONFIG_FILE = DATA_DIR / "remote-config.json"
 REMOTE_STATE_FILE = DATA_DIR / "remote-state.json"
+REMOTE_APPROVAL_HINT_FILE = DATA_DIR / "remote-approval-hint"
 MCP_PREREGISTER_FILE = DATA_DIR / "mcp-preregister.json"
+AGENT_TASKS_FILE = DATA_DIR / "agent-tasks.json"
+AGENT_CONFIG_FILE = DATA_DIR / "agent-config.json"
+AGENT_TASKS_ROOT = Path(os.environ.get("GSB_AGENT_TASKS_DIR") or (Path.home() / ".gsb" / "tasks"))
 REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
 MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
@@ -81,7 +81,12 @@ HELPER_LOG = LOG_DIR / "helper.log"
 MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
 REMOTE_LOG = LOG_DIR / "remote.log"
+AUDIT_LOG = LOG_DIR / "audit.jsonl"
+_INITIAL_AUDIT_LOG = AUDIT_LOG
 MAX_LOG_BYTES = 5 * 1024 * 1024
+DIAG_LOG_BACKUPS = 3
+MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024
+AUDIT_LOG_BACKUPS = 5
 
 SHELL_TOOL_NAMES = ("shell.exec", "shell.write")
 
@@ -99,12 +104,17 @@ def resolve_pty_launcher() -> Path | None:
     return None
 
 
-def rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
-    """Rotate a log file to .old when it exceeds max_bytes."""
+def rotate_log(
+    path: Path,
+    max_bytes: int = MAX_LOG_BYTES,
+    backups: int = DIAG_LOG_BACKUPS,
+    compress: bool = False,
+) -> None:
+    """Rotate a log file with thread + flock locking across multiple generations."""
     try:
-        if path.exists() and path.stat().st_size > max_bytes:
-            old = path.with_suffix(path.suffix + ".old")
-            os.replace(path, old)
+        from src import audit_log
+
+        audit_log.rotate_file(path, max_bytes=max_bytes, backups=backups, compress=compress)
     except OSError:
         pass
 
@@ -358,8 +368,6 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
     ]
     return tools
 
-
-TOOLS = get_tools(readonly_auto_allow=False)
 
 
 def default_path() -> str:

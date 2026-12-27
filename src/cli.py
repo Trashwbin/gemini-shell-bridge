@@ -2,19 +2,19 @@
 """Unified CLI for gemini-shell-bridge.
 
 Usage:
-  ./gemini                                     Auto-install/update, start menubar assistant, and launch Gemini
-  ./gemini --dangerously-skip-permissions      Start Gemini with full-access auto-approve enabled
-  ./gemini --full-disk-access                  Require macOS Full Disk Access before launching Gemini
-  ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
+  gsb                                          Auto-install/update, start menubar assistant, and launch Gemini
+  gsb --dangerously-skip-permissions           Start Gemini with full-access auto-approve enabled
+  gsb --full-disk-access                       Require macOS Full Disk Access before launching Gemini
+  gsb new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
-  ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
-  ./gemini remote [status|stop|rotate|sync|logs]
+  gsb stop                                     Stop menubar assistant / approver (keeps helper running)
+  gsb remote [status|stop|rotate|sync|logs]
                                                Start/manage remote terminal access over Cloudflare Tunnel
-  ./gemini status                              Show compact runtime status
-  ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
-  ./gemini install [--rebuild] [--full-disk-access]
+  gsb status                                   Show compact runtime status
+  gsb doctor                                   Verify socket, store, LaunchAgents, and TCC permissions
+  gsb install [--rebuild] [--full-disk-access]
                                                Install LaunchAgents & assemble/update GeminiShellBridge.app
-  ./gemini uninstall                           Unload LaunchAgents, remove connector & socket
+  gsb uninstall                                Unload LaunchAgents, remove connector & socket
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import bridge_http, config, registrar  # noqa: E402
+from src import agent_mcp, agent_runner, audit_log, bridge_http, config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -71,7 +71,7 @@ def agent_running(label: str) -> bool:
 
 def bootstrap_agent(label: str, plist_path: Path) -> None:
     if not plist_path.exists():
-        raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
+        raise RuntimeError(f"{label} plist missing ({plist_path}); run gsb install first.")
     if agent_running(label):
         return
     if agent_loaded(label):
@@ -98,7 +98,7 @@ def bootout_agent(label: str, wait_timeout: float = 3.0) -> None:
 
 def restart_agent(label: str, plist_path: Path) -> None:
     if not plist_path.exists():
-        raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
+        raise RuntimeError(f"{label} plist missing ({plist_path}); run gsb install first.")
     if agent_loaded(label):
         res = run(["launchctl", "kickstart", "-k", f"gui/{uid()}/{label}"])
         if res.returncode != 0:
@@ -148,6 +148,18 @@ def installed_app_runtime_sha() -> str | None:
         return None
 
 
+def installed_app_launcher_sha() -> str | None:
+    if not config.APP_INFO_PLIST.is_file():
+        return None
+    try:
+        with open(config.APP_INFO_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+        val = pl.get("GSBLauncherSHA256")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
 def compute_runtime_sha(root: Path | None = None) -> str | None:
     """Deterministic SHA-256 over the runtime files bundled into GeminiShellBridge.app."""
     base = root or config.REPO_DIR
@@ -157,7 +169,7 @@ def compute_runtime_sha(root: Path | None = None) -> str | None:
         for p in sorted(src_dir.rglob("*")):
             if not p.is_file():
                 continue
-            if "__pycache__" in p.parts or p.suffix == ".pyc":
+            if "__pycache__" in p.parts or p.suffix == ".pyc" or p.name == ".DS_Store":
                 continue
             rel_paths.append(p.relative_to(base).as_posix())
     for rel in ("bin/gemini-shell-bridge-mcp", "bin/gsb"):
@@ -167,6 +179,11 @@ def compute_runtime_sha(root: Path | None = None) -> str | None:
     if tpl_dir.is_dir():
         for p in sorted(tpl_dir.glob("*.plist")):
             if p.is_file():
+                rel_paths.append(p.relative_to(base).as_posix())
+    skill_dir = base / "skills"
+    if skill_dir.is_dir():
+        for p in sorted(skill_dir.rglob("*")):
+            if p.is_file() and p.name != ".DS_Store":
                 rel_paths.append(p.relative_to(base).as_posix())
     if not rel_paths:
         return None
@@ -192,6 +209,11 @@ def app_update_reason() -> str | None:
     prebuilt_sha = file_sha256(config.PREBUILT_BIN)
     if prebuilt_sha and inst_sha != prebuilt_sha:
         return "prebuilt binary updated"
+    launcher_sha = file_sha256(config.PREBUILT_LAUNCHER_BIN)
+    if launcher_sha:
+        inst_launcher_sha = installed_app_launcher_sha()
+        if inst_launcher_sha != launcher_sha:
+            return "prebuilt launcher updated"
     if not config.APP_CLI_ENTRYPOINT.is_file():
         return "bundled runtime missing"
     repo_rt_sha = compute_runtime_sha()
@@ -256,7 +278,7 @@ def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
 
 def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance)."""
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
 
@@ -352,7 +374,7 @@ def require_full_disk_access(
             print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
             print("  refusing to proceed without Full Disk Access permission.", file=sys.stderr)
             return False
-        print("  full disk: skipped (non-interactive; run ./gemini install --full-disk-access to configure)")
+        print("  full disk: skipped (non-interactive; run gsb install --full-disk-access to configure)")
         return True
 
     if required:
@@ -471,7 +493,7 @@ def require_full_disk_access(
                 prompt_proc.kill()
 
     if not required:
-        print("  full disk: skipped (run ./gemini install --full-disk-access anytime to enable)")
+        print("  full disk: skipped (run gsb install --full-disk-access anytime to enable)")
         return True
 
     print(
@@ -563,7 +585,11 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
         print("error: --rebuild is only supported from a source checkout (bundled .app is already prebuilt).", file=sys.stderr)
         return 2
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
+    try:
+        audit_log.harden_log_permissions(config.LOG_DIR)
+    except Exception:
+        pass
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     if not config.IS_BUNDLED_APP or not os.access(config.BRIDGE_ENTRYPOINT, os.X_OK):
         try:
@@ -628,11 +654,19 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"assistant: installed ({config.APPROVER_LABEL})")
     _restore_remote_after_install(prev_remote)
+    cli_link = config.DEFAULT_CLI_LINK_DIR / "gsb"
+    if cli_link.exists() and not cli_link.is_symlink():
+        print(
+            f"warning   : skipped installing global CLI symlink; existing non-symlink file: {cli_link}",
+            file=sys.stderr,
+        )
+    else:
+        cmd_install_cli(as_json=False)
     print("\nNext:")
-    print("  ./gemini                                  # auto-update, menubar assistant + safe mode")
-    print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
-    print("  ./gemini remote                           # start remote HTTP MCP over Cloudflare Tunnel")
-    print("  ./gemini --full-disk-access               # enable macOS Full Disk Access for Desktop/Documents/Mail")
+    print("  gsb                                       # auto-update, menubar assistant + safe mode")
+    print("  gsb --dangerously-skip-permissions        # full-access mode (auto-approve all MCP tools)")
+    print("  gsb remote                                # start remote HTTP MCP over Cloudflare Tunnel")
+    print("  gsb --full-disk-access                    # enable macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
 
 
@@ -646,7 +680,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         return
     mode = str(prev_remote.get("mode") or "quick")
     if mode not in {"fixed", "no-tunnel"}:
-        print("remote   : stopped old quick tunnel during update (run './gemini remote' to start updated gateway)")
+        print("remote   : stopped old quick tunnel during update (run 'gsb remote' to start updated gateway)")
         return
 
     expires_epoch = prev_remote.get("expires_epoch")
@@ -667,7 +701,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         if len(parts) >= 2 and parts[-1] == "mcp":
             secret = parts[-2]
     if not secret:
-        print("remote   : stopped old remote gateway (run './gemini remote --fixed' to restart)")
+        print("remote   : stopped old remote gateway (run 'gsb remote --fixed' to restart)")
         return
 
     origin = str(prev_remote.get("public_origin") or cfg.get("url") or "")
@@ -675,7 +709,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
     token = (cfg.get("token") or None) if mode == "fixed" else None
     tunnel_name = (cfg.get("tunnel") or None) if (mode == "fixed" and not token) else None
     if mode == "fixed" and not token and not tunnel_name:
-        print("remote   : stopped old fixed gateway (credentials not saved; run './gemini remote --fixed ...' to restart)")
+        print("remote   : stopped old fixed gateway (credentials not saved; run 'gsb remote --fixed ...' to restart)")
         return
 
     rc = _start_remote_gateway(
@@ -690,7 +724,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         copy_url=False,
     )
     if rc != 0:
-        print("remote   : failed to auto-restart after update (run './gemini remote --fixed' manually)")
+        print("remote   : failed to auto-restart after update (run 'gsb remote --fixed' manually)")
 
 
 def cmd_uninstall() -> int:
@@ -741,7 +775,7 @@ def try_start_menubar_assistant() -> tuple[bool, bool]:
     """
     if not config.APP_BIN.exists() or not config.APPROVER_PLIST.exists():
         return False, False
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
     try:
@@ -796,7 +830,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         elif approver_started:
             print("  assistant: ACTIVE in menu bar (remote MCP ready; click menu bar to grant Accessibility for auto-prefill/approve)")
         else:
-            print("  assistant: off (run ./gemini install to set up the menu bar assistant)")
+            print("  assistant: off (run gsb install to set up the menu bar assistant)")
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
@@ -872,7 +906,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
                 else:
                     print(
                         "  warning  : shell.exec/shell.write are still registered with readonly auto-allow for running Gemini; "
-                        "run './gemini' to relaunch in safe manual-approve mode",
+                        "run 'gsb' to relaunch in safe manual-approve mode",
                         file=sys.stderr,
                     )
 
@@ -904,7 +938,7 @@ def cmd_stop() -> int:
         else:
             print(
                 "note     : shell.exec/shell.write are still registered with readonly auto-allow for the running Gemini session; "
-                "run './gemini' to relaunch in safe manual-approve mode"
+                "run 'gsb' to relaunch in safe manual-approve mode"
             )
     return 0
 
@@ -1037,7 +1071,7 @@ def _is_approver_lock_held() -> bool:
 def cmd_panel() -> int:
     """Open or bring forward the native 3-tab GeminiShellBridge preferences panel."""
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-        print(f"error: {config.APP_BUNDLE_NAME} not built; run './gemini install' first", file=sys.stderr)
+        print(f"error: {config.APP_BUNDLE_NAME} not built; run 'gsb install' first", file=sys.stderr)
         return 1
     if not agent_running(config.APPROVER_LABEL) and config.APPROVER_PLIST.exists():
         try:
@@ -1172,9 +1206,9 @@ def _sync_remote_to_gemini(
     if not str(mcp_url or "").lower().startswith("https://"):
         return False, "remote MCP URL must start with https://"
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-        return False, f"{config.APP_BUNDLE_NAME} not built; run './gemini install' first"
+        return False, f"{config.APP_BUNDLE_NAME} not built; run 'gsb install' first"
     if not registrar.gemini_running():
-        return False, "Gemini Mac App is not running; open Gemini and run './gemini remote sync'"
+        return False, "Gemini Mac App is not running; open Gemini and run 'gsb remote sync'"
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     result_file = config.DATA_DIR / f".sync-result-{os.getpid()}-{secrets.token_hex(4)}.json"
@@ -1211,8 +1245,8 @@ def _sync_remote_to_gemini(
             msg = str(data.get("message") or data.get("status") or "").strip()
             if not ok and "Accessibility" in msg:
                 msg = (
-                    f"{msg} (grant Accessibility via menu bar or './gemini --dangerously-skip-permissions', "
-                    "then run './gemini remote sync')"
+                    f"{msg} (grant Accessibility via menu bar or 'gsb --dangerously-skip-permissions', "
+                    "then run 'gsb remote sync')"
                 )
             return ok, msg or ("synced" if ok else "sync failed")
     except Exception as e:
@@ -1238,19 +1272,19 @@ def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace)
         if not sys.stdin.isatty():
             return
         if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-            print("sync      : skipped (app not installed; run './gemini install' first)")
+            print("sync      : skipped (app not installed; run 'gsb install' first)")
             return
         if not registrar.gemini_running():
-            print("sync      : skipped (Gemini Mac App not running; open Gemini and run './gemini remote sync')")
+            print("sync      : skipped (Gemini Mac App not running; open Gemini and run 'gsb remote sync')")
             return
         try:
             ans = input("是否自动同步到 Gemini（删旧并填入新链接，同步至网页版，约需 10-15 秒）? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
             print("")
-            print("sync      : skipped (run './gemini remote sync' anytime)")
+            print("sync      : skipped (run 'gsb remote sync' anytime)")
             return
         if not _parse_yes_no_confirm(ans):
-            print("sync      : skipped (run './gemini remote sync' anytime)")
+            print("sync      : skipped (run 'gsb remote sync' anytime)")
             return
 
     print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
@@ -1301,7 +1335,7 @@ def _start_remote_gateway(
 ) -> int:
     if not _ensure_helper_for_remote():
         print(
-            f"error: helper socket unreachable ({config.SOCKET_PATH}); run './gemini install' or check {config.HELPER_LOG}",
+            f"error: helper socket unreachable ({config.SOCKET_PATH}); run 'gsb install' or check {config.HELPER_LOG}",
             file=sys.stderr,
         )
         return 1
@@ -1346,10 +1380,14 @@ def _start_remote_gateway(
     if token:
         child_env["GSB_REMOTE_TUNNEL_TOKEN"] = token
 
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.REMOTE_LOG)
     boot_log = config.LOG_DIR / "remote-boot.log"
     boot_fd = os.open(str(boot_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(boot_fd, 0o600)
+    except OSError:
+        pass
     with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
         proc = subprocess.Popen(
             cmd,
@@ -1441,7 +1479,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     if action == "sync":
         st = bridge_http.get_running_remote_state()
         if not st or not st.get("mcp_url"):
-            print("error: remote MCP is not running; start it first with './gemini remote'", file=sys.stderr)
+            print("error: remote MCP is not running; start it first with 'gsb remote'", file=sys.stderr)
             return 1
         print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
         ok, msg = _sync_remote_to_gemini(str(st["mcp_url"]))
@@ -1579,6 +1617,197 @@ def cmd_remote(args: argparse.Namespace) -> int:
     return rc
 
 
+def _follow_file(path: Path, on_line, *, poll_interval: float = 0.25) -> None:
+    """Tail-follow a log file across creation and inode rotation until KeyboardInterrupt."""
+    offset = 0
+    inode: int | None = None
+    if path.is_file() and not path.is_symlink():
+        try:
+            st = os.lstat(path)
+            inode = st.st_ino
+            offset = st.st_size
+        except OSError:
+            pass
+    try:
+        while True:
+            try:
+                if not path.is_file() or path.is_symlink():
+                    time.sleep(poll_interval)
+                    continue
+                st = os.lstat(path)
+                if inode is None or st.st_ino != inode or st.st_size < offset:
+                    inode = st.st_ino
+                    offset = 0
+                if st.st_size > offset:
+                    with open(path, "rb") as fp:
+                        fp.seek(offset)
+                        while True:
+                            pos_before = fp.tell()
+                            raw_bytes = fp.readline()
+                            if not raw_bytes:
+                                break
+                            if not raw_bytes.endswith(b"\n"):
+                                offset = pos_before
+                                break
+                            offset = fp.tell()
+                            on_line(raw_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+            except OSError:
+                pass
+            time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        return
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    source = str(getattr(args, "source", "audit") or "audit")
+    limit = max(1, int(getattr(args, "lines", 50) or 50))
+    follow = bool(getattr(args, "follow", False))
+    as_json = bool(getattr(args, "json_out", False))
+    show_stats = bool(getattr(args, "stats", False))
+    transport = getattr(args, "transport", None)
+    task_id = getattr(args, "task", None)
+    sid = getattr(args, "sid", None)
+    cwd = getattr(args, "cwd", None)
+    cmd_filter = getattr(args, "cmd", None)
+    failed = bool(getattr(args, "failed", False))
+    since_raw = getattr(args, "since", None)
+
+    since_ts: float | None = None
+    if since_raw:
+        try:
+            since_ts = audit_log.parse_since(since_raw)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if source != "audit":
+        audit_only_used = [
+            flag for flag, active in (
+                ("--stats", show_stats),
+                ("--json", as_json),
+                ("--since", bool(since_raw)),
+                ("--transport", bool(transport)),
+                ("--task", bool(task_id)),
+                ("--sid", bool(sid)),
+                ("--cwd", bool(cwd)),
+                ("--cmd", bool(cmd_filter)),
+                ("--failed", failed),
+            ) if active
+        ]
+        if audit_only_used:
+            flags_str = ", ".join(audit_only_used)
+            print(
+                f"error: {flags_str} can only be used with --source audit (got --source {source})",
+                file=sys.stderr,
+            )
+            return 2
+        source_map = {
+            "helper": config.HELPER_LOG,
+            "mcp": config.MCP_LOG,
+            "remote": config.REMOTE_LOG,
+            "approver": config.APPROVER_LOG,
+        }
+        target = source_map[source]
+        lines = audit_log.tail_text_lines(target, limit=limit)
+        if not lines and not follow:
+            print(f"no {source} log yet ({target})")
+            return 0
+        for line in lines:
+            print(line)
+        if follow:
+            _follow_file(target, lambda ln: print(ln, flush=True))
+        return 0
+
+    audit_path = audit_log.resolve_audit_log()
+    if show_stats:
+        records = audit_log.iter_audit_records(
+            audit_path,
+            since_ts=since_ts,
+            transport=transport,
+            task_id=task_id,
+            sid=sid,
+            cwd=cwd,
+            cmd=cmd_filter,
+            failed=failed,
+        )
+        stats = audit_log.compute_audit_stats(records)
+        if as_json:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
+        print(f"total     : {stats['total']} (failed={stats['failed']})")
+        if stats["byTransport"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byTransport"].items())
+            print(f"transport : {parts}")
+        if stats["byEvent"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byEvent"].items())
+            print(f"events    : {parts}")
+        if stats["byExit"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byExit"].items())
+            print(f"outcomes  : {parts}")
+        if stats["byCmd"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byCmd"].items())
+            print(f"top cmds  : {parts}")
+        if stats["slowest"]:
+            print("slowest   :")
+            for item in stats["slowest"]:
+                print(
+                    f"  {item.get('ms')}ms  {item.get('event')}  "
+                    f"sid={str(item.get('sessionId') or '')[:10]}  {item.get('cmd') or ''}"
+                )
+        return 0
+
+    records = audit_log.tail_audit_records(
+        audit_path,
+        limit=limit,
+        since_ts=since_ts,
+        transport=transport,
+        task_id=task_id,
+        sid=sid,
+        cwd=cwd,
+        cmd=cmd_filter,
+        failed=failed,
+    )
+    if not records and not follow:
+        if not audit_log.iter_log_files(audit_path):
+            print(f"no audit log yet ({audit_path})")
+        return 0
+
+    def _emit_rec(rec: dict) -> None:
+        if as_json:
+            print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")), flush=True)
+        else:
+            print(audit_log.format_audit_record_compact(rec), flush=True)
+
+    for rec in records:
+        _emit_rec(rec)
+
+    if follow:
+        def _on_live_line(raw_line: str) -> None:
+            text = raw_line.strip()
+            if not text:
+                return
+            try:
+                rec = json.loads(text)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(rec, dict):
+                return
+            if audit_log.matches_audit_filters(
+                rec,
+                since_ts=since_ts,
+                transport=transport,
+                task_id=task_id,
+                sid=sid,
+                cwd=cwd,
+                cmd=cmd_filter,
+                failed=failed,
+            ):
+                _emit_rec(rec)
+
+        _follow_file(audit_path, _on_live_line)
+    return 0
+
+
 def cmd_doctor() -> int:
     issues = 0
     print(f"{config.APP_NAME} v{config.APP_VERSION} doctor")
@@ -1597,7 +1826,7 @@ def cmd_doctor() -> int:
     check(
         "companion app",
         update_reason is None,
-        f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs ./gemini install ({update_reason})",
+        f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs gsb install ({update_reason})",
     )
     check("helper plist", plist_matches_repo(config.HELPER_PLIST), str(config.HELPER_PLIST))
     check("approver plist", plist_matches_repo(config.APPROVER_PLIST), str(config.APPROVER_PLIST))
@@ -1615,7 +1844,7 @@ def cmd_doctor() -> int:
         else:
             print(
                 f"  [INFO] full disk: not granted to {config.APP_BUNDLE} "
-                "(optional; run ./gemini install --full-disk-access for Desktop/Documents/Mail)"
+                "(optional; run gsb install --full-disk-access for Desktop/Documents/Mail)"
             )
     check("gemini store", config.GEMINI_STORE.exists(), str(config.GEMINI_STORE))
     reg = registrar.inspect_registration()
@@ -1646,6 +1875,19 @@ def cmd_doctor() -> int:
             f"  [INFO] accessibility: not yet verified under launchd for {config.APP_BUNDLE} "
             "(only required for --dangerously-skip-permissions or desktop control)"
         )
+    if config.LOG_DIR.exists() or config.LOG_DIR.is_symlink():
+        perm_ok, perm_issues = audit_log.inspect_log_permissions(config.LOG_DIR)
+        check(
+            "log permissions",
+            perm_ok,
+            (
+                f"{config.LOG_DIR} (0700 dir, 0600 files)"
+                if perm_ok
+                else f"{'; '.join(perm_issues[:4])} (fix: chmod 700 {config.LOG_DIR} && chmod 600 {config.LOG_DIR}/*)"
+            ),
+        )
+    else:
+        print(f"  [INFO] log permissions: log directory not created yet ({config.LOG_DIR})")
     return 0 if issues == 0 else 1
 
 
@@ -1729,7 +1971,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
     if action == "add":
         if not name_arg:
-            print("error: provide an MCP name (e.g. ./gemini preregister add 'Keenable Web Search')", file=sys.stderr)
+            print("error: provide an MCP name (e.g. gsb preregister add 'Keenable Web Search')", file=sys.stderr)
             return 2
         mcps = cfg["mcps"]
         for item in mcps:
@@ -1803,10 +2045,225 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_agent(args: argparse.Namespace) -> int:
+    action = getattr(args, "agent_action", None) or "status"
+    as_json = bool(getattr(args, "json_out", False))
+
+    if action == "mcp":
+        return agent_mcp.main()
+
+    if action == "_monitor":
+        tid = getattr(args, "task_id", "")
+        if not tid:
+            print("error: missing task_id for _monitor", file=sys.stderr)
+            return 2
+        return agent_runner.run_monitor(tid)
+
+    if action == "run":
+        prompt_text = getattr(args, "prompt", "") or ""
+        prompt_file = getattr(args, "prompt_file", None)
+        if prompt_file:
+            prompt_text = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+        if not prompt_text.strip():
+            print("error: provide a prompt argument or --prompt-file", file=sys.stderr)
+            return 2
+        mcps = None
+        raw_mcps = getattr(args, "mcps", None)
+        if raw_mcps:
+            mcps = [m.strip() for m in str(raw_mcps).split(",") if m.strip()]
+        res = agent_runner.spawn_task(
+            workspace_dir=getattr(args, "dir", None) or os.getcwd(),
+            prompt=prompt_text,
+            role=getattr(args, "role", "") or "",
+            model=getattr(args, "model", None),
+            mcps=mcps,
+            cleanup=getattr(args, "cleanup", None),
+            timeout_min=getattr(args, "timeout_min", None),
+            on_done=getattr(args, "on_done", "") or "",
+        )
+        if res.get("ok") and bool(getattr(args, "wait", False)):
+            res = agent_runner.wait_for_task(str(res["task_id"]))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('error') or res.get('message')}", file=sys.stderr)
+                return 1
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')}")
+            print(f"conv_id     : {res.get('conv_id')}")
+            print(f"cleanup     : {res.get('cleanup_policy')}")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("result"):
+                print("\n" + str(res["result"]))
+        return 0 if res.get("ok") else 1
+
+    if action == "send":
+        tid = getattr(args, "task_id", "")
+        msg = getattr(args, "message", "") or ""
+        prompt_file = getattr(args, "prompt_file", None)
+        if prompt_file:
+            msg = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+        if not tid or not msg.strip():
+            print("error: usage: gsb agent send <task_id> <message>", file=sys.stderr)
+            return 2
+        res = agent_runner.send_followup(
+            task_id=tid,
+            message=msg,
+            timeout_min=getattr(args, "timeout_min", None),
+            on_done=getattr(args, "on_done", "") or "",
+        )
+        if res.get("ok") and bool(getattr(args, "wait", False)):
+            res = agent_runner.wait_for_task(tid)
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('error') or res.get('message')}", file=sys.stderr)
+                return 1
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')}")
+            print(f"turn        : {res.get('turn')}")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("result"):
+                print("\n" + str(res["result"]))
+        return 0 if res.get("ok") else 1
+
+    if action == "status":
+        tid = getattr(args, "task_id", None)
+        res = agent_runner.get_status(task_id=tid, include_all=bool(getattr(args, "all", False)))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"error: {res.get('error')}", file=sys.stderr)
+            return 1
+        if tid:
+            adopted_s = " [adopted]" if res.get("human_adopted") else ""
+            print(f"task_id     : {res.get('task_id')}")
+            print(f"status      : {res.get('status')} (outcome={res.get('outcome') or '-'}){adopted_s}")
+            print(f"conv_id     : {res.get('conv_id') or '-'}")
+            print(f"role        : {res.get('role') or '-'}")
+            print(f"dir         : {res.get('dir') or '-'}")
+            print(f"cleanup     : {res.get('cleanup_policy')}")
+            print(f"elapsed     : {res.get('elapsed_seconds')}s")
+            print(f"result_path : {res.get('result_path')}")
+            if res.get("error"):
+                print(f"error       : {res.get('error')}")
+            if res.get("result"):
+                print("\n--- result ---")
+                print(res["result"])
+        else:
+            items = res.get("tasks") or []
+            if not items:
+                print("No tracked agent tasks.")
+            else:
+                for it in items:
+                    role_s = f" [{it['role']}]" if it.get("role") else ""
+                    adopted_s = " [adopted]" if it.get("human_adopted") else ""
+                    print(
+                        f"- {it['task_id']}  {it.get('status'):<10}  "
+                        f"cleanup={it.get('cleanup_policy'):<10}  elapsed={it.get('elapsed_seconds')}s{role_s}{adopted_s}"
+                    )
+        return 0
+
+    if action == "close":
+        tid = getattr(args, "task_id", "")
+        if not tid:
+            print("error: usage: gsb agent close <task_id>", file=sys.stderr)
+            return 2
+        force_close = bool(getattr(args, "force", False))
+        res = agent_runner.close_task(
+            task_id=tid,
+            purge_files=bool(getattr(args, "purge_files", False)),
+            allow_selected=force_close,
+            force=force_close,
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res.get("ok"):
+                print(f"closed {tid} ({res.get('delete_status')})")
+            else:
+                print(f"error: {res.get('message') or res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if action == "cleanup":
+        res = agent_runner.cleanup_tasks(
+            all_done=bool(getattr(args, "all_done", False)),
+            older_than=getattr(args, "older_than", None),
+            purge_files=bool(getattr(args, "purge_files", False)),
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"cleanup: checked={res['checked']} cleaned={res['cleaned_count']} "
+                f"skipped={res['skipped_count']} errors={res['error_count']} "
+                f"pruned_disk_dirs={res['pruned_disk_dirs']}"
+            )
+        return 0 if res.get("ok") else 1
+
+    if action == "config":
+        updates: dict[str, object] = {}
+        if getattr(args, "default_cleanup", None) is not None:
+            updates["default_cleanup"] = args.default_cleanup
+        if getattr(args, "default_model", None) is not None:
+            updates["default_model"] = args.default_model
+        if getattr(args, "default_timeout_min", None) is not None:
+            updates["default_timeout_min"] = args.default_timeout_min
+        if getattr(args, "auto_gc", None) is not None:
+            updates["auto_gc_enabled"] = args.auto_gc == "on"
+        if getattr(args, "disk_retention_days", None) is not None:
+            updates["disk_retention_days"] = args.disk_retention_days
+        if getattr(args, "idle_seconds", None) is not None:
+            updates["cleanup_idle_seconds"] = args.idle_seconds
+        cfg = agent_runner.save_agent_config(updates) if updates else agent_runner.load_agent_config()
+        if as_json:
+            print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        else:
+            print(f"config file     : {config.AGENT_CONFIG_FILE}")
+            print(f"default_cleanup : {cfg['default_cleanup']}")
+            print(f"default_model   : {cfg['default_model'] or '(current)'}")
+            print(f"timeout_min     : {cfg['default_timeout_min']}m")
+            print(f"auto_gc_enabled : {'on' if cfg['auto_gc_enabled'] else 'off'}")
+            print(f"disk_retention  : {cfg['disk_retention_days']}d")
+            print(f"idle_seconds    : {cfg['cleanup_idle_seconds']}s")
+        return 0
+
+    if action == "setup":
+        # Ensure ~/.local/bin/gsb exists when installing from standalone .app or repo if absent.
+        if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.is_file():
+            try:
+                if as_json:
+                    import contextlib
+                    import io as _io
+                    with contextlib.redirect_stdout(_io.StringIO()):
+                        cmd_install_cli(as_json=True)
+                else:
+                    cmd_install_cli(as_json=False)
+            except Exception:
+                pass
+        clients = getattr(args, "clients", None)
+        res = agent_runner.setup_harnesses(
+            clients=clients if clients else None,
+            remove=bool(getattr(args, "remove", False)),
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"gsb-agent setup ({res['action']}) -> {res['command']}")
+            for cname, detail in res["clients"].items():
+                mark = "OK" if detail["ok"] else "ERR"
+                print(f"  [{mark}] {cname}: {detail['mcp']} | {detail['skill']}")
+        return 0 if res.get("ok") else 1
+
+    print(f"error: unknown agent action {action!r}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
-    prog_name = os.environ.get("GSB_CLI_PROG") or (
-        "gsb" if (sys.argv and os.path.basename(sys.argv[0]) == "gsb") else "./gemini"
-    )
+    prog_name = os.environ.get("GSB_CLI_PROG") or "gsb"
     p = argparse.ArgumentParser(
         prog=prog_name,
         description="Launch Gemini Mac App with an unsandboxed local shell MCP bridge.",
@@ -1874,10 +2331,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
-    sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
+    sub.add_parser("stop", help="Stop the menu bar assistant / auto-approver (exit full-access mode).")
     p_status = sub.add_parser("status", help="Show current runtime status.")
     p_status.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
+    p_logs = sub.add_parser("logs", help="Query structured MCP audit logs or component diagnostic logs.")
+    p_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of recent entries to display (default: 50).")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow live log updates.")
+    p_logs.add_argument("--transport", choices=["local", "remote", "direct"], default=None, help="Filter by transport.")
+    p_logs.add_argument("--task", default=None, help="Filter by gsb agent taskId.")
+    p_logs.add_argument("--sid", default=None, help="Filter by sessionId (exact or prefix).")
+    p_logs.add_argument("--cwd", default=None, help="Filter by working directory prefix/substring.")
+    p_logs.add_argument("--cmd", default=None, help="Filter by command or args substring.")
+    p_logs.add_argument("--failed", action="store_true", help="Show only failed/non-zero/signaled/timed_out events.")
+    p_logs.add_argument("--since", default=None, help="Time window (e.g. 30m, 2h, 1d, or ISO date/datetime).")
+    p_logs.add_argument("--stats", action="store_true", help="Show aggregated statistics.")
+    p_logs.add_argument("--json", dest="json_out", action="store_true", help="Emit raw JSONL or JSON stats.")
+    p_logs.add_argument(
+        "--source",
+        choices=["audit", "helper", "mcp", "remote", "approver"],
+        default="audit",
+        help="Log source (default: audit).",
+    )
     sub.add_parser("panel", help="Open the native GeminiShellBridge 3-tab preferences panel.")
     p_icli = sub.add_parser("install-cli", help="Symlink the companion 'gsb' CLI into ~/.local/bin (or --dir).")
     p_icli.add_argument("--dir", dest="cli_dir", default=None, help="Target bin directory (default: ~/.local/bin).")
@@ -1900,12 +2375,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
     p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
     p_remote.add_argument("--tunnel", default="", help="Local cloudflared Named Tunnel name (implies --fixed).")
-    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help="Run local 127.0.0.1 HTTP server only without Cloudflare Tunnel.")
     p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
     p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
     p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
     p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
-    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in the foreground instead of as a background daemon.")
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy URL to clipboard.")
     p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote URL to Gemini Mac & Web without prompting.")
     p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt.")
@@ -1920,9 +2395,80 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], or clear.",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode <value>, bump [name], or clear.",
     )
     p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
+
+    p_agent = sub.add_parser(
+        "agent",
+        help="Delegate background subagent tasks to Gemini Mac App with automatic cleanup.",
+    )
+    agent_sub = p_agent.add_subparsers(dest="agent_action")
+
+    p_arun = agent_sub.add_parser("run", help="Spawn a new clean Gemini subagent conversation (async by default).")
+    p_arun.add_argument("prompt", nargs="?", default="", help="Task prompt text (or use --prompt-file).")
+    p_arun.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read task prompt from a file.")
+    p_arun.add_argument("--dir", default=None, help="Target workspace directory (default: current directory).")
+    p_arun.add_argument("--role", default="", help="Short role label (e.g. 'Code Reviewer').")
+    p_arun.add_argument("--model", default=None, help="Optional Gemini model name (e.g. Neon, Hydrogen).")
+    p_arun.add_argument("--mcps", default=None, help="Comma-separated MCP names to @-mention (always includes Gemini Shell Bridge).")
+    p_arun.add_argument("--cleanup", default=None, help="Cleanup policy: auto, after_done, keep, or ttl:<dur> (default ttl:30m).")
+    p_arun.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Hard timeout in minutes (default 15).")
+    p_arun.add_argument("--wait", action="store_true", help="Block until the subagent finishes and print result.")
+    p_arun.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run when the task finishes.")
+    p_arun.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_asend = agent_sub.add_parser("send", help="Send a follow-up message to an existing uncleaned subagent.")
+    p_asend.add_argument("task_id", help="Task ID returned by 'gsb agent run'.")
+    p_asend.add_argument("message", nargs="?", default="", help="Follow-up message text (or use --prompt-file).")
+    p_asend.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read follow-up message from a file.")
+    p_asend.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Timeout override in minutes.")
+    p_asend.add_argument("--wait", action="store_true", help="Block until this turn finishes.")
+    p_asend.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run on completion.")
+    p_asend.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_astatus = agent_sub.add_parser("status", help="Inspect one subagent task or list tracked tasks.")
+    p_astatus.add_argument("task_id", nargs="?", default=None, help="Optional task ID to inspect in detail.")
+    p_astatus.add_argument("--all", action="store_true", help="Include already-cleaned tasks when listing.")
+    p_astatus.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_aclose = agent_sub.add_parser("close", help="Stop (if running) and delete a subagent conversation from sidebar.")
+    p_aclose.add_argument("task_id", help="Task ID to close.")
+    p_aclose.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove ~/.gsb/tasks/<task_id>/.")
+    p_aclose.add_argument("--force", action="store_true", help="Allow deleting even if currently selected or user-adopted.")
+    p_aclose.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_aclean = agent_sub.add_parser("cleanup", help="Batch delete finished/expired temporary subagent conversations.")
+    p_aclean.add_argument("--all-done", dest="all_done", action="store_true", help="Delete all finished tasks regardless of TTL.")
+    p_aclean.add_argument("--older-than", dest="older_than", default=None, help="Delete finished tasks older than duration (e.g. 30m).")
+    p_aclean.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove on-disk task directories.")
+    p_aclean.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_acfg = agent_sub.add_parser("config", help="View or update default gsb agent settings.")
+    p_acfg.add_argument("--default-cleanup", dest="default_cleanup", default=None, help="Default policy: after_done, keep, or ttl:<dur>.")
+    p_acfg.add_argument("--default-model", dest="default_model", default=None, help="Default Gemini model name (empty = keep current).")
+    p_acfg.add_argument("--default-timeout-min", dest="default_timeout_min", type=int, default=None, help="Default timeout in minutes.")
+    p_acfg.add_argument("--auto-gc", dest="auto_gc", choices=["on", "off"], default=None, help="Enable or disable 5-minute background GC.")
+    p_acfg.add_argument("--disk-retention-days", dest="disk_retention_days", type=int, default=None, help="Days to retain on-disk task logs.")
+    p_acfg.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=None, help="Idle seconds before after_done auto-cleanup (0 disables idle/fullscreen/media gating).")
+    p_acfg.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    agent_sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server ('gsb-agent').")
+
+    p_asetup = agent_sub.add_parser("setup", help="Register (or remove) gsb-agent MCP & Skill across AI harnesses.")
+    p_asetup.add_argument(
+        "--client",
+        dest="clients",
+        action="append",
+        choices=["antigravity", "claude", "codex", "cursor", "all"],
+        help="Target harness client(s); omit to auto-detect installed harnesses.",
+    )
+    p_asetup.add_argument("--remove", action="store_true", help="Remove gsb-agent MCP & Skill from target clients.")
+    p_asetup.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_amon = agent_sub.add_parser("_monitor", help=argparse.SUPPRESS)
+    p_amon.add_argument("task_id")
+
     return p
 
 
@@ -1948,6 +2494,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(as_json=bool(getattr(args, "json_out", False)))
         if cmd == "doctor":
             return cmd_doctor()
+        if cmd == "logs":
+            return cmd_logs(args)
         if cmd == "panel":
             return cmd_panel()
         if cmd == "install-cli":
@@ -1970,6 +2518,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_remote(args)
         if cmd == "preregister":
             return cmd_preregister(args)
+        if cmd == "agent":
+            return cmd_agent(args)
         if cmd == "uninstall":
             return cmd_uninstall()
     except Exception as e:

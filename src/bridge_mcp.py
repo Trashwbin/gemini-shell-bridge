@@ -16,7 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config, mcp_core  # noqa: E402
+from src import audit_log, config, mcp_core  # noqa: E402
 
 STDOUT_LOCK = threading.Lock()
 ACTIVE_LOCK = threading.Lock()
@@ -25,16 +25,28 @@ SHUTTING_DOWN = threading.Event()
 EXECUTOR = ThreadPoolExecutor(max_workers=32)
 CONTROL_EXECUTOR = ThreadPoolExecutor(max_workers=8)
 READONLY_AUTO_ALLOW = os.environ.get("GSB_READONLY_AUTO_ALLOW") == "1"
+CLIENT_INFO_LOCK = threading.Lock()
+CLIENT_INFO: dict[str, str] = {}
 
 
 def log(msg: str) -> None:
-    try:
-        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        config.rotate_log(config.MCP_LOG)
-        with open(config.MCP_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-    except Exception:
-        pass
+    audit_log.write_diag_log(config.MCP_LOG, msg)
+
+
+def _current_meta() -> dict:
+    with CLIENT_INFO_LOCK:
+        client = CLIENT_INFO.get("name")
+    meta: dict = {
+        "transport": "local",
+        "clientPid": os.getppid(),
+        "gatewayPid": os.getpid(),
+    }
+    if client:
+        meta["client"] = client
+    task_id = os.environ.get("GSB_TASK_ID")
+    if task_id:
+        meta["taskId"] = task_id
+    return meta
 
 
 def call_helper(payload: dict, timeout: float = 45.0) -> dict:
@@ -69,6 +81,7 @@ def handle_tool_call(mid, params: dict) -> None:
             params,
             transport="local",
             call_fn=call_helper,
+            meta=_current_meta(),
         )
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     except Exception as e:
@@ -101,10 +114,28 @@ def handle_message(msg: dict) -> None:
         params = {}
 
     if method == "initialize":
+        client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        client_name = str(client_info.get("name") or "").strip()
+        client_ver = str(client_info.get("version") or "").strip()
+        if client_name:
+            with CLIENT_INFO_LOCK:
+                CLIENT_INFO["name"] = client_name
+                if client_ver:
+                    CLIENT_INFO["version"] = client_ver
+        init_res = mcp_core.build_initialize_result(transport="local")
+        audit_log.write_audit_event(
+            "mcp.init",
+            transport="local",
+            client=client_name or None,
+            clientVer=client_ver or None,
+            protocolVer=init_res.get("protocolVersion"),
+            clientPid=os.getppid(),
+            gatewayPid=os.getpid(),
+        )
         send({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": mcp_core.build_initialize_result(transport="local"),
+            "result": init_res,
         })
         return
 

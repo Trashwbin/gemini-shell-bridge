@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from src import config
+from src import audit_log, config
 from src.terminal_vt import TerminalEmulator, find_safe_utf8_end, render_clean_text
 
 DEFAULT_COLS = 120
@@ -158,9 +158,14 @@ class TerminalSession:
         session_log_bytes: int,
         on_exit_callback: Callable[[str], None],
         stage_files_fn: Callable[[list[str], str | None], tuple[list[dict], list[dict], list[str]]] | None = None,
+        cmd: str = "",
+        origin_meta: dict | None = None,
+        on_audit_exit: Callable[["TerminalSession"], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.display_command = display_command
+        self.cmd = cmd or display_command
+        self.origin_meta: dict = dict(origin_meta or {})
         self.cwd = cwd
         self.cols = cols
         self.rows = rows
@@ -175,6 +180,7 @@ class TerminalSession:
         self._ring_limit = ring_bytes
         self._session_log_limit = session_log_bytes
         self._on_exit_callback = on_exit_callback
+        self._on_audit_exit = on_audit_exit
         self._stage_files_fn = stage_files_fn
 
         self.started_at = time.monotonic()
@@ -186,45 +192,63 @@ class TerminalSession:
         self._master_closed = False
         self._reader_eof = threading.Event()
         self._wake_lock = threading.Lock()
-        self._wake_closed = False
-        self._wake_r, self._wake_w = os.pipe()
-        os.set_blocking(self._wake_r, False)
-        os.set_blocking(self._wake_w, False)
+        self._wake_closed = True
+        self._wake_r = -1
+        self._wake_w = -1
+        reader_started = False
+
         try:
-            os.set_blocking(self.master_fd, False)
-        except OSError:
-            pass
+            self._wake_r, self._wake_w = os.pipe()
+            self._wake_closed = False
+            os.set_blocking(self._wake_r, False)
+            os.set_blocking(self._wake_w, False)
+            try:
+                os.set_blocking(self.master_fd, False)
+            except OSError:
+                pass
 
-        # Bounded raw byte ring & absolute byte offset tracking.
-        self._ring = bytearray()
-        self.ring_start_offset = 0
-        self.total_bytes = 0
-        self.delivered_cursor = 0
-        self.log_bytes_written = 0
-        self.log_capped = False
+            # Bounded raw byte ring & absolute byte offset tracking.
+            self._ring = bytearray()
+            self.ring_start_offset = 0
+            self.total_bytes = 0
+            self.delivered_cursor = 0
+            self.log_bytes_written = 0
+            self.log_capped = False
 
-        # Streaming UTF-8 + VT screen state.
-        self.emulator = TerminalEmulator(cols=cols, rows=rows)
+            # Streaming UTF-8 + VT screen state.
+            self.emulator: TerminalEmulator | None = TerminalEmulator(cols=cols, rows=rows)
 
-        # Lifecycle state.
-        self.status = "running"  # running | exited | signaled | timed_out
-        self.exit_code: int | None = None
-        self.signal_name: str | None = None
-        self._timed_out = False
-        self._killed_by_signal: str | None = None
-        self._staged_done = False
-        self._staged_files: list[dict] = []
-        self._staged_images: list[dict] = []
-        self._staged_errors: list[str] = []
+            # Lifecycle state.
+            self._write_serialize_lock = threading.Lock()
+            self._exited = False
+            self.status = "running"  # running | exited | signaled | timed_out
+            self.exit_code: int | None = None
+            self.signal_name: str | None = None
+            self._timed_out = False
+            self._killed_by_signal: str | None = None
+            self._staged_done = False
+            self._staged_files: list[dict] = []
+            self._staged_images: list[dict] = []
+            self._staged_errors: list[str] = []
 
-        # Process start time metadata for stale-orphan verification (non-secret).
-        ident = get_process_identity(self.pid)
-        self.start_time_str = ident[0] if ident else ""
+            # Process start time metadata for stale-orphan verification (non-secret).
+            ident = get_process_identity(self.pid)
+            self.start_time_str = ident[0] if ident else ""
 
-        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
-        self._waiter_thread = threading.Thread(target=self._waiter_loop, daemon=True)
-        self._reader_thread.start()
-        self._waiter_thread.start()
+            self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._waiter_thread = threading.Thread(target=self._waiter_loop, daemon=True)
+            self._reader_thread.start()
+            reader_started = True
+            self._waiter_thread.start()
+        except Exception:
+            if not reader_started:
+                with self._write_lock:
+                    self._close_master_locked()
+                self._close_wake_pipe()
+                self._close_log_fd()
+            else:
+                self._signal_reader_stop()
+            raise
 
     def _close_master_locked(self) -> None:
         if not self._master_closed:
@@ -305,7 +329,8 @@ class TerminalSession:
                 self._close_master_locked()
             self._close_wake_pipe()
             with self.cond:
-                self.emulator.flush()
+                if self.emulator is not None:
+                    self.emulator.flush()
                 self.cond.notify_all()
             self._reader_eof.set()
             self._close_log_fd()
@@ -334,7 +359,8 @@ class TerminalSession:
             if overflow > 0:
                 del self._ring[:overflow]
                 self.ring_start_offset += overflow
-            self.emulator.feed(chunk)
+            if self.emulator is not None:
+                self.emulator.feed(chunk)
             self.last_output_at = now
             self.cond.notify_all()
 
@@ -358,6 +384,7 @@ class TerminalSession:
             else:
                 returncode = self.proc.wait()
         finally:
+            self._exited = True
             # Give reader thread a short grace window to drain trailing kernel PTY buffer bytes.
             if not self._reader_eof.wait(timeout=EXIT_DRAIN_GRACE_SEC):
                 # Residual grandchildren may still hold slave fd; terminate remaining process group.
@@ -390,32 +417,61 @@ class TerminalSession:
                     self.signal_name = None
                 self.cond.notify_all()
 
+            if self._on_audit_exit is not None:
+                try:
+                    self._on_audit_exit(self)
+                except Exception:
+                    pass
             try:
                 self._on_exit_callback(self.session_id)
             except Exception:
                 pass
 
-    def write_bytes(self, data: bytes) -> None:
+    def write_bytes(self, data: bytes, timeout: float = 10.0) -> None:
         if not data:
             return
-        with self._write_lock:
-            if self._master_closed:
-                raise RuntimeError("session is not running")
-            view = memoryview(data)
-            written = 0
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        view = memoryview(data)
+        written = 0
+        from contextlib import nullcontext
+        ser_lock = getattr(self, "_write_serialize_lock", None)
+        with (ser_lock if ser_lock is not None else nullcontext()):
             while written < len(data):
+                fd_to_wait: int | None = None
+                with self._write_lock:
+                    if self._master_closed or getattr(self, "_exited", False):
+                        raise RuntimeError("session is not running")
+                    try:
+                        n = os.write(self.master_fd, view[written:])
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            fd_to_wait = self.master_fd
+                        else:
+                            raise RuntimeError(f"write failed: {exc}") from exc
+                    else:
+                        if n <= 0:
+                            raise RuntimeError("short write returned 0 bytes")
+                        written += n
+                        continue
+
+                # Release _write_lock before select so _reader_loop can close master_fd on exit without blocking.
+                if self._master_closed or getattr(self, "_exited", False):
+                    raise RuntimeError("session is not running")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"write timed out after {timeout:.1f}s")
                 try:
-                    n = os.write(self.master_fd, view[written:])
-                except OSError as exc:
-                    if exc.errno == errno.EINTR:
-                        continue
-                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                        time.sleep(0.01)
-                        continue
-                    raise RuntimeError(f"write failed: {exc}") from exc
-                if n <= 0:
-                    raise RuntimeError("short write returned 0 bytes")
-                written += n
+                    _, wlist, _ = select.select([], [fd_to_wait], [], min(remaining, 0.05))
+                except (OSError, ValueError) as sel_exc:
+                    if self._master_closed or getattr(self, "_exited", False):
+                        raise RuntimeError("session is not running") from sel_exc
+                    raise RuntimeError(f"write failed: {sel_exc}") from sel_exc
+                if self._master_closed or getattr(self, "_exited", False):
+                    raise RuntimeError("session is not running")
+                if not wlist and time.monotonic() >= deadline:
+                    raise RuntimeError(f"write timed out after {timeout:.1f}s")
 
     def resize(self, cols: int, rows: int) -> None:
         cols = max(MIN_COLS, min(MAX_COLS, int(cols)))
@@ -427,7 +483,8 @@ class TerminalSession:
         with self.cond:
             self.cols = cols
             self.rows = rows
-            self.emulator.resize(cols, rows)
+            if self.emulator is not None:
+                self.emulator.resize(cols, rows)
         try:
             os.killpg(self.pgid, signal.SIGWINCH)
         except OSError:
@@ -524,7 +581,7 @@ class TerminalSession:
             "cursor": requested_cursor,
         }
 
-        if self.emulator.alternate_screen:
+        if self.emulator is not None and self.emulator.alternate_screen:
             snap = self.emulator.snapshot()
             screen_text = snap["screen"]
             truncated = False
@@ -622,12 +679,18 @@ class TerminalSession:
                 "pid": self.pid,
                 "elapsedMs": int((end_ref - self.started_at) * 1000),
                 "idleMs": int(max(0.0, now - self.last_output_at) * 1000),
-                "alternateScreen": self.emulator.alternate_screen,
+                "alternateScreen": bool(self.emulator.alternate_screen) if self.emulator is not None else False,
             }
 
     def release_memory(self) -> None:
         with self.cond:
             self._ring.clear()
+            self.ring_start_offset = getattr(self, "total_bytes", 0)
+            self._staged_images.clear()
+            self._staged_files.clear()
+            self._staged_errors.clear()
+            if self.status != "running":
+                self.emulator = None
 
 
 class TerminalManager:
@@ -825,12 +888,49 @@ class TerminalManager:
         resolved = config.resolve_pty_launcher()
         if resolved is None:
             raise RuntimeError(
-                "gsb-pty-launcher binary not found; run './app/build.sh --compile' or './gemini install --rebuild'"
+                "gsb-pty-launcher binary not found; run './app/build.sh --compile' or 'gsb install --rebuild'"
             )
         return resolved
 
     def _on_session_exit(self, _session_id: str) -> None:
         self._write_state_file()
+
+    def _audit_session_exit(self, sess: TerminalSession) -> None:
+        with sess.cond:
+            end_ref = sess.finished_at if sess.finished_at is not None else time.monotonic()
+            total_ms = int((end_ref - sess.started_at) * 1000)
+            status = sess.status
+            exit_code = sess.exit_code
+            sig_name = sess.signal_name
+            out_bytes = sess.total_bytes
+            log_capped = sess.log_capped
+        meta = sess.origin_meta
+        audit_log.write_audit_event(
+            "shell.exit",
+            transport=meta.get("transport") or "direct",
+            client=meta.get("client"),
+            clientPid=meta.get("clientPid"),
+            gatewayPid=meta.get("gatewayPid"),
+            peerPid=meta.get("peerPid"),
+            mcpSessionId=meta.get("mcpSessionId"),
+            remoteIp=meta.get("remoteIp"),
+            taskId=meta.get("taskId"),
+            sessionId=sess.session_id,
+            pid=sess.pid,
+            cwd=sess.cwd,
+            cmd=sess.cmd,
+            status=status,
+            exit=exit_code,
+            signal=sig_name,
+            ms=total_ms,
+            outBytes=out_bytes,
+            logCapped=log_capped,
+        )
+
+    def get_session_meta(self, session_id: str) -> dict:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            return dict(sess.origin_meta) if sess is not None else {}
 
     def start_session(
         self,
@@ -846,6 +946,8 @@ class TerminalManager:
         timeout_ms: int | None = None,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         return_files: list[str] | None = None,
+        cmd: str | None = None,
+        origin_meta: dict | None = None,
     ) -> dict:
         cols = max(MIN_COLS, min(MAX_COLS, int(cols)))
         rows = max(MIN_ROWS, min(MAX_ROWS, int(rows)))
@@ -927,23 +1029,41 @@ class TerminalManager:
                 except OSError:
                     pass
 
-            sess = TerminalSession(
-                session_id=session_id,
-                display_command=display_command,
-                cwd=cwd,
-                cols=cols,
-                rows=rows,
-                master_fd=master_fd,
-                proc=proc,
-                log_path=log_path,
-                log_fd=log_fd,
-                timeout_ms=timeout_ms,
-                return_files=return_files or [],
-                ring_bytes=self.ring_bytes,
-                session_log_bytes=self.session_log_bytes,
-                on_exit_callback=self._on_session_exit,
-                stage_files_fn=self._stage_files_fn,
-            )
+            try:
+                sess = TerminalSession(
+                    session_id=session_id,
+                    display_command=display_command,
+                    cwd=cwd,
+                    cols=cols,
+                    rows=rows,
+                    master_fd=master_fd,
+                    proc=proc,
+                    log_path=log_path,
+                    log_fd=log_fd,
+                    timeout_ms=timeout_ms,
+                    return_files=return_files or [],
+                    ring_bytes=self.ring_bytes,
+                    session_log_bytes=self.session_log_bytes,
+                    on_exit_callback=self._on_session_exit,
+                    stage_files_fn=self._stage_files_fn,
+                    cmd=cmd or (argv[0] if argv else display_command),
+                    origin_meta=origin_meta,
+                    on_audit_exit=self._audit_session_exit,
+                )
+            except Exception:
+                try:
+                    _kill_pgid_graceful(proc.pid, grace_sec=0.2)
+                except Exception:
+                    pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                raise
 
             with self._lock:
                 self._sessions[session_id] = sess

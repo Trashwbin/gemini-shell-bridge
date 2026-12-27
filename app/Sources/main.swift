@@ -11,6 +11,11 @@ import Darwin
 //   GeminiShellBridge fda-prompt             Show floating Full Disk Access drag-and-drop setup card
 //   GeminiShellBridge ax-prompt              Reset stale Accessibility entry & show floating drag-and-drop card
 //   GeminiShellBridge sync-remote-mcp <url>  Auto-sync remote HTTP MCP URL to Gemini Mac & Web
+//   GeminiShellBridge agent-dispatch         Dispatch a new clean subagent task via AX
+//   GeminiShellBridge agent-send             Send a follow-up to an existing subagent conversation
+//   GeminiShellBridge agent-delete           Delete a tracked subagent conversation via AXShowMenu [--respect-idle]
+//   GeminiShellBridge agent-probe            Read-only probe of a sidebar conversation's status
+//   GeminiShellBridge agent-stop             Stop an active subagent generation
 //   GeminiShellBridge --check                Report Accessibility trust status and exit
 
 setbuf(stderr, nil)
@@ -132,6 +137,16 @@ case "ax-prompt":
   runPermissionPromptMode(kind: .accessibility, required: cliArgs.contains("--required"))
 case "sync-remote-mcp":
   runSyncRemoteMcpMode(args: Array(cliArgs.dropFirst()))
+case "agent-dispatch":
+  runAgentDispatchMode(args: Array(cliArgs.dropFirst()))
+case "agent-send":
+  runAgentSendMode(args: Array(cliArgs.dropFirst()))
+case "agent-delete":
+  runAgentDeleteMode(args: Array(cliArgs.dropFirst()))
+case "agent-probe":
+  runAgentProbeMode(args: Array(cliArgs.dropFirst()))
+case "agent-stop":
+  runAgentStopMode(args: Array(cliArgs.dropFirst()))
 case "approver":
   runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
 case nil:
@@ -151,7 +166,7 @@ case nil:
   runApproverMode(openPanelOnLaunch: true, defaultAutoApproveIfUnset: false)
 default:
   fputs(
-    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | --check]\n",
+    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | --check]\n",
     stderr
   )
   exit(2)

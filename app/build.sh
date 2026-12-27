@@ -114,6 +114,14 @@ else
   PREBUILT_SHA="$(/usr/bin/shasum -a 256 "$SRC_BIN" | awk '{print $1}')"
 fi
 
+if [ -f "$LAUNCHER_PREBUILT" ]; then
+  LAUNCHER_SHA="$(/usr/bin/shasum -a 256 "$LAUNCHER_PREBUILT" | awk '{print $1}')"
+elif [ -f "$SRC_LAUNCHER" ]; then
+  LAUNCHER_SHA="$(/usr/bin/shasum -a 256 "$SRC_LAUNCHER" | awk '{print $1}')"
+else
+  LAUNCHER_SHA=""
+fi
+
 APP_VERSION="$(sed -nE 's/^APP_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$DIR/../src/config.py" | head -n 1)"
 if [ -z "$APP_VERSION" ]; then
   echo "error: failed to read APP_VERSION from $DIR/../src/config.py" >&2
@@ -131,11 +139,17 @@ mkdir -p "$MACOS" "$RESOURCES" "$RUNTIME/src" "$RUNTIME/bin" "$RUNTIME/templates
 cp "$REPO_ROOT"/src/*.py "$RUNTIME/src/"
 if [ -d "$REPO_ROOT/src/assets" ]; then
   cp -R "$REPO_ROOT/src/assets" "$RUNTIME/src/assets"
+  find "$RUNTIME/src/assets" -name ".DS_Store" -delete 2>/dev/null || true
 fi
 cp "$REPO_ROOT/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gemini-shell-bridge-mcp"
 cp "$REPO_ROOT/bin/gsb" "$RUNTIME/bin/gsb"
 chmod +x "$RUNTIME/bin/gemini-shell-bridge-mcp" "$RUNTIME/bin/gsb"
 cp "$REPO_ROOT"/templates/*.plist "$RUNTIME/templates/"
+if [ -d "$REPO_ROOT/skills" ]; then
+  mkdir -p "$RUNTIME/skills"
+  cp -R "$REPO_ROOT/skills/." "$RUNTIME/skills/"
+  find "$RUNTIME/skills" -name ".DS_Store" -delete 2>/dev/null || true
+fi
 
 RUNTIME_SHA="$(python3 - "$RUNTIME" <<'PY'
 import hashlib, sys
@@ -145,7 +159,7 @@ rels = []
 for p in sorted(base.rglob("*")):
     if not p.is_file():
         continue
-    if "__pycache__" in p.parts or p.suffix == ".pyc":
+    if "__pycache__" in p.parts or p.suffix == ".pyc" or p.name == ".DS_Store":
         continue
     rels.append(p.relative_to(base).as_posix())
 h = hashlib.sha256()
@@ -163,6 +177,10 @@ cp "$DIR/Info.plist" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :GSBPrebuiltSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :GSBPrebuiltSHA256 string $PREBUILT_SHA" "$STAGE_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :GSBLauncherSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+if [ -n "$LAUNCHER_SHA" ]; then
+  /usr/libexec/PlistBuddy -c "Add :GSBLauncherSHA256 string $LAUNCHER_SHA" "$STAGE_APP/Contents/Info.plist"
+fi
 /usr/libexec/PlistBuddy -c "Delete :GSBRuntimeSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :GSBRuntimeSHA256 string $RUNTIME_SHA" "$STAGE_APP/Contents/Info.plist"
 cp "$SRC_BIN" "$MACOS/GeminiShellBridge"

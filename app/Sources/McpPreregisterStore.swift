@@ -91,6 +91,7 @@ struct McpPreregisterConfig: Codable {
 
 final class McpPreregisterStore {
   static let shared = McpPreregisterStore()
+  static let configDidChangeNotification = Notification.Name("com.gemini-shell-bridge.preregisterConfigDidChange")
   private static let maxTrackedConversations = 500
 
   private struct FileStatSignature: Equatable {
@@ -157,10 +158,16 @@ final class McpPreregisterStore {
     }
   }
 
-  private func reloadIfChangedLocked() {
-    guard let cur = currentFileStat() else { return }
-    if let prev = lastLoadedStat, cur == prev { return }
+  @discardableResult
+  private func reloadIfChangedLocked() -> Bool {
+    guard let cur = currentFileStat() else { return false }
+    if let prev = lastLoadedStat, cur == prev { return false }
     loadFromDiskLocked(createIfMissing: false)
+    return true
+  }
+
+  private func notifyConfigChanged() {
+    NotificationCenter.default.post(name: Self.configDidChangeNotification, object: self)
   }
 
   private func saveToDiskLocked() {
@@ -216,70 +223,72 @@ final class McpPreregisterStore {
 
   func setEnabled(_ enabled: Bool) {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     config.enabled = enabled
     saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
   }
 
   func setMode(_ mode: McpPreregisterMode) {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     config.mode = mode
     saveToDiskLocked()
-  }
-
-  func toggleMcp(name: String) {
-    lock.lock()
-    defer { lock.unlock() }
-    reloadIfChangedLocked()
-    let trimmed = Self.cleanMcpName(name)
-    guard !trimmed.isEmpty else { return }
-    if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-      config.mcps[idx].enabled.toggle()
-    } else {
-      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
-    }
-    saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
   }
 
   func setMcpEnabled(name: String, enabled: Bool) {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     let trimmed = Self.cleanMcpName(name)
-    guard !trimmed.isEmpty else { return }
+    guard !trimmed.isEmpty else {
+      lock.unlock()
+      return
+    }
+    var changed = false
     if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
       config.mcps[idx].enabled = enabled
       saveToDiskLocked()
+      changed = true
     } else if enabled {
       config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
       saveToDiskLocked()
+      changed = true
+    }
+    lock.unlock()
+    if changed {
+      notifyConfigChanged()
     }
   }
 
   func addOrEnableMcp(name: String) {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     let trimmed = Self.cleanMcpName(name)
-    guard !trimmed.isEmpty else { return }
+    guard !trimmed.isEmpty else {
+      lock.unlock()
+      return
+    }
     if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
       config.mcps[idx].enabled = true
     } else {
       config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
     }
     saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
   }
 
   func removeMcp(name: String) {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     let trimmed = Self.cleanMcpName(name)
     config.mcps.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
     saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
   }
 
   /// Increment epoch for a configured MCP (e.g. after remote URL rotate/re-sync) so existing
@@ -287,29 +296,20 @@ final class McpPreregisterStore {
   @discardableResult
   func bumpEpochIfConfigured(name: String) -> Int? {
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
     let trimmed = Self.cleanMcpName(name)
     guard let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+      lock.unlock()
       return nil
     }
     config.mcps[idx].epoch += 1
     let newEpoch = config.mcps[idx].epoch
+    let mcpName = config.mcps[idx].name
     saveToDiskLocked()
-    fputs("[\(ts())] [preregister] bumped epoch name=[\(config.mcps[idx].name)] epoch=\(newEpoch)\n", stderr)
+    lock.unlock()
+    fputs("[\(ts())] [preregister] bumped epoch name=[\(mcpName)] epoch=\(newEpoch)\n", stderr)
+    notifyConfigChanged()
     return newEpoch
-  }
-
-  /// Bump epoch on all configured MCPs so every conversation lazily re-registers on next message.
-  func bumpAllEpochs() {
-    lock.lock()
-    defer { lock.unlock() }
-    reloadIfChangedLocked()
-    for i in config.mcps.indices {
-      config.mcps[i].epoch += 1
-    }
-    saveToDiskLocked()
-    fputs("[\(ts())] [preregister] bumped all MCP epochs (count=\(config.mcps.count))\n", stderr)
   }
 
   func setDiscoveredRemoteMcps(_ names: [String]) {
@@ -337,14 +337,22 @@ final class McpPreregisterStore {
   func syncFingerprints(_ observed: [String: String]) {
     guard !observed.isEmpty else { return }
     lock.lock()
-    defer { lock.unlock() }
     reloadIfChangedLocked()
 
     var dirty = false
+    var observedKeys = Set<String>()
+    var sawRemote = false
+    var sawLocal = false
     for (rawName, fp) in observed {
       let clean = Self.cleanMcpName(rawName)
       guard !clean.isEmpty, !fp.isEmpty else { continue }
       let key = clean.lowercased()
+      observedKeys.insert(key)
+      if fp.hasPrefix("remote:") {
+        sawRemote = true
+      } else {
+        sawLocal = true
+      }
       if let prev = config.fingerprints[key] {
         if prev != fp {
           config.fingerprints[key] = fp
@@ -363,8 +371,25 @@ final class McpPreregisterStore {
       }
     }
 
+    // Prune stale keys within the observed scope (local vs remote) so fingerprints never grow unbounded.
+    let staleKeys = config.fingerprints.compactMap { key, val -> String? in
+      guard !observedKeys.contains(key) else { return nil }
+      let isRemote = val.hasPrefix("remote:")
+      if isRemote && sawRemote { return key }
+      if !isRemote && sawLocal { return key }
+      return nil
+    }
+    for stale in staleKeys {
+      config.fingerprints.removeValue(forKey: stale)
+      dirty = true
+    }
+
     if dirty {
       saveToDiskLocked()
+    }
+    lock.unlock()
+    if dirty {
+      notifyConfigChanged()
     }
   }
 
@@ -379,6 +404,96 @@ final class McpPreregisterStore {
     return s
   }
 
+  /// Strip Markdown fenced code blocks (```...```) and inline code spans (`...`) so mentions quoted
+  /// inside code formatting never suppress real MCP pre-registration.
+  static func stripMarkdownCode(_ text: String) -> String {
+    guard text.contains("`") else { return text }
+    var out = ""
+    out.reserveCapacity(text.count)
+    var i = text.startIndex
+    let end = text.endIndex
+
+    while i < end {
+      if text[i] != "`" {
+        out.append(text[i])
+        i = text.index(after: i)
+        continue
+      }
+
+      // Count opening backtick run length.
+      var runEnd = i
+      var tickCount = 0
+      while runEnd < end && text[runEnd] == "`" {
+        tickCount += 1
+        runEnd = text.index(after: runEnd)
+      }
+
+      if tickCount >= 3 {
+        // Fenced code block: consume through the matching closing fence (>= tickCount backticks) or EOF.
+        var j = runEnd
+        var foundClose = false
+        while j < end {
+          if text[j] == "`" {
+            var closeEnd = j
+            var closeCount = 0
+            while closeEnd < end && text[closeEnd] == "`" {
+              closeCount += 1
+              closeEnd = text.index(after: closeEnd)
+            }
+            if closeCount >= tickCount {
+              i = closeEnd
+              foundClose = true
+              break
+            }
+            j = closeEnd
+          } else {
+            j = text.index(after: j)
+          }
+        }
+        out.append(" ")
+        if !foundClose {
+          i = end
+        }
+      } else {
+        // Inline code span (1 or 2 backticks): find matching exact-length closing backticks before a blank line.
+        var j = runEnd
+        var foundClose = false
+        while j < end {
+          if text[j] == "\n" {
+            let nextIdx = text.index(after: j)
+            if nextIdx < end && text[nextIdx] == "\n" {
+              break
+            }
+            j = nextIdx
+          } else if text[j] == "`" {
+            var closeEnd = j
+            var closeCount = 0
+            while closeEnd < end && text[closeEnd] == "`" {
+              closeCount += 1
+              closeEnd = text.index(after: closeEnd)
+            }
+            if closeCount == tickCount {
+              i = closeEnd
+              foundClose = true
+              break
+            }
+            j = closeEnd
+          } else {
+            j = text.index(after: j)
+          }
+        }
+        if foundClose {
+          out.append(" ")
+        } else {
+          // Unmatched stray backticks: preserve literally so later text is not swallowed.
+          out.append(contentsOf: text[i..<runEnd])
+          i = runEnd
+        }
+      }
+    }
+    return out
+  }
+
   /// Check whether `text` already mentions `mcpName`, enforcing both left and right token boundaries
   /// and avoiding false positives when a longer configured MCP name shares `mcpName` as a prefix
   /// (e.g., "@Gemini Shell Bridge Remote" or "@My MCP Pro").
@@ -387,7 +502,7 @@ final class McpPreregisterStore {
     mcpName: String,
     allConfiguredNames: [String] = []
   ) -> Bool {
-    let lowerText = text.lowercased()
+    let lowerText = stripMarkdownCode(text).lowercased()
     let lowerName = cleanMcpName(mcpName).lowercased()
     guard !lowerName.isEmpty else { return false }
 
@@ -455,12 +570,28 @@ final class McpPreregisterStore {
     if hasStandaloneToken("@" + lowerName, checkLongerPrefixes: true) {
       return true
     }
-    // Also recognize explicit server ID for our local bridge if user typed it directly.
+    // Also recognize explicit @server-id mention for our local bridge (require leading '@' so
+    // filesystem paths like /Users/.../gemini-shell-bridge never suppress MCP pre-registration).
     if lowerName == "gemini shell bridge",
-       hasStandaloneToken("gemini-shell-bridge", checkLongerPrefixes: false) {
+       hasStandaloneToken("@gemini-shell-bridge", checkLongerPrefixes: false) {
       return true
     }
     return false
+  }
+
+  /// Lightweight pre-check used by ApproverEngine to populate SendButtonGeometryCache.
+  /// Returns true if pre-registration is enabled and at least one enabled MCP is missing or outdated
+  /// for `conversationId` (always true for nil/new-chat when any MCP is enabled).
+  func needsInjection(conversationId: String?) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    reloadIfChangedLocked()
+    guard config.enabled else { return false }
+    let enabledMcps = config.mcps.filter(\.enabled)
+    guard !enabledMcps.isEmpty else { return false }
+    guard let cid = conversationId, !cid.isEmpty else { return true }
+    let convMap = config.conversations[cid] ?? [:]
+    return enabledMcps.contains { (convMap[$0.name] ?? 0) < $0.epoch }
   }
 
   /// Compute which enabled MCPs still need pre-registration for `conversationId` given current draft `text`.

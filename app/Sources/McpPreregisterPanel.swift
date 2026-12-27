@@ -32,7 +32,7 @@ enum McpDiscoveryScanner {
       .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
   }
 
-  /// Zero-overhead mtime-gated watcher: when Gemini's local MCP store changes (e.g. after `./gemini install`
+  /// Zero-overhead mtime-gated watcher: when Gemini's local MCP store changes (e.g. after `gsb install`
   /// updates tool schemas/commands), automatically sync fingerprints on a background serial queue
   /// and bump epochs on changed MCPs. Only updates `lastCheckedStoreMtime` when SQLite read succeeds.
   static func syncLocalFingerprintsIfChanged(store: McpPreregisterStore = .shared, force: Bool = false) {

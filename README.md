@@ -22,17 +22,23 @@
 
 ## 使用
 
+首次从源码安装时运行 `./bin/gsb install`，会自动安装全局 `gsb` CLI 软链到 `~/.local/bin/gsb`（若独立运行 `GeminiShellBridge.app`，也可通过菜单栏 / 偏好面板或 `gsb install-cli` 一键安装）：
+
 ```sh
-./gemini install [--full-disk-access]         # 组装并签名 GeminiShellBridge.app，安装后台服务（可选引导完全磁盘访问权限）
-./gemini                                      # 安全模式启动（无沙盒 Shell + 菜单栏助手，手动点允许）
-./gemini --dangerously-skip-permissions       # 完全访问模式启动（自动批准所有工具调用）
-./gemini --full-disk-access                   # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
-./gemini new [--dangerously-skip-permissions] # 多开一个新窗口（不重启现有窗口）
-./gemini remote                               # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接；别名 remotemcp）
-./gemini status                               # 查看本地服务、连接器与远程 MCP 状态
-./gemini stop                                 # 关闭菜单栏助手 / 自动审批，退回安全模式
-./gemini doctor                               # 检查运行状态与权限
-./gemini uninstall                            # 卸载服务、停用远程网关、移除 socket 与配置记录
+./bin/gsb install [--full-disk-access]        # 首次从源码安装：组装并签名 GeminiShellBridge.app，安装后台服务与全局 gsb CLI
+gsb install-cli / gsb uninstall-cli           # 在 ~/.local/bin（或 --dir）安装 / 移除全局 gsb CLI 软链
+gsb                                           # 安全模式启动（无沙盒 Shell + 菜单栏助手，手动点允许）
+gsb --dangerously-skip-permissions            # 完全访问模式启动（自动批准所有工具调用）
+gsb --full-disk-access                        # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
+gsb new [--dangerously-skip-permissions]      # 多开一个新窗口（不重启现有窗口）
+gsb panel                                     # 打开原生 3-Tab 偏好面板（通用 / MCP 预注册 / 远程终端）
+gsb preregister [status|add|remove|toggle|mode|bump|clear]  # 管理对话自动 MCP 预注册
+gsb remote                                    # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接）
+gsb status                                    # 查看本地服务、连接器与远程 MCP 状态
+gsb logs [--stats|--failed|--transport]       # 查询结构化审计日志（支持 --stats / --failed / --transport）
+gsb stop                                      # 停止自动审批/菜单栏助手，并在 Gemini 未运行时恢复手动审批注解（运行中需重启 gsb 切换回安全模式）
+gsb doctor                                    # 检查运行状态与权限
+gsb uninstall                                 # 卸载服务、停用远程网关、移除 socket 与配置记录
 ```
 
 > 开启 `--dangerously-skip-permissions` 时会以当前用户权限自动执行本机命令，请勿在该模式下处理不可信的外部内容。启动或卸载时会优雅关闭/重启 Gemini Mac App 以安全同步本地配置库；卸载默认保留历史备份与日志目录。
@@ -62,33 +68,49 @@
 
 ## 远程 MCP（Gemini Web / Cloudflare Tunnel）
 
-`./gemini remote`（别名 `./gemini remotemcp`）通过本机 `cloudflared` 主动出站隧道提供 Streamable HTTP MCP 入口（`Gemini Shell Bridge Remote`，带项目品牌图标与 `transport: "remote"` 响应标识），经共享分发层 `mcp_core.py` 直连本机唯一的 `bridge_helper.py` / `TerminalManager`，与本地 Gemini Mac App 共用同一个终端会话池。
+`gsb remote` 通过本机 `cloudflared` 主动出站隧道提供 Streamable HTTP MCP 入口（`Gemini Shell Bridge Remote`，带项目品牌图标与 `transport: "remote"` 响应标识），经共享分发层 `mcp_core.py` 直连本机唯一的 `bridge_helper.py` / `TerminalManager`，与本地 Gemini Mac App 共用同一个终端会话池。
 
 ```sh
-./gemini remote                               # 默认后台启动 Quick Tunnel，自动 pbcopy 复制 https://<host>/<secret>/mcp
-./gemini remote status                        # 查看运行状态与公网链接（同步显示在 ./gemini status）
-./gemini remote logs                          # 查看 ~/Library/Logs/gemini-shell-bridge/remote.log 脱敏审计日志
-./gemini remote rotate                        # 轮换 256-bit 随机路径密钥，旧链接立即 404 失效
-./gemini remote sync                          # 将当前运行中的远程 MCP 链接自动同步到 Gemini（删旧 + 加新，同步至网页版）
-./gemini remote stop                          # 立即关停隧道与本地 HTTP 服务
+gsb remote                                    # 默认后台启动 Quick Tunnel，自动 pbcopy 复制 https://<host>/<secret>/mcp
+gsb remote status                             # 查看运行状态与公网链接（同步显示在 gsb status）
+gsb remote logs                               # 查看 ~/Library/Logs/gemini-shell-bridge/remote.log 脱敏审计日志
+gsb remote rotate                             # 轮换 256-bit 随机路径密钥，旧链接立即 404 失效
+gsb remote sync                               # 将当前运行中的远程 MCP 链接自动同步到 Gemini（删旧 + 加新，同步至网页版）
+gsb remote stop                               # 立即关停隧道与本地 HTTP 服务
 
-# 固定域名模式（Cloudflare Named Tunnel，--save 保存一次后可直接 ./gemini remote --fixed）
-./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
-./gemini remote --fixed
+# 固定域名模式（Cloudflare Named Tunnel，--save 保存一次后可直接 gsb remote --fixed）
+gsb remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
+gsb remote --fixed
 
 # 其他常用参数：--sync | --no-sync | --tunnel <name> | --ttl 2h
 ```
 
 - **一键自动同步到 Gemini Mac & 网页版**：终端启动或轮换远程链接后会询问 `[y/N]`（输入 `y`/`yes` 执行，直接回车跳过，也可用 `--sync` / `--no-sync` 跳过询问）。同步时会自动展开折叠边栏与「更多」、彻底删除过期旧连接防止堆积、填入新链接并自动返回你原来的新对话或会话页。
 - **默认关闭、随机路径防护**：公网路径采用 `/<256-bit-secret>/mcp` 并以恒定时间比较校验，其余路径（含 `/`、`/mcp`）一律返回 `404`；自动清理代理环境变量（防止 Clash/Mihomo 劫持回环），大响应（`>=4 KiB`）自动 `gzip` 压缩。
-- **升级一致性**：运行 `./gemini install` 时会自动停掉旧版远程进程；其中 `--fixed` / `--no-tunnel` 模式会在新 helper 就绪后保留原链接自动原地重启，临时 Quick Tunnel 则干净停掉待手动重启。
+- **升级一致性**：运行 `gsb install` 时会自动停掉旧版远程进程；其中 `--fixed` / `--no-tunnel` 模式会在新 helper 就绪后保留原链接自动原地重启，临时 Quick Tunnel 则干净停掉待手动重启。
 
 ## 菜单栏助手
 
-运行 `./gemini` 后顶部菜单栏会自动驻留 **Gemini Shell Bridge** 图标：
+运行 `gsb` 后顶部菜单栏会自动驻留 **Gemini Shell Bridge** 图标：
 
 - **远程 MCP 控制**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接、手动触发「同步到 Gemini（Mac/网页）」或打开远程日志，状态与 CLI 实时同步。已授辅助功能权限且 Gemini 运行中时，开启或轮换远程 MCP 会顺便自动同步到 Gemini。
 - **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击后会自动清除旧签名残留条目并弹出悬浮拖拽卡片，将图标直接拖入「辅助功能」列表即可生效并自动关闭卡片；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
+
+## `gsb agent` 原生 Subagent 引擎
+
+通过 `gsb agent` CLI、`gsb-agent` stdio MCP 与 `gsb-agent` Skill，可将本机已登录的 Gemini Mac App 直接作为 Antigravity / Claude Code / Codex / Cursor 的异步后台 Subagent 引擎：
+
+```sh
+gsb agent setup                                  # 自动探测并注册 gsb-agent MCP 与 Skill（缺失时自动安装 gsb CLI 软链）
+gsb agent config                                 # 查看或修改默认清理策略、模型、超时与自动 GC
+gsb agent run "审查最近改动" --dir . --cleanup after_done
+gsb agent status [task_id]                       # 查看任务进度与内联结果（<=24 KB 直接返回）
+gsb agent send <task_id> "继续补充边界测试"      # 同会话异步追问并重置 TTL
+gsb agent close <task_id>                        # 停止并从侧边栏删除临时对话
+gsb agent cleanup --all-done                     # 批量清理已结束的临时 Subagent 对话
+```
+
+- **零复用槽 & 自动清理**：每次派单自动创建干净新对话并联动 `McpPreregisterStore` 预注册 `@` 列表，任务包落盘在 `~/.gsb/tasks/<task_id>/`（零空格短路径、不污染目标仓库）；支持任务级（`after_done` / 默认 `ttl:30m` / `keep`）、调用方显式 `close`/`cleanup` 与常驻助手 5 分钟后台 GC 三层自动清理（仅删除账本白名单内非当前选中的精确 `conv_id`）。
 
 ## 社区
 

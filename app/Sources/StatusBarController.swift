@@ -79,6 +79,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var remoteBusyLabel = ""
   private var remoteLastError: String?
   private var remoteSyncError: String?
+  private let remoteStateQueue = DispatchQueue(label: "com.gemini-shell-bridge.remote-state", qos: .utility)
+  private var isReloadingRemoteState = false
   private var remoteState: RemoteState?
   private var verifiedRemotePid: pid_t = 0
   private var verifiedRemotePidStart: String?
@@ -99,8 +101,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if axTrusted {
       activateAxEngine()
     }
-    reloadRemoteState()
+    reloadRemoteStateFast()
     refreshUI()
+    reloadRemoteStateAsync { [weak self] changed in
+      if changed { self?.refreshUI() }
+    }
 
     openPanelObserver = DistributedNotificationCenter.default().addObserver(
       forName: GSBOpenPanelNotification,
@@ -131,15 +136,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.axWatchDeadline = nil
         uiDirty = true
       }
-      if !self.remoteBusy {
-        let prevUrl = self.remoteState?.mcpUrl
-        self.reloadRemoteState()
-        if prevUrl != self.remoteState?.mcpUrl {
-          uiDirty = true
-        }
-      }
       if uiDirty {
         self.refreshUI()
+      }
+      if !self.remoteBusy {
+        self.reloadRemoteStateAsync { [weak self] changed in
+          if changed {
+            self?.refreshUI()
+          }
+        }
       }
     }
 
@@ -155,6 +160,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if let obs = openPanelObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    engine?.stop()
   }
 
   // MARK: - AX Engine Lifecycle
@@ -330,7 +336,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   /// Resolve the CLI executable:
   /// 1. Self-contained bundled `GeminiShellBridge.app/Contents/Resources/runtime/bin/gsb`
   /// 2. Explicit `GSB_REPO_DIR` override
-  /// 3. Development repo `./gemini` or `bin/gsb`
+  /// 3. Development repo `bin/gsb`
   private func resolveCliExecutable() -> (cli: URL, cwd: URL)? {
     let fm = FileManager.default
     if let resURL = Bundle.main.resourceURL {
@@ -341,30 +347,24 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
       let dir = URL(fileURLWithPath: custom)
-      for name in ["bin/gsb", "gemini"] {
-        let candidate = dir.appendingPathComponent(name)
-        if fm.isExecutableFile(atPath: candidate.path) {
-          return (candidate, dir)
-        }
+      let candidate = dir.appendingPathComponent("bin/gsb")
+      if fm.isExecutableFile(atPath: candidate.path) {
+        return (candidate, dir)
       }
     }
     let fromBundle = Bundle.main.bundleURL
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-    for name in ["bin/gsb", "gemini"] {
-      let candidate = fromBundle.appendingPathComponent(name)
-      if fm.isExecutableFile(atPath: candidate.path) {
-        return (candidate, fromBundle)
-      }
+    let bundleCandidate = fromBundle.appendingPathComponent("bin/gsb")
+    if fm.isExecutableFile(atPath: bundleCandidate.path) {
+      return (bundleCandidate, fromBundle)
     }
     let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     var cur = execURL.deletingLastPathComponent()
     for _ in 0..<6 {
-      for name in ["bin/gsb", "gemini"] {
-        let candidate = cur.appendingPathComponent(name)
-        if fm.isExecutableFile(atPath: candidate.path) {
-          return (candidate, cur)
-        }
+      let candidate = cur.appendingPathComponent("bin/gsb")
+      if fm.isExecutableFile(atPath: candidate.path) {
+        return (candidate, cur)
       }
       cur = cur.deletingLastPathComponent()
     }
@@ -474,7 +474,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  private func reloadRemoteState() {
+  /// Fast, non-blocking local JSON + kill(0) check safe to call on main thread (never spawns `ps`).
+  private func reloadRemoteStateFast() {
     let prevUrl = remoteState?.mcpUrl
     let stateURL = dataDirURL().appendingPathComponent("remote-state.json")
     guard let data = try? Data(contentsOf: stateURL),
@@ -491,21 +492,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     let pid = pid_t(pidNum)
     if kill(pid, 0) == 0 || errno == EPERM {
-      let expectedStart = (obj["pid_start_time"] as? String)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      if let expected = expectedStart, !expected.isEmpty {
-        if verifiedRemotePid != pid || verifiedRemotePidStart != expected {
-          if let actual = fetchProcessStartTime(pid: pid), actual != expected {
-            remoteState = nil
-            verifiedRemotePid = 0
-            verifiedRemotePidStart = nil
-            remoteSyncError = nil
-            return
-          }
-          verifiedRemotePid = pid
-          verifiedRemotePidStart = expected
-        }
-      }
       let mode = (obj["mode"] as? String) ?? "quick"
       remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
       remoteLastError = nil
@@ -517,6 +503,77 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       verifiedRemotePid = 0
       verifiedRemotePidStart = nil
       remoteSyncError = nil
+    }
+  }
+
+  /// Off-main-thread remote-state loader that performs `fetchProcessStartTime(pid:)` (`ps`) on `remoteStateQueue`
+  /// so the main RunLoop is never blocked by subprocess execution.
+  private func reloadRemoteStateAsync(completion: ((Bool) -> Void)? = nil) {
+    if isReloadingRemoteState { return }
+    isReloadingRemoteState = true
+    let stateURL = dataDirURL().appendingPathComponent("remote-state.json")
+    let prevVerifiedPid = verifiedRemotePid
+    let prevVerifiedStart = verifiedRemotePidStart
+
+    remoteStateQueue.async { [weak self] in
+      guard let self = self else { return }
+      var nextState: RemoteState? = nil
+      var nextVerifiedPid: pid_t = 0
+      var nextVerifiedStart: String? = nil
+
+      autoreleasepool {
+        guard let data = try? Data(contentsOf: stateURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pidNum = obj["pid"] as? Int,
+              pidNum > 1,
+              let mcpUrl = obj["mcp_url"] as? String,
+              !mcpUrl.isEmpty else {
+          return
+        }
+        let pid = pid_t(pidNum)
+        guard kill(pid, 0) == 0 || errno == EPERM else { return }
+        let expectedStart = (obj["pid_start_time"] as? String)?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let expected = expectedStart, !expected.isEmpty {
+          if prevVerifiedPid != pid || prevVerifiedStart != expected {
+            if let actual = self.fetchProcessStartTime(pid: pid), actual != expected {
+              return
+            }
+          }
+          nextVerifiedPid = pid
+          nextVerifiedStart = expected
+        }
+        let mode = (obj["mode"] as? String) ?? "quick"
+        nextState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
+      }
+
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.isReloadingRemoteState = false
+        let prevUrl = self.remoteState?.mcpUrl
+        let prevMode = self.remoteState?.mode
+        let prevPid = self.remoteState?.pid
+        self.remoteState = nextState
+        self.verifiedRemotePid = nextVerifiedPid
+        self.verifiedRemotePidStart = nextVerifiedStart
+        if let st = nextState {
+          self.remoteLastError = nil
+          if prevUrl != nil && prevUrl != st.mcpUrl {
+            self.remoteSyncError = nil
+          }
+        } else {
+          self.remoteSyncError = nil
+        }
+        let changed = (prevUrl != nextState?.mcpUrl) || (prevMode != nextState?.mode) || (prevPid != nextState?.pid)
+        completion?(changed)
+      }
+    }
+  }
+
+  private func reloadRemoteState() {
+    reloadRemoteStateFast()
+    reloadRemoteStateAsync { [weak self] changed in
+      if changed { self?.refreshUI() }
     }
   }
 
@@ -666,11 +723,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   private func runInProcessRemoteSync(mcpUrl: String) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let result = RemoteMcpSyncer.sync(
+      let result = autoreleasepool {
+        RemoteMcpSyncer.sync(
         targetUrl: mcpUrl,
         serverName: "Gemini Shell Bridge Remote",
         timeoutSeconds: 55.0
-      )
+        )
+      }
       DispatchQueue.main.async {
         guard let self = self else { return }
         self.remoteBusy = false
@@ -724,6 +783,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let next = !preregisterStore.isEnabled
     preregisterStore.setEnabled(next)
     autoPrefillEnabled = next
+    engine?.refreshTapState()
     fputs("[\(ts())] [menu] preregister.enabled=\(next)\n", stderr)
     refreshUI()
     if next {

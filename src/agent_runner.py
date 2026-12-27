@@ -1,0 +1,1776 @@
+#!/usr/bin/env python3
+"""Native slotless subagent orchestration, lifecycle ledger, keep-alive monitor, and harness setup.
+
+Manages `gsb agent` tasks executed via Gemini Mac App (`GeminiShellBridge.app` AX primitives):
+- Zero slot pools, zero folder-picker popups (uses `@Gemini Shell Bridge` unsandboxed shell)
+- File-based handoff under `~/.gsb/tasks/<task_id>/` (zero spaces, clean git repos)
+- 3-layer automatic cleanup (`after_done` / `ttl:<dur>` / `keep`, explicit `close`/`cleanup`,
+  and background GC in `ApproverEngine.swift` sharing `agent-tasks.lock`)
+- Async-first dispatch (~3s return) with `caffeinate -i -w` keep-alive monitor and 1x idle nudge
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Iterator
+
+from src import config, registrar
+
+LEDGER_VERSION = 1
+DEFAULT_CLEANUP_POLICY = "ttl:30m"
+DEFAULT_TIMEOUT_MIN = 15
+DEFAULT_DISK_RETENTION_DAYS = 7
+DEFAULT_CLEANUP_IDLE_SECONDS = 180
+SUGGESTED_POLL_SECONDS = 60
+
+DEFERRED_DELETE_STATUSES = frozenset({
+    "skipped_foreground",
+    "skipped_selected",
+    "skipped_user_active",
+    "skipped_fullscreen",
+    "skipped_media_active",
+    "skipped_locked",
+})
+ADOPTED_DELETE_STATUSES = frozenset({
+    "skipped_adopted",
+    "skipped_human_adopted",
+})
+
+INLINE_RESULT_MAX_BYTES = 24 * 1024
+TRUNCATED_RESULT_BYTES = 16 * 1024
+
+TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled", "cleaned"})
+MAX_CLEANED_LEDGER_ENTRIES = 200
+_SPAWNED_PROCS_LOCK = threading.Lock()
+_SPAWNED_PROCS: list[subprocess.Popen] = []
+DONE_SENTINEL_RE = re.compile(r"^DONE$")
+STATUS_HEADER_RE = re.compile(r"^status:\s*(ok|partial|blocked)\b", re.IGNORECASE)
+DURATION_RE = re.compile(r"^(\d+)\s*([smhd]?)$", re.IGNORECASE)
+
+DEFAULT_AGENT_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "default_cleanup": DEFAULT_CLEANUP_POLICY,
+    "default_model": "",
+    "default_timeout_min": DEFAULT_TIMEOUT_MIN,
+    "auto_gc_enabled": True,
+    "disk_retention_days": DEFAULT_DISK_RETENTION_DAYS,
+    "cleanup_idle_seconds": DEFAULT_CLEANUP_IDLE_SECONDS,
+}
+
+
+# MARK: - Duration & Cleanup Policy Parsing
+
+def parse_duration_seconds(raw: str) -> int:
+    text = str(raw or "").strip().lower()
+    m = DURATION_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"invalid duration {raw!r} (examples: 30m, 2h, 600s, 1d)")
+    amount = int(m.group(1))
+    unit = m.group(2) or "s"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    total = amount * mult
+    if total <= 0:
+        raise ValueError("duration must be greater than 0")
+    return total
+
+
+def normalize_cleanup_policy(raw: str | None, *, default_policy: str | None = None) -> tuple[str, int | None]:
+    """Validate and normalize cleanup policy.
+
+    Returns `(canonical_policy, ttl_seconds_or_none)`:
+    - `after_done` -> `("after_done", 0)`
+    - `keep` -> `("keep", None)`
+    - `ttl:<dur>` -> `("ttl:<dur>", <seconds>)`
+    - `auto` / empty / None -> resolved via `default_policy` (or `DEFAULT_CLEANUP_POLICY`)
+    """
+    text = str(raw or "").strip().lower()
+    if not text or text == "auto":
+        fallback = str(default_policy or DEFAULT_CLEANUP_POLICY).strip().lower()
+        if not fallback or fallback == "auto":
+            fallback = DEFAULT_CLEANUP_POLICY
+        text = fallback
+    if text == "after_done":
+        return "after_done", 0
+    if text == "keep":
+        return "keep", None
+    if text.startswith("ttl:"):
+        dur = text[4:].strip()
+        secs = parse_duration_seconds(dur)
+        return f"ttl:{dur}", secs
+    raise ValueError(
+        f"invalid cleanup policy {raw!r}; expected 'auto', 'after_done', 'keep', or 'ttl:<duration>' (e.g. ttl:30m)"
+    )
+
+
+def compute_delete_after(policy: str, finished_at: float) -> float | None:
+    canonical, ttl_secs = normalize_cleanup_policy(policy)
+    if canonical == "keep" or ttl_secs is None:
+        return None
+    return finished_at + float(ttl_secs)
+
+
+# MARK: - Private Atomic JSON & Cross-Process Locking
+
+def _write_private_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _write_private_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    raw = content.encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _ledger_lock_path() -> Path:
+    return config.DATA_DIR / "agent-tasks.lock"
+
+
+@contextlib.contextmanager
+def ledger_lock() -> Iterator[None]:
+    """Exclusive flock shared with Swift `AgentDispatcher.markTasksCleanedLocked`."""
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = _ledger_lock_path()
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def load_agent_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_AGENT_CONFIG)
+    if config.AGENT_CONFIG_FILE.is_file():
+        try:
+            raw = json.loads(config.AGENT_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception:
+            pass
+    # Normalize invalid persisted values safely.
+    try:
+        policy, _ = normalize_cleanup_policy(str(cfg.get("default_cleanup") or DEFAULT_CLEANUP_POLICY))
+        cfg["default_cleanup"] = policy
+    except ValueError:
+        cfg["default_cleanup"] = DEFAULT_CLEANUP_POLICY
+    try:
+        t_min = int(cfg.get("default_timeout_min") or DEFAULT_TIMEOUT_MIN)
+        cfg["default_timeout_min"] = max(1, min(t_min, 120))
+    except (TypeError, ValueError):
+        cfg["default_timeout_min"] = DEFAULT_TIMEOUT_MIN
+    cfg["auto_gc_enabled"] = bool(cfg.get("auto_gc_enabled", True))
+    cfg["default_model"] = str(cfg.get("default_model") or "").strip()
+    try:
+        days = int(cfg.get("disk_retention_days") or DEFAULT_DISK_RETENTION_DAYS)
+        cfg["disk_retention_days"] = max(1, min(days, 365))
+    except (TypeError, ValueError):
+        cfg["disk_retention_days"] = DEFAULT_DISK_RETENTION_DAYS
+    raw_idle = cfg.get("cleanup_idle_seconds", DEFAULT_CLEANUP_IDLE_SECONDS)
+    if isinstance(raw_idle, bool):
+        cfg["cleanup_idle_seconds"] = DEFAULT_CLEANUP_IDLE_SECONDS
+    else:
+        try:
+            cfg["cleanup_idle_seconds"] = max(0, int(raw_idle))
+        except (TypeError, ValueError, OverflowError):
+            cfg["cleanup_idle_seconds"] = DEFAULT_CLEANUP_IDLE_SECONDS
+    return cfg
+
+
+def save_agent_config(updates: dict[str, Any]) -> dict[str, Any]:
+    cfg = load_agent_config()
+    if "default_cleanup" in updates and updates["default_cleanup"] is not None:
+        policy, _ = normalize_cleanup_policy(str(updates["default_cleanup"]))
+        cfg["default_cleanup"] = policy
+    if "default_model" in updates and updates["default_model"] is not None:
+        cfg["default_model"] = str(updates["default_model"]).strip()
+    if "default_timeout_min" in updates and updates["default_timeout_min"] is not None:
+        val = int(updates["default_timeout_min"])
+        if val < 1 or val > 120:
+            raise ValueError("default_timeout_min must be between 1 and 120")
+        cfg["default_timeout_min"] = val
+    if "auto_gc_enabled" in updates and updates["auto_gc_enabled"] is not None:
+        cfg["auto_gc_enabled"] = bool(updates["auto_gc_enabled"])
+    if "disk_retention_days" in updates and updates["disk_retention_days"] is not None:
+        days = int(updates["disk_retention_days"])
+        if days < 1 or days > 365:
+            raise ValueError("disk_retention_days must be between 1 and 365")
+        cfg["disk_retention_days"] = days
+    if "cleanup_idle_seconds" in updates and updates["cleanup_idle_seconds"] is not None:
+        raw_idle = updates["cleanup_idle_seconds"]
+        if isinstance(raw_idle, bool):
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        if isinstance(raw_idle, float) and not math.isfinite(raw_idle):
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        try:
+            idle_val = int(raw_idle)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer") from exc
+        if isinstance(raw_idle, float) and raw_idle != idle_val:
+            raise ValueError("cleanup_idle_seconds must be a non-negative integer")
+        if idle_val < 0:
+            raise ValueError("cleanup_idle_seconds must be >= 0")
+        cfg["cleanup_idle_seconds"] = idle_val
+    _write_private_json_atomic(config.AGENT_CONFIG_FILE, cfg)
+    return cfg
+
+
+update_agent_config = save_agent_config
+
+
+def _read_ledger_unlocked(*, strict: bool = False) -> dict[str, Any]:
+    if not config.AGENT_TASKS_FILE.exists():
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    try:
+        text = config.AGENT_TASKS_FILE.read_text(encoding="utf-8")
+        if not text.strip():
+            return {"version": LEDGER_VERSION, "tasks": {}}
+        raw = json.loads(text)
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(
+                f"agent ledger is corrupted or unreadable ({config.AGENT_TASKS_FILE}): {exc}; "
+                "refusing to overwrite existing records"
+            ) from exc
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), dict):
+        if strict:
+            raise RuntimeError(
+                f"agent ledger has invalid schema ({config.AGENT_TASKS_FILE}); refusing to overwrite"
+            )
+        return {"version": LEDGER_VERSION, "tasks": {}}
+    return {"version": int(raw.get("version") or LEDGER_VERSION), "tasks": dict(raw["tasks"])}
+
+
+def load_ledger() -> dict[str, Any]:
+    with ledger_lock():
+        return _read_ledger_unlocked(strict=False)
+
+
+def mutate_ledger(fn) -> Any:
+    """Atomically mutate `agent-tasks.json` under `agent-tasks.lock` (strict against corruption)."""
+    with ledger_lock():
+        ledger = _read_ledger_unlocked(strict=True)
+        result = fn(ledger["tasks"])
+        _write_private_json_atomic(config.AGENT_TASKS_FILE, ledger)
+        return result
+
+
+# MARK: - Task Directory & Result Sentinel Contract
+
+def generate_task_id() -> str:
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+
+
+def ensure_task_dir(task_id: str) -> Path:
+    root = config.AGENT_TASKS_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    tdir = root / task_id
+    tdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(tdir, 0o700)
+    except OSError:
+        pass
+    return tdir
+
+
+def prune_cleaned_ledger_entries(
+    retention_days: int = DEFAULT_DISK_RETENTION_DAYS,
+    max_cleaned: int = MAX_CLEANED_LEDGER_ENTRIES,
+) -> int:
+    """Prune expired (> retention_days) or excess (> max_cleaned) `cleaned` entries from agent-tasks.json."""
+    if not config.AGENT_TASKS_FILE.exists():
+        return 0
+    cutoff = time.time() - (max(1, retention_days) * 86400)
+
+    def _mutate(tasks: dict[str, Any]) -> int:
+        to_delete: set[str] = set()
+        remaining_cleaned: list[tuple[float, str]] = []
+        for tid, entry in list(tasks.items()):
+            if not isinstance(entry, dict) or entry.get("status") != "cleaned":
+                continue
+            ts_raw = entry.get("cleaned_at") or entry.get("updated_at") or entry.get("created_at") or 0
+            try:
+                ts_val = float(ts_raw)
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            if ts_val < cutoff:
+                to_delete.add(tid)
+            else:
+                remaining_cleaned.append((ts_val, tid))
+        if len(remaining_cleaned) > max(0, max_cleaned):
+            remaining_cleaned.sort(key=lambda item: item[0])
+            excess = len(remaining_cleaned) - max(0, max_cleaned)
+            for _ts, tid in remaining_cleaned[:excess]:
+                to_delete.add(tid)
+        for tid in to_delete:
+            tasks.pop(tid, None)
+        return len(to_delete)
+
+    try:
+        return int(mutate_ledger(_mutate))
+    except Exception:
+        return 0
+
+
+def prune_old_task_dirs(retention_days: int = DEFAULT_DISK_RETENTION_DAYS) -> int:
+    """Remove old on-disk task artifact directories older than `retention_days` (never active tasks)
+    and prune expired/excess `cleaned` entries from `agent-tasks.json`."""
+    prune_cleaned_ledger_entries(retention_days=retention_days)
+    root = config.AGENT_TASKS_ROOT
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - (max(1, retention_days) * 86400)
+    ledger = load_ledger()
+    active_ids = {
+        tid
+        for tid, entry in ledger["tasks"].items()
+        if isinstance(entry, dict) and entry.get("status") in {"queued", "dispatching", "running"}
+    }
+    removed = 0
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        if child.name in active_ids:
+            continue
+        try:
+            mtime = child.stat().st_mtime
+            if mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def parse_result_file(result_path: Path) -> dict[str, Any]:
+    """Inspect a subagent `result.md` for completion (`DONE` sentinel) and `status:` header."""
+    if not result_path.is_file():
+        return {"ready": False, "outcome": None, "body": "", "bytes": 0}
+    try:
+        raw_bytes = result_path.read_bytes()
+    except OSError:
+        return {"ready": False, "outcome": None, "body": "", "bytes": 0}
+    if not raw_bytes:
+        return {"ready": False, "outcome": None, "body": "", "bytes": 0}
+
+    text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    lines = text.split("\n")
+    # Find last non-empty line for deterministic DONE sentinel.
+    last_idx = len(lines) - 1
+    while last_idx >= 0 and not lines[last_idx].strip():
+        last_idx -= 1
+    if last_idx < 0:
+        return {"ready": False, "outcome": None, "body": "", "bytes": len(raw_bytes)}
+
+    is_done = bool(DONE_SENTINEL_RE.fullmatch(lines[last_idx].strip()))
+    body_lines = lines[:last_idx] if is_done else lines[: last_idx + 1]
+
+    outcome = "ok"
+    for line in body_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = STATUS_HEADER_RE.match(stripped)
+        if m:
+            outcome = m.group(1).lower()
+        break
+
+    clean_body = "\n".join(body_lines).strip()
+    return {
+        "ready": is_done,
+        "outcome": outcome,
+        "body": clean_body,
+        "bytes": len(raw_bytes),
+    }
+
+
+def format_result_for_delivery(result_path: Path) -> dict[str, Any]:
+    """Return inline result text (<=24 KB) or truncated 16 KB preview + `result_path`."""
+    parsed = parse_result_file(result_path)
+    body = parsed["body"]
+    raw_bytes = body.encode("utf-8")
+    total_bytes = len(raw_bytes)
+    if total_bytes <= INLINE_RESULT_MAX_BYTES:
+        return {
+            "result": body,
+            "truncated": False,
+            "result_bytes": total_bytes,
+            "outcome": parsed["outcome"] or "ok",
+        }
+    clipped = raw_bytes[:TRUNCATED_RESULT_BYTES].decode("utf-8", errors="ignore")
+    return {
+        "result": clipped + f"\n\n[... truncated; full report ({total_bytes} bytes) at {result_path} ...]",
+        "truncated": True,
+        "result_bytes": total_bytes,
+        "outcome": parsed["outcome"] or "ok",
+    }
+
+
+def compose_task_prompt(
+    *,
+    workspace_dir: str,
+    prompt: str,
+    result_path: Path,
+    role: str = "",
+) -> str:
+    role_line = f"角色：{role}\n" if role.strip() else ""
+    return (
+        f"{role_line}"
+        f"工作目录：{workspace_dir}\n"
+        f"交付文件：{result_path}\n\n"
+        "执行要求：\n"
+        "1. 使用 Gemini Shell Bridge（`shell.exec`）在工作目录内完成任务，不要局限于受限沙盒。\n"
+        f"2. 完成后必须通过 `shell.exec` 将完整 Markdown 报告写入 `{result_path}`（零空格路径，不要改动目标仓库无关文件）。\n"
+        "3. 交付文件格式硬性要求：\n"
+        "   - 第一行写 `status: ok`（或 `status: partial` / `status: blocked`）\n"
+        "   - 正文清晰列出结论、改动（或发现）、验证结果与遗留风险\n"
+        "   - 最后一行独占一行写 `DONE`（不要放在代码块里，必须是文件最后一行非空行）\n\n"
+        "--- 任务说明 ---\n"
+        f"{prompt.strip()}\n"
+    )
+
+
+def compose_followup_prompt(*, message: str, result_path: Path) -> str:
+    return (
+        f"追问指令：\n{message.strip()}\n\n"
+        f"完成后请将更新后的完整 Markdown 结论覆盖写入 `{result_path}`"
+        "（第一行 `status: ok|partial|blocked`，最后一行独占一行 `DONE`）。\n"
+    )
+
+
+# MARK: - Native App AX Bridge Invocation
+
+def invoke_app_subcommand(
+    subcmd: str,
+    extra_args: list[str],
+    *,
+    timeout: float = 45.0,
+) -> dict[str, Any]:
+    """Invoke a `GeminiShellBridge.app` AX subcommand via LaunchServices (`open -g -W -n -a`).
+
+    Using LaunchServices preserves `GeminiShellBridge.app`'s TCC Accessibility identity while
+    `-g` guarantees the host foreground application is never disturbed.
+    """
+    if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
+        return {"ok": False, "status": "error", "message": f"{config.APP_BUNDLE_NAME} not built; run 'gsb install' first"}
+    if not registrar.gemini_running():
+        return {"ok": False, "status": "error", "message": "Gemini Mac App is not running"}
+
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    result_file = config.DATA_DIR / f".agent-ax-{subcmd}-{os.getpid()}-{secrets.token_hex(4)}.json"
+    result_file.unlink(missing_ok=True)
+
+    cmd = [
+        "open",
+        "-g",
+        "-W",
+        "-n",
+        "-a",
+        str(config.APP_BUNDLE),
+        "--args",
+        subcmd,
+        *extra_args,
+        "--result-file",
+        str(result_file),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        result_file.unlink(missing_ok=True)
+        return {"ok": False, "status": "error", "message": f"{subcmd} timed out after {int(timeout)}s"}
+    except Exception as exc:
+        result_file.unlink(missing_ok=True)
+        return {"ok": False, "status": "error", "message": str(exc)}
+
+    try:
+        if result_file.is_file():
+            data = json.loads(result_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:
+        return {"ok": False, "status": "error", "message": f"failed to parse {subcmd} result: {exc}"}
+    finally:
+        result_file.unlink(missing_ok=True)
+
+    detail = (proc.stderr or proc.stdout or "").strip()
+    return {"ok": False, "status": "error", "message": detail or f"{subcmd} exited without result (rc={proc.returncode})"}
+
+
+def _spawn_monitor_process(task_id: str, on_done: str = "") -> int | None:
+    """Launch detached `gsb agent _monitor <task_id>` with `-B` to preserve .app codesign integrity."""
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if on_done:
+        env["GSB_AGENT_ON_DONE"] = on_done
+
+    cli_script = str(config.REPO_DIR / "src" / "cli.py")
+    cmd = [sys.executable, "-I", "-B", cli_script, "agent", "_monitor", task_id]
+    tdir = ensure_task_dir(task_id)
+    log_path = tdir / "monitor.log"
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(log_fd, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(log_fd, "ab") as log_fp:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=log_fp,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        _track_spawned_child(proc)
+        return proc.pid
+
+
+def _track_spawned_child(proc: subprocess.Popen) -> None:
+    with _SPAWNED_PROCS_LOCK:
+        _SPAWNED_PROCS.append(proc)
+
+
+def reap_spawned_children() -> int:
+    """Non-blocking poll() to reap exited detached child processes (prevents zombies in long-lived MCP)."""
+    reaped = 0
+    with _SPAWNED_PROCS_LOCK:
+        alive: list[subprocess.Popen] = []
+        for proc in _SPAWNED_PROCS:
+            try:
+                if proc.poll() is not None:
+                    reaped += 1
+                else:
+                    alive.append(proc)
+            except Exception:
+                reaped += 1
+        _SPAWNED_PROCS[:] = alive
+    return reaped
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _stop_monitor_pid(pid: int | None) -> None:
+    if not _pid_alive(pid):
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        pass
+
+
+# MARK: - Core Subagent Primitives (spawn / send / status / close / cleanup)
+
+def spawn_task(
+    *,
+    workspace_dir: str,
+    prompt: str,
+    role: str = "",
+    model: str | None = None,
+    mcps: list[str] | None = None,
+    cleanup: str | None = None,
+    timeout_min: int | None = None,
+    on_done: str = "",
+    start_monitor: bool = True,
+) -> dict[str, Any]:
+    """Create a fresh Gemini subagent conversation asynchronously (~3s return)."""
+    if not str(prompt or "").strip():
+        raise ValueError("prompt must not be empty")
+    resolved_dir = str(Path(workspace_dir).expanduser().resolve())
+    if not os.path.isdir(resolved_dir):
+        raise ValueError(f"workspace directory does not exist: {resolved_dir}")
+
+    cfg = load_agent_config()
+    policy, _ = normalize_cleanup_policy(cleanup, default_policy=cfg["default_cleanup"])
+    eff_model = (model if model is not None else cfg["default_model"]).strip()
+    eff_timeout = int(timeout_min if timeout_min is not None else cfg["default_timeout_min"])
+    if eff_timeout < 1 or eff_timeout > 120:
+        raise ValueError("timeout_min must be between 1 and 120")
+
+    try:
+        prune_old_task_dirs(cfg["disk_retention_days"])
+    except Exception:
+        pass
+
+    task_id = generate_task_id()
+    tdir = ensure_task_dir(task_id)
+    brief_path = tdir / "brief.md"
+    result_path = tdir / "result.md"
+    alive_path = tdir / ".alive"
+    meta_path = tdir / "meta.json"
+
+    composed = compose_task_prompt(
+        workspace_dir=resolved_dir,
+        prompt=prompt,
+        result_path=result_path,
+        role=role,
+    )
+    brief_path.write_text(composed, encoding="utf-8")
+    os.chmod(brief_path, 0o600)
+    now = time.time()
+    alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
+
+    # Record dispatching state before AX call so interrupted runs are visible.
+    entry: dict[str, Any] = {
+        "task_id": task_id,
+        "conv_id": "",
+        "title": "",
+        "dir": resolved_dir,
+        "role": role.strip(),
+        "model": eff_model,
+        "status": "dispatching",
+        "outcome": None,
+        "cleanup_policy": policy,
+        "timeout_min": eff_timeout,
+        "turn": 1,
+        "nudge_count": 0,
+        "created_at": now,
+        "finished_at": None,
+        "last_active_at": now,
+        "delete_after": None,
+        "cleaned_at": None,
+        "result_path": str(result_path),
+        "brief_path": str(brief_path),
+        "runner_pid": None,
+        "error": None,
+    }
+    mutate_ledger(lambda tasks: tasks.__setitem__(task_id, dict(entry)))
+
+    ax_args = ["--prompt-file", str(brief_path)]
+    if eff_model:
+        ax_args.extend(["--model", eff_model])
+    if mcps:
+        cleaned_mcps = [str(m).strip().lstrip("@").strip() for m in mcps if str(m).strip()]
+        if cleaned_mcps:
+            ax_args.extend(["--mcps", ",".join(cleaned_mcps)])
+
+    ax_res = invoke_app_subcommand("agent-dispatch", ax_args, timeout=45.0)
+    if not ax_res.get("ok"):
+        err_msg = str(ax_res.get("message") or "agent-dispatch failed")
+        partial_conv_id = str(ax_res.get("conv_id") or "")
+        fail_ts = time.time()
+        def _mark_fail(tasks: dict[str, Any]) -> None:
+            t = tasks.get(task_id, dict(entry))
+            t["status"] = "failed"
+            t["error"] = err_msg
+            t["finished_at"] = fail_ts
+            t["last_active_at"] = fail_ts
+            if partial_conv_id:
+                t["conv_id"] = partial_conv_id
+            if t.get("conv_id"):
+                t["delete_after"] = compute_delete_after(policy, fail_ts)
+            tasks[task_id] = t
+        mutate_ledger(_mark_fail)
+        _write_private_json_atomic(meta_path, {**entry, "conv_id": partial_conv_id, "status": "failed", "error": err_msg})
+        return {
+            "ok": False,
+            "status": "failed",
+            "task_id": task_id,
+            "conv_id": partial_conv_id,
+            "result_path": str(result_path),
+            "error": err_msg,
+        }
+
+    conv_id = str(ax_res.get("conv_id") or "")
+    title = str(ax_res.get("title") or "")
+    injected_mcps = list(ax_res.get("injected_mcps") or [])
+    model_note = str(ax_res.get("model_note") or "")
+    started_ts = time.time()
+
+    runner_pid: int | None = None
+    def _mark_running(tasks: dict[str, Any]) -> None:
+        t = tasks.get(task_id, dict(entry))
+        t["conv_id"] = conv_id
+        t["title"] = title
+        t["injected_mcps"] = injected_mcps
+        t["model_note"] = model_note
+        t["status"] = "running"
+        t["last_active_at"] = started_ts
+        tasks[task_id] = t
+    mutate_ledger(_mark_running)
+
+    if start_monitor:
+        runner_pid = _spawn_monitor_process(task_id, on_done=on_done)
+        if runner_pid:
+            mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", runner_pid) if task_id in tasks else None)
+
+    final_entry = load_ledger()["tasks"].get(task_id, entry)
+    _write_private_json_atomic(meta_path, final_entry)
+
+    return {
+        "ok": True,
+        "status": "running",
+        "task_id": task_id,
+        "conv_id": conv_id,
+        "title": title,
+        "role": role.strip(),
+        "dir": resolved_dir,
+        "cleanup_policy": policy,
+        "injected_mcps": injected_mcps,
+        "model_note": model_note,
+        "result_path": str(result_path),
+        "suggested_poll_seconds": SUGGESTED_POLL_SECONDS,
+    }
+
+
+def send_followup(
+    *,
+    task_id: str,
+    message: str,
+    timeout_min: int | None = None,
+    on_done: str = "",
+    start_monitor: bool = True,
+) -> dict[str, Any]:
+    """Send a follow-up message to an existing uncleaned subagent conversation asynchronously."""
+    if not str(message or "").strip():
+        raise ValueError("message must not be empty")
+
+    ledger = load_ledger()
+    task = ledger["tasks"].get(task_id)
+    if not isinstance(task, dict):
+        return {"ok": False, "status": "not_found", "task_id": task_id, "error": f"unknown task_id: {task_id}"}
+    if task.get("cleaned_at") is not None or task.get("status") == "cleaned":
+        return {
+            "ok": False,
+            "status": "cleaned",
+            "task_id": task_id,
+            "error": "conversation was already cleaned; spawn a new task instead",
+        }
+    conv_id = str(task.get("conv_id") or "")
+    if not conv_id.startswith("sidebar.conversation."):
+        return {"ok": False, "status": "error", "task_id": task_id, "error": "task has no valid conv_id"}
+
+    eff_timeout = int(timeout_min if timeout_min is not None else (task.get("timeout_min") or DEFAULT_TIMEOUT_MIN))
+    if eff_timeout < 1 or eff_timeout > 120:
+        raise ValueError("timeout_min must be between 1 and 120")
+
+    tdir = ensure_task_dir(task_id)
+    result_path = Path(str(task.get("result_path") or (tdir / "result.md")))
+    prev_turn = int(task.get("turn") or 1)
+    next_turn = prev_turn + 1
+    archive_path = tdir / f"result.turn-{prev_turn}.md"
+
+    followup_file = tdir / f"followup.turn-{next_turn}.md"
+    composed = compose_followup_prompt(message=message, result_path=result_path)
+    followup_file.write_text(composed, encoding="utf-8")
+    os.chmod(followup_file, 0o600)
+
+    # Archive previous turn's result.md before sending, and restore it cleanly if agent-send fails.
+    archived_prev = False
+    if result_path.is_file():
+        try:
+            shutil.copy2(result_path, archive_path)
+            result_path.unlink(missing_ok=True)
+            archived_prev = True
+        except OSError:
+            archived_prev = False
+
+    ax_res = invoke_app_subcommand(
+        "agent-send",
+        ["--conv-id", conv_id, "--prompt-file", str(followup_file)],
+        timeout=45.0,
+    )
+    if not ax_res.get("ok"):
+        if archived_prev and archive_path.is_file() and not result_path.exists():
+            try:
+                shutil.copy2(archive_path, result_path)
+            except OSError:
+                pass
+        return {
+            "ok": False,
+            "status": str(ax_res.get("status") or "error"),
+            "task_id": task_id,
+            "conv_id": conv_id,
+            "error": str(ax_res.get("message") or "agent-send failed"),
+        }
+
+    # Stop any previous monitor only after the new follow-up message was actually sent.
+    _stop_monitor_pid(task.get("runner_pid"))
+
+    now = time.time()
+    def _reset_running(tasks: dict[str, Any]) -> None:
+        t = tasks.get(task_id)
+        if not t:
+            return
+        t["status"] = "running"
+        t["outcome"] = None
+        t["error"] = None
+        t["turn"] = next_turn
+        t["nudge_count"] = 0
+        t["nudge_sent_at"] = None
+        t["timeout_min"] = eff_timeout
+        t["finished_at"] = None
+        t["delete_after"] = None
+        t["last_active_at"] = now
+        t["runner_pid"] = None
+    mutate_ledger(_reset_running)
+
+    if start_monitor:
+        runner_pid = _spawn_monitor_process(task_id, on_done=on_done)
+        if runner_pid:
+            mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", runner_pid) if task_id in tasks else None)
+
+    return {
+        "ok": True,
+        "status": "running",
+        "task_id": task_id,
+        "conv_id": conv_id,
+        "turn": next_turn,
+        "result_path": str(result_path),
+        "suggested_poll_seconds": SUGGESTED_POLL_SECONDS,
+    }
+
+
+def _enrich_task_view(task: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
+    out = dict(task)
+    out["human_adopted"] = bool(out.get("human_adopted"))
+    now = time.time()
+    created = float(out.get("created_at") or now)
+    finished = out.get("finished_at")
+    out["elapsed_seconds"] = round((float(finished) if finished else now) - created, 1)
+    rpath = Path(str(out.get("result_path") or ""))
+
+    if out.get("status") == "running":
+        out["suggested_poll_seconds"] = SUGGESTED_POLL_SECONDS
+        out["monitor_alive"] = _pid_alive(out.get("runner_pid"))
+        # Opportunistically surface completed result even if monitor hasn't written ledger yet.
+        parsed = parse_result_file(rpath)
+        if parsed["ready"]:
+            out["result_ready_on_disk"] = True
+            if include_result:
+                out.update(format_result_for_delivery(rpath))
+    elif include_result and rpath.is_file():
+        out.update(format_result_for_delivery(rpath))
+    return out
+
+
+def get_status(*, task_id: str | None = None, include_all: bool = False) -> dict[str, Any]:
+    """Return single-task status (with inline result when done) or summary list of tasks."""
+    ledger = load_ledger()
+    tasks: dict[str, Any] = ledger["tasks"]
+
+    if task_id:
+        entry = tasks.get(task_id)
+        if not isinstance(entry, dict):
+            return {"ok": False, "status": "not_found", "task_id": task_id, "error": f"unknown task_id: {task_id}"}
+        # Only finalize directly in get_status() when no live monitor owns finalization
+        # (prevents racing `_monitor` and skipping `after_done` sidebar deletion / `--on-done` hook).
+        if entry.get("status") == "running":
+            rpath = Path(str(entry.get("result_path") or ""))
+            parsed = parse_result_file(rpath)
+            if parsed["ready"]:
+                if not _pid_alive(entry.get("runner_pid")):
+                    entry = _finalize_task_completed(task_id, parsed["outcome"] or "ok") or entry
+                else:
+                    # Surface the ready result immediately in the response without stripping monitor ownership.
+                    enriched = _enrich_task_view(entry, include_result=True)
+                    enriched["status"] = "completed"
+                    enriched["outcome"] = parsed["outcome"] or "ok"
+                    enriched["finalizing"] = True
+                    return {"ok": True, **enriched}
+        enriched = _enrich_task_view(entry, include_result=True)
+        return {"ok": True, **enriched}
+
+    items: list[dict[str, Any]] = []
+    for tid, entry in sorted(
+        tasks.items(),
+        key=lambda kv: float(kv[1].get("created_at") or 0) if isinstance(kv[1], dict) else 0,
+        reverse=True,
+    ):
+        if not isinstance(entry, dict):
+            continue
+        if not include_all and entry.get("status") == "cleaned":
+            continue
+        items.append(_enrich_task_view(entry, include_result=False))
+
+    return {
+        "ok": True,
+        "count": len(items),
+        "tasks": items,
+    }
+
+
+def _finalize_task_completed(task_id: str, outcome: str) -> dict[str, Any] | None:
+    now = time.time()
+    def _update(tasks: dict[str, Any]) -> dict[str, Any] | None:
+        t = tasks.get(task_id)
+        if not isinstance(t, dict):
+            return None
+        if t.get("status") not in {"running", "dispatching"}:
+            return dict(t)
+        t["status"] = "completed"
+        t["outcome"] = outcome
+        t["finished_at"] = now
+        t["last_active_at"] = now
+        policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+        t["delete_after"] = None if bool(t.get("human_adopted")) else compute_delete_after(policy, now)
+        return dict(t)
+    return mutate_ledger(_update)
+
+
+def _delete_conversation_via_ax(
+    conv_id: str,
+    *,
+    allow_selected: bool = False,
+    allow_foreground: bool = False,
+    respect_idle: bool = False,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Invoke Swift `agent-delete` subcommand with optional foreground/idle safety flags."""
+    del_args = ["--conv-id", conv_id]
+    if allow_selected:
+        del_args.append("--allow-selected")
+    if allow_foreground:
+        del_args.append("--allow-foreground")
+    if respect_idle:
+        del_args.append("--respect-idle")
+    return invoke_app_subcommand("agent-delete", del_args, timeout=timeout)
+
+
+def close_task(
+    *,
+    task_id: str,
+    purge_files: bool = False,
+    allow_selected: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Explicitly stop (if running) and delete a tracked subagent conversation from Gemini sidebar."""
+    ledger = load_ledger()
+    task = ledger["tasks"].get(task_id)
+    if not isinstance(task, dict):
+        return {"ok": False, "status": "not_found", "task_id": task_id, "error": f"unknown task_id: {task_id}"}
+
+    if bool(task.get("human_adopted")) and not force:
+        return {
+            "ok": False,
+            "task_id": task_id,
+            "conv_id": str(task.get("conv_id") or ""),
+            "delete_status": "skipped_adopted",
+            "purged_files": False,
+            "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+        }
+
+    was_running = task.get("status") in {"running", "dispatching"}
+    conv_id = str(task.get("conv_id") or "")
+    _stop_monitor_pid(task.get("runner_pid"))
+
+    if was_running and conv_id.startswith("sidebar.conversation."):
+        invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=20.0)
+
+    del_status = "already_gone"
+    del_ok = True
+    del_msg = "already cleaned"
+    if task.get("cleaned_at") is None and conv_id.startswith("sidebar.conversation."):
+        del_res = _delete_conversation_via_ax(
+            conv_id,
+            allow_selected=allow_selected,
+            allow_foreground=force,
+            timeout=25.0,
+        )
+        del_ok = bool(del_res.get("ok"))
+        del_status = str(del_res.get("status") or ("deleted" if del_ok else "error"))
+        del_msg = str(del_res.get("message") or del_status)
+
+    is_adopted_skip = del_status in ADOPTED_DELETE_STATUSES
+    if is_adopted_skip:
+        del_ok = False
+        del_status = "skipped_adopted"
+
+    now = time.time()
+    def _mark(tasks: dict[str, Any]) -> None:
+        t = tasks.get(task_id)
+        if not isinstance(t, dict):
+            return
+        t["runner_pid"] = None
+        if was_running and t.get("status") in {"running", "dispatching"}:
+            t["status"] = "cancelled"
+            t["finished_at"] = now
+        if del_ok and del_status in {"deleted", "already_gone"}:
+            t["cleaned_at"] = now
+            t["status"] = "cleaned"
+        elif is_adopted_skip or bool(t.get("human_adopted")):
+            t["delete_after"] = None
+        elif del_status in DEFERRED_DELETE_STATUSES:
+            t["delete_after"] = now
+    mutate_ledger(_mark)
+
+    purged = False
+    if purge_files:
+        tdir = config.AGENT_TASKS_ROOT / task_id
+        if tdir.is_dir():
+            shutil.rmtree(tdir, ignore_errors=True)
+            purged = True
+
+    return {
+        "ok": del_ok,
+        "task_id": task_id,
+        "conv_id": conv_id,
+        "delete_status": del_status,
+        "purged_files": purged,
+        "message": del_msg,
+    }
+
+
+def cleanup_tasks(
+    *,
+    all_done: bool = False,
+    older_than: str | None = None,
+    purge_files: bool = False,
+    include_keep: bool = False,
+) -> dict[str, Any]:
+    """Batch clean finished/expired tracked subagent conversations from Gemini sidebar."""
+    now = time.time()
+    older_sec = parse_duration_seconds(older_than) if older_than else None
+    ledger = load_ledger()
+    candidates: list[str] = []
+    cleaned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    adopted_skipped = 0
+
+    for tid, entry in ledger["tasks"].items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("cleaned_at") is not None or entry.get("status") == "cleaned":
+            continue
+        status = str(entry.get("status") or "")
+        if status not in {"completed", "failed", "timed_out", "cancelled"}:
+            continue
+        if bool(entry.get("human_adopted")):
+            adopted_skipped += 1
+            skipped.append(
+                {
+                    "ok": False,
+                    "task_id": tid,
+                    "conv_id": str(entry.get("conv_id") or ""),
+                    "delete_status": "skipped_adopted",
+                    "purged_files": False,
+                    "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+                }
+            )
+            continue
+        policy = str(entry.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+        if policy == "keep" and not include_keep:
+            continue
+        finished_at = float(entry.get("finished_at") or entry.get("last_active_at") or entry.get("created_at") or 0)
+        delete_after = entry.get("delete_after")
+
+        eligible = False
+        if older_sec is not None:
+            eligible = (now - finished_at) >= older_sec
+        elif all_done:
+            eligible = True
+        else:
+            eligible = (delete_after is not None) and (now >= float(delete_after))
+
+        if eligible:
+            candidates.append(tid)
+
+    for tid in candidates:
+        res = close_task(task_id=tid, purge_files=purge_files, allow_selected=False)
+        if res.get("delete_status") in ADOPTED_DELETE_STATUSES:
+            res = dict(res)
+            res["delete_status"] = "skipped_adopted"
+            skipped.append(res)
+        elif res.get("ok"):
+            cleaned.append(res)
+        elif res.get("delete_status") in DEFERRED_DELETE_STATUSES:
+            skipped.append(res)
+        else:
+            errors.append(res)
+
+    cfg = load_agent_config()
+    pruned_dirs = prune_old_task_dirs(cfg["disk_retention_days"])
+
+    return {
+        "ok": len(errors) == 0,
+        "checked": len(candidates) + adopted_skipped,
+        "cleaned_count": len(cleaned),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+        "pruned_disk_dirs": pruned_dirs,
+        "cleaned": cleaned,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def wait_for_task(task_id: str, *, poll_interval: float = 3.0) -> dict[str, Any]:
+    """Blocking wait helper for CLI `--wait` mode (never used by async MCP spawn/send)."""
+    while True:
+        st = get_status(task_id=task_id)
+        if not st.get("ok"):
+            return st
+        if st.get("status") in TERMINAL_STATUSES:
+            return st
+        time.sleep(poll_interval)
+
+
+# MARK: - Background Keep-Alive Monitor Daemon (`gsb agent _monitor <task_id>`)
+
+def _run_on_done_hook(on_done_cmd: str, task: dict[str, Any]) -> None:
+    if not on_done_cmd.strip():
+        return
+    env = dict(os.environ)
+    env["GSB_TASK_ID"] = str(task.get("task_id") or "")
+    env["GSB_TASK_STATUS"] = str(task.get("status") or "")
+    env["GSB_TASK_OUTCOME"] = str(task.get("outcome") or "")
+    env["GSB_RESULT_PATH"] = str(task.get("result_path") or "")
+    try:
+        proc = subprocess.Popen(
+            ["/bin/zsh", "-lc", on_done_cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        _track_spawned_child(proc)
+    except OSError:
+        pass
+
+
+def _finalize_monitor_terminal(
+    *,
+    task_id: str,
+    conv_id: str,
+    meta_path: Path,
+    on_done_cmd: str,
+    status: str,
+    outcome: str | None = None,
+    error: str | None = None,
+) -> None:
+    """Unified terminal finalizer for `_monitor`: updates ledger, executes L1 after_done deletion,
+    writes meta.json, and fires optional CLI `--on-done` callback."""
+    now = time.time()
+
+    def _set_terminal(tasks: dict[str, Any]) -> dict[str, Any] | None:
+        t = tasks.get(task_id)
+        if not isinstance(t, dict):
+            return None
+        if t.get("status") in {"cancelled", "cleaned"}:
+            t["runner_pid"] = None
+            return dict(t)
+        t["status"] = status
+        if outcome is not None:
+            t["outcome"] = outcome
+        if error is not None:
+            t["error"] = error
+        t["finished_at"] = t.get("finished_at") or now
+        t["last_active_at"] = now
+        policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+        t["delete_after"] = None if bool(t.get("human_adopted")) else compute_delete_after(policy, float(t["finished_at"]))
+        return dict(t)
+
+    final_task = mutate_ledger(_set_terminal)
+    if not isinstance(final_task, dict):
+        return
+
+    latest_task = load_ledger()["tasks"].get(task_id, final_task)
+    if not isinstance(latest_task, dict):
+        latest_task = final_task
+    policy = str(latest_task.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
+    if (
+        policy == "after_done"
+        and not bool(latest_task.get("human_adopted"))
+        and latest_task.get("cleaned_at") is None
+        and conv_id.startswith("sidebar.conversation.")
+    ):
+        cfg = load_agent_config()
+        idle_seconds = int(cfg.get("cleanup_idle_seconds", DEFAULT_CLEANUP_IDLE_SECONDS))
+        del_res = _delete_conversation_via_ax(
+            conv_id,
+            respect_idle=idle_seconds > 0,
+            timeout=25.0,
+        )
+        del_ok = bool(del_res.get("ok"))
+        del_st = str(del_res.get("status") or "")
+
+        def _post_del(tasks: dict[str, Any]) -> None:
+            t = tasks.get(task_id)
+            if not isinstance(t, dict):
+                return
+            t["runner_pid"] = None
+            if del_ok and del_st in {"deleted", "already_gone"}:
+                t["cleaned_at"] = time.time()
+                t["status"] = "cleaned"
+            elif del_st in ADOPTED_DELETE_STATUSES or bool(t.get("human_adopted")):
+                t["delete_after"] = None
+            elif del_st in DEFERRED_DELETE_STATUSES:
+                t["delete_after"] = time.time()
+            else:
+                t["delete_after"] = time.time() + 60.0
+
+        mutate_ledger(_post_del)
+    else:
+        mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", None) if task_id in tasks else None)
+
+    refreshed = load_ledger()["tasks"].get(task_id, final_task)
+    _write_private_json_atomic(meta_path, refreshed)
+    _run_on_done_hook(on_done_cmd, refreshed)
+
+
+def run_monitor(task_id: str) -> int:
+    """Background monitor: caffeinate keep-alive, heartbeat, DONE sentinel, 1x idle nudge, L1 cleanup."""
+    ledger = load_ledger()
+    task = ledger["tasks"].get(task_id)
+    if not isinstance(task, dict):
+        return 1
+
+    on_done_cmd = os.environ.get("GSB_AGENT_ON_DONE", "").strip()
+    tdir = ensure_task_dir(task_id)
+    result_path = Path(str(task.get("result_path") or (tdir / "result.md")))
+    alive_path = tdir / ".alive"
+    meta_path = tdir / "meta.json"
+    conv_id = str(task.get("conv_id") or "")
+    timeout_sec = max(60, int(task.get("timeout_min") or DEFAULT_TIMEOUT_MIN) * 60)
+    turn_started = float(task.get("last_active_at") or time.time())
+    deadline = turn_started + timeout_sec
+
+    # Keep host awake while this monitor process is alive; caffeinate exits automatically with us.
+    caffeinate_proc: subprocess.Popen | None = None
+    if os.path.isfile("/usr/bin/caffeinate"):
+        try:
+            caffeinate_proc = subprocess.Popen(
+                ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except OSError:
+            caffeinate_proc = None
+
+    stop_requested = False
+    def _handle_term(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+
+    last_heartbeat = 0.0
+    last_probe = 0.0
+    idle_streak = 0
+    missing_streak = 0
+    raw_nudge_at = task.get("nudge_sent_at")
+    nudge_sent_at: float | None = float(raw_nudge_at) if raw_nudge_at is not None else None
+    nudge_count = int(task.get("nudge_count") or 0)
+
+    try:
+        while not stop_requested:
+            now = time.time()
+
+            # Check if task was externally cancelled/closed or moved to another monitor.
+            cur_task = load_ledger()["tasks"].get(task_id)
+            if not isinstance(cur_task, dict):
+                return 0
+            cur_status = str(cur_task.get("status") or "")
+            if cur_task.get("runner_pid") not in (None, os.getpid()):
+                return 0
+            if cur_status in {"cancelled", "cleaned", "failed", "timed_out"}:
+                return 0
+            if cur_status == "completed":
+                # Task was marked completed while we still own runner_pid -> run L1 finalizer cleanly.
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="completed",
+                    outcome=str(cur_task.get("outcome") or "ok"),
+                )
+                return 0
+            if cur_status != "running":
+                return 0
+
+            # 1. Check DONE sentinel in result.md.
+            parsed = parse_result_file(result_path)
+            if parsed["ready"]:
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="completed",
+                    outcome=parsed["outcome"] or "ok",
+                )
+                return 0
+
+            # 2. Refresh heartbeat every 15s.
+            if now - last_heartbeat >= 15.0:
+                last_heartbeat = now
+                try:
+                    alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
+                except OSError:
+                    pass
+
+            # 3. Check hard timeout (stop active Gemini generation before finalizing).
+            if now >= deadline:
+                if conv_id.startswith("sidebar.conversation."):
+                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="timed_out",
+                    outcome="blocked",
+                    error=f"timed out after {timeout_sec // 60}m without DONE sentinel",
+                )
+                return 0
+
+            # 4. Read-only sidebar probe every 15s (starting 25s after turn start) to detect idle-without-DONE.
+            if conv_id.startswith("sidebar.conversation.") and (now - turn_started) >= 25.0 and (now - last_probe) >= 15.0:
+                last_probe = now
+                probe = invoke_app_subcommand("agent-probe", ["--conv-id", conv_id], timeout=12.0)
+                if probe.get("ok") and not probe.get("exists"):
+                    missing_streak += 1
+                    if missing_streak >= 3:
+                        # Re-check result.md before giving up in case conversation was deleted after DONE.
+                        late = parse_result_file(result_path)
+                        if late["ready"]:
+                            _finalize_monitor_terminal(
+                                task_id=task_id,
+                                conv_id=conv_id,
+                                meta_path=meta_path,
+                                on_done_cmd=on_done_cmd,
+                                status="completed",
+                                outcome=late["outcome"] or "ok",
+                            )
+                        else:
+                            _finalize_monitor_terminal(
+                                task_id=task_id,
+                                conv_id=conv_id,
+                                meta_path=meta_path,
+                                on_done_cmd=on_done_cmd,
+                                status="failed",
+                                outcome="blocked",
+                                error="tracked conversation disappeared from Gemini sidebar before DONE",
+                            )
+                        return 0
+                elif probe.get("ok") and probe.get("exists"):
+                    missing_streak = 0
+                    p_state = str(probe.get("state") or "")
+                    if p_state in {"ready", "idle"}:
+                        idle_streak += 1
+                    else:
+                        idle_streak = 0
+
+                    if idle_streak >= 2:
+                        if nudge_count < 1:
+                            nudge_file = tdir / "nudge.md"
+                            nudge_file.write_text(
+                                f"请务必把你的最终结论写入 `{result_path}`"
+                                "（第一行 `status: ok|partial|blocked`，最后一行独占一行 `DONE`），然后结束本轮。\n",
+                                encoding="utf-8",
+                            )
+                            os.chmod(nudge_file, 0o600)
+                            nudge_res = invoke_app_subcommand(
+                                "agent-send",
+                                ["--conv-id", conv_id, "--prompt-file", str(nudge_file)],
+                                timeout=30.0,
+                            )
+                            idle_streak = 0
+                            if nudge_res.get("ok"):
+                                nudge_count += 1
+                                nudge_sent_at = time.time()
+                                def _record_nudge(tasks: dict[str, Any]) -> None:
+                                    t = tasks.get(task_id)
+                                    if isinstance(t, dict):
+                                        t["nudge_count"] = nudge_count
+                                        t["nudge_sent_at"] = nudge_sent_at
+                                mutate_ledger(_record_nudge)
+                        elif nudge_sent_at is not None and (now - nudge_sent_at) >= 45.0:
+                            # Already nudged once and Gemini stayed idle for 45s+; check DONE first!
+                            partial = parse_result_file(result_path)
+                            if partial["ready"]:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="completed",
+                                    outcome=partial["outcome"] or "ok",
+                                )
+                            elif partial["bytes"] > 0:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="completed",
+                                    outcome="partial",
+                                    error="completed without DONE sentinel after nudge",
+                                )
+                            else:
+                                _finalize_monitor_terminal(
+                                    task_id=task_id,
+                                    conv_id=conv_id,
+                                    meta_path=meta_path,
+                                    on_done_cmd=on_done_cmd,
+                                    status="failed",
+                                    outcome="blocked",
+                                    error="Gemini became idle without writing result.md",
+                                )
+                            return 0
+
+            time.sleep(4.0)
+    finally:
+        if caffeinate_proc is not None:
+            if caffeinate_proc.poll() is None:
+                try:
+                    caffeinate_proc.terminate()
+                except OSError:
+                    pass
+            try:
+                caffeinate_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    caffeinate_proc.kill()
+                    caffeinate_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+    return 0
+
+
+# MARK: - Multi-Harness One-Command Setup (`gsb agent setup`)
+
+def _resolve_gsb_command_path() -> str:
+    # Use is_file() (follows symlinks) so dangling ~/.local/bin/gsb symlinks are skipped safely.
+    if config.DEFAULT_CLI_LINK.is_file():
+        return str(config.DEFAULT_CLI_LINK)
+    if config.APP_CLI_ENTRYPOINT.is_file():
+        return str(config.APP_CLI_ENTRYPOINT)
+    return str(config.CLI_ENTRYPOINT)
+
+
+def _skill_source_path() -> Path:
+    candidates = [
+        config.REPO_DIR / "skills" / "gsb-agent" / "SKILL.md",
+        config.APP_RUNTIME_DIR / "skills" / "gsb-agent" / "SKILL.md",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError("skills/gsb-agent/SKILL.md not found in runtime")
+
+
+def _update_json_mcp_config(
+    path: Path,
+    *,
+    server_key: str,
+    server_entry: dict[str, Any],
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove `mcpServers[server_key]` in a JSON config file.
+
+    Never overwrites a corrupted non-empty JSON file; initializes missing/empty files cleanly.
+    """
+    data: dict[str, Any]
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            data = {}
+        else:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return False, f"refused to modify invalid JSON at {path}: {exc}"
+            if not isinstance(parsed, dict):
+                return False, f"refused to modify non-object JSON at {path}"
+            data = parsed
+    else:
+        if remove:
+            return True, f"already absent ({path})"
+        data = {}
+
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        return False, f"mcpServers in {path} is not a JSON object"
+
+    if remove:
+        if server_key not in servers:
+            return True, f"not registered ({path})"
+        servers.pop(server_key, None)
+        data["mcpServers"] = servers
+        _write_private_json_atomic(path, data)
+        return True, f"removed {server_key} from {path}"
+
+    servers[server_key] = server_entry
+    data["mcpServers"] = servers
+    _write_private_json_atomic(path, data)
+    return True, f"registered {server_key} in {path}"
+
+
+def _validate_toml_if_supported(content: str, label: str) -> tuple[bool, str]:
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return True, ""
+    try:
+        tomllib.loads(content)
+        return True, ""
+    except Exception as exc:
+        return False, f"invalid TOML in {label}: {exc}"
+
+
+_CODEX_GSB_SECTION_RE = re.compile(
+    r"(?ms)^\[mcp_servers\.(?:\"gsb-agent\"|'gsb-agent'|gsb-agent)(?:\.[^\]]+)?\][^\n]*\n.*?(?=^\[|\Z)"
+)
+
+
+def _update_codex_toml_config(
+    path: Path,
+    *,
+    command: str,
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove `[mcp_servers."gsb-agent"]` (and any subtables) in Codex `config.toml`."""
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if existing.strip():
+        ok_orig, err_orig = _validate_toml_if_supported(existing, str(path))
+        if not ok_orig:
+            return False, f"refused to modify {err_orig}"
+
+    if remove:
+        if not path.exists() or not _CODEX_GSB_SECTION_RE.search(existing):
+            return True, f"not registered ({path})"
+        cleaned = _CODEX_GSB_SECTION_RE.sub("", existing).rstrip()
+        cleaned = (cleaned + "\n") if cleaned else ""
+        ok_new, err_new = _validate_toml_if_supported(cleaned, str(path))
+        if not ok_new:
+            return False, f"aborted write ({err_new})"
+        _write_private_text_atomic(path, cleaned)
+        return True, f"removed [mcp_servers.gsb-agent] from {path}"
+
+    escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
+    block = (
+        '[mcp_servers."gsb-agent"]\n'
+        f'command = "{escaped_cmd}"\n'
+        'args = ["agent", "mcp"]\n'
+    )
+    if _CODEX_GSB_SECTION_RE.search(existing):
+        replaced = {"done": False}
+        def _repl(_match: re.Match) -> str:
+            if not replaced["done"]:
+                replaced["done"] = True
+                return block + "\n"
+            return ""
+        updated = _CODEX_GSB_SECTION_RE.sub(_repl, existing)
+    else:
+        sep = "\n\n" if existing.strip() else ""
+        updated = existing.rstrip() + sep + block
+    updated = updated.rstrip() + "\n"
+    ok_new, err_new = _validate_toml_if_supported(updated, str(path))
+    if not ok_new:
+        return False, f"aborted write ({err_new})"
+    _write_private_text_atomic(path, updated)
+    return True, f'registered [mcp_servers."gsb-agent"] in {path}'
+
+
+def _client_has_gsb_agent_mcp(spec: dict[str, Any]) -> bool:
+    mcp_path: Path = spec["mcp_path"]
+    if not mcp_path.is_file():
+        return False
+    try:
+        raw = mcp_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if spec["mcp_kind"] == "json":
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            return isinstance(servers, dict) and "gsb-agent" in servers
+        except Exception:
+            return False
+    return bool(_CODEX_GSB_SECTION_RE.search(raw))
+
+
+def _sync_skill_file(dest_skill: Path, *, remove: bool) -> tuple[bool, str]:
+    if remove:
+        if dest_skill.parent.is_dir() and dest_skill.parent.name == "gsb-agent":
+            shutil.rmtree(dest_skill.parent, ignore_errors=True)
+            return True, f"removed skill {dest_skill.parent}"
+        return True, f"skill already absent ({dest_skill})"
+    src = _skill_source_path()
+    dest_skill.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_skill.with_name(f".SKILL.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dest_skill)
+    return True, f"installed skill at {dest_skill}"
+
+
+def setup_harnesses(
+    *,
+    clients: list[str] | None = None,
+    remove: bool = False,
+    home_dir: Path | None = None,
+    gsb_command: str | None = None,
+) -> dict[str, Any]:
+    """Auto-detect installed AI harnesses and register/remove `gsb-agent` MCP + thin Skill."""
+    home = home_dir or Path.home()
+    cmd_path = gsb_command or _resolve_gsb_command_path()
+
+    all_targets = {
+        "antigravity": {
+            "detect": home / ".gemini" / "antigravity",
+            "mcp_kind": "json",
+            "mcp_path": home / ".gemini" / "antigravity" / "mcp_config.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "claude": {
+            "detect": home / ".claude",
+            "mcp_kind": "json",
+            "mcp_path": home / ".claude.json",
+            "skill_path": home / ".claude" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "codex": {
+            "detect": home / ".codex",
+            "mcp_kind": "toml",
+            "mcp_path": home / ".codex" / "config.toml",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "cursor": {
+            "detect": home / ".cursor",
+            "mcp_kind": "json",
+            "mcp_path": home / ".cursor" / "mcp.json",
+            "skill_path": home / ".cursor" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+    }
+
+    if clients and "all" not in clients:
+        selected = [c for c in clients if c in all_targets]
+    elif clients and "all" in clients:
+        selected = list(all_targets.keys())
+    else:
+        selected = [
+            name
+            for name, spec in all_targets.items()
+            if spec["detect"].exists() or spec["mcp_path"].exists()
+        ]
+        if not selected:
+            # Default to Antigravity/shared skills directory if nothing detected yet.
+            selected = ["antigravity"]
+
+    server_entry = {"command": cmd_path, "args": ["agent", "mcp"]}
+    results: dict[str, Any] = {}
+    synced_skills: set[Path] = set()
+    all_ok = True
+
+    # First pass: update/remove all selected MCP configs so shared-skill checks see post-update state.
+    mcp_outcomes: dict[str, tuple[bool, str]] = {}
+    for name in selected:
+        spec = all_targets[name]
+        if spec["mcp_kind"] == "json":
+            mcp_outcomes[name] = _update_json_mcp_config(
+                spec["mcp_path"],
+                server_key="gsb-agent",
+                server_entry=server_entry,
+                remove=remove,
+            )
+        else:
+            mcp_outcomes[name] = _update_codex_toml_config(
+                spec["mcp_path"],
+                command=cmd_path,
+                remove=remove,
+            )
+
+    # Second pass: sync/remove Skill files, preserving shared skill directories if another client still uses them.
+    for name in selected:
+        spec = all_targets[name]
+        mcp_ok, mcp_msg = mcp_outcomes[name]
+        skill_path: Path = spec["skill_path"]
+        if skill_path in synced_skills:
+            skill_ok, skill_msg = True, f"shared skill already updated ({skill_path})"
+        elif remove and any(
+            other_name != name
+            and other_spec["skill_path"] == skill_path
+            and _client_has_gsb_agent_mcp(other_spec)
+            for other_name, other_spec in all_targets.items()
+        ):
+            skill_ok, skill_msg = True, f"kept shared skill {skill_path} (still used by another client)"
+            synced_skills.add(skill_path)
+        else:
+            try:
+                skill_ok, skill_msg = _sync_skill_file(skill_path, remove=remove)
+                synced_skills.add(skill_path)
+            except Exception as exc:
+                skill_ok, skill_msg = False, str(exc)
+
+        ok = mcp_ok and skill_ok
+        if not ok:
+            all_ok = False
+        results[name] = {
+            "ok": ok,
+            "mcp": mcp_msg,
+            "skill": skill_msg,
+        }
+
+    return {
+        "ok": all_ok,
+        "action": "remove" if remove else "install",
+        "command": f"{cmd_path} agent mcp",
+        "clients": results,
+    }
