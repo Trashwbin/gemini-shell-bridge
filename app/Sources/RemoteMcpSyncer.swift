@@ -85,22 +85,16 @@ enum RemoteMcpSyncer {
   private static func scrollSidebarToTop(
     window: AXUIElement,
     pid: pid_t,
-    geminiApp: NSRunningApplication
+    geminiApp: NSRunningApplication,
+    allowForegroundFallback: Bool = false
   ) {
     guard let outline = AXSupport.findSidebarOutline(in: window) else {
       return
     }
+    _ = AXSupport.scrollSidebarOutlineToTopSilently(window: window)
+    usleep(80_000)
+    guard allowForegroundFallback else { return }
     AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
-    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
-    var rawParent: CFTypeRef?
-    if AXUIElementCopyAttributeValue(outline, kAXParentAttribute as CFString, &rawParent) == .success,
-       let parentRef = rawParent,
-       CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
-      let parent = unsafeBitCast(parentRef, to: AXUIElement.self)
-      if AXSupport.axRole(parent) == "AXScrollArea" {
-        _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
-      }
-    }
     if let fr = AXSupport.axFrame(outline), fr.width > 40, fr.height > 40 {
       let pt = CGPoint(x: fr.minX + fr.width * 0.5, y: fr.minY + min(fr.height * 0.35, 160))
       // Positive scroll notches scroll upward toward the top of the sidebar where Customize/More live.
@@ -122,14 +116,16 @@ enum RemoteMcpSyncer {
     if AXSupport.waitFor(timeout: 1.8, pollMs: 80, { waitCondition() ? true : nil }) != nil {
       return true
     }
-    // Fallback: if SwiftUI ignored AXPress on a scrolled sidebar row, scroll sidebar to top and click directly.
-    scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
+    // Silent retry: scroll sidebar to top via pure AX before resorting to foreground pointer events.
+    scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: false)
     _ = AXUIElementPerformAction(btn, "AXScrollToVisible" as CFString)
     usleep(80_000)
     _ = AXSupport.press(btn)
     if AXSupport.waitFor(timeout: 1.5, pollMs: 80, { waitCondition() ? true : nil }) != nil {
       return true
     }
+    // Foreground fallback: bring window forward, scroll physically, and click directly.
+    scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: true)
     if let fr = AXSupport.axFrame(btn),
        let winFr = AXSupport.axFrame(window),
        fr.width > 10, fr.height > 10,
@@ -167,11 +163,16 @@ enum RemoteMcpSyncer {
         _ = AXSupport.press(toggle)
         _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
       }
-      // Check visible sidebar rows first; only scroll sidebar to top if Customize/More aren't already visible.
+      // Check visible sidebar rows first; try silent AX scroll to top before any foreground fallback.
       var sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
       var moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
       if sideBtn == nil && moreBtn == nil {
-        scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
+        scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: false)
+        sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
+        moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
+      }
+      if sideBtn == nil && moreBtn == nil {
+        scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: true)
         sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
         moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
       }
@@ -224,19 +225,42 @@ enum RemoteMcpSyncer {
     return found
   }
 
+  /// Pure-AX scroll of the Connectors page without touching window focus or moving the mouse.
+  @discardableResult
+  private static func scrollConnectorsSilently(in window: AXUIElement, steps: [Double]) -> Bool {
+    var providerGroups: [AXUIElement] = []
+    AXSupport.walkWithInfo(root: window, maxNodes: 350, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXOpaqueProviderGroup" { providerGroups.append(el) }
+      return true
+    }
+    for g in providerGroups {
+      _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
+    }
+    var changed = false
+    for step in steps {
+      if AXSupport.setVerticalScrollBarValue(in: window, value: step, maxNodes: 260) {
+        changed = true
+      }
+      usleep(80_000)
+    }
+    return changed
+  }
+
   private static func scrollConnectorsToBottom(
     window: AXUIElement,
     pid: pid_t,
     geminiApp: NSRunningApplication,
     serverName: String
   ) {
-    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
-    let groups = AXSupport.findAll(in: window, maxNodes: 600) { AXSupport.axRole($0) == "AXOpaqueProviderGroup" }
-    for g in groups {
-      _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
+    // 1. Silent-first: pure-AX AXScrollToBottom + vertical AXScrollBar -> 1.0.
+    _ = scrollConnectorsSilently(in: window, steps: [1.0])
+    usleep(60_000)
+    if hasMaterializedCustomRows(in: window, serverName: serverName) {
+      return
     }
-    usleep(120_000)
 
+    // 2. Fallback: bring window forward and scroll via HID wheel events.
+    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
     if let fr = AXSupport.axFrame(window) {
       let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
       for attempt in 0..<6 {
@@ -368,20 +392,27 @@ enum RemoteMcpSyncer {
   }
 
   private static func deleteCurrentDetailEntry(window: AXUIElement, pid: pid_t, geminiApp: NSRunningApplication) -> Bool {
-    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
-    usleep(80_000)
-
     guard let moreBtn = AXSupport.findById("CustomizeAppDetails.MoreOptionsButton", in: window) else {
       return false
     }
+    // Silent-first: press MoreOptionsButton without focusing Gemini.
     _ = AXSupport.press(moreBtn)
-
-    guard let deleteItem = AXSupport.waitFor(timeout: 2.5, pollMs: 80, {
+    var deleteItem = AXSupport.waitFor(timeout: 1.8, pollMs: 80) {
       findDeleteMenuItem(moreBtn: moreBtn, window: window)
-    }) else {
+    }
+    // Fallback: bring window forward and retry if background menu didn't materialize.
+    if deleteItem == nil {
+      AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
+      usleep(80_000)
+      _ = AXSupport.press(moreBtn)
+      deleteItem = AXSupport.waitFor(timeout: 2.0, pollMs: 80) {
+        findDeleteMenuItem(moreBtn: moreBtn, window: window)
+      }
+    }
+    guard let item = deleteItem else {
       return false
     }
-    _ = AXSupport.press(deleteItem)
+    _ = AXSupport.press(item)
 
     guard let confirmBtn = AXSupport.waitFor(timeout: 3.5, pollMs: 100, { () -> AXUIElement? in
       guard let sheet = AXSupport.findFirst(in: window, maxNodes: 400, matching: { AXSupport.axRole($0) == "AXSheet" }) else {
@@ -534,21 +565,23 @@ enum RemoteMcpSyncer {
     }
     defer { UiAutomationLock.shared.release() }
 
+    let selfPid = ProcessInfo.processInfo.processIdentifier
     let previousFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
+    let previousUnderlyingApp = previousFrontApp?.processIdentifier == selfPid
+      ? AXSupport.captureUnderlyingNormalApp(excluding: [selfPid, geminiPid])
+      : nil
     defer {
-      let curFrontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-      if curFrontPid == geminiPid, let prev = previousFrontApp, prev.processIdentifier != geminiPid, !prev.isTerminated {
-        AXSupport.runOnMainSync { _ = prev.activate() }
-      }
+      AXSupport.restorePreviousFrontApp(
+        geminiPid: geminiPid,
+        previousFrontApp: previousFrontApp,
+        underlyingApp: previousUnderlyingApp
+      )
     }
 
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     func remaining() -> TimeInterval { max(1.0, deadline.timeIntervalSinceNow) }
 
     let existingWin = findMainWindow(pid: geminiPid)
-    AXSupport.bringAppToFront(pid: geminiPid, window: existingWin, app: geminiApp)
-    usleep(120_000)
-
     dismissPopupIfPresent(pid: geminiPid)
 
     guard let mainWin = existingWin ?? AXSupport.waitFor(timeout: 3.0, { findMainWindow(pid: geminiPid) }) else {
@@ -767,6 +800,7 @@ enum RemoteMcpSyncer {
     }
     defer { UiAutomationLock.shared.release() }
 
+    let selfPid = ProcessInfo.processInfo.processIdentifier
     let prevFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
     guard let geminiApp = NSRunningApplication.runningApplications(
       withBundleIdentifier: "com.google.GeminiMacOS"
@@ -774,6 +808,9 @@ enum RemoteMcpSyncer {
       return (false, [], "Gemini Mac App is not running")
     }
     let geminiPid = geminiApp.processIdentifier
+    let prevUnderlyingApp = prevFrontApp?.processIdentifier == selfPid
+      ? AXSupport.captureUnderlyingNormalApp(excluding: [selfPid, geminiPid])
+      : nil
     guard let mainWin = findMainWindow(pid: geminiPid) else {
       return (false, [], "Gemini main window not found")
     }
@@ -781,6 +818,7 @@ enum RemoteMcpSyncer {
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     let savedState = AXSupport.captureCurrentView(window: mainWin)
     var didExpandMore = false
+    var scrollMode = "ax-silent"
     defer {
       AXSupport.restoreView(
         window: mainWin,
@@ -788,12 +826,13 @@ enum RemoteMcpSyncer {
         didExpandSidebar: savedState.didExpandSidebar,
         didExpandMore: didExpandMore
       )
-      let curFrontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-      if curFrontPid == geminiPid, let prev = prevFrontApp, prev.processIdentifier != geminiPid {
-        AXSupport.runOnMainSync { _ = prev.activate() }
-      }
+      AXSupport.restorePreviousFrontApp(
+        geminiPid: geminiPid,
+        previousFrontApp: prevFrontApp,
+        underlyingApp: prevUnderlyingApp
+      )
       let totalMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-      fputs("[discover] total=\(totalMs)ms\n", stderr)
+      fputs("[discover] total=\(totalMs)ms mode=\(scrollMode)\n", stderr)
     }
 
     let knownNotOnConnectors: Bool
@@ -804,18 +843,6 @@ enum RemoteMcpSyncer {
 
     let axApp = AXUIElementCreateApplication(geminiPid)
     AXUIElementSetMessagingTimeout(axApp, 1.2)
-
-    // Scroll custom apps list to materialize remote MCP rows (tab_stop_item_row_<32+hex>).
-    AXSupport.bringAppToFront(pid: geminiPid, window: mainWin, app: geminiApp)
-    var providerGroups: [AXUIElement] = []
-    AXSupport.walkWithInfo(root: mainWin, maxNodes: 350, pruneOutline: true, pruneToolbar: true) { el, role, _ in
-      if role == "AXOpaqueProviderGroup" { providerGroups.append(el) }
-      return true
-    }
-    for g in providerGroups {
-      _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
-    }
-    usleep(100_000)
 
     var foundNames: [String] = []
     var seenLower = Set<String>()
@@ -840,26 +867,53 @@ enum RemoteMcpSyncer {
       return added
     }
 
+    // 1. Silent-first: pure-AX AXScrollToBottom + vertical AXScrollBar sweep (zero focus/Stage Manager disruption).
+    var providerGroups: [AXUIElement] = []
+    AXSupport.walkWithInfo(root: mainWin, maxNodes: 350, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXOpaqueProviderGroup" { providerGroups.append(el) }
+      return true
+    }
+    for g in providerGroups {
+      _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
+    }
+    usleep(100_000)
     _ = collectVisibleRemoteRows()
-    if let fr = AXSupport.axFrame(mainWin) {
-      let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
-      var staleRounds = 0
-      for _ in 0..<5 {
-        if Date() >= deadline { break }
-        var added = 0
-        autoreleasepool {
-          AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 2)
-          usleep(100_000)
-          added = collectVisibleRemoteRows()
-        }
-        if added == 0 {
-          staleRounds += 1
-          // Stop early once scrolling yields no new remote MCP rows.
-          if (!foundNames.isEmpty && staleRounds >= 1) || staleRounds >= 2 {
-            break
+
+    var didScrollBar = false
+    for frac in [0.35, 0.7, 1.0] {
+      if Date() >= deadline { break }
+      if AXSupport.setVerticalScrollBarValue(in: mainWin, value: frac, maxNodes: 260) {
+        didScrollBar = true
+        usleep(80_000)
+        _ = collectVisibleRemoteRows()
+      } else if !didScrollBar {
+        break
+      }
+    }
+
+    // 2. Fallback: only if pure-AX couldn't scroll AND found nothing, bring window forward and scroll via HID wheel.
+    if foundNames.isEmpty && !didScrollBar {
+      scrollMode = "hid-fallback"
+      AXSupport.bringAppToFront(pid: geminiPid, window: mainWin, app: geminiApp)
+      if let fr = AXSupport.axFrame(mainWin) {
+        let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
+        var staleRounds = 0
+        for _ in 0..<5 {
+          if Date() >= deadline { break }
+          var added = 0
+          autoreleasepool {
+            AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 2)
+            usleep(100_000)
+            added = collectVisibleRemoteRows()
           }
-        } else {
-          staleRounds = 0
+          if added == 0 {
+            staleRounds += 1
+            if (!foundNames.isEmpty && staleRounds >= 1) || staleRounds >= 2 {
+              break
+            }
+          } else {
+            staleRounds = 0
+          }
         }
       }
     }

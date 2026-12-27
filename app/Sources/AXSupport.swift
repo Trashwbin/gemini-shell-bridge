@@ -484,6 +484,85 @@ enum AXSupport {
     up.post(tap: .cghidEventTap)
   }
 
+  /// Pure-AX vertical scroll by setting `kAXValueAttribute` (0.0 = top, 1.0 = bottom) on vertical AXScrollBars.
+  /// When `excludeSidebar` is true, skips any scrollbar whose parent AXScrollArea owns an AXOutline (the sidebar).
+  /// Returns true if at least one vertical scrollbar accepted the value without activating the window.
+  @discardableResult
+  static func setVerticalScrollBarValue(
+    in root: AXUIElement,
+    value: Double,
+    maxNodes: Int = 260,
+    excludeSidebar: Bool = true
+  ) -> Bool {
+    var changed = false
+    walkWithInfo(root: root, maxNodes: maxNodes, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXScrollBar" {
+        let orientation = attr(el, kAXOrientationAttribute as String)
+        if orientation != "AXHorizontalOrientation" {
+          if excludeSidebar, let parent = parentOf(el) {
+            let isSidebarScrollArea = axChildren(parent).contains { axRole($0) == "AXOutline" }
+            if isSidebarScrollArea { return true }
+          }
+          if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: value)) == .success {
+            changed = true
+          }
+        }
+      }
+      return true
+    }
+    return changed
+  }
+
+  /// Capture the topmost normal desktop app window (e.g. Chrome) excluding our own panel and Gemini.
+  /// Used to restore Stage Manager's active stage cleanly if a foreground fallback had to activate Gemini.
+  static func captureUnderlyingNormalApp(excluding pids: Set<pid_t>) -> NSRunningApplication? {
+    guard let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]] else {
+      return nil
+    }
+    for info in list {
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+            !pids.contains(ownerPid) else {
+        continue
+      }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
+      if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+         let rect = CGRect(dictionaryRepresentation: boundsDict),
+         rect.width >= 200, rect.height >= 160 {
+        if let app = NSRunningApplication(processIdentifier: ownerPid),
+           !app.isTerminated,
+           app.activationPolicy == .regular {
+          return app
+        }
+      }
+    }
+    return nil
+  }
+
+  /// If a foreground fallback activated Gemini, restore the underlying normal app (Stage Manager stage)
+  /// first and then the previous frontmost app (e.g. our GSB preferences panel).
+  static func restorePreviousFrontApp(
+    geminiPid: pid_t,
+    previousFrontApp: NSRunningApplication?,
+    underlyingApp: NSRunningApplication?
+  ) {
+    let curFrontPid = runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    guard curFrontPid == geminiPid else { return }
+    if let under = underlyingApp,
+       under.processIdentifier != geminiPid,
+       under.processIdentifier != previousFrontApp?.processIdentifier,
+       !under.isTerminated {
+      runOnMainSync { _ = under.activate() }
+      usleep(60_000)
+    }
+    if let prev = previousFrontApp, prev.processIdentifier != geminiPid, !prev.isTerminated {
+      runOnMainSync { _ = prev.activate() }
+    }
+  }
+
   static func scrollDownAt(_ pt: CGPoint, notches: Int32 = -12, repeatCount: Int = 3) {
     guard let src = CGEventSource(stateID: .hidSystemState) else { return }
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
@@ -870,7 +949,13 @@ enum AXSupport {
     }
     switch saved {
     case .conversation(let convId):
-      if let convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId }) {
+      var convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId })
+      if convBtn == nil {
+        scrollSidebarOutlineToTopSilently(window: window)
+        usleep(80_000)
+        convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId })
+      }
+      if let convBtn {
         _ = press(convBtn)
         // Verify via sidebar selection state (<2ms/poll) instead of walking into the newly loaded heavy chat view.
         _ = waitFor(timeout: 1.2, pollMs: 50) { () -> Bool? in
@@ -892,8 +977,13 @@ enum AXSupport {
         return connectorsGone()
       }
       if waitFor(timeout: 1.2, pollMs: 60, newChatReady) == nil {
-        sendKeyCombo(keyCode: 31, flags: [.maskCommand, .maskShift])
-        _ = waitFor(timeout: 1.5, pollMs: 60, newChatReady)
+        var winPid: pid_t = 0
+        AXUIElementGetPid(window, &winPid)
+        let frontPid = runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        if winPid > 0 && frontPid == winPid {
+          sendKeyCombo(keyCode: 31, flags: [.maskCommand, .maskShift])
+          _ = waitFor(timeout: 1.5, pollMs: 60, newChatReady)
+        }
       }
     case .connectors, .unknown:
       break
@@ -980,12 +1070,15 @@ enum AXSupport {
   }
 
   /// Pure-AX scroll of the sidebar outline to the top without activating the app or moving the cursor.
-  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) {
-    guard let outline = findOutlineShallow(in: window) else { return }
-    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
+  @discardableResult
+  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) -> Bool {
+    guard let outline = findOutlineShallow(in: window) else { return false }
+    var ok = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString) == .success
     if let parent = parentOf(outline), axRole(parent) == "AXScrollArea" {
-      _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
+      if AXUIElementPerformAction(parent, "AXScrollToTop" as CFString) == .success { ok = true }
+      if setVerticalScrollBarValue(in: parent, value: 0.0, maxNodes: 24, excludeSidebar: false) { ok = true }
     }
+    return ok
   }
 
   /// Pure-background restore after millisecond background approval sweep (never steals focus).
