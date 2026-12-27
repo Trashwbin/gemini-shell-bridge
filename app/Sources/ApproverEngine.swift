@@ -52,6 +52,7 @@ final class ApproverEngine {
   private var lastTapRetry = Date.distantPast
   private var lastBgCloudReload = Date.distantPast
   private var lastRemotePeekScroll = Date.distantPast
+  private var lastHiddenSidebarPeek = Date.distantPast
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
   private var pendingHintReload = false
@@ -1048,6 +1049,38 @@ final class ApproverEngine {
     }
 
     let now = Date()
+    let hasRemoteHint = now < activeRemoteHintUntil
+
+    // If the user collapsed the sidebar, stay out of their way during normal foreground/idle ticks.
+    // Only when a fresh remote/mobile hint arrives AND Gemini is in the background, silently expand
+    // the sidebar long enough to inspect/approve and immediately collapse it back afterwards.
+    var didTempExpandSidebar = false
+    if !AXSupport.isSidebarVisible(in: window) {
+      guard hasRemoteHint,
+            !geminiInForeground,
+            now.timeIntervalSince(lastHiddenSidebarPeek) >= 12.0,
+            let toggle = AXSupport.findSidebarToggle(in: window) else {
+        return
+      }
+      lastHiddenSidebarPeek = now
+      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+      let expanded = AXSupport.waitFor(timeout: 1.5, pollMs: 60) {
+        AXSupport.isSidebarVisible(in: window) ? true : nil
+      } ?? false
+      guard expanded else { return }
+      didTempExpandSidebar = true
+      fputs("[\(ts())] [bg-sidebar] temporarily expanded hidden sidebar for remote hint\n", stderr)
+    }
+
+    func collapseTempSidebarIfNeeded() {
+      guard didTempExpandSidebar else { return }
+      didTempExpandSidebar = false
+      if AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
+        _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+        fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\n", stderr)
+      }
+    }
+
     var sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
 
     // Edge-triggered unpark: ONLY when a tracked conv_id is currently VISIBLE in the sidebar
@@ -1077,7 +1110,6 @@ final class ApproverEngine {
       geminiInForeground: geminiInForeground
     )
     var savedScrollToRestore: Double? = nil
-    let hasRemoteHint = now < activeRemoteHintUntil
     let peekInterval: TimeInterval = hasRemoteHint ? 6.0 : (geminiInForeground ? 20.0 : 12.0)
     let shouldPeekPastPinned = eligible.isEmpty
       && (hasRemoteHint || sidebarSnap.allVisiblePinned)
@@ -1145,7 +1177,10 @@ final class ApproverEngine {
         }
       }
     }
-    guard !eligible.isEmpty else { return }
+    guard !eligible.isEmpty else {
+      collapseTempSidebarIfNeeded()
+      return
+    }
 
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     switch savedView {
@@ -1155,6 +1190,7 @@ final class ApproverEngine {
     case .newChat:
       break
     case .connectors, .unknown:
+      collapseTempSidebarIfNeeded()
       return
     }
 
@@ -1167,12 +1203,18 @@ final class ApproverEngine {
 
     let batch = Array(eligible.prefix(geminiInForeground ? 1 : 3))
     let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
+    let shouldRecollapseSidebar = didTempExpandSidebar
 
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
       autoreleasepool {
         let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
+          if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
+             let toggle = AXSupport.findSidebarToggle(in: window) {
+            _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+            fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar (lock busy)\n", stderr)
+          }
           self.stateLock.lock()
           self.lastBgSweep = Date()
           self._isSweepingBg = false
@@ -1191,6 +1233,11 @@ final class ApproverEngine {
           }
           if let origScroll = savedScrollToRestore {
             _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
+          }
+          if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
+             let toggle = AXSupport.findSidebarToggle(in: window) {
+            _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+            fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\n", stderr)
           }
           UiAutomationLock.shared.release()
           let doneAt = Date()
