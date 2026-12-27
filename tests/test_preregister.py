@@ -23,7 +23,7 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 # Default config
                 default = cli.load_preregister_config()
                 self.assertTrue(default["enabled"])
-                self.assertEqual(default["mode"], "on_send")
+                self.assertEqual(default["mode"], "every_send")
                 self.assertEqual(default["mcps"][0]["name"], config.SERVER_NAME)
                 self.assertEqual(default["mcps"][0]["epoch"], 1)
 
@@ -47,8 +47,12 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 self.assertEqual(saved["mcps"][1]["epoch"], 2)
 
                 # Switch mode
+                self.assertEqual(cli.main(["preregister", "mode", "on_send"]), 0)
+                self.assertEqual(cli.load_preregister_config()["mode"], "on_send")
                 self.assertEqual(cli.main(["preregister", "mode", "prefill"]), 0)
                 self.assertEqual(cli.load_preregister_config()["mode"], "prefill")
+                self.assertEqual(cli.main(["preregister", "mode", "every_send"]), 0)
+                self.assertEqual(cli.load_preregister_config()["mode"], "every_send")
                 self.assertEqual(cli.main(["preregister", "mode", "invalid"]), 2)
 
                 # Toggle specific MCP & global enabled

@@ -1903,7 +1903,7 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
     default = {
         "version": 1,
         "enabled": True,
-        "mode": "on_send",
+        "mode": "every_send",
         "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
         "conversations": {},
         "conversation_updated_at": {},
@@ -2014,8 +2014,8 @@ def cmd_preregister(args: argparse.Namespace) -> int:
         return 1
 
     if action == "mode":
-        if name_arg not in ("on_send", "prefill"):
-            print("error: mode must be 'on_send' or 'prefill'", file=sys.stderr)
+        if name_arg not in ("every_send", "on_send", "prefill"):
+            print("error: mode must be 'every_send', 'on_send', or 'prefill'", file=sys.stderr)
             return 2
         cfg["mode"] = name_arg
         save_preregister_config(cfg)

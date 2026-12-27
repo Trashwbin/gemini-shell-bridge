@@ -128,7 +128,7 @@ final class SendInterceptor {
 
   func refreshConfigAndTapState() {
     let snap = store.snapshot()
-    let onSendActive = snap.enabled && snap.mode == .onSend
+    let onSendActive = snap.enabled && snap.mode.usesSendInterceptor
     stateLock.lock()
     runtimeState.preregisterOnSendActive = onSendActive
     let shouldEnable = runtimeState.shouldEnableTap
@@ -184,7 +184,7 @@ final class SendInterceptor {
     runtimeState.frontBundleId = initialFront.bundleId
     runtimeState.geminiFrontmost = (initialFront.bundleId == "com.google.GeminiMacOS")
     runtimeState.frontGeminiPid = runtimeState.geminiFrontmost ? initialFront.pid : 0
-    runtimeState.preregisterOnSendActive = snap.enabled && snap.mode == .onSend
+    runtimeState.preregisterOnSendActive = snap.enabled && snap.mode.usesSendInterceptor
     runtimeState.uiAutomationBusy = localBusy
     runtimeState.isInjecting = false
     stateLock.unlock()
@@ -825,8 +825,7 @@ final class SendInterceptor {
       return false
     }
 
-    let prefix = store.formatPrefix(for: eval.missing)
-    let updatedDraft = prefix + draft
+    let updatedDraft = store.appendMentions(to: draft, entries: eval.missing)
     let allEntriesToRecord = eval.missing + eval.manualMatches
 
     stateLock.lock()

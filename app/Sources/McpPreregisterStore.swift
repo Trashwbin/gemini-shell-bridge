@@ -3,8 +3,13 @@ import Foundation
 // MARK: - MCP Pre-Registration Config & Per-Conversation Epoch Store
 
 enum McpPreregisterMode: String, Codable {
+  case everySend = "every_send"
   case onSend = "on_send"
   case prefill = "prefill"
+
+  var usesSendInterceptor: Bool {
+    self == .everySend || self == .onSend
+  }
 }
 
 struct McpPreregisterEntry: Codable, Equatable {
@@ -43,7 +48,7 @@ struct McpPreregisterConfig: Codable {
   init(
     version: Int = 1,
     enabled: Bool = true,
-    mode: McpPreregisterMode = .onSend,
+    mode: McpPreregisterMode = .everySend,
     mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)],
     conversations: [String: [String: Int]] = [:],
     conversationUpdatedAt: [String: Double] = [:],
@@ -68,7 +73,7 @@ struct McpPreregisterConfig: Codable {
        let parsed = McpPreregisterMode(rawValue: rawMode) {
       mode = parsed
     } else {
-      mode = .onSend
+      mode = .everySend
     }
     let rawMcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
       ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)]
@@ -589,6 +594,9 @@ final class McpPreregisterStore {
     guard config.enabled else { return false }
     let enabledMcps = config.mcps.filter(\.enabled)
     guard !enabledMcps.isEmpty else { return false }
+    if config.mode == .everySend {
+      return true
+    }
     guard let cid = conversationId, !cid.isEmpty else { return true }
     let convMap = config.conversations[cid] ?? [:]
     return enabledMcps.contains { (convMap[$0.name] ?? 0) < $0.epoch }
@@ -607,6 +615,7 @@ final class McpPreregisterStore {
 
     let convMap = conversationId.flatMap { config.conversations[$0] } ?? [:]
     let allNames = config.mcps.map(\.name) + config.discoveredRemoteMcps
+    let alwaysInject = (config.mode == .everySend)
     var missing: [McpPreregisterEntry] = []
     var manualMatches: [McpPreregisterEntry] = []
 
@@ -623,7 +632,7 @@ final class McpPreregisterStore {
         }
         continue
       }
-      if recordedEpoch < entry.epoch {
+      if alwaysInject || recordedEpoch < entry.epoch {
         missing.append(entry)
       }
     }
@@ -633,6 +642,18 @@ final class McpPreregisterStore {
   func formatPrefix(for entries: [McpPreregisterEntry]) -> String {
     guard !entries.isEmpty else { return "" }
     return entries.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ") + " "
+  }
+
+  /// Append missing `@MCP` mentions cleanly to the end of `draft` so Gemini's conversation
+  /// timeline/summary shows the user's actual message text first.
+  func appendMentions(to draft: String, entries: [McpPreregisterEntry]) -> String {
+    guard !entries.isEmpty else { return draft }
+    let mentions = entries.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ")
+    guard let lastChar = draft.last else { return mentions }
+    if lastChar.isWhitespace {
+      return draft + mentions
+    }
+    return draft + " " + mentions
   }
 
   func activeDefaultPrefix() -> String {

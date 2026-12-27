@@ -86,6 +86,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var verifiedRemotePidStart: String?
   private var refreshTimer: Timer?
   private var openPanelObserver: NSObjectProtocol?
+  private var sleepController: SleepAssertionController!
+  private var sleepEvalTickCounter: Int = 0
 
   init(
     autoApproveEnabled: Bool,
@@ -97,14 +99,24 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.axTrusted = axTrusted
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
+    self.sleepController = SleepAssertionController(dataDir: dataDirURL())
     setupStatusButtonAndContextMenu()
     if axTrusted {
       activateAxEngine()
     }
     reloadRemoteStateFast()
     refreshUI()
+    sleepController.evaluateAsync(remoteRunning: remoteState != nil) { [weak self] in
+      self?.refreshUI()
+    }
     reloadRemoteStateAsync { [weak self] changed in
-      if changed { self?.refreshUI() }
+      guard let self = self else { return }
+      if changed {
+        self.refreshUI()
+        self.sleepController.evaluateAsync(remoteRunning: self.remoteState != nil) { [weak self] in
+          self?.refreshUI()
+        }
+      }
     }
 
     openPanelObserver = DistributedNotificationCenter.default().addObserver(
@@ -141,9 +153,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       if !self.remoteBusy {
         self.reloadRemoteStateAsync { [weak self] changed in
+          guard let self = self else { return }
           if changed {
-            self?.refreshUI()
+            self.refreshUI()
+            self.sleepController.evaluateAsync(remoteRunning: self.remoteState != nil) { [weak self] in
+              self?.refreshUI()
+            }
           }
+        }
+      }
+      self.sleepEvalTickCounter &+= 1
+      if self.sleepEvalTickCounter % 2 == 0 {
+        self.sleepController.evaluateAsync(remoteRunning: self.remoteState != nil) { [weak self] in
+          self?.refreshUI()
         }
       }
     }
@@ -160,6 +182,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if let obs = openPanelObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    sleepController?.releaseNow()
     engine?.stop()
   }
 
@@ -867,24 +890,27 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     runInProcessRemoteSync(mcpUrl: st.mcpUrl)
   }
 
-  @objc private func openRemoteLog() {
-    let logPath = logDirURL().appendingPathComponent("remote.log").path
-    if !FileManager.default.fileExists(atPath: logPath) {
-      FileManager.default.createFile(atPath: logPath, contents: Data())
+  private func openLogFile(named filename: String) {
+    let dir = logDirURL()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let fileURL = dir.appendingPathComponent(filename)
+    if !FileManager.default.fileExists(atPath: fileURL.path) {
+      FileManager.default.createFile(atPath: fileURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
     }
-    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+    NSWorkspace.shared.open(fileURL)
+  }
+
+  @objc private func openRemoteLog() {
+    openLogFile(named: "remote.log")
   }
 
   @objc private func openLog() {
-    let logPath = logDirURL().appendingPathComponent("approver.log").path
-    if !FileManager.default.fileExists(atPath: logPath) {
-      FileManager.default.createFile(atPath: logPath, contents: Data())
-    }
-    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+    openLogFile(named: "approver.log")
   }
 
   @objc private func stopAssistant() {
     fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
+    sleepController?.releaseNow()
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
     proc.arguments = ["bootout", "gui/\(getuid())/com.gemini-shell-bridge.approver"]
@@ -895,6 +921,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   // MARK: - PreferencesPanelBridge
+
+  var preventSleepEnabled: Bool {
+    sleepController?.isEnabled ?? true
+  }
+
+  var isSleepAssertionActive: Bool {
+    sleepController?.isAssertionActive ?? false
+  }
 
   var isSendInterceptorActive: Bool {
     engine?.isSendInterceptorActive ?? false
@@ -964,6 +998,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   func setAutoApproveFromPanel(_ enabled: Bool) {
     guard axTrusted else { return }
     setAutoApproveEnabled(enabled)
+  }
+
+  func setPreventSleepFromPanel(_ enabled: Bool) {
+    sleepController.setEnabled(enabled, remoteRunning: remoteState != nil) { [weak self] in
+      self?.refreshUI()
+    }
+    refreshUI()
   }
 
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
@@ -1141,12 +1182,26 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     copyRemoteUrl()
   }
 
+  func openAuditLogFromPanel() {
+    openLogFile(named: "audit.jsonl")
+  }
+
   func openApproverLogFromPanel() {
     openLog()
   }
 
+  func openHelperLogFromPanel() {
+    openLogFile(named: "helper.log")
+  }
+
   func openRemoteLogFromPanel() {
     openRemoteLog()
+  }
+
+  func openLogsDirectoryFromPanel() {
+    let dir = logDirURL()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    NSWorkspace.shared.open(dir)
   }
 
   func stopAssistantFromPanel() {

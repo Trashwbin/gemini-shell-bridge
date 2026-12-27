@@ -24,6 +24,8 @@ struct PreferencesGeneralAsyncStatus {
 protocol PreferencesPanelBridge: AnyObject {
   var axTrusted: Bool { get }
   var autoApproveEnabled: Bool { get }
+  var preventSleepEnabled: Bool { get }
+  var isSleepAssertionActive: Bool { get }
   var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
@@ -33,6 +35,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func requestAccessibilityPermissionFromPanel()
   func requestFullDiskAccessPermissionFromPanel()
   func setAutoApproveFromPanel(_ enabled: Bool)
+  func setPreventSleepFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
   func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
   func startRemoteFromPanel(
@@ -49,8 +52,11 @@ protocol PreferencesPanelBridge: AnyObject {
   func rotateRemoteFromPanel()
   func syncRemoteFromPanel()
   func copyRemoteUrlFromPanel()
+  func openAuditLogFromPanel()
   func openApproverLogFromPanel()
+  func openHelperLogFromPanel()
   func openRemoteLogFromPanel()
+  func openLogsDirectoryFromPanel()
   func stopAssistantFromPanel()
   func preregisterChangedFromPanel()
 }
@@ -155,6 +161,8 @@ private final class GeneralTabView: NSView {
   private var helperActionBtn: NSButton!
 
   private var autoApproveSwitch: NSSwitch!
+  private var preventSleepSwitch: NSSwitch!
+  private let preventSleepSubtitleLabel = NSTextField(labelWithString: "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）")
 
   private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
   private var cliActionBtn: NSButton!
@@ -215,7 +223,35 @@ private final class GeneralTabView: NSView {
     let approveRow = NSStackView(views: [approveTitle, makeFlexSpacer(), autoApproveSwitch])
     approveRow.orientation = .horizontal
     approveRow.alignment = .centerY
-    let behaviorCard = makeGlassCard(content: approveRow)
+
+    let preventSleepTitle = NSTextField(labelWithString: "运行时保持 Mac 唤醒")
+    preventSleepTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    preventSleepSubtitleLabel.font = NSFont.systemFont(ofSize: 11)
+    preventSleepSubtitleLabel.textColor = .secondaryLabelColor
+    preventSleepSubtitleLabel.lineBreakMode = .byTruncatingTail
+
+    let preventSleepTextStack = NSStackView(views: [preventSleepTitle, preventSleepSubtitleLabel])
+    preventSleepTextStack.orientation = .vertical
+    preventSleepTextStack.alignment = .leading
+    preventSleepTextStack.spacing = 2
+
+    preventSleepSwitch = NSSwitch()
+    preventSleepSwitch.controlSize = .small
+    preventSleepSwitch.target = self
+    preventSleepSwitch.action = #selector(onTogglePreventSleep)
+
+    let preventSleepRow = NSStackView(views: [preventSleepTextStack, makeFlexSpacer(), preventSleepSwitch])
+    preventSleepRow.orientation = .horizontal
+    preventSleepRow.alignment = .centerY
+
+    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow])
+    behaviorStack.orientation = .vertical
+    behaviorStack.alignment = .leading
+    behaviorStack.spacing = 10
+    for v in behaviorStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: behaviorStack.widthAnchor).isActive = true
+    }
+    let behaviorCard = makeGlassCard(content: behaviorStack)
 
     // CLI card
     let cliTitle = NSTextField(labelWithString: "gsb 命令行")
@@ -243,7 +279,7 @@ private final class GeneralTabView: NSView {
     footerLabel.textColor = .secondaryLabelColor
     footerLabel.lineBreakMode = .byTruncatingTail
 
-    let logBtn = NSButton(title: "日志", target: self, action: #selector(onOpenLog))
+    let logBtn = NSButton(title: "日志", target: self, action: #selector(onOpenLogMenu(_:)))
     logBtn.bezelStyle = .rounded
     logBtn.controlSize = .small
 
@@ -305,6 +341,17 @@ private final class GeneralTabView: NSView {
 
     autoApproveSwitch.isEnabled = axOk
     autoApproveSwitch.state = (axOk && bridge.autoApproveEnabled) ? .on : .off
+
+    let sleepOn = bridge.preventSleepEnabled
+    preventSleepSwitch.isEnabled = true
+    preventSleepSwitch.state = sleepOn ? .on : .off
+    if !sleepOn {
+      preventSleepSubtitleLabel.stringValue = "已关闭 · 后台任务运行时系统可能自动休眠"
+    } else if bridge.isSleepAssertionActive {
+      preventSleepSubtitleLabel.stringValue = "唤醒中 · 检测到活跃任务，正在防止系统休眠（允许息屏）"
+    } else {
+      preventSleepSubtitleLabel.stringValue = "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）"
+    }
 
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
@@ -380,6 +427,11 @@ private final class GeneralTabView: NSView {
     reloadUI(refreshAsync: false)
   }
 
+  @objc private func onTogglePreventSleep() {
+    bridge?.setPreventSleepFromPanel(preventSleepSwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
   @objc private func onToggleCli() {
     guard !isWorking else { return }
     let shouldInstall = !(asyncStatus?.cliInstalled ?? false)
@@ -394,8 +446,44 @@ private final class GeneralTabView: NSView {
     }
   }
 
-  @objc private func onOpenLog() {
+  @objc private func onOpenLogMenu(_ sender: NSButton) {
+    let menu = NSMenu(title: "日志")
+    let items: [(String, Selector)] = [
+      ("审计日志 (audit.jsonl)", #selector(onOpenAuditLog)),
+      ("助手日志 (approver.log)", #selector(onOpenApproverLog)),
+      ("终端服务日志 (helper.log)", #selector(onOpenHelperLog)),
+      ("远程终端日志 (remote.log)", #selector(onOpenRemoteLog)),
+    ]
+    for (title, sel) in items {
+      let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+      item.target = self
+      menu.addItem(item)
+    }
+    menu.addItem(.separator())
+    let dirItem = NSMenuItem(title: "在访达中打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
+    dirItem.target = self
+    menu.addItem(dirItem)
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+  }
+
+  @objc private func onOpenAuditLog() {
+    bridge?.openAuditLogFromPanel()
+  }
+
+  @objc private func onOpenApproverLog() {
     bridge?.openApproverLogFromPanel()
+  }
+
+  @objc private func onOpenHelperLog() {
+    bridge?.openHelperLogFromPanel()
+  }
+
+  @objc private func onOpenRemoteLog() {
+    bridge?.openRemoteLogFromPanel()
+  }
+
+  @objc private func onOpenLogsDir() {
+    bridge?.openLogsDirectoryFromPanel()
   }
 
   @objc private func onStopAssistant() {
@@ -1135,7 +1223,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 476, height: 468),
+      contentRect: NSRect(x: 0, y: 0, width: 476, height: 496),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1145,7 +1233,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 440, height: 430)
+    win.minSize = NSSize(width: 440, height: 458)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]

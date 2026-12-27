@@ -1270,6 +1270,24 @@ def _finalize_monitor_terminal(
     _run_on_done_hook(on_done_cmd, refreshed)
 
 
+def _is_prevent_sleep_enabled() -> bool:
+    """Respect the panel's `GSBPreventSleepEnabled` toggle (defaults to True when unset)."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/defaults", "read", "com.gemini-shell-bridge.app", "GSBPreventSleepEnabled"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip().lower()
+            if val in {"0", "false", "no"}:
+                return False
+    except Exception:
+        pass
+    return True
+
+
 def run_monitor(task_id: str) -> int:
     """Background monitor: caffeinate keep-alive, heartbeat, DONE sentinel, 1x idle nudge, L1 cleanup."""
     ledger = load_ledger()
@@ -1287,9 +1305,9 @@ def run_monitor(task_id: str) -> int:
     turn_started = float(task.get("last_active_at") or time.time())
     deadline = turn_started + timeout_sec
 
-    # Keep host awake while this monitor process is alive; caffeinate exits automatically with us.
+    # Keep host awake while this monitor process is alive (if user enabled keep-awake); caffeinate exits with us.
     caffeinate_proc: subprocess.Popen | None = None
-    if os.path.isfile("/usr/bin/caffeinate"):
+    if _is_prevent_sleep_enabled() and os.path.isfile("/usr/bin/caffeinate"):
         try:
             caffeinate_proc = subprocess.Popen(
                 ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],

@@ -317,7 +317,7 @@ final class ApproverEngine {
     trustRevokedLogged = false
 
     let snap = preregisterStore.snapshot()
-    if snap.enabled, snap.mode == .onSend, !sendInterceptor.isRunning {
+    if snap.enabled, snap.mode.usesSendInterceptor, !sendInterceptor.isRunning {
       let now = Date()
       if now.timeIntervalSince(lastTapRetry) >= 5.0 {
         lastTapRetry = now
@@ -594,8 +594,8 @@ final class ApproverEngine {
     }
     let snap = preregisterStore.snapshot()
     guard snap.enabled else { return }
-    // In on_send mode with an active CGEventTap, stay completely out of the user's way while typing.
-    if snap.mode == .onSend && sendInterceptor.isRunning {
+    // In send-interception modes with an active CGEventTap, stay completely out of the user's way while typing.
+    if snap.mode.usesSendInterceptor && sendInterceptor.isRunning {
       return
     }
     let targetPrefix = preregisterStore.activeDefaultPrefix()

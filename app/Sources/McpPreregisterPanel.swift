@@ -256,7 +256,7 @@ final class McpPreregisterTabView: NSView {
     enabledSwitch.action = #selector(toggleGlobalEnabled)
 
     modeSegment = NSSegmentedControl(
-      labels: ["发送时注入", "空框预填"],
+      labels: ["每次发送", "仅首次", "空框预填"],
       trackingMode: .selectOne,
       target: self,
       action: #selector(onChangePreregisterMode)
@@ -398,7 +398,11 @@ final class McpPreregisterTabView: NSView {
   func reloadUI() {
     let snap = store.snapshot()
     enabledSwitch.state = snap.enabled ? .on : .off
-    modeSegment.selectedSegment = snap.mode == .onSend ? 0 : 1
+    switch snap.mode {
+    case .everySend: modeSegment.selectedSegment = 0
+    case .onSend: modeSegment.selectedSegment = 1
+    case .prefill: modeSegment.selectedSegment = 2
+    }
     modeSegment.isEnabled = snap.enabled
 
     scanRemoteButton.isEnabled = !isScanningRemote && AXIsProcessTrusted()
@@ -408,8 +412,10 @@ final class McpPreregisterTabView: NSView {
       footerStatusLabel.stringValue = notice
     } else if !snap.enabled {
       footerStatusLabel.stringValue = "已暂停"
-    } else if snap.mode == .onSend && !isTapActiveProvider() {
+    } else if snap.mode.usesSendInterceptor && !isTapActiveProvider() {
       footerStatusLabel.stringValue = "空框预填回退 · \(snap.conversations.count) 个会话"
+    } else if snap.mode == .everySend {
+      footerStatusLabel.stringValue = "每次发送末尾自动附带（防压缩掉挂载）"
     } else {
       footerStatusLabel.stringValue = "已记录 \(snap.conversations.count) 个会话"
     }
@@ -530,7 +536,12 @@ final class McpPreregisterTabView: NSView {
   }
 
   @objc private func onChangePreregisterMode() {
-    let mode: McpPreregisterMode = modeSegment.selectedSegment == 0 ? .onSend : .prefill
+    let mode: McpPreregisterMode
+    switch modeSegment.selectedSegment {
+    case 0: mode = .everySend
+    case 1: mode = .onSend
+    default: mode = .prefill
+    }
     store.setMode(mode)
     noticeText = nil
     onChange()
