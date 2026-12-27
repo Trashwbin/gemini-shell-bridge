@@ -1036,80 +1036,113 @@ enum AgentDispatcher {
 
   // MARK: - Background GC Store (shared flock with Python src/agent_runner.py)
 
+  private static let cleanedLedgerRetentionDays: Double = 7.0
+  private static let maxCleanedLedgerEntries: Int = 200
+
   static func runScheduledGcPass() {
-    let dataDir: String
-    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
-      dataDir = custom
-    } else {
-      dataDir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
-    }
-
-    let configPath = dataDir + "/agent-config.json"
-    if let cfgData = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-       let cfgObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any],
-       let autoGc = cfgObj["auto_gc_enabled"] as? Bool,
-       !autoGc {
-      return
-    }
-
-    let tasksPath = dataDir + "/agent-tasks.json"
-    guard FileManager.default.fileExists(atPath: tasksPath) else { return }
-
-    let terminalStatuses: Set<String> = ["completed", "failed", "timed_out", "cancelled"]
-
-    func isEntryDue(_ entry: [String: Any], now: Double) -> Bool {
-      guard let status = entry["status"] as? String, terminalStatuses.contains(status) else { return false }
-      if entry["cleaned_at"] != nil && !(entry["cleaned_at"] is NSNull) { return false }
-      guard let policy = entry["cleanup_policy"] as? String, policy != "keep" else { return false }
-      guard let deleteAfter = entry["delete_after"] as? Double, now >= deleteAfter else { return false }
-      guard let convId = entry["conv_id"] as? String, convId.hasPrefix("sidebar.conversation.") else { return false }
-      return true
-    }
-
-    func snapshotDueTasks() -> [(taskId: String, convId: String)] {
-      let now = Date().timeIntervalSince1970
-      guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
-            let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-            let tasks = root["tasks"] as? [String: [String: Any]] else {
-        return []
+    autoreleasepool {
+      let dataDir: String
+      if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+        dataDir = custom
+      } else {
+        dataDir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
       }
-      var due: [(taskId: String, convId: String)] = []
-      for (taskId, entry) in tasks where isEntryDue(entry, now: now) {
-        if let convId = entry["conv_id"] as? String {
-          due.append((taskId, convId))
+
+      var retentionDays = cleanedLedgerRetentionDays
+      let configPath = dataDir + "/agent-config.json"
+      if let cfgData = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+         let cfgObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
+        if let autoGc = cfgObj["auto_gc_enabled"] as? Bool, !autoGc {
+          return
+        }
+        if let days = cfgObj["disk_retention_days"] as? Double, days >= 1.0 {
+          retentionDays = days
+        } else if let daysInt = cfgObj["disk_retention_days"] as? Int, daysInt >= 1 {
+          retentionDays = Double(daysInt)
         }
       }
-      return due
-    }
 
-    let dueTasks = snapshotDueTasks()
-    guard !dueTasks.isEmpty else { return }
+      let tasksPath = dataDir + "/agent-tasks.json"
+      guard FileManager.default.fileExists(atPath: tasksPath) else { return }
 
-    // Keep UiAutomationLock strictly scoped to UI deletion — release it BEFORE acquiring agent-tasks.lock.
-    var cleanedIds: [String] = []
-    if UiAutomationLock.shared.acquire(timeout: 3.0) {
-      defer { UiAutomationLock.shared.release() }
-      for item in dueTasks.prefix(5) {
-        // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
-        let freshDue = snapshotDueTasks()
-        guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
-          continue
+      let terminalStatuses: Set<String> = ["completed", "failed", "timed_out", "cancelled"]
+
+      func isEntryDue(_ entry: [String: Any], now: Double) -> Bool {
+        guard let status = entry["status"] as? String, terminalStatuses.contains(status) else { return false }
+        if entry["cleaned_at"] != nil && !(entry["cleaned_at"] is NSNull) { return false }
+        guard let policy = entry["cleanup_policy"] as? String, policy != "keep" else { return false }
+        guard let deleteAfter = entry["delete_after"] as? Double, now >= deleteAfter else { return false }
+        guard let convId = entry["conv_id"] as? String, convId.hasPrefix("sidebar.conversation.") else { return false }
+        return true
+      }
+
+      func snapshotDueAndPrunable() -> (due: [(taskId: String, convId: String)], needsPrune: Bool) {
+        let now = Date().timeIntervalSince1970
+        let cutoff = now - retentionDays * 86400.0
+        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+              let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let tasks = root["tasks"] as? [String: [String: Any]] else {
+          return ([], false)
         }
-        let res = deleteConversation(convId: item.convId, allowSelected: false, allowForeground: false, acquireLock: false)
-        if res.ok && (res.status == "deleted" || res.status == "already_gone") {
-          cleanedIds.append(item.taskId)
-          fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
-        } else if res.status == "skipped_foreground" {
-          fputs("[\(ts())] [agent-gc] paused pass (Gemini became frontmost)\n", stderr)
-          break
-        } else if res.status == "skipped_selected" {
-          fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (currently selected)\n", stderr)
+        var due: [(taskId: String, convId: String)] = []
+        var cleanedCount = 0
+        var hasExpiredCleaned = false
+        for (taskId, entry) in tasks {
+          if isEntryDue(entry, now: now), let convId = entry["conv_id"] as? String {
+            due.append((taskId, convId))
+          } else if (entry["status"] as? String) == "cleaned" {
+            cleanedCount += 1
+            let tsVal = (entry["cleaned_at"] as? Double)
+              ?? (entry["updated_at"] as? Double)
+              ?? (entry["created_at"] as? Double)
+              ?? 0.0
+            if tsVal <= 0.0 || tsVal < cutoff {
+              hasExpiredCleaned = true
+            }
+          }
+        }
+        return (due, hasExpiredCleaned || cleanedCount > maxCleanedLedgerEntries)
+      }
+
+      let snap = snapshotDueAndPrunable()
+      let dueTasks = snap.due
+
+      // Keep UiAutomationLock strictly scoped to UI deletion — release it BEFORE acquiring agent-tasks.lock.
+      var cleanedIds: [String] = []
+      if !dueTasks.isEmpty, UiAutomationLock.shared.acquire(timeout: 3.0) {
+        defer { UiAutomationLock.shared.release() }
+        for item in dueTasks.prefix(5) {
+          var shouldStop = false
+          autoreleasepool {
+            // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
+            let freshDue = snapshotDueAndPrunable().due
+            guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
+              return
+            }
+            let res = deleteConversation(convId: item.convId, allowSelected: false, allowForeground: false, acquireLock: false)
+            if res.ok && (res.status == "deleted" || res.status == "already_gone") {
+              cleanedIds.append(item.taskId)
+              fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
+            } else if res.status == "skipped_foreground" {
+              fputs("[\(ts())] [agent-gc] paused pass (Gemini became frontmost)\n", stderr)
+              shouldStop = true
+            } else if res.status == "skipped_selected" {
+              fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (currently selected)\n", stderr)
+            }
+          }
+          if shouldStop { break }
         }
       }
-    }
 
-    guard !cleanedIds.isEmpty else { return }
-    markTasksCleanedLocked(dataDir: dataDir, tasksPath: tasksPath, taskIds: cleanedIds)
+      guard !cleanedIds.isEmpty || snap.needsPrune else { return }
+      markTasksCleanedLocked(
+        dataDir: dataDir,
+        tasksPath: tasksPath,
+        taskIds: cleanedIds,
+        retentionDays: retentionDays,
+        maxCleanedKeep: maxCleanedLedgerEntries
+      )
+    }
   }
 
   private static func writePrivateAtomic(data: Data, to dstURL: URL, in dirPath: String) {
@@ -1142,7 +1175,47 @@ enum AgentDispatcher {
     }
   }
 
-  private static func markTasksCleanedLocked(dataDir: String, tasksPath: String, taskIds: [String]) {
+  private static func pruneCleanedTasksLocked(
+    tasks: inout [String: [String: Any]],
+    now: Double,
+    retentionDays: Double,
+    maxCleanedKeep: Int
+  ) -> Int {
+    let cutoff = now - retentionDays * 86400.0
+    var cleanedEntries: [(id: String, ts: Double)] = []
+    var removed = 0
+
+    for (tid, entry) in tasks where (entry["status"] as? String) == "cleaned" {
+      let cleanedAt = (entry["cleaned_at"] as? Double)
+        ?? (entry["updated_at"] as? Double)
+        ?? (entry["created_at"] as? Double)
+        ?? 0.0
+      if cleanedAt <= 0.0 || cleanedAt < cutoff {
+        tasks.removeValue(forKey: tid)
+        removed += 1
+      } else {
+        cleanedEntries.append((tid, cleanedAt))
+      }
+    }
+
+    if cleanedEntries.count > maxCleanedKeep {
+      cleanedEntries.sort { $0.ts > $1.ts }
+      for overflow in cleanedEntries.dropFirst(maxCleanedKeep) {
+        if tasks.removeValue(forKey: overflow.id) != nil {
+          removed += 1
+        }
+      }
+    }
+    return removed
+  }
+
+  private static func markTasksCleanedLocked(
+    dataDir: String,
+    tasksPath: String,
+    taskIds: [String],
+    retentionDays: Double = cleanedLedgerRetentionDays,
+    maxCleanedKeep: Int = maxCleanedLedgerEntries
+  ) {
     let lockPath = dataDir + "/agent-tasks.lock"
     let lockFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     guard lockFd >= 0 else { return }
@@ -1169,6 +1242,16 @@ enum AgentDispatcher {
         tasks[tid] = entry
         changed = true
       }
+    }
+    let prunedCount = pruneCleanedTasksLocked(
+      tasks: &tasks,
+      now: now,
+      retentionDays: retentionDays,
+      maxCleanedKeep: maxCleanedKeep
+    )
+    if prunedCount > 0 {
+      changed = true
+      fputs("[\(ts())] [agent-gc] pruned \(prunedCount) old cleaned ledger record(s)\n", stderr)
     }
     guard changed else { return }
     root["tasks"] = tasks

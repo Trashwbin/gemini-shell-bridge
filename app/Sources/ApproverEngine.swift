@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-// MARK: - Approver Engine (Foreground + Background Millisecond Sweep + Auto-Prefill)
+// MARK: - Approver Engine (Off-Main-Thread AX Work Queue + Attention State Machine + Auto-Prefill)
 
 final class ApproverEngine {
   // Coordinates with RemoteMcpSyncer (both in-process and external CLI process via flock)
@@ -11,11 +11,38 @@ final class ApproverEngine {
     UiAutomationLock.shared.isBusy()
   }
 
+  private enum BgAttentionPhase {
+    case approvedCooldown(until: Date)
+    case hydrating(streak: Int, nextRetryAt: Date)
+    case renderedBackoff(streak: Int, nextRetryAt: Date)
+    case parkedHumanInput(signature: String, parkedAt: Date, nextProbeAt: Date)
+
+    var nextEligibleAt: Date {
+      switch self {
+      case .approvedCooldown(let until): return until
+      case .hydrating(_, let next): return next
+      case .renderedBackoff(_, let next): return next
+      case .parkedHumanInput(_, _, let next): return next
+      }
+    }
+  }
+
+  private struct WindowScanOutcome {
+    let clicked: Bool
+    let composer: AXUIElement?
+    let sendButton: AXUIElement?
+    let sendButtonEnabled: Bool
+    let classification: AttentionPageClassification
+  }
+
   private let heartbeat: Heartbeat
   let preregisterStore: McpPreregisterStore
   private let sendInterceptor: SendInterceptor
+  private let axWorkQueue = DispatchQueue(label: "com.gemini-shell-bridge.ax-work", qos: .userInitiated)
   private let bgSweepQueue = DispatchQueue(label: "com.gemini-shell-bridge.bg-sweep", qos: .utility)
   private let stateLock = NSLock()
+
+  // All mutable state below is guarded by `stateLock` (or strictly owned by `axWorkQueue` as noted).
   private var observers: [pid_t: AXObserver] = [:]
   private var pendingScans: [pid_t: DispatchWorkItem] = [:]
   private var approvedCount = 0
@@ -29,8 +56,10 @@ final class ApproverEngine {
   private var pendingHintReload = false
   private var activeRemoteHintUntil = Date.distantPast
   private let remoteHintPath: String
-  private let remoteStatePath: String
   private var _isSweepingBg = false
+  private var _isScanningAx = false
+  private var stopped = false
+
   private var isSweepingBg: Bool {
     get {
       stateLock.lock()
@@ -43,14 +72,14 @@ final class ApproverEngine {
       stateLock.unlock()
     }
   }
-  // Maps sidebar conversation AXIdentifier -> cooldown expiration Date (prevents thrashing on non-approval prompts).
-  private var bgConvCooldown: [String: Date] = [:]
-  // Tracks consecutive no_consent_card misses per conversation with TTL so old streaks expire cleanly.
-  private var bgConvMissStreak: [String: (streak: Int, updatedAt: Date)] = [:]
-  // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s.
+
+  // Per-conversation background attention state machine (guarded by stateLock).
+  private var bgAttentionState: [String: BgAttentionPhase] = [:]
+  // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s (guarded by stateLock).
   private var recentClicks: [String: (date: Date, streak: Int)] = [:]
-  // Tracks windows already prefilled on their current new-chat visit so we never fight the user if they delete it.
+  // Tracks windows already prefilled on their current new-chat visit (guarded by stateLock).
   private var prefilledNewChatWindows: Set<String> = []
+
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
   private var trustRevokedLogged = false
@@ -70,7 +99,10 @@ final class ApproverEngine {
   }
   var autoPrefillEnabled: Bool {
     get { preregisterStore.isEnabled }
-    set { preregisterStore.setEnabled(newValue) }
+    set {
+      preregisterStore.setEnabled(newValue)
+      sendInterceptor.refreshConfigAndTapState()
+    }
   }
   var isSendInterceptorActive: Bool { sendInterceptor.isRunning }
 
@@ -90,8 +122,11 @@ final class ApproverEngine {
       dataDir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
     }
     self.remoteHintPath = dataDir + "/remote-approval-hint"
-    self.remoteStatePath = dataDir + "/remote-state.json"
     self.lastSeenRemoteHintMtime = Self.readFileMtime(self.remoteHintPath)
+  }
+
+  deinit {
+    stop()
   }
 
   private static func readFileMtime(_ path: String) -> Double {
@@ -103,7 +138,27 @@ final class ApproverEngine {
     return Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
   }
 
+  func refreshTapState() {
+    sendInterceptor.refreshConfigAndTapState()
+  }
+
   func start() {
+    stateLock.lock()
+    stopped = false
+    stateLock.unlock()
+
+    UiAutomationLock.shared.onLocalLockChange = { [weak self] busy in
+      self?.sendInterceptor.setUiAutomationBusy(busy)
+    }
+
+    sendInterceptor.onGeminiActivated = { [weak self] pid in
+      self?.scheduleScan(pid: pid, delay: 0.05)
+    }
+
+    sendInterceptor.onUserSentInConversation = { [weak self] cid in
+      self?.unparkConversationOnUserInteraction(cid, reason: "user_sent")
+    }
+
     let nc = NSWorkspace.shared.notificationCenter
     let launchToken = nc.addObserver(
       forName: NSWorkspace.didLaunchApplicationNotification,
@@ -113,7 +168,9 @@ final class ApproverEngine {
       guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
             app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
       let pid = app.processIdentifier
-      self?.attachObserver(for: pid)
+      self?.axWorkQueue.async { [weak self] in
+        self?.attachObserver(for: pid)
+      }
       self?.scheduleScan(pid: pid, delay: 0.3)
     }
     let termToken = nc.addObserver(
@@ -125,52 +182,147 @@ final class ApproverEngine {
             app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
       self?.detachObserver(for: app.processIdentifier)
     }
+    stateLock.lock()
     workspaceTokens = [launchToken, termToken]
+    stateLock.unlock()
 
-    // Start CGEventTap pre-send interceptor for silent on_send MCP pre-registration.
+    // Start CGEventTap pre-send interceptor on its dedicated .userInteractive thread.
     _ = sendInterceptor.start()
     McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
 
-    let livePids = syncObservers()
-    for pid in livePids {
-      scanPid(pid)
+    // Initial observer sync & scan off main thread.
+    axWorkQueue.async { [weak self] in
+      guard let self = self else { return }
+      autoreleasepool {
+        let livePids = self.syncObservers()
+        for pid in livePids {
+          self.scanPid(pid)
+        }
+      }
     }
 
-    // Low-frequency 2.0s fallback timer: reconciles PIDs, beats watchdog, and catches silent SwiftUI/cloud updates.
+    // Low-frequency 2.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
     let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
-      self?.fallbackTick()
+      self?.fallbackTickOnMain()
     }
     RunLoop.main.add(timer, forMode: .common)
+    stateLock.lock()
     fallbackTimer = timer
+    stateLock.unlock()
+  }
+
+  func stop() {
+    stateLock.lock()
+    if stopped {
+      stateLock.unlock()
+      return
+    }
+    stopped = true
+    let scansToCancel = Array(pendingScans.values)
+    pendingScans.removeAll()
+    let observerPids = Array(observers.keys)
+    let timerToInvalidate = fallbackTimer
+    fallbackTimer = nil
+    let tokensToRemove = workspaceTokens
+    workspaceTokens.removeAll()
+    stateLock.unlock()
+
+    for item in scansToCancel {
+      item.cancel()
+    }
+
+    if timerToInvalidate != nil || !tokensToRemove.isEmpty {
+      let mainCleanup = {
+        timerToInvalidate?.invalidate()
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in tokensToRemove {
+          nc.removeObserver(token)
+        }
+      }
+      if Thread.isMainThread {
+        mainCleanup()
+      } else {
+        DispatchQueue.main.async(execute: mainCleanup)
+      }
+    }
+
+    for pid in observerPids {
+      detachObserver(for: pid)
+    }
+
+    UiAutomationLock.shared.onLocalLockChange = nil
+    sendInterceptor.onGeminiActivated = nil
+    sendInterceptor.onUserSentInConversation = nil
+    sendInterceptor.stop()
   }
 
   func scanAllNow() {
-    let livePids = syncObservers()
-    for pid in livePids {
-      scanPid(pid)
+    axWorkQueue.async { [weak self] in
+      guard let self = self else { return }
+      autoreleasepool {
+        let livePids = self.syncObservers()
+        for pid in livePids {
+          self.scanPid(pid)
+        }
+      }
     }
   }
 
-  private func fallbackTick() {
+  private func fallbackTickOnMain() {
+    heartbeat.beat()
+    stateLock.lock()
+    if stopped || _isScanningAx || _isSweepingBg {
+      stateLock.unlock()
+      return
+    }
+    _isScanningAx = true
+    stateLock.unlock()
+
+    axWorkQueue.async { [weak self] in
+      guard let self = self else { return }
+      defer {
+        self.stateLock.lock()
+        self._isScanningAx = false
+        self.stateLock.unlock()
+      }
+      autoreleasepool {
+        self.fallbackTickOnWorkQueue()
+      }
+    }
+  }
+
+  private func fallbackTickOnWorkQueue() {
     heartbeat.beat()
     if isSweepingBg { return }
+
+    // Refresh cross-process UI automation lock state in memory so CGEventTap never needs flock().
+    sendInterceptor.setUiAutomationBusy(UiAutomationLock.shared.isBusy())
+
     if !AXIsProcessTrusted() {
       if !trustRevokedLogged {
         trustRevokedLogged = true
         fputs("[\(ts())] approver_trust=false (revoked while running)\n", stderr)
       }
-      for pid in Array(observers.keys) {
+      stateLock.lock()
+      let pids = Array(observers.keys)
+      stateLock.unlock()
+      for pid in pids {
         detachObserver(for: pid)
       }
       return
     }
     trustRevokedLogged = false
-    if preregisterStore.mode == .onSend,
-       !sendInterceptor.isRunning,
-       Date().timeIntervalSince(lastTapRetry) >= 5.0 {
-      lastTapRetry = Date()
-      _ = sendInterceptor.start()
+
+    let snap = preregisterStore.snapshot()
+    if snap.enabled, snap.mode == .onSend, !sendInterceptor.isRunning {
+      let now = Date()
+      if now.timeIntervalSince(lastTapRetry) >= 5.0 {
+        lastTapRetry = now
+        _ = sendInterceptor.start()
+      }
     }
+    sendInterceptor.refreshConfigAndTapState()
+
     McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
     let livePids = syncObservers()
     maybeTriggerBackgroundCloudReload(livePids: livePids)
@@ -184,8 +336,7 @@ final class ApproverEngine {
   /// terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
   private func maybeRunAgentGc(livePids: [pid_t]) {
     guard !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
-    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.GeminiMacOS" {
-      // Defer background GC while the user is actively interacting with Gemini in the foreground.
+    if sendInterceptor.cachedFrontmostState().geminiFrontmost {
       return
     }
     let now = Date()
@@ -199,46 +350,44 @@ final class ApproverEngine {
     guard now.timeIntervalSince(lastAgentGc) >= interval else { return }
     lastAgentGc = now
     bgSweepQueue.async {
-      if ApproverEngine.externalUiBusy { return }
-      AgentDispatcher.runScheduledGcPass()
+      autoreleasepool {
+        if ApproverEngine.externalUiBusy { return }
+        AgentDispatcher.runScheduledGcPass()
+      }
     }
   }
 
   /// When Gemini Mac App sits idle in the background, cloud/mobile/web conversations do not always
-  /// push into its sidebar promptly. Trigger a non-focus-stealing View -> Reload ONLY when:
-  ///   1) Remote HTTP MCP touched `remote-approval-hint` (tools/list without immediate tools/call), or
-  ///   2) Remote gateway is actively running (`remote-state.json` present) and 45s elapsed since last reload,
-  /// AND Gemini is NOT frontmost, NOT on Connectors/Settings, and has no unsent user draft.
+  /// push into its sidebar promptly. Runs entirely on `axWorkQueue` (never blocks main RunLoop).
   private func maybeTriggerBackgroundCloudReload(livePids: [pid_t]) {
     guard autoApproveEnabled, !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else {
       return
     }
     let now = Date()
+    let frontState = sendInterceptor.cachedFrontmostState()
     let hintMtime = Self.readFileMtime(remoteHintPath)
     if hintMtime > lastSeenRemoteHintMtime {
       lastSeenRemoteHintMtime = hintMtime
       if now.timeIntervalSince1970 - hintMtime < 25.0 {
         activeRemoteHintUntil = now.addingTimeInterval(20.0)
         pendingHintReload = true
+        wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
       }
     }
     if pendingHintReload && now >= activeRemoteHintUntil {
       pendingHintReload = false
     }
 
-    let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-    if frontBundle == "com.google.GeminiMacOS" {
+    if frontState.geminiFrontmost {
       // Never disturb the user while Gemini is frontmost; keep `pendingHintReload` intact until backgrounded.
       return
     }
 
-    let hasHint = pendingHintReload
-    let remoteActive = FileManager.default.fileExists(atPath: remoteStatePath)
-    if !hasHint && !remoteActive {
-      return
-    }
+    // Event-driven only: trigger background silent Reload strictly on a real `remote-approval-hint`.
+    // Never run an unconditional 45s periodic reload when idle, which would jitter the sidebar list.
+    guard pendingHintReload else { return }
 
-    let minGap: TimeInterval = hasHint ? 4.0 : 45.0
+    let minGap: TimeInterval = 4.0
     guard now.timeIntervalSince(lastBgCloudReload) >= minGap else { return }
 
     let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,7 +397,6 @@ final class ApproverEngine {
             !AXSupport.isOnConnectorsOrDetailPage(window: win) else {
         continue
       }
-      // Never reload over an unsent user draft in the composer.
       if let comp = AXSupport.findInChatAreaPruned(in: win, maxNodes: 160, matching: {
         AXSupport.axRole($0) == (kAXTextAreaRole as String) && isComposerDescription(AXSupport.axDesc($0))
       }) {
@@ -259,20 +407,58 @@ final class ApproverEngine {
       }
       if AXSupport.triggerMenuReloadInBackground(pid: pid) {
         reloadedAny = true
-        let reason = hasHint ? "remote-hint" : "remote-periodic"
-        fputs("[\(ts())] [bg-reload] triggered silent Reload pid=\(pid) reason=\(reason)\n", stderr)
+        fputs("[\(ts())] [bg-reload] triggered silent Reload pid=\(pid) reason=remote-hint\n", stderr)
       }
     }
     if reloadedAny {
       lastBgCloudReload = now
       pendingHintReload = false
-      // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+      // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep on axWorkQueue.
+      axWorkQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
         guard let self = self, !self.isSweepingBg, !ApproverEngine.externalUiBusy else { return }
-        for pid in livePids {
-          self.scanPid(pid, allowBgSweep: true)
+        autoreleasepool {
+          for pid in livePids {
+            self.scanPid(pid, allowBgSweep: true)
+          }
         }
       }
+    }
+  }
+
+  /// Remote approval hint wakeup: immediately clear `.hydrating` and `.renderedBackoff` cooldowns,
+  /// but never blindly wake `.parkedHumanInput` (only allow at most one silent re-probe if Gemini
+  /// is in the background and >= 60s have elapsed since parking).
+  private func wakeBackoffStatesForRemoteHint(now: Date, geminiInForeground: Bool) {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    for (cid, phase) in bgAttentionState {
+      switch phase {
+      case .hydrating, .renderedBackoff:
+        bgAttentionState.removeValue(forKey: cid)
+      case .parkedHumanInput(let sig, let parkedAt, _):
+        if !geminiInForeground && now.timeIntervalSince(parkedAt) >= 60.0 {
+          bgAttentionState[cid] = .parkedHumanInput(signature: sig, parkedAt: now, nextProbeAt: now)
+        }
+      case .approvedCooldown:
+        break
+      }
+    }
+  }
+
+  private func unparkConversationOnUserInteraction(_ cid: String, reason: String) {
+    stateLock.lock()
+    let prev = bgAttentionState[cid]
+    var unparked = false
+    if case .parkedHumanInput = prev {
+      bgAttentionState.removeValue(forKey: cid)
+      unparked = true
+    } else if case .renderedBackoff = prev {
+      bgAttentionState.removeValue(forKey: cid)
+      unparked = true
+    }
+    stateLock.unlock()
+    if unparked {
+      fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=\(reason)\n", stderr)
     }
   }
 
@@ -280,17 +466,32 @@ final class ApproverEngine {
   private func syncObservers() -> [pid_t] {
     let liveList = findGeminiPIDs()
     let livePids = Set(liveList)
-    for pid in Array(observers.keys) where !livePids.contains(pid) {
+    stateLock.lock()
+    let existingPids = Array(observers.keys)
+    stateLock.unlock()
+
+    for pid in existingPids where !livePids.contains(pid) {
       detachObserver(for: pid)
     }
-    for pid in liveList where observers[pid] == nil {
-      attachObserver(for: pid)
+    for pid in liveList {
+      stateLock.lock()
+      let alreadyAttached = (observers[pid] != nil)
+      stateLock.unlock()
+      if !alreadyAttached {
+        attachObserver(for: pid)
+      }
     }
     return liveList
   }
 
   private func attachObserver(for pid: pid_t) {
-    if observers[pid] != nil { return }
+    stateLock.lock()
+    if observers[pid] != nil || stopped {
+      stateLock.unlock()
+      return
+    }
+    stateLock.unlock()
+
     var observer: AXObserver?
     let err = AXObserverCreate(pid, axObserverCallback, &observer)
     guard err == .success, let obs = observer else {
@@ -304,6 +505,8 @@ final class ApproverEngine {
       kAXCreatedNotification as CFString,
       kAXFocusedUIElementChangedNotification as CFString,
       kAXWindowCreatedNotification as CFString,
+      kAXWindowMovedNotification as CFString,
+      kAXWindowResizedNotification as CFString,
     ]
     var addedCount = 0
     for notif in notifications {
@@ -316,37 +519,74 @@ final class ApproverEngine {
       fputs("[\(ts())] [observer] addNotification failed for pid=\(pid) (will retry)\n", stderr)
       return
     }
-    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+
+    let source = AXObserverGetRunLoopSource(obs)
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+
+    stateLock.lock()
+    if observers[pid] != nil || stopped {
+      stateLock.unlock()
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+      CFRunLoopSourceInvalidate(source)
+      CFRunLoopWakeUp(CFRunLoopGetMain())
+      return
+    }
     observers[pid] = obs
-    fputs("[\(ts())] [observer] attached pid=\(pid) notifs=\(addedCount) total=\(observers.count)\n", stderr)
+    let total = observers.count
+    stateLock.unlock()
+
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+    fputs("[\(ts())] [observer] attached pid=\(pid) notifs=\(addedCount) total=\(total)\n", stderr)
   }
 
   private func detachObserver(for pid: pid_t) {
-    pendingScans.removeValue(forKey: pid)?.cancel()
+    stateLock.lock()
+    let pending = pendingScans.removeValue(forKey: pid)
     prefilledNewChatWindows = prefilledNewChatWindows.filter { !$0.hasPrefix("\(pid)|") }
-    if let obs = observers.removeValue(forKey: pid) {
-      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-      fputs("[\(ts())] [observer] detached pid=\(pid) total=\(observers.count)\n", stderr)
+    let obs = observers.removeValue(forKey: pid)
+    let remaining = observers.count
+    stateLock.unlock()
+
+    pending?.cancel()
+    if let obs = obs {
+      let source = AXObserverGetRunLoopSource(obs)
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+      CFRunLoopSourceInvalidate(source)
+      CFRunLoopWakeUp(CFRunLoopGetMain())
+      fputs("[\(ts())] [observer] detached pid=\(pid) total=\(remaining)\n", stderr)
     }
   }
 
+  /// Called from `axObserverCallback` (on main RunLoop) — pure memory dispatch to `axWorkQueue` (<10μs).
   func scheduleScan(pid: pid_t, delay: TimeInterval = 0.12) {
-    if isSweepingBg { return }
-    // Coalesce bursty SwiftUI AX events into at most one scan per 120ms window per PID.
-    if pendingScans[pid] != nil { return }
+    stateLock.lock()
+    if stopped || _isSweepingBg || pendingScans[pid] != nil {
+      stateLock.unlock()
+      return
+    }
     let item = DispatchWorkItem { [weak self] in
       guard let self = self else { return }
+      self.stateLock.lock()
       self.pendingScans.removeValue(forKey: pid)
-      self.scanPid(pid)
+      let shouldSkip = self.stopped || self._isSweepingBg
+      self.stateLock.unlock()
+      if shouldSkip { return }
+      autoreleasepool {
+        self.scanPid(pid)
+      }
     }
     pendingScans[pid] = item
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    stateLock.unlock()
+
+    axWorkQueue.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
   private func maybePrefillComposer(pid: pid_t, winIdx: Int, composer: AXUIElement, desc: String) {
     let winKey = "\(pid)|\(winIdx)"
     if !isNewTaskComposerDescription(desc) {
+      stateLock.lock()
       prefilledNewChatWindows.remove(winKey)
+      stateLock.unlock()
       return
     }
     let snap = preregisterStore.snapshot()
@@ -357,7 +597,11 @@ final class ApproverEngine {
     }
     let targetPrefix = preregisterStore.activeDefaultPrefix()
     guard !targetPrefix.isEmpty else { return }
-    if prefilledNewChatWindows.contains(winKey) { return }
+
+    stateLock.lock()
+    let alreadyPrefilled = prefilledNewChatWindows.contains(winKey)
+    stateLock.unlock()
+    if alreadyPrefilled { return }
 
     let currentVal = attr(composer, kAXValueAttribute)
     if currentVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -375,16 +619,20 @@ final class ApproverEngine {
             rangeVal
           )
         }
+        stateLock.lock()
         prefilledNewChatWindows.insert(winKey)
         prefillCount += 1
+        let countNow = prefillCount
+        stateLock.unlock()
         fputs(
-          "[\(ts())] [prefill #\(prefillCount)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(targetPrefix)]\n",
+          "[\(ts())] [prefill #\(countNow)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(targetPrefix)]\n",
           stderr
         )
       }
     } else {
-      // User already typed something in this new chat; mark visited so we never overwrite or fight them.
+      stateLock.lock()
       prefilledNewChatWindows.insert(winKey)
+      stateLock.unlock()
     }
   }
 
@@ -398,19 +646,32 @@ final class ApproverEngine {
       return
     }
 
-    // Live consent cards & composer sit near the bottom (~25 nodes); keep every scan shallow and fast (<=120 nodes / <=0.4s).
     let nodeBudget = 120
     let timeBudget: TimeInterval = 0.4
 
     autoreleasepool {
       heartbeat.beat()
       let now = Date()
+
+      stateLock.lock()
       recentClicks = recentClicks.filter { _, entry in
         let ttl: TimeInterval = entry.streak >= 2 ? 65.0 : 8.0
         return now.timeIntervalSince(entry.date) < ttl
       }
-      bgConvCooldown = bgConvCooldown.filter { _, until in until > now }
-      bgConvMissStreak = bgConvMissStreak.filter { _, entry in now.timeIntervalSince(entry.updatedAt) < 600.0 }
+      // Clean up expired approvedCooldown entries; keep hydrating/renderedBackoff/parkedHumanInput until edge-unpark or timeout.
+      bgAttentionState = bgAttentionState.filter { _, phase in
+        switch phase {
+        case .approvedCooldown(let until):
+          return until > now
+        case .hydrating(_, let next):
+          return now.timeIntervalSince(next) < 600.0
+        case .renderedBackoff(_, let next):
+          return now.timeIntervalSince(next) < 3600.0
+        case .parkedHumanInput(_, let parkedAt, _):
+          return now.timeIntervalSince(parkedAt) < 7200.0
+        }
+      }
+      stateLock.unlock()
 
       let axApp = AXUIElementCreateApplication(pid)
       AXUIElementSetMessagingTimeout(axApp, 1.5)
@@ -420,6 +681,10 @@ final class ApproverEngine {
       let windows = (rawWindows as? [AXUIElement]) ?? []
       var anyWindowClicked = false
       var primaryWindowForBgSweep: (window: AXUIElement, composer: AXUIElement?)? = nil
+      var geometryCandidate: (window: AXUIElement, sendButton: AXUIElement?, sendButtonEnabled: Bool)? = nil
+
+      let frontState = sendInterceptor.cachedFrontmostState()
+      let isFrontGemini = frontState.geminiFrontmost && frontState.frontGeminiPid == pid
 
       for (winIdx, window) in windows.enumerated() {
         let outcome = scanAndApproveWindow(
@@ -437,8 +702,38 @@ final class ApproverEngine {
         }
         if let comp = outcome.composer {
           primaryWindowForBgSweep = (window, comp)
+          if geometryCandidate == nil {
+            geometryCandidate = (window, outcome.sendButton, outcome.sendButtonEnabled)
+          }
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
+        }
+      }
+
+      // Refresh SendButtonGeometryCache while Gemini is frontmost so CGEventTap exits in 0 AX IPC for 99%+ of clicks/keys.
+      if isFrontGemini, let geoWin = geometryCandidate ?? primaryWindowForBgSweep.map({ ($0.window, nil, false) }) {
+        if let wf = AXSupport.axFrame(geoWin.window) {
+          let sendFrame = geoWin.sendButton.flatMap { AXSupport.axFrame($0) }
+          let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: geoWin.window)
+          let activeConvId: String?
+          switch activeView {
+          case .conversation(let cid):
+            activeConvId = cid
+          case .newChat, .connectors, .unknown:
+            activeConvId = nil
+          }
+          let needsInj = preregisterStore.needsInjection(conversationId: activeConvId)
+          sendInterceptor.updateGeometryCache(
+            SendButtonGeometryCache(
+              pid: pid,
+              windowFrame: wf,
+              sendButtonFrame: sendFrame,
+              sendButtonEnabled: geoWin.sendButtonEnabled,
+              activeConvId: activeConvId,
+              needsInjectionForActiveConv: needsInj,
+              updatedAt: CFAbsoluteTimeGetCurrent()
+            )
+          )
         }
       }
 
@@ -448,14 +743,21 @@ final class ApproverEngine {
          autoApproveEnabled,
          !anyWindowClicked,
          !ApproverEngine.externalUiBusy,
-         now.timeIntervalSince(lastBgSweep) >= 1.8,
          let primary = primaryWindowForBgSweep {
-        lastBgSweep = now
-        sweepBackgroundAttentionConversations(
-          pid: pid,
-          window: primary.window,
-          activeComposer: primary.composer
-        )
+        stateLock.lock()
+        let dueForBgSweep = now.timeIntervalSince(lastBgSweep) >= 1.8
+        if dueForBgSweep {
+          lastBgSweep = now
+        }
+        stateLock.unlock()
+        if dueForBgSweep {
+          sweepBackgroundAttentionConversations(
+            pid: pid,
+            window: primary.window,
+            activeComposer: primary.composer,
+            geminiInForeground: isFrontGemini
+          )
+        }
       }
     }
     heartbeat.beat()
@@ -470,13 +772,25 @@ final class ApproverEngine {
     timeBudget: TimeInterval,
     allowPrefill: Bool,
     logTag: String?
-  ) -> (clicked: Bool, composer: AXUIElement?) {
+  ) -> WindowScanOutcome {
     var visited = 0
     var allowCandidates = 0
     var clicked = false
     var skippedCooldown = false
     var foundComposer: (el: AXUIElement, desc: String)? = nil
+    var foundSendButton: AXUIElement? = nil
+    var foundSendButtonEnabled = false
     let scanStart = Date()
+
+    // Classification signals collected in the exact same single tree walk (zero extra AX traversal).
+    var visibleTextCount = 0
+    var hasProgressIndicator = false
+    var humanInputTextHit: String? = nil
+    var firstQuestionText: String? = nil
+    var hasRadioGroup = false
+    var choiceControlCount = 0
+    var hasChoiceSkipButton = false
+    var hasChoiceSubmitButton = false
 
     struct FallbackCandidate {
       let btn: AXUIElement
@@ -489,24 +803,38 @@ final class ApproverEngine {
     var fallback: FallbackCandidate? = nil
 
     func isInCooldown(_ key: String, bareLabel: Bool) -> Bool {
+      stateLock.lock()
+      defer { stateLock.unlock() }
       guard let entry = recentClicks[key] else { return false }
       let cooldown: TimeInterval = (bareLabel && entry.streak >= 2) ? 60.0 : 1.5
       return now.timeIntervalSince(entry.date) < cooldown
     }
 
-    func recordClick(_ key: String) {
+    func recordClick(_ key: String) -> Int {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      let nextStreak: Int
       if let prev = recentClicks[key], now.timeIntervalSince(prev.date) < 6.0 {
-        recentClicks[key] = (now, prev.streak + 1)
+        nextStreak = prev.streak + 1
       } else {
-        recentClicks[key] = (now, 1)
+        nextStreak = 1
       }
+      recentClicks[key] = (now, nextStreak)
+      approvedCount += 1
+      return approvedCount
+    }
+
+    func clickStreak(_ key: String) -> Int {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return recentClicks[key]?.streak ?? 1
     }
 
     let prefixTag = logTag.map { "[\($0)] " } ?? ""
 
     func scanWindow(_ el: AXUIElement, _ depth: Int) {
       if visited >= nodeBudget || depth > 28 { return }
-      if !autoApproveEnabled && foundComposer != nil { return }
+      if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil { return }
       if clicked && (!allowPrefill || !autoPrefillEnabled || foundComposer != nil) { return }
       if visited > 0 && visited % 15 == 0 {
         heartbeat.beat()
@@ -516,12 +844,50 @@ final class ApproverEngine {
       guard let node = fetchScanNode(el) else { return }
       if depth > 0 && shouldPruneSubtree(node) { return }
 
+      // Capture send_button geometry handle for SendButtonGeometryCache.
+      if foundSendButton == nil && node.identifier == "send_button" {
+        foundSendButton = el
+        foundSendButtonEnabled = node.enabled
+      }
+
       if foundComposer == nil, node.role == (kAXTextAreaRole as String), isComposerDescription(node.description) {
         foundComposer = (el, node.description)
-        if !autoApproveEnabled { return }
+        if !autoApproveEnabled && foundSendButton != nil { return }
+      }
+
+      // Collect attention page classification signals (zero extra IPC).
+      if node.role == "AXProgressIndicator" {
+        hasProgressIndicator = true
+      } else if node.role == "AXRadioGroup" {
+        hasRadioGroup = true
+      } else if node.role == (kAXRadioButtonRole as String) || node.role == (kAXCheckBoxRole as String) {
+        choiceControlCount += 1
       }
 
       let texts = node.texts
+      if !texts.isEmpty {
+        if node.role != (kAXTextAreaRole as String) {
+          visibleTextCount += 1
+        }
+        if node.role == (kAXButtonRole as String) && node.identifier != "send_button" {
+          for t in texts {
+            if isChoiceSkipLabel(t) { hasChoiceSkipButton = true }
+            if isChoiceSubmitLabel(t) { hasChoiceSubmitButton = true }
+          }
+        }
+        for t in texts {
+          if humanInputTextHit == nil && isHumanInputWaitingText(t) {
+            humanInputTextHit = t
+          }
+          if !hasProgressIndicator && isHydrationLoadingText(t) {
+            hasProgressIndicator = true
+          }
+          if firstQuestionText == nil && t.count >= 4 && node.role != (kAXTextAreaRole as String) {
+            firstQuestionText = t
+          }
+        }
+      }
+
       if autoApproveEnabled, !clicked, node.enabled, !texts.isEmpty,
          let allowLabel = matchedAllowLabel(el, role: node.role, texts: texts)
       {
@@ -542,12 +908,11 @@ final class ApproverEngine {
           } else if isAlways || isShortcut {
             let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
             if err == .success {
-              recordClick(dedupeKey)
-              approvedCount += 1
+              let countNow = recordClick(dedupeKey)
               clicked = true
               let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
               fputs(
-                "[\(ts())] [\(approvedCount)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
                 stderr
               )
               return
@@ -571,13 +936,12 @@ final class ApproverEngine {
         return
       }
 
-      // Skip fetching children for leaf roles or when budget is exhausted.
       if visited >= nodeBudget || node.role == (kAXStaticTextRole as String) || node.role == (kAXImageRole as String) {
         return
       }
       for child in fetchScanChildren(el).reversed() {
         if visited >= nodeBudget { return }
-        if !autoApproveEnabled && foundComposer != nil { return }
+        if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil { return }
         if clicked && (!allowPrefill || !autoPrefillEnabled || foundComposer != nil) { return }
         scanWindow(child, depth + 1)
       }
@@ -594,14 +958,13 @@ final class ApproverEngine {
       if !isInCooldown(dedupeKey, bareLabel: true) {
         let err = AXUIElementPerformAction(fb.btn, kAXPressAction as CFString)
         if err == .success {
-          recordClick(dedupeKey)
-          approvedCount += 1
+          let countNow = recordClick(dedupeKey)
           clicked = true
           let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
-          let streak = recentClicks[dedupeKey]?.streak ?? 1
+          let streak = clickStreak(dedupeKey)
           let backoffNote = streak >= 2 ? " backoff=60s" : ""
           fputs(
-            "[\(ts())] [\(approvedCount)] \(prefixTag)approved pid=\(pid) title=[\(fb.title.prefix(80))] btn=[\(fb.label.prefix(40))] detail=\(fb.detail) cancel=\(fb.cancel) nodes=\(fb.nodes) ms=\(elapsedMs) err=0\(backoffNote)\n",
+            "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(fb.title.prefix(80))] btn=[\(fb.label.prefix(40))] detail=\(fb.detail) cancel=\(fb.cancel) nodes=\(fb.nodes) ms=\(elapsedMs) err=0\(backoffNote)\n",
             stderr
           )
         } else {
@@ -613,32 +976,50 @@ final class ApproverEngine {
       }
     }
 
-    if autoApproveEnabled && !clicked && !skippedCooldown && allowCandidates > 0 && now.timeIntervalSince(lastPendingLog) > 5 {
-      lastPendingLog = now
-      let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
-      fputs(
-        "[\(ts())] [pending] \(prefixTag)pid=\(pid) allowCandidates=\(allowCandidates) nodes=\(visited) ms=\(elapsedMs)\n",
-        stderr
-      )
+    if autoApproveEnabled && !clicked && !skippedCooldown && allowCandidates > 0 {
+      stateLock.lock()
+      let shouldLogPending = now.timeIntervalSince(lastPendingLog) > 5
+      if shouldLogPending { lastPendingLog = now }
+      stateLock.unlock()
+      if shouldLogPending {
+        let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+        fputs(
+          "[\(ts())] [pending] \(prefixTag)pid=\(pid) allowCandidates=\(allowCandidates) nodes=\(visited) ms=\(elapsedMs)\n",
+          stderr
+        )
+      }
     }
 
-    return (clicked, foundComposer?.el)
+    let classification: AttentionPageClassification
+    if clicked {
+      classification = .approved
+    } else if humanInputTextHit != nil || hasRadioGroup || choiceControlCount >= 2 || (hasChoiceSkipButton && hasChoiceSubmitButton) {
+      let rawSig = (humanInputTextHit ?? firstQuestionText ?? "choice-card")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      classification = .humanInputRequired(signature: String(rawSig.prefix(60)))
+    } else if hasProgressIndicator || (visibleTextCount < 3 && foundComposer == nil) {
+      classification = .hydratingOrEmpty
+    } else {
+      classification = .renderedNoConsent
+    }
+
+    return WindowScanOutcome(
+      clicked: clicked,
+      composer: foundComposer?.el,
+      sendButton: foundSendButton,
+      sendButtonEnabled: foundSendButtonEnabled,
+      classification: classification
+    )
   }
 
-  /// Background millisecond-level sweep:
-  /// Scans Gemini's sidebar for non-active conversations marked "需要注意" / "needs attention",
-  /// switches purely in the background via AXPress (never activates/steals foreground), approves
-  /// any matching consent card (preferring "Always allow"), and immediately switches back to the
-  /// user's original conversation or New Chat view.
+  /// Background millisecond-level sweep with single-conversation parking & edge-triggered unpark.
   private func sweepBackgroundAttentionConversations(
     pid: pid_t,
     window: AXUIElement,
-    activeComposer: AXUIElement?
+    activeComposer: AXUIElement?,
+    geminiInForeground: Bool
   ) {
-    // Never interrupt while user is actively typing a non-default draft in frontmost Gemini,
-    // and never bypass draft protection when Gemini is frontmost but composer wasn't found.
-    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    let geminiInForeground = (frontPid == pid)
     if geminiInForeground {
       guard let composer = activeComposer else { return }
       let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -649,141 +1030,255 @@ final class ApproverEngine {
     }
 
     let now = Date()
-    var candidates = AXSupport.findNeedsAttentionBackgroundConversations(
-      in: window,
-      cooldowns: bgConvCooldown,
-      now: now
-    )
+    var sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+
+    // Edge-triggered unpark: ONLY when a tracked conv_id is currently VISIBLE in the sidebar
+    // AND no longer carries a "needs attention" badge (never unpark merely because it scrolled offscreen).
+    stateLock.lock()
+    var unparkedIds: [String] = []
+    for cid in Array(bgAttentionState.keys) {
+      if sidebarSnap.visibleIds.contains(cid) && !sidebarSnap.attentionIds.contains(cid) {
+        bgAttentionState.removeValue(forKey: cid)
+        unparkedIds.append(cid)
+      }
+    }
+    stateLock.unlock()
+    for cid in unparkedIds {
+      fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=badge_cleared\n", stderr)
+    }
+    if let selectedCid = sidebarSnap.selectedId {
+      unparkConversationOnUserInteraction(selectedCid, reason: "user_viewed")
+    }
+
     // If a fresh remote approval hint is active and Gemini is in the background, silently scroll
     // the sidebar to top once in case the user previously scrolled down past recent cloud chats.
-    if candidates.isEmpty, now < activeRemoteHintUntil, !geminiInForeground {
+    var eligible = filterEligibleAttentionCandidates(
+      sidebarSnap.attentionItems,
+      now: now,
+      geminiInForeground: geminiInForeground
+    )
+    if eligible.isEmpty, now < activeRemoteHintUntil, !geminiInForeground {
       AXSupport.scrollSidebarOutlineToTopSilently(window: window)
-      candidates = AXSupport.findNeedsAttentionBackgroundConversations(
-        in: window,
-        cooldowns: bgConvCooldown,
-        now: now
+      sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+      eligible = filterEligibleAttentionCandidates(
+        sidebarSnap.attentionItems,
+        now: now,
+        geminiInForeground: geminiInForeground
       )
     }
-    guard !candidates.isEmpty else { return }
+    guard !eligible.isEmpty else { return }
 
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    // Only sweep when we know how to reliably restore the user's current view (never strand from .unknown/.connectors).
     switch savedView {
-    case .conversation, .newChat:
+    case .conversation(let activeCid):
+      // If the user is actively viewing a previously parked conversation, clear its park state.
+      unparkConversationOnUserInteraction(activeCid, reason: "user_viewed")
+    case .newChat:
       break
     case .connectors, .unknown:
       return
     }
 
-    isSweepingBg = true
-    pendingScans.removeValue(forKey: pid)?.cancel()
-    // Keep foreground sweeps ultra-brief (1 conv, 0.9s max); allow longer 2.8s hydration only in background.
-    let batch = Array(candidates.prefix(geminiInForeground ? 1 : 3))
-    let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
-    let existingMissStreaks = bgConvMissStreak
+    stateLock.lock()
+    _isSweepingBg = true
+    let pending = pendingScans.removeValue(forKey: pid)
+    let stateSnapshot = bgAttentionState
+    stateLock.unlock()
+    pending?.cancel()
 
-    // Run blocking poll/restore loop off the main RunLoop so CGEventTap and menu bar UI stay responsive.
+    let batch = Array(eligible.prefix(geminiInForeground ? 1 : 3))
+    let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
+
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
-      // Hold cross-process UiAutomationLock for the entire switch/approve/restore sequence so external
-      // CLI commands (`agent-dispatch`/`agent-send`/`agent-delete`/`sync-remote-mcp`) never race us.
-      let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25)
-      if !acquiredLock {
-        DispatchQueue.main.async {
+      autoreleasepool {
+        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25)
+        if !acquiredLock {
+          self.stateLock.lock()
           self.lastBgSweep = Date()
-          self.isSweepingBg = false
+          self._isSweepingBg = false
+          self.stateLock.unlock()
+          return
         }
-        return
-      }
 
-      var switchedAny = false
-      var cooldownUpdates: [String: Date] = [:]
-      var streakUpdates: [String: Int] = [:]
+        var switchedAny = false
+        var phaseUpdates: [String: BgAttentionPhase] = [:]
 
-      defer {
-        if switchedAny {
-          self.heartbeat.beat()
-          AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
-          fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
-        }
-        UiAutomationLock.shared.release()
-        let doneAt = Date()
-        DispatchQueue.main.async {
-          for (cid, until) in cooldownUpdates {
-            self.bgConvCooldown[cid] = until
+        defer {
+          if switchedAny {
+            self.heartbeat.beat()
+            AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+            fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
           }
-          for (cid, streak) in streakUpdates {
-            if streak <= 0 {
-              self.bgConvMissStreak.removeValue(forKey: cid)
-            } else {
-              self.bgConvMissStreak[cid] = (streak, doneAt)
-            }
+          UiAutomationLock.shared.release()
+          let doneAt = Date()
+          self.stateLock.lock()
+          for (cid, phase) in phaseUpdates {
+            self.bgAttentionState[cid] = phase
           }
-          self.pendingScans.removeValue(forKey: pid)?.cancel()
+          let pendingAfter = self.pendingScans.removeValue(forKey: pid)
           self.lastBgSweep = doneAt
-          self.isSweepingBg = false
+          self._isSweepingBg = false
+          self.stateLock.unlock()
+          pendingAfter?.cancel()
         }
-      }
 
-      for item in batch {
-        self.heartbeat.beat()
-        if !self.autoApproveEnabled { break }
-
-        let t0 = Date()
-        let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
-        // SwiftUI sidebar buttons frequently return spurious -25200 (failure) or -25205 (unsupported)
-        // even when the conversation actually switched; only abort on fatal/invalid element errors.
-        if pressErr != .success && pressErr.rawValue != -25205 && pressErr.rawValue != -25200 {
-          cooldownUpdates[item.id] = Date().addingTimeInterval(10.0)
-          fputs("[\(ts())] [bg-skip] conv=\(item.id) press_err=\(pressErr.rawValue)\n", stderr)
-          continue
-        }
-        switchedAny = true
-
-        // Poll rapidly at first (70ms), then slightly slower (110ms) up to pollTimeout so cloud/mobile
-        // conversations that take 1.2-2.5s to hydrate their consent card are approved on the first pass.
-        var approved = false
-        let pollDeadline = Date().addingTimeInterval(pollTimeout)
-        let fastPhaseEnd = Date().addingTimeInterval(0.7)
-        while Date() < pollDeadline {
-          usleep(Date() < fastPhaseEnd ? 70_000 : 110_000)
+        for item in batch {
           self.heartbeat.beat()
           if !self.autoApproveEnabled { break }
-          let res = self.scanAndApproveWindow(
-            pid: pid,
-            winIdx: 0,
-            window: window,
-            now: Date(),
-            nodeBudget: 220,
-            timeBudget: 0.35,
-            allowPrefill: false,
-            logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))"
-          )
-          if res.clicked {
-            approved = true
-            usleep(120_000)
+
+          let t0 = Date()
+          let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+          if pressErr != .success && pressErr.rawValue != -25205 && pressErr.rawValue != -25200 {
+            phaseUpdates[item.id] = .hydrating(streak: 1, nextRetryAt: Date().addingTimeInterval(10.0))
+            fputs("[\(ts())] [bg-skip] conv=\(item.id) press_err=\(pressErr.rawValue)\n", stderr)
+            continue
+          }
+          switchedAny = true
+
+          var approved = false
+          var lastClassification: AttentionPageClassification = .hydratingOrEmpty
+          var renderedNoConsentStreak = 0
+          var humanInputStreak = 0
+          let pollDeadline = Date().addingTimeInterval(pollTimeout)
+          let fastPhaseEnd = Date().addingTimeInterval(0.7)
+          let minRenderedWindow: TimeInterval = geminiInForeground ? 0.5 : 1.2
+          let minHumanInputWindow: TimeInterval = 0.35
+
+          while Date() < pollDeadline {
+            usleep(Date() < fastPhaseEnd ? 70_000 : 110_000)
+            self.heartbeat.beat()
+            if !self.autoApproveEnabled { break }
+
+            let res: WindowScanOutcome = autoreleasepool {
+              self.scanAndApproveWindow(
+                pid: pid,
+                winIdx: 0,
+                window: window,
+                now: Date(),
+                nodeBudget: 220,
+                timeBudget: 0.35,
+                allowPrefill: false,
+                logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))"
+              )
+            }
+
+            if res.clicked {
+              approved = true
+              lastClassification = .approved
+              usleep(120_000)
+              break
+            }
+
+            lastClassification = res.classification
+            switch res.classification {
+            case .approved:
+              approved = true
+            case .humanInputRequired:
+              renderedNoConsentStreak = 0
+              humanInputStreak += 1
+              // Require >= 350ms observation window AND 2 consecutive hits so hydrating cloud consent cards
+              // or stale pre-switch frames never trigger a false 30-minute park.
+              if humanInputStreak >= 2 && Date().timeIntervalSince(t0) >= minHumanInputWindow {
+                break
+              }
+              continue
+            case .renderedNoConsent:
+              humanInputStreak = 0
+              renderedNoConsentStreak += 1
+              if renderedNoConsentStreak >= 2 && Date().timeIntervalSince(t0) >= minRenderedWindow {
+                break
+              }
+              continue
+            case .hydratingOrEmpty:
+              humanInputStreak = 0
+              renderedNoConsentStreak = 0
+              continue
+            }
             break
           }
-        }
 
-        let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
-        if approved {
-          // Short cooldown while Gemini clears the sidebar "needs attention" badge asynchronously.
-          cooldownUpdates[item.id] = Date().addingTimeInterval(4.0)
-          streakUpdates[item.id] = 0
-        } else {
-          // Progressive backoff (5s -> 12s -> 30s) so slow cloud card hydration retries quickly
-          // without thrashing normal non-approval user questions.
-          let nextStreak = (existingMissStreaks[item.id]?.streak ?? 0) + 1
-          let backoffSec: TimeInterval = nextStreak == 1 ? 5.0 : (nextStreak == 2 ? 12.0 : 30.0)
-          cooldownUpdates[item.id] = Date().addingTimeInterval(backoffSec)
-          streakUpdates[item.id] = nextStreak
-          fputs(
-            "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=no_consent_card ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",
-            stderr
-          )
+          let doneItemAt = Date()
+          let elapsedMs = Int(doneItemAt.timeIntervalSince(t0) * 1000)
+          if approved {
+            phaseUpdates[item.id] = .approvedCooldown(until: doneItemAt.addingTimeInterval(4.0))
+          } else {
+            switch lastClassification {
+            case .humanInputRequired(let sig) where humanInputStreak >= 2 && doneItemAt.timeIntervalSince(t0) >= minHumanInputWindow:
+              let parkSec: TimeInterval = 1800.0
+              phaseUpdates[item.id] = .parkedHumanInput(
+                signature: sig,
+                parkedAt: doneItemAt,
+                nextProbeAt: doneItemAt.addingTimeInterval(parkSec)
+              )
+              fputs(
+                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_parked sig=[\(sig)] ms=\(elapsedMs) cooldown=\(Int(parkSec))s\n",
+                stderr
+              )
+            case .hydratingOrEmpty:
+              let prevStreak: Int
+              if case .hydrating(let s, _) = stateSnapshot[item.id] {
+                prevStreak = s
+              } else {
+                prevStreak = 0
+              }
+              let nextStreak = prevStreak + 1
+              let backoffSec: TimeInterval = nextStreak == 1 ? 4.0 : (nextStreak == 2 ? 10.0 : (nextStreak == 3 ? 25.0 : 300.0))
+              phaseUpdates[item.id] = .hydrating(
+                streak: nextStreak,
+                nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
+              )
+              fputs(
+                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=hydrating ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",
+                stderr
+              )
+            case .humanInputRequired, .renderedNoConsent, .approved:
+              let prevStreak: Int
+              if case .renderedBackoff(let s, _) = stateSnapshot[item.id] {
+                prevStreak = s
+              } else {
+                prevStreak = 0
+              }
+              let nextStreak = prevStreak + 1
+              let backoffSec: TimeInterval = nextStreak == 1 ? 8.0 : (nextStreak == 2 ? 300.0 : (nextStreak == 3 ? 900.0 : 1800.0))
+              phaseUpdates[item.id] = .renderedBackoff(
+                streak: nextStreak,
+                nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
+              )
+              fputs(
+                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=rendered_no_consent ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",
+                stderr
+              )
+            }
+          }
         }
       }
+    }
+  }
+
+  private func filterEligibleAttentionCandidates(
+    _ items: [AttentionConversationItem],
+    now: Date,
+    geminiInForeground: Bool
+  ) -> [AttentionConversationItem] {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return items.filter { item in
+      guard let phase = bgAttentionState[item.id] else {
+        // Brand-new red flag: always eligible (even when Gemini is in foreground).
+        return true
+      }
+      if now < phase.nextEligibleAt {
+        return false
+      }
+      if geminiInForeground {
+        // When Gemini is in foreground, ONLY allow brand-new red flags or hydrating (streak <= 1).
+        if case .hydrating(let streak, _) = phase, streak <= 1 {
+          return true
+        }
+        return false
+      }
+      return true
     }
   }
 }

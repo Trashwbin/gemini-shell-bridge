@@ -30,7 +30,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config, mcp_core  # noqa: E402
+from src import audit_log, config, mcp_core  # noqa: E402
 from src.terminal_manager import get_process_identity  # noqa: E402
 
 MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
@@ -56,13 +56,7 @@ PROXY_ENV_KEYS = (
 
 
 def log(msg: str) -> None:
-    try:
-        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        config.rotate_log(config.REMOTE_LOG)
-        with open(config.REMOTE_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-    except Exception:
-        pass
+    audit_log.write_diag_log(config.REMOTE_LOG, msg)
 
 
 def generate_secret() -> str:
@@ -287,6 +281,9 @@ def _load_icon_assets() -> tuple[bytes | None, bytes | None]:
 class RemoteMcpRuntime:
     """Holds runtime state shared across HTTP handler threads."""
 
+    AUTH_FAIL_MAX_BUCKETS = 1024
+    AUTH_FAIL_MAX_EVENTS_PER_MIN = 30
+
     def __init__(
         self,
         *,
@@ -305,6 +302,60 @@ class RemoteMcpRuntime:
         self._hint_lock = threading.Lock()
         self._last_tools_call_mono = 0.0
         self._hint_timers: list[threading.Timer] = []
+        self._sessions_lock = threading.Lock()
+        self._session_clients: dict[str, str] = {}
+        self._auth_fail_lock = threading.Lock()
+        self._auth_fail_buckets: dict[tuple[str, int], int] = {}
+        self._auth_fail_global_bucket: int = -1
+        self._auth_fail_global_emitted: int = 0
+
+    def set_session_client(self, session_id: str, client_name: str) -> None:
+        if not session_id or not client_name:
+            return
+        with self._sessions_lock:
+            if len(self._session_clients) >= 512 and session_id not in self._session_clients:
+                oldest_key = next(iter(self._session_clients))
+                self._session_clients.pop(oldest_key, None)
+            self._session_clients[session_id] = client_name[:128]
+
+    def get_session_client(self, session_id: str) -> str | None:
+        with self._sessions_lock:
+            return self._session_clients.get(session_id)
+
+    def record_auth_fail(self, remote_ip: str, method: str) -> None:
+        ip = (remote_ip or "unknown")[:64]
+        bucket = int(time.time() // 60)
+        key = (ip, bucket)
+        emit_count: int | None = None
+        with self._auth_fail_lock:
+            if len(self._auth_fail_buckets) > 256:
+                stale = [k for k in self._auth_fail_buckets if k[1] < bucket - 2]
+                for k in stale:
+                    self._auth_fail_buckets.pop(k, None)
+            if key not in self._auth_fail_buckets and len(self._auth_fail_buckets) >= self.AUTH_FAIL_MAX_BUCKETS:
+                oldest_key = next(iter(self._auth_fail_buckets))
+                self._auth_fail_buckets.pop(oldest_key, None)
+            cnt = self._auth_fail_buckets.get(key, 0) + 1
+            self._auth_fail_buckets[key] = cnt
+            if bucket != self._auth_fail_global_bucket:
+                self._auth_fail_global_bucket = bucket
+                self._auth_fail_global_emitted = 0
+            if (
+                (cnt in (1, 5, 20) or (cnt % 100 == 0))
+                and self._auth_fail_global_emitted < self.AUTH_FAIL_MAX_EVENTS_PER_MIN
+            ):
+                self._auth_fail_global_emitted += 1
+                emit_count = cnt
+        if emit_count is not None:
+            audit_log.write_audit_event(
+                "gateway.auth_fail",
+                transport="remote",
+                remoteIp=ip,
+                method=str(method or "?")[:16],
+                count=emit_count,
+                gatewayPid=os.getpid(),
+                extra_secrets=(self.secret,),
+            )
 
     def _cancel_hint_timers_locked(self) -> None:
         for t in self._hint_timers:
@@ -413,9 +464,12 @@ def _summarize_tool_call(params: dict) -> str:
     if not isinstance(args, dict):
         return f"tools/call {name}"
     if name == "shell.exec":
-        cmd = str(args.get("command") or "")
+        cmd = audit_log.redact_text(audit_log.collapse_ws(str(args.get("command") or "")))
         argv = args.get("args")
-        preview_args = argv[:2] if isinstance(argv, list) else []
+        preview_args = [
+            item[:80]
+            for item in audit_log.redact_argv(argv[:2] if isinstance(argv, list) else [])
+        ]
         summary = f"tools/call shell.exec {cmd} {preview_args}"
         return summary[:160] + ("..." if len(summary) > 160 else "")
     if name == "shell.write":
@@ -500,6 +554,18 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
             if len(raw) != content_length:
                 return None, 400, "truncated body"
             return raw, 200, ""
+
+        def _extract_remote_ip(self) -> str:
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+            if cf_ip:
+                return audit_log.collapse_ws(cf_ip)[:64]
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                first = xff.split(",", 1)[0].strip()
+                if first:
+                    return audit_log.collapse_ws(first)[:64]
+            addr = self.client_address[0] if getattr(self, "client_address", None) else ""
+            return str(addr or "")[:64]
 
         def _session_header(self) -> dict[str, str]:
             incoming = (self.headers.get("Mcp-Session-Id") or "").strip()
@@ -598,16 +664,19 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
             if runtime.matches_mcp_path(self.path):
                 self._send_empty(405, {"Allow": "POST, DELETE, OPTIONS"})
                 return
+            runtime.record_auth_fail(self._extract_remote_ip(), "GET")
             self._send_json(404, {"error": "not_found"})
 
         def do_DELETE(self) -> None:
             if runtime.matches_mcp_path(self.path):
                 self._send_empty(200)
                 return
+            runtime.record_auth_fail(self._extract_remote_ip(), "DELETE")
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
             if not runtime.matches_mcp_path(self.path):
+                runtime.record_auth_fail(self._extract_remote_ip(), "POST")
                 self._send_json(404, {"error": "not_found"})
                 return
 
@@ -649,16 +718,34 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
                 self._send_empty(202, sess_hdr)
                 return
 
+            sess_id = sess_hdr["Mcp-Session-Id"]
+            remote_ip = self._extract_remote_ip()
+
             if method == "initialize":
                 client_ver = params.get("protocolVersion")
                 client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+                client_name = str(client_info.get("name") or "").strip()
+                client_info_ver = str(client_info.get("version") or "").strip()
+                if client_name:
+                    runtime.set_session_client(sess_id, client_name)
                 runtime.audit(
-                    f"initialize client={client_info.get('name', '?')} ver={client_ver or 'default'}"
+                    f"initialize client={client_name or '?'} ver={client_ver or 'default'}"
                 )
                 result = mcp_core.build_initialize_result(
                     transport="remote",
                     client_protocol_version=client_ver if isinstance(client_ver, str) else None,
                     icons=runtime.build_icons(),
+                )
+                audit_log.write_audit_event(
+                    "mcp.init",
+                    transport="remote",
+                    client=client_name or None,
+                    clientVer=client_info_ver or None,
+                    protocolVer=result.get("protocolVersion"),
+                    mcpSessionId=sess_id,
+                    gatewayPid=os.getpid(),
+                    remoteIp=remote_ip or None,
+                    extra_secrets=(runtime.secret,),
                 )
                 self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": result}, sess_hdr)
                 return
@@ -679,11 +766,19 @@ def make_handler(runtime: RemoteMcpRuntime) -> type[BaseHTTPRequestHandler]:
                 summary = _summarize_tool_call(params)
                 t0 = time.monotonic()
                 try:
+                    req_meta = {
+                        "transport": "remote",
+                        "client": runtime.get_session_client(sess_id),
+                        "gatewayPid": os.getpid(),
+                        "mcpSessionId": sess_id,
+                        "remoteIp": remote_ip or None,
+                    }
                     result = mcp_core.execute_tool_call(
                         mid,
                         params,
                         transport="remote",
                         call_fn=runtime.call_helper,
+                        meta=req_meta,
                     )
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     runtime.audit(f"{summary} -> ok={not result.get('isError')} ({elapsed_ms}ms)")
@@ -1031,6 +1126,11 @@ def main(argv: list[str] | None = None) -> int:
     if not secret:
         print("error: remote secret is required (via GSB_REMOTE_SECRET or --secret)", file=sys.stderr)
         return 2
+
+    try:
+        audit_log.harden_log_permissions(config.LOG_DIR)
+    except Exception:
+        pass
 
     origin = normalize_public_origin(args.url) if args.url else ""
     return run_gateway(

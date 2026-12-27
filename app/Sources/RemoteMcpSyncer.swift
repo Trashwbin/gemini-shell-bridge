@@ -79,7 +79,7 @@ enum RemoteMcpSyncer {
     pid: pid_t,
     geminiApp: NSRunningApplication
   ) {
-    guard let outline = AXSupport.findFirst(in: window, maxNodes: 300, matching: { AXSupport.axRole($0) == "AXOutline" }) else {
+    guard let outline = AXSupport.findSidebarOutline(in: window) else {
       return
     }
     AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
@@ -379,6 +379,8 @@ enum RemoteMcpSyncer {
 
     for _ in 0..<10 {
       if Date() >= deadline { break }
+      var shouldStop = false
+      autoreleasepool {
       scrollConnectorsToBottom(window: mainWin, pid: geminiPid, geminiApp: geminiApp, serverName: serverName)
 
       let matchingRows = AXSupport.findAll(in: mainWin, maxNodes: 800) { el in
@@ -388,14 +390,17 @@ enum RemoteMcpSyncer {
         if inspectedIds.contains(id) { return false }
         return AXSupport.axLabel(el) == serverName
       }
-      guard let row = matchingRows.first else { break }
+      guard let row = matchingRows.first else {
+        shouldStop = true
+        return
+      }
       let rowId = AXSupport.axId(row)
       _ = AXSupport.press(row)
 
       guard AXSupport.waitFor(timeout: 4.0, { AXSupport.findById("CustomizeAppDetails.MoreOptionsButton", in: mainWin) }) != nil else {
         inspectedIds.insert(rowId)
         _ = ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore)
-        continue
+        return
       }
 
       let currentUrl = extractDetailUrl(in: mainWin)
@@ -432,6 +437,8 @@ enum RemoteMcpSyncer {
           }
         }
       }
+      }
+      if shouldStop { break }
     }
     return removedCount
   }
@@ -441,6 +448,7 @@ enum RemoteMcpSyncer {
     serverName: String = "Gemini Shell Bridge Remote",
     timeoutSeconds: TimeInterval = 55.0
   ) -> RemoteMcpSyncResult {
+    return autoreleasepool {
     let targetUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard targetUrl.lowercased().hasPrefix("https://") else {
       return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "remote MCP URL must start with https://")
@@ -678,12 +686,14 @@ enum RemoteMcpSyncer {
       removed: removedCount,
       message: "synced \(serverName) to Gemini Mac & Web\(suffix)"
     )
+    }
   }
 
   /// Discover all cloud/remote custom MCP connector display names from Gemini's
   /// Customize -> Connected Apps page, cache them in McpPreregisterStore, and restore
   /// the user's original Gemini view and frontmost app.
   static func discoverRemoteMcps(timeoutSeconds: TimeInterval = 20.0) -> (ok: Bool, names: [String], message: String) {
+    return autoreleasepool {
     guard AXIsProcessTrusted() else {
       return (false, [], "Accessibility permission required to scan Gemini Connected Apps")
     }
@@ -760,9 +770,11 @@ enum RemoteMcpSyncer {
       let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
       for _ in 0..<5 {
         if Date() >= deadline { break }
-        AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 3)
-        usleep(160_000)
-        collectVisibleRemoteRows()
+        autoreleasepool {
+          AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 3)
+          usleep(160_000)
+          collectVisibleRemoteRows()
+        }
       }
     }
 
@@ -770,6 +782,7 @@ enum RemoteMcpSyncer {
     McpPreregisterStore.shared.setDiscoveredRemoteMcps(foundNames)
     McpPreregisterStore.shared.syncFingerprints(remoteFingerprints)
     return (true, foundNames, "发现 \(foundNames.count) 个远端 MCP")
+    }
   }
 }
 
@@ -809,6 +822,7 @@ func runSyncRemoteMcpMode(args: [String]) -> Never {
 
   var finalResult = RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "aborted")
   DispatchQueue.global(qos: .userInitiated).async {
+    autoreleasepool {
     finalResult = RemoteMcpSyncer.sync(
       targetUrl: url,
       serverName: serverName,
@@ -823,6 +837,7 @@ func runSyncRemoteMcpMode(args: [String]) -> Never {
       print("\(finalResult.status): \(finalResult.message)")
     } else {
       fputs("error: \(finalResult.message)\n", stderr)
+    }
     }
     DispatchQueue.main.async {
       NSApp.terminate(nil)

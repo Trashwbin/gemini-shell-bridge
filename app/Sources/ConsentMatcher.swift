@@ -25,7 +25,49 @@ func isConsentDetail(_ text: String) -> Bool {
   if text.isEmpty || text.count > 400 { return false }
   return text.contains("Command:") || text.contains("Args:") || text == "Details"
     || text == "详情" || text.contains("参数") || text.contains("命令")
-    || text.contains("正在等待输入") || text.contains("需要输入内容")
+}
+
+/// Semantic classification of a Gemini conversation page when probing a sidebar "needs attention" badge.
+enum AttentionPageClassification: Equatable {
+  case approved
+  case humanInputRequired(signature: String)
+  case hydratingOrEmpty
+  case renderedNoConsent
+}
+
+func isHumanInputWaitingText(_ text: String) -> Bool {
+  if text.isEmpty || text.count > 160 { return false }
+  let lower = text.lowercased()
+  return text.contains("正在等待输入")
+    || text.contains("需要输入内容")
+    || text.contains("需要您的输入")
+    || lower.contains("waiting for input")
+    || lower.contains("waiting for your input")
+}
+
+func isHydrationLoadingText(_ text: String) -> Bool {
+  if text.isEmpty || text.count > 120 { return false }
+  let lower = text.lowercased()
+  return text.contains("正在加载")
+    || text.contains("加载中")
+    || lower == "loading"
+    || lower.hasPrefix("loading...")
+    || lower.hasPrefix("loading…")
+    || lower == "connecting"
+    || lower.hasPrefix("connecting...")
+    || lower.hasPrefix("connecting…")
+}
+
+func isChoiceSkipLabel(_ text: String) -> Bool {
+  if text.isEmpty || text.count > 40 { return false }
+  let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  return lower == "跳过" || lower == "skip"
+}
+
+func isChoiceSubmitLabel(_ text: String) -> Bool {
+  if text.isEmpty || text.count > 40 { return false }
+  let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  return lower == "提交" || lower == "submit" || lower == "确认" || lower == "confirm"
 }
 
 let scanMetaAttrs: CFArray = [

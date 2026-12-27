@@ -85,7 +85,12 @@ HELPER_LOG = LOG_DIR / "helper.log"
 MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
 REMOTE_LOG = LOG_DIR / "remote.log"
+AUDIT_LOG = LOG_DIR / "audit.jsonl"
+_INITIAL_AUDIT_LOG = AUDIT_LOG
 MAX_LOG_BYTES = 5 * 1024 * 1024
+DIAG_LOG_BACKUPS = 3
+MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024
+AUDIT_LOG_BACKUPS = 5
 
 SHELL_TOOL_NAMES = ("shell.exec", "shell.write")
 
@@ -103,12 +108,17 @@ def resolve_pty_launcher() -> Path | None:
     return None
 
 
-def rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
-    """Rotate a log file to .old when it exceeds max_bytes."""
+def rotate_log(
+    path: Path,
+    max_bytes: int = MAX_LOG_BYTES,
+    backups: int = DIAG_LOG_BACKUPS,
+    compress: bool = False,
+) -> None:
+    """Rotate a log file with thread + flock locking across multiple generations."""
     try:
-        if path.exists() and path.stat().st_size > max_bytes:
-            old = path.with_suffix(path.suffix + ".old")
-            os.replace(path, old)
+        from src import audit_log
+
+        audit_log.rotate_file(path, max_bytes=max_bytes, backups=backups, compress=compress)
     except OSError:
         pass
 

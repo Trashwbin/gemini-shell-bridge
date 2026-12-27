@@ -126,12 +126,23 @@ def _tag_transport(payload: object, transport: str) -> object:
     return payload
 
 
+def _build_wire_meta(transport: str, meta: dict | None) -> dict:
+    out: dict = {"transport": transport}
+    if isinstance(meta, dict):
+        for k, v in meta.items():
+            if v is not None:
+                out[k] = v
+    out.setdefault("transport", transport)
+    return out
+
+
 def execute_tool_call(
     mid: object,
     params: dict,
     *,
     transport: str = "local",
     call_fn: Callable[..., dict] = call_helper,
+    meta: dict | None = None,
 ) -> dict:
     """Dispatch one MCP tools/call request to the shared host helper."""
     name = params.get("name")
@@ -152,9 +163,10 @@ def execute_tool_call(
             "isError": True,
         }
 
+    wire_meta = _build_wire_meta(transport, meta)
     content: list[dict] = []
     if name == "system.info":
-        res = call_fn({"id": str(mid or "1"), "op": "info"}, timeout=15.0)
+        res = call_fn({"id": str(mid or "1"), "op": "info", "_meta": wire_meta}, timeout=15.0)
         info_payload = _tag_transport(res.get("info", res), transport)
         content.append({
             "type": "text",
@@ -180,6 +192,7 @@ def execute_tool_call(
                 "cols": args.get("cols"),
                 "rows": args.get("rows"),
                 "maxOutputChars": args.get("maxOutputChars"),
+                "_meta": wire_meta,
             },
             timeout=sock_timeout,
         )
@@ -210,6 +223,7 @@ def execute_tool_call(
                 "maxOutputChars": args.get("maxOutputChars"),
                 "signal": args.get("signal"),
                 "resize": args.get("resize"),
+                "_meta": wire_meta,
             },
             timeout=sock_timeout,
         )

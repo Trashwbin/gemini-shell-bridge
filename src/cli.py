@@ -33,7 +33,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import agent_mcp, agent_runner, bridge_http, config, registrar  # noqa: E402
+from src import agent_mcp, agent_runner, audit_log, bridge_http, config, registrar  # noqa: E402
 
 AX_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 FDA_PREF_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -261,7 +261,7 @@ def wait_for_log_trust(offset: int, timeout: float) -> tuple[bool | None, int]:
 
 def require_approver_accessibility(wait_seconds: int = 120) -> bool:
     """Verify real Accessibility permission under launchd (avoids terminal TCC inheritance)."""
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
 
@@ -568,7 +568,11 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
         print("error: --rebuild is only supported from a source checkout (bundled .app is already prebuilt).", file=sys.stderr)
         return 2
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
+    try:
+        audit_log.harden_log_permissions(config.LOG_DIR)
+    except Exception:
+        pass
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     if not config.IS_BUNDLED_APP or not os.access(config.BRIDGE_ENTRYPOINT, os.X_OK):
         try:
@@ -746,7 +750,7 @@ def try_start_menubar_assistant() -> tuple[bool, bool]:
     """
     if not config.APP_BIN.exists() or not config.APPROVER_PLIST.exists():
         return False, False
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.APPROVER_LOG)
     offset = config.APPROVER_LOG.stat().st_size if config.APPROVER_LOG.exists() else 0
     try:
@@ -1351,10 +1355,14 @@ def _start_remote_gateway(
     if token:
         child_env["GSB_REMOTE_TUNNEL_TOKEN"] = token
 
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.REMOTE_LOG)
     boot_log = config.LOG_DIR / "remote-boot.log"
     boot_fd = os.open(str(boot_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(boot_fd, 0o600)
+    except OSError:
+        pass
     with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
         proc = subprocess.Popen(
             cmd,
@@ -1584,6 +1592,197 @@ def cmd_remote(args: argparse.Namespace) -> int:
     return rc
 
 
+def _follow_file(path: Path, on_line, *, poll_interval: float = 0.25) -> None:
+    """Tail-follow a log file across creation and inode rotation until KeyboardInterrupt."""
+    offset = 0
+    inode: int | None = None
+    if path.is_file() and not path.is_symlink():
+        try:
+            st = os.lstat(path)
+            inode = st.st_ino
+            offset = st.st_size
+        except OSError:
+            pass
+    try:
+        while True:
+            try:
+                if not path.is_file() or path.is_symlink():
+                    time.sleep(poll_interval)
+                    continue
+                st = os.lstat(path)
+                if inode is None or st.st_ino != inode or st.st_size < offset:
+                    inode = st.st_ino
+                    offset = 0
+                if st.st_size > offset:
+                    with open(path, "rb") as fp:
+                        fp.seek(offset)
+                        while True:
+                            pos_before = fp.tell()
+                            raw_bytes = fp.readline()
+                            if not raw_bytes:
+                                break
+                            if not raw_bytes.endswith(b"\n"):
+                                offset = pos_before
+                                break
+                            offset = fp.tell()
+                            on_line(raw_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+            except OSError:
+                pass
+            time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        return
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    source = str(getattr(args, "source", "audit") or "audit")
+    limit = max(1, int(getattr(args, "lines", 50) or 50))
+    follow = bool(getattr(args, "follow", False))
+    as_json = bool(getattr(args, "json_out", False))
+    show_stats = bool(getattr(args, "stats", False))
+    transport = getattr(args, "transport", None)
+    task_id = getattr(args, "task", None)
+    sid = getattr(args, "sid", None)
+    cwd = getattr(args, "cwd", None)
+    cmd_filter = getattr(args, "cmd", None)
+    failed = bool(getattr(args, "failed", False))
+    since_raw = getattr(args, "since", None)
+
+    since_ts: float | None = None
+    if since_raw:
+        try:
+            since_ts = audit_log.parse_since(since_raw)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if source != "audit":
+        audit_only_used = [
+            flag for flag, active in (
+                ("--stats", show_stats),
+                ("--json", as_json),
+                ("--since", bool(since_raw)),
+                ("--transport", bool(transport)),
+                ("--task", bool(task_id)),
+                ("--sid", bool(sid)),
+                ("--cwd", bool(cwd)),
+                ("--cmd", bool(cmd_filter)),
+                ("--failed", failed),
+            ) if active
+        ]
+        if audit_only_used:
+            flags_str = ", ".join(audit_only_used)
+            print(
+                f"error: {flags_str} can only be used with --source audit (got --source {source})",
+                file=sys.stderr,
+            )
+            return 2
+        source_map = {
+            "helper": config.HELPER_LOG,
+            "mcp": config.MCP_LOG,
+            "remote": config.REMOTE_LOG,
+            "approver": config.APPROVER_LOG,
+        }
+        target = source_map[source]
+        lines = audit_log.tail_text_lines(target, limit=limit)
+        if not lines and not follow:
+            print(f"no {source} log yet ({target})")
+            return 0
+        for line in lines:
+            print(line)
+        if follow:
+            _follow_file(target, lambda ln: print(ln, flush=True))
+        return 0
+
+    audit_path = audit_log.resolve_audit_log()
+    if show_stats:
+        records = audit_log.iter_audit_records(
+            audit_path,
+            since_ts=since_ts,
+            transport=transport,
+            task_id=task_id,
+            sid=sid,
+            cwd=cwd,
+            cmd=cmd_filter,
+            failed=failed,
+        )
+        stats = audit_log.compute_audit_stats(records)
+        if as_json:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
+        print(f"total     : {stats['total']} (failed={stats['failed']})")
+        if stats["byTransport"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byTransport"].items())
+            print(f"transport : {parts}")
+        if stats["byEvent"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byEvent"].items())
+            print(f"events    : {parts}")
+        if stats["byExit"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byExit"].items())
+            print(f"outcomes  : {parts}")
+        if stats["byCmd"]:
+            parts = ", ".join(f"{k}={v}" for k, v in stats["byCmd"].items())
+            print(f"top cmds  : {parts}")
+        if stats["slowest"]:
+            print("slowest   :")
+            for item in stats["slowest"]:
+                print(
+                    f"  {item.get('ms')}ms  {item.get('event')}  "
+                    f"sid={str(item.get('sessionId') or '')[:10]}  {item.get('cmd') or ''}"
+                )
+        return 0
+
+    records = audit_log.tail_audit_records(
+        audit_path,
+        limit=limit,
+        since_ts=since_ts,
+        transport=transport,
+        task_id=task_id,
+        sid=sid,
+        cwd=cwd,
+        cmd=cmd_filter,
+        failed=failed,
+    )
+    if not records and not follow:
+        if not audit_log.iter_log_files(audit_path):
+            print(f"no audit log yet ({audit_path})")
+        return 0
+
+    def _emit_rec(rec: dict) -> None:
+        if as_json:
+            print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")), flush=True)
+        else:
+            print(audit_log.format_audit_record_compact(rec), flush=True)
+
+    for rec in records:
+        _emit_rec(rec)
+
+    if follow:
+        def _on_live_line(raw_line: str) -> None:
+            text = raw_line.strip()
+            if not text:
+                return
+            try:
+                rec = json.loads(text)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(rec, dict):
+                return
+            if audit_log.matches_audit_filters(
+                rec,
+                since_ts=since_ts,
+                transport=transport,
+                task_id=task_id,
+                sid=sid,
+                cwd=cwd,
+                cmd=cmd_filter,
+                failed=failed,
+            ):
+                _emit_rec(rec)
+
+        _follow_file(audit_path, _on_live_line)
+    return 0
+
+
 def cmd_doctor() -> int:
     issues = 0
     print(f"{config.APP_NAME} v{config.APP_VERSION} doctor")
@@ -1651,6 +1850,19 @@ def cmd_doctor() -> int:
             f"  [INFO] accessibility: not yet verified under launchd for {config.APP_BUNDLE} "
             "(only required for --dangerously-skip-permissions or desktop control)"
         )
+    if config.LOG_DIR.exists() or config.LOG_DIR.is_symlink():
+        perm_ok, perm_issues = audit_log.inspect_log_permissions(config.LOG_DIR)
+        check(
+            "log permissions",
+            perm_ok,
+            (
+                f"{config.LOG_DIR} (0700 dir, 0600 files)"
+                if perm_ok
+                else f"{'; '.join(perm_issues[:4])} (fix: chmod 700 {config.LOG_DIR} && chmod 600 {config.LOG_DIR}/*)"
+            ),
+        )
+    else:
+        print(f"  [INFO] log permissions: log directory not created yet ({config.LOG_DIR})")
     return 0 if issues == 0 else 1
 
 
@@ -2093,6 +2305,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Show current runtime status.")
     p_status.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
+    p_logs = sub.add_parser("logs", help="Query structured MCP audit logs or component diagnostic logs.")
+    p_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of recent entries to display (default: 50).")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow live log updates.")
+    p_logs.add_argument("--transport", choices=["local", "remote", "direct"], default=None, help="Filter by transport.")
+    p_logs.add_argument("--task", default=None, help="Filter by gsb agent taskId.")
+    p_logs.add_argument("--sid", default=None, help="Filter by sessionId (exact or prefix).")
+    p_logs.add_argument("--cwd", default=None, help="Filter by working directory prefix/substring.")
+    p_logs.add_argument("--cmd", default=None, help="Filter by command or args substring.")
+    p_logs.add_argument("--failed", action="store_true", help="Show only failed/non-zero/signaled/timed_out events.")
+    p_logs.add_argument("--since", default=None, help="Time window (e.g. 30m, 2h, 1d, or ISO date/datetime).")
+    p_logs.add_argument("--stats", action="store_true", help="Show aggregated statistics.")
+    p_logs.add_argument("--json", dest="json_out", action="store_true", help="Emit raw JSONL or JSON stats.")
+    p_logs.add_argument(
+        "--source",
+        choices=["audit", "helper", "mcp", "remote", "approver"],
+        default="audit",
+        help="Log source (default: audit).",
+    )
     sub.add_parser("panel", help="Open the native GeminiShellBridge 3-tab preferences panel.")
     p_icli = sub.add_parser("install-cli", help="Symlink the companion 'gsb' CLI into ~/.local/bin (or --dir).")
     p_icli.add_argument("--dir", dest="cli_dir", default=None, help="Target bin directory (default: ~/.local/bin).")
@@ -2233,6 +2463,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(as_json=bool(getattr(args, "json_out", False)))
         if cmd == "doctor":
             return cmd_doctor()
+        if cmd == "logs":
+            return cmd_logs(args)
         if cmd == "panel":
             return cmd_panel()
         if cmd == "install-cli":

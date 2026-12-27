@@ -15,13 +15,14 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import sys
 import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src import config  # noqa: E402
+from src import audit_log, config  # noqa: E402
 from src.terminal_manager import (  # noqa: E402
     DEFAULT_COLS,
     DEFAULT_EXEC_YIELD_MS,
@@ -37,6 +38,9 @@ MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024
 MAX_CONCURRENT_CONNS = 64
 MEDIA_TTL_SECONDS = 24 * 3600
+MAX_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB total media quota
+SOL_LOCAL = 0
+LOCAL_PEERPID = 0x002
 
 MIME_TO_EXT = {
     "image/png": ".png",
@@ -51,25 +55,51 @@ LOG_LOCK = threading.Lock()
 
 
 def log(msg: str) -> None:
+    audit_log.write_diag_log(config.HELPER_LOG, msg)
+
+
+def get_peer_pid(conn: socket.socket) -> int | None:
+    """Read macOS AF_UNIX peer PID via LOCAL_PEERPID; return None on unsupported platforms/errors."""
     try:
-        with LOG_LOCK:
-            config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-            config.rotate_log(config.HELPER_LOG)
-            with open(config.HELPER_LOG, "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-    except Exception:
+        raw = conn.getsockopt(SOL_LOCAL, LOCAL_PEERPID, 4)
+        if len(raw) >= 4:
+            pid = struct.unpack("i", raw[:4])[0]
+            return pid if pid > 0 else None
+    except OSError:
         pass
+    return None
 
 
-def ensure_media_dir() -> Path:
+def ensure_media_dir(max_total_bytes: int = MAX_MEDIA_TOTAL_BYTES) -> Path:
     ensure_private_dir(config.MEDIA_TMP_ROOT)
     ensure_private_dir(config.MEDIA_TMP_DIR)
-    # Best-effort cleanup of stale temporary artifacts older than 24h.
+    # Best-effort cleanup of stale temporary artifacts older than 24h + LRU total byte quota.
     cutoff = time.time() - MEDIA_TTL_SECONDS
+    entries: list[tuple[float, int, Path]] = []
+    total_bytes = 0
     try:
         for entry in config.MEDIA_TMP_DIR.iterdir():
-            if not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
                 entry.unlink(missing_ok=True)
+                continue
+            total_bytes += st.st_size
+            entries.append((st.st_mtime, st.st_size, entry))
+        if total_bytes > max_total_bytes:
+            entries.sort(key=lambda item: item[0])
+            for _mtime, size, entry in entries:
+                if total_bytes <= max_total_bytes:
+                    break
+                try:
+                    entry.unlink(missing_ok=True)
+                    total_bytes -= size
+                except OSError:
+                    pass
     except OSError:
         pass
     return config.MEDIA_TMP_DIR
@@ -217,22 +247,62 @@ def _parse_int(val: object, default: int | None, field: str) -> int | None:
     return val
 
 
-def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
+def _extract_origin_meta(req: dict, peer_pid: int | None) -> dict:
+    raw_meta = req.get("_meta")
+    meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    origin: dict = {
+        "transport": str(meta.get("transport") or "direct"),
+    }
+    for key in ("client", "clientPid", "gatewayPid", "mcpSessionId", "remoteIp", "taskId"):
+        val = meta.get(key)
+        if val is not None and val != "":
+            origin[key] = val
+    if peer_pid is not None:
+        origin["peerPid"] = peer_pid
+    return origin
+
+
+def _audit_meta_fields(origin: dict) -> dict:
+    return {
+        k: origin[k]
+        for k in ("transport", "client", "clientPid", "gatewayPid", "peerPid", "mcpSessionId", "remoteIp", "taskId")
+        if k in origin and origin[k] is not None
+    }
+
+
+def handle_request(
+    req: dict,
+    manager: TerminalManager | None = None,
+    *,
+    peer_pid: int | None = None,
+) -> dict:
     mgr = manager or TERMINAL_MANAGER
     op = req.get("op")
     rid = req.get("id")
+    t0 = time.monotonic()
+    origin = _extract_origin_meta(req, peer_pid)
 
     # `info` stays version-agnostic so CLI status/health probes and older
     # forwarders can diagnose a mismatch without being misled by exec results.
     if op in ("exec", "write") and req.get("bridgeProtocol") != config.HELPER_PROTOCOL_VERSION:
+        err = (
+            f"helper protocol {config.HELPER_PROTOCOL_VERSION} required; "
+            f"got {req.get('bridgeProtocol')!r}. Restart the MCP process together with the helper."
+        )
+        audit_log.write_audit_event(
+            f"shell.{op}",
+            **_audit_meta_fields(origin),
+            reqId=str(rid) if rid is not None else None,
+            ok=False,
+            errorCode="HELPER_PROTOCOL_MISMATCH",
+            error=err,
+            ms=int((time.monotonic() - t0) * 1000),
+        )
         return {
             "id": rid,
             "ok": False,
             "errorCode": "HELPER_PROTOCOL_MISMATCH",
-            "error": (
-                f"helper protocol {config.HELPER_PROTOCOL_VERSION} required; "
-                f"got {req.get('bridgeProtocol')!r}. Restart the MCP process together with the helper."
-            ),
+            "error": err,
         }
 
     if op == "info":
@@ -268,31 +338,79 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
 
     if op == "write":
         session_id = req.get("sessionId")
-        if not isinstance(session_id, str) or not session_id.strip():
-            return {"id": rid, "ok": False, "error": "sessionId required"}
         chars = req.get("chars")
-        if chars is not None and not isinstance(chars, str):
-            return {"id": rid, "ok": False, "error": "chars must be string"}
         signal_action = req.get("signal")
-        if signal_action is not None and signal_action not in ("interrupt", "terminate", "kill"):
-            return {"id": rid, "ok": False, "error": f"invalid signal: {signal_action!r}"}
         resize = req.get("resize")
+        raw_encoded_urls = req.get("encodedUrls")
+
+        # Inherit session origin attribution if available.
+        sess_meta = mgr.get_session_meta(session_id) if isinstance(session_id, str) and session_id.strip() else {}
+        merged_origin = {**sess_meta, **origin}
+        if sess_meta.get("taskId") and not origin.get("taskId"):
+            merged_origin["taskId"] = sess_meta["taskId"]
+
+        input_meta = audit_log.summarize_input_bytes(chars if isinstance(chars, str) else None)
+        url_keys = audit_log.summarize_url_keys(raw_encoded_urls if isinstance(raw_encoded_urls, dict) else None)
+        actions: list[str] = []
+        if isinstance(chars, str) and chars != "":
+            actions.append("write")
+        if signal_action is not None:
+            actions.append("signal")
+        if resize is not None:
+            actions.append("resize")
+        action_str = "+".join(actions) if actions else "poll"
+        resize_str = (
+            f"{resize.get('cols')}x{resize.get('rows')}"
+            if isinstance(resize, dict) and isinstance(resize.get("cols"), int) and isinstance(resize.get("rows"), int)
+            else None
+        )
+
+        def _audit_write(res_obj: dict) -> dict:
+            audit_log.write_audit_event(
+                "shell.write",
+                **_audit_meta_fields(merged_origin),
+                reqId=str(rid) if rid is not None else None,
+                sessionId=session_id if isinstance(session_id, str) else None,
+                action=action_str,
+                controlSignal=signal_action if isinstance(signal_action, str) else None,
+                resize=resize_str,
+                charsBytes=input_meta["bytes"],
+                hasNewline=input_meta["hasNewline"] or None,
+                hasCtrlC=input_meta["hasCtrlC"] or None,
+                hasCtrlD=input_meta["hasCtrlD"] or None,
+                urlKeys=url_keys or None,
+                ok=bool(res_obj.get("ok")),
+                status=res_obj.get("status"),
+                exit=res_obj.get("exitCode"),
+                signal=res_obj.get("signal"),
+                ms=int((time.monotonic() - t0) * 1000),
+                errorCode=res_obj.get("errorCode"),
+                error=res_obj.get("error"),
+            )
+            return res_obj
+
+        if not isinstance(session_id, str) or not session_id.strip():
+            return _audit_write({"id": rid, "ok": False, "error": "sessionId required"})
+        if chars is not None and not isinstance(chars, str):
+            return _audit_write({"id": rid, "ok": False, "error": "chars must be string"})
+        if signal_action is not None and signal_action not in ("interrupt", "terminate", "kill"):
+            return _audit_write({"id": rid, "ok": False, "error": f"invalid signal: {signal_action!r}"})
         if resize is not None:
             if (
                 not isinstance(resize, dict)
                 or not isinstance(resize.get("cols"), int)
                 or not isinstance(resize.get("rows"), int)
             ):
-                return {"id": rid, "ok": False, "error": "resize must be {cols: int, rows: int}"}
+                return _audit_write({"id": rid, "ok": False, "error": "resize must be {cols: int, rows: int}"})
 
         try:
             yield_ms = _parse_int(req.get("yieldMs"), None, "yieldMs")
             cursor = _parse_int(req.get("cursor"), None, "cursor")
             max_output_chars = _parse_int(req.get("maxOutputChars"), DEFAULT_MAX_OUTPUT_CHARS, "maxOutputChars")
-            encoded_urls = decode_encoded_urls(req.get("encodedUrls"))
+            encoded_urls = decode_encoded_urls(raw_encoded_urls)
             resolved_chars = expand_url_placeholders(chars, encoded_urls) if chars is not None else None
         except ValueError as exc:
-            return {"id": rid, "ok": False, "error": str(exc)}
+            return _audit_write({"id": rid, "ok": False, "error": str(exc)})
 
         res = mgr.write_session(
             session_id=session_id,
@@ -304,7 +422,7 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
             resize=resize,
         )
         res["id"] = rid
-        return res
+        return _audit_write(res)
 
     if op != "exec":
         return {"id": rid, "ok": False, "error": f"unknown op {op!r}"}
@@ -317,15 +435,50 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
     raw_return_files = req.get("returnFiles")
     raw_return_images = req.get("returnImages")
     raw_env = req.get("env")
+    raw_encoded_urls = req.get("encodedUrls")
+
+    # Collect zero-persistence audit metadata BEFORE any URL placeholder expansion.
+    safe_args_list = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
+    args_summary = audit_log.summarize_args(safe_args_list)
+    env_keys, env_keys_truncated = audit_log.summarize_env_keys(raw_env if isinstance(raw_env, dict) else None)
+    url_keys = audit_log.summarize_url_keys(raw_encoded_urls if isinstance(raw_encoded_urls, dict) else None)
+    stdin_meta = audit_log.summarize_input_bytes(stdin_text if isinstance(stdin_text, str) else None)
+    resolved_cwd_for_audit = os.path.expanduser(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+    if not origin.get("taskId"):
+        inferred_task_id = audit_log.extract_task_id(resolved_cwd_for_audit, safe_args_list)
+        if inferred_task_id:
+            origin["taskId"] = inferred_task_id
+
+    def _audit_exec_fail(error_msg: str, error_code: str | None = None) -> dict:
+        audit_log.write_audit_event(
+            "shell.exec",
+            **_audit_meta_fields(origin),
+            reqId=str(rid) if rid is not None else None,
+            cwd=resolved_cwd_for_audit,
+            cmd=command if isinstance(command, str) else None,
+            **args_summary,
+            envKeys=env_keys or None,
+            envKeysTruncated=env_keys_truncated or None,
+            urlKeys=url_keys or None,
+            stdinBytes=stdin_meta["bytes"],
+            ok=False,
+            errorCode=error_code,
+            error=error_msg,
+            ms=int((time.monotonic() - t0) * 1000),
+        )
+        out: dict = {"id": rid, "ok": False, "error": error_msg}
+        if error_code:
+            out["errorCode"] = error_code
+        return out
 
     if raw_return_files is not None and not isinstance(raw_return_files, list):
-        return {"id": rid, "ok": False, "error": "returnFiles must be string[]"}
+        return _audit_exec_fail("returnFiles must be string[]")
     if raw_return_images is not None and not isinstance(raw_return_images, list):
-        return {"id": rid, "ok": False, "error": "returnImages must be string[]"}
+        return _audit_exec_fail("returnImages must be string[]")
     if raw_env is not None and not isinstance(raw_env, dict):
-        return {"id": rid, "ok": False, "error": "env must be object"}
+        return _audit_exec_fail("env must be object")
     if not isinstance(raw_cwd, str) or not raw_cwd.strip():
-        return {"id": rid, "ok": False, "error": f"invalid cwd: {raw_cwd!r}"}
+        return _audit_exec_fail(f"invalid cwd: {raw_cwd!r}")
     cwd = os.path.expanduser(raw_cwd)
 
     return_files = list(raw_return_files or [])
@@ -334,15 +487,15 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
             return_files.append(p)
 
     if not isinstance(command, str) or not command.strip():
-        return {"id": rid, "ok": False, "error": "command required"}
+        return _audit_exec_fail("command required")
     if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
-        return {"id": rid, "ok": False, "error": "args must be string[]"}
+        return _audit_exec_fail("args must be string[]")
     if not os.path.isdir(cwd):
-        return {"id": rid, "ok": False, "error": f"invalid cwd: {raw_cwd!r}"}
+        return _audit_exec_fail(f"invalid cwd: {raw_cwd!r}")
     if stdin_text is not None and not isinstance(stdin_text, str):
-        return {"id": rid, "ok": False, "error": "stdin must be string"}
+        return _audit_exec_fail("stdin must be string")
     if any(not isinstance(p, str) for p in return_files):
-        return {"id": rid, "ok": False, "error": "returnFiles must be string[]"}
+        return _audit_exec_fail("returnFiles must be string[]")
 
     try:
         yield_ms = _parse_int(req.get("yieldMs"), DEFAULT_EXEC_YIELD_MS, "yieldMs")
@@ -350,9 +503,9 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
         cols = _parse_int(req.get("cols"), DEFAULT_COLS, "cols")
         rows = _parse_int(req.get("rows"), DEFAULT_ROWS, "rows")
         max_output_chars = _parse_int(req.get("maxOutputChars"), DEFAULT_MAX_OUTPUT_CHARS, "maxOutputChars")
-        encoded_urls = decode_encoded_urls(req.get("encodedUrls"))
+        encoded_urls = decode_encoded_urls(raw_encoded_urls)
     except ValueError as exc:
-        return {"id": rid, "ok": False, "error": str(exc)}
+        return _audit_exec_fail(str(exc))
 
     env = dict(os.environ)
     env["PATH"] = config.default_path()
@@ -363,15 +516,16 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
             env[k] = expand_url_placeholders(v, encoded_urls)
 
         # Always run placeholder expansion (even when encoded_urls is empty) so unknown
-        # {{GSB_URL.<id>}} placeholders fail fast instead of leaking literally.
+        # GSB_URL placeholders fail fast instead of leaking literally.
         resolved_command = expand_url_placeholders(command, encoded_urls)
         resolved_args = [expand_url_placeholders(a, encoded_urls) for a in args]
         resolved_stdin = expand_url_placeholders(stdin_text, encoded_urls) if stdin_text is not None else None
     except ValueError as exc:
-        return {"id": rid, "ok": False, "error": str(exc)}
+        return _audit_exec_fail(str(exc))
 
-    # Keep helper logs free of decoded URLs: record only raw unexpanded command + first 2 args.
-    display_cmd = f"{command} {' '.join(args[:2])}".strip()
+    # Keep helper logs free of decoded URLs, huge scripts, and inline secrets.
+    raw_display_cmd = f"{command} {' '.join(args[:2])}".strip()
+    display_cmd = audit_log.redact_text(audit_log.collapse_ws(raw_display_cmd))
     if len(display_cmd) > 120:
         display_cmd = display_cmd[:117] + "..."
 
@@ -388,35 +542,65 @@ def handle_request(req: dict, manager: TerminalManager | None = None) -> dict:
             timeout_ms=timeout_ms,
             max_output_chars=max_output_chars or DEFAULT_MAX_OUTPUT_CHARS,
             return_files=return_files,
+            cmd=command,
+            origin_meta=origin,
         )
         res["id"] = rid
         log(
-            f"exec {command} {args[:2]} -> status={res.get('status')} "
-            f"exit={res.get('exitCode')} sid={res.get('sessionId')} ({res.get('elapsedMs')}ms)"
+            f"exec {display_cmd} -> status={res.get('status')} "
+            f"exit={res.get('exitCode')} sig={res.get('signal')} sid={res.get('sessionId')} "
+            f"({res.get('elapsedMs')}ms)"
+        )
+        audit_log.write_audit_event(
+            "shell.exec",
+            **_audit_meta_fields(origin),
+            reqId=str(rid) if rid is not None else None,
+            sessionId=res.get("sessionId"),
+            cwd=cwd,
+            cmd=command,
+            **args_summary,
+            envKeys=env_keys or None,
+            envKeysTruncated=env_keys_truncated or None,
+            urlKeys=url_keys or None,
+            stdinBytes=stdin_meta["bytes"],
+            returnFilesCount=len(return_files),
+            timeoutMs=timeout_ms,
+            ok=bool(res.get("ok")),
+            status=res.get("status"),
+            exit=res.get("exitCode"),
+            signal=res.get("signal"),
+            ms=res.get("elapsedMs"),
+            outBytes=res.get("nextCursor"),
+            truncated=bool(res.get("truncated")),
         )
         return res
     except FileNotFoundError:
-        return {"id": rid, "ok": False, "error": f"command not found: {command}"}
+        return _audit_exec_fail(f"command not found: {command}")
     except Exception as e:
-        return {"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"}
+        return _audit_exec_fail(f"{type(e).__name__}: {e}")
 
 
 def serve_connection(conn: socket.socket, manager: TerminalManager | None = None) -> None:
-    buf = b""
+    buf = bytearray()
+    peer_pid = get_peer_pid(conn)
     try:
         conn.settimeout(120.0)
         while True:
             chunk = conn.recv(65536)
             if not chunk:
                 break
-            buf += chunk
+            buf.extend(chunk)
             if len(buf) > MAX_REQUEST_BYTES and b"\n" not in buf:
                 conn.sendall(
                     (json.dumps({"ok": False, "error": f"request exceeds {MAX_REQUEST_BYTES} bytes"}) + "\n").encode("utf-8")
                 )
                 break
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(buf[:nl])
+                del buf[: nl + 1]
                 if not line.strip():
                     continue
                 try:
@@ -427,7 +611,7 @@ def serve_connection(conn: socket.socket, manager: TerminalManager | None = None
                     if not isinstance(req, dict):
                         reply = {"ok": False, "error": "request must be a JSON object"}
                     else:
-                        reply = handle_request(req, manager=manager)
+                        reply = handle_request(req, manager=manager, peer_pid=peer_pid)
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
     except Exception as e:
         log(f"conn error: {e}")
@@ -438,9 +622,12 @@ def serve_connection(conn: socket.socket, manager: TerminalManager | None = None
             pass
         CONN_SEMAPHORE.release()
 
-
 def main() -> int:
     ensure_private_dir(config.DATA_DIR)
+    try:
+        audit_log.harden_log_permissions(config.LOG_DIR)
+    except Exception:
+        pass
     try:
         recovered = TERMINAL_MANAGER.acquire_single_instance_and_recover()
         if recovered:

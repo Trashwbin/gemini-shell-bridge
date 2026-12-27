@@ -224,8 +224,16 @@ class AgentMcpServer:
         with self._watch_lock:
             self._watched_tasks[task_id] = turn
 
+    def _unwatch_tasks(self, task_ids: list[str] | set[str]) -> None:
+        if not task_ids:
+            return
+        with self._watch_lock:
+            for tid in task_ids:
+                self._watched_tasks.pop(tid, None)
+
     def _watcher_loop(self) -> None:
         while not self._stop_event.wait(self._watcher_interval):
+            agent_runner.reap_spawned_children()
             with self._watch_lock:
                 snapshot = dict(self._watched_tasks)
             if not snapshot:
@@ -275,6 +283,21 @@ class AgentMcpServer:
                             },
                         }
                     )
+                else:
+                    # Safety net: drop watched task if its monitor died and timeout has elapsed.
+                    mon_pid = entry.get("monitor_pid")
+                    mon_alive = agent_runner._pid_alive(mon_pid) if isinstance(mon_pid, int) else False
+                    if not mon_alive:
+                        ref_ts = entry.get("last_active_at") or entry.get("updated_at") or entry.get("created_at") or 0
+                        timeout_min = entry.get("timeout_min") or agent_runner.DEFAULT_TIMEOUT_MIN
+                        try:
+                            expired = time.time() > float(ref_ts) + (float(timeout_min) * 60.0) + 60.0
+                        except (TypeError, ValueError):
+                            expired = False
+                        if expired:
+                            with self._watch_lock:
+                                if self._watched_tasks.get(tid) == watched_turn:
+                                    self._watched_tasks.pop(tid, None)
             for notif in finished_notifs:
                 try:
                     self._emit(notif)
@@ -414,10 +437,13 @@ class AgentMcpServer:
             return self._tool_reply(res, is_error=not bool(res.get("ok")))
 
         if name == "close":
+            tid = str(args.get("task_id") or "")
             res = agent_runner.close_task(
-                task_id=str(args.get("task_id") or ""),
+                task_id=tid,
                 purge_files=bool(args.get("purge_files", False)),
             )
+            if res.get("ok") and tid:
+                self._unwatch_tasks([tid])
             return self._tool_reply(res, is_error=not bool(res.get("ok")))
 
         if name == "cleanup":
@@ -426,6 +452,13 @@ class AgentMcpServer:
                 older_than=args.get("older_than"),
                 purge_files=bool(args.get("purge_files", False)),
             )
+            if res.get("ok"):
+                cleaned_ids = [
+                    str(item["task_id"])
+                    for item in (res.get("cleaned") or [])
+                    if isinstance(item, dict) and item.get("task_id")
+                ]
+                self._unwatch_tasks(cleaned_ids)
             return self._tool_reply(res, is_error=not bool(res.get("ok")))
 
         return self._tool_reply({"ok": False, "error": f"unknown tool: {name}"}, is_error=True)

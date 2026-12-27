@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Iterator
 
@@ -36,6 +37,9 @@ INLINE_RESULT_MAX_BYTES = 24 * 1024
 TRUNCATED_RESULT_BYTES = 16 * 1024
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled", "cleaned"})
+MAX_CLEANED_LEDGER_ENTRIES = 200
+_SPAWNED_PROCS_LOCK = threading.Lock()
+_SPAWNED_PROCS: list[subprocess.Popen] = []
 DONE_SENTINEL_RE = re.compile(r"^DONE$")
 STATUS_HEADER_RE = re.compile(r"^status:\s*(ok|partial|blocked)\b", re.IGNORECASE)
 DURATION_RE = re.compile(r"^(\d+)\s*([smhd]?)$", re.IGNORECASE)
@@ -278,8 +282,49 @@ def ensure_task_dir(task_id: str) -> Path:
     return tdir
 
 
+def prune_cleaned_ledger_entries(
+    retention_days: int = DEFAULT_DISK_RETENTION_DAYS,
+    max_cleaned: int = MAX_CLEANED_LEDGER_ENTRIES,
+) -> int:
+    """Prune expired (> retention_days) or excess (> max_cleaned) `cleaned` entries from agent-tasks.json."""
+    if not config.AGENT_TASKS_FILE.exists():
+        return 0
+    cutoff = time.time() - (max(1, retention_days) * 86400)
+
+    def _mutate(tasks: dict[str, Any]) -> int:
+        to_delete: set[str] = set()
+        remaining_cleaned: list[tuple[float, str]] = []
+        for tid, entry in list(tasks.items()):
+            if not isinstance(entry, dict) or entry.get("status") != "cleaned":
+                continue
+            ts_raw = entry.get("cleaned_at") or entry.get("updated_at") or entry.get("created_at") or 0
+            try:
+                ts_val = float(ts_raw)
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            if ts_val < cutoff:
+                to_delete.add(tid)
+            else:
+                remaining_cleaned.append((ts_val, tid))
+        if len(remaining_cleaned) > max(0, max_cleaned):
+            remaining_cleaned.sort(key=lambda item: item[0])
+            excess = len(remaining_cleaned) - max(0, max_cleaned)
+            for _ts, tid in remaining_cleaned[:excess]:
+                to_delete.add(tid)
+        for tid in to_delete:
+            tasks.pop(tid, None)
+        return len(to_delete)
+
+    try:
+        return int(mutate_ledger(_mutate))
+    except Exception:
+        return 0
+
+
 def prune_old_task_dirs(retention_days: int = DEFAULT_DISK_RETENTION_DAYS) -> int:
-    """Remove old on-disk task artifact directories older than `retention_days` (never active tasks)."""
+    """Remove old on-disk task artifact directories older than `retention_days` (never active tasks)
+    and prune expired/excess `cleaned` entries from `agent-tasks.json`."""
+    prune_cleaned_ledger_entries(retention_days=retention_days)
     root = config.AGENT_TASKS_ROOT
     if not root.is_dir():
         return 0
@@ -471,7 +516,12 @@ def _spawn_monitor_process(task_id: str, on_done: str = "") -> int | None:
     cmd = [sys.executable, "-I", "-B", cli_script, "agent", "_monitor", task_id]
     tdir = ensure_task_dir(task_id)
     log_path = tdir / "monitor.log"
-    with open(log_path, "ab") as log_fp:
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(log_fd, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(log_fd, "ab") as log_fp:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -481,7 +531,30 @@ def _spawn_monitor_process(task_id: str, on_done: str = "") -> int | None:
             start_new_session=True,
             close_fds=True,
         )
+        _track_spawned_child(proc)
         return proc.pid
+
+
+def _track_spawned_child(proc: subprocess.Popen) -> None:
+    with _SPAWNED_PROCS_LOCK:
+        _SPAWNED_PROCS.append(proc)
+
+
+def reap_spawned_children() -> int:
+    """Non-blocking poll() to reap exited detached child processes (prevents zombies in long-lived MCP)."""
+    reaped = 0
+    with _SPAWNED_PROCS_LOCK:
+        alive: list[subprocess.Popen] = []
+        for proc in _SPAWNED_PROCS:
+            try:
+                if proc.poll() is not None:
+                    reaped += 1
+                else:
+                    alive.append(proc)
+            except Exception:
+                reaped += 1
+        _SPAWNED_PROCS[:] = alive
+    return reaped
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -1004,7 +1077,7 @@ def _run_on_done_hook(on_done_cmd: str, task: dict[str, Any]) -> None:
     env["GSB_TASK_OUTCOME"] = str(task.get("outcome") or "")
     env["GSB_RESULT_PATH"] = str(task.get("result_path") or "")
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["/bin/zsh", "-lc", on_done_cmd],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -1013,6 +1086,7 @@ def _run_on_done_hook(on_done_cmd: str, task: dict[str, Any]) -> None:
             start_new_session=True,
             close_fds=True,
         )
+        _track_spawned_child(proc)
     except OSError:
         pass
 
