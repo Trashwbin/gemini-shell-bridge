@@ -538,7 +538,12 @@ enum AgentDispatcher {
     }
 
     let captured = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(
+      atPath: dataDir,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    _ = Darwin.chmod(dataDir, 0o700)
     let payload: [String: Any] = [
       "saved_view": serializeSavedView(captured),
       "ts": now,
@@ -1173,7 +1178,15 @@ enum AgentDispatcher {
     defer {
       if acquireLock { UiAutomationLock.shared.release() }
     }
-    // Re-check gate/foreground after acquiring lock to avoid TOCTOU interruption.
+    // Re-check adoption/gate/foreground after acquiring lock to avoid TOCTOU interruption.
+    if !allowForeground && isConversationHumanAdopted(convId: convId) {
+      return AgentActionResult(
+        ok: false,
+        conv_id: convId,
+        status: "skipped_adopted",
+        message: "Conversation adopted by user; refused background delete"
+      )
+    }
     if respectIdle && !allowForeground {
       if let blocked = checkBackgroundDeleteAllowed(geminiPid: pid) {
         return AgentActionResult(ok: false, conv_id: convId, status: blocked.status, message: blocked.message)

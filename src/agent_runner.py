@@ -218,7 +218,7 @@ def load_agent_config() -> dict[str, Any]:
     else:
         try:
             cfg["cleanup_idle_seconds"] = max(0, int(raw_idle))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             cfg["cleanup_idle_seconds"] = DEFAULT_CLEANUP_IDLE_SECONDS
     return cfg
 
@@ -971,6 +971,7 @@ def _delete_conversation_via_ax(
     conv_id: str,
     *,
     allow_selected: bool = False,
+    allow_foreground: bool = False,
     respect_idle: bool = False,
     timeout: float = 25.0,
 ) -> dict[str, Any]:
@@ -978,6 +979,8 @@ def _delete_conversation_via_ax(
     del_args = ["--conv-id", conv_id]
     if allow_selected:
         del_args.append("--allow-selected")
+    if allow_foreground:
+        del_args.append("--allow-foreground")
     if respect_idle:
         del_args.append("--respect-idle")
     return invoke_app_subcommand("agent-delete", del_args, timeout=timeout)
@@ -1020,6 +1023,7 @@ def close_task(
         del_res = _delete_conversation_via_ax(
             conv_id,
             allow_selected=allow_selected,
+            allow_foreground=force,
             timeout=25.0,
         )
         del_ok = bool(del_res.get("ok"))
