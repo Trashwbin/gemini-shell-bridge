@@ -558,7 +558,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
              mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
              mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
              mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
-             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
              mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
              mock.patch("builtins.input", return_value=""), \
              mock.patch.object(cli, "_sync_remote_to_gemini") as mock_sync:
@@ -571,7 +571,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
              mock.patch.object(cli, "_copy_to_clipboard", return_value=False), \
              mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
              mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
-             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
              mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
              mock.patch("builtins.input", return_value="YES"), \
              mock.patch.object(cli, "_sync_remote_to_gemini", return_value=(True, "synced")) as mock_sync:
@@ -598,7 +598,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_sync.assert_not_called()
 
-        # `./gemini remote sync` subcommand
+        # `gsb remote sync` subcommand
         with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None):
             self.assertEqual(cli.cmd_remote(parser.parse_args(["remote", "sync"])), 1)
         with mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=sample_state), \
@@ -614,7 +614,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
 
         # 2) Rejects when Gemini is not running
         with mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
-             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
              mock.patch.object(cli.registrar, "gemini_running", return_value=False):
             ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp")
             self.assertFalse(ok)
@@ -631,7 +631,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
 
             with mock.patch.object(cli.config, "DATA_DIR", td_path), \
                  mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
-                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
                  mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
                  mock.patch.object(cli.subprocess, "run", side_effect=fake_timeout):
                 ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp", timeout=5.0)
@@ -650,7 +650,7 @@ class TestRemoteAutoSyncCli(unittest.TestCase):
 
             with mock.patch.object(cli.config, "DATA_DIR", td_path), \
                  mock.patch.object(cli.config, "APP_BUNDLE", REPO_DIR), \
-                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "gemini"), \
+                 mock.patch.object(cli.config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
                  mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
                  mock.patch.object(cli.subprocess, "run", side_effect=fake_success):
                 ok, msg = cli._sync_remote_to_gemini("https://demo.trycloudflare.com/sec/mcp")

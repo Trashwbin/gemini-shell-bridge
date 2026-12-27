@@ -2,19 +2,19 @@
 """Unified CLI for gemini-shell-bridge.
 
 Usage:
-  ./gemini                                     Auto-install/update, start menubar assistant, and launch Gemini
-  ./gemini --dangerously-skip-permissions      Start Gemini with full-access auto-approve enabled
-  ./gemini --full-disk-access                  Require macOS Full Disk Access before launching Gemini
-  ./gemini new [--dangerously-skip-permissions] [--full-disk-access]
+  gsb                                          Auto-install/update, start menubar assistant, and launch Gemini
+  gsb --dangerously-skip-permissions           Start Gemini with full-access auto-approve enabled
+  gsb --full-disk-access                       Require macOS Full Disk Access before launching Gemini
+  gsb new [--dangerously-skip-permissions] [--full-disk-access]
                                                Open an additional Gemini window without restarting existing ones
-  ./gemini stop                                Stop menubar assistant / approver (keeps helper running)
-  ./gemini remote [status|stop|rotate|sync|logs]
+  gsb stop                                     Stop menubar assistant / approver (keeps helper running)
+  gsb remote [status|stop|rotate|sync|logs]
                                                Start/manage remote terminal access over Cloudflare Tunnel
-  ./gemini status                              Show compact runtime status
-  ./gemini doctor                              Verify socket, store, LaunchAgents, and TCC permissions
-  ./gemini install [--rebuild] [--full-disk-access]
+  gsb status                                   Show compact runtime status
+  gsb doctor                                   Verify socket, store, LaunchAgents, and TCC permissions
+  gsb install [--rebuild] [--full-disk-access]
                                                Install LaunchAgents & assemble/update GeminiShellBridge.app
-  ./gemini uninstall                           Unload LaunchAgents, remove connector & socket
+  gsb uninstall                                Unload LaunchAgents, remove connector & socket
 """
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def agent_running(label: str) -> bool:
 
 def bootstrap_agent(label: str, plist_path: Path) -> None:
     if not plist_path.exists():
-        raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
+        raise RuntimeError(f"{label} plist missing ({plist_path}); run gsb install first.")
     if agent_running(label):
         return
     if agent_loaded(label):
@@ -98,7 +98,7 @@ def bootout_agent(label: str, wait_timeout: float = 3.0) -> None:
 
 def restart_agent(label: str, plist_path: Path) -> None:
     if not plist_path.exists():
-        raise RuntimeError(f"{label} plist missing ({plist_path}); run ./gemini install first.")
+        raise RuntimeError(f"{label} plist missing ({plist_path}); run gsb install first.")
     if agent_loaded(label):
         res = run(["launchctl", "kickstart", "-k", f"gui/{uid()}/{label}"])
         if res.returncode != 0:
@@ -357,7 +357,7 @@ def require_full_disk_access(
             print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
             print("  refusing to proceed without Full Disk Access permission.", file=sys.stderr)
             return False
-        print("  full disk: skipped (non-interactive; run ./gemini install --full-disk-access to configure)")
+        print("  full disk: skipped (non-interactive; run gsb install --full-disk-access to configure)")
         return True
 
     if required:
@@ -476,7 +476,7 @@ def require_full_disk_access(
                 prompt_proc.kill()
 
     if not required:
-        print("  full disk: skipped (run ./gemini install --full-disk-access anytime to enable)")
+        print("  full disk: skipped (run gsb install --full-disk-access anytime to enable)")
         return True
 
     print(
@@ -638,10 +638,10 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
     print(f"assistant: installed ({config.APPROVER_LABEL})")
     _restore_remote_after_install(prev_remote)
     print("\nNext:")
-    print("  ./gemini                                  # auto-update, menubar assistant + safe mode")
-    print("  ./gemini --dangerously-skip-permissions   # full-access mode (auto-approve all MCP tools)")
-    print("  ./gemini remote                           # start remote HTTP MCP over Cloudflare Tunnel")
-    print("  ./gemini --full-disk-access               # enable macOS Full Disk Access for Desktop/Documents/Mail")
+    print("  gsb                                       # auto-update, menubar assistant + safe mode")
+    print("  gsb --dangerously-skip-permissions        # full-access mode (auto-approve all MCP tools)")
+    print("  gsb remote                                # start remote HTTP MCP over Cloudflare Tunnel")
+    print("  gsb --full-disk-access                    # enable macOS Full Disk Access for Desktop/Documents/Mail")
     return 0
 
 
@@ -655,7 +655,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         return
     mode = str(prev_remote.get("mode") or "quick")
     if mode not in {"fixed", "no-tunnel"}:
-        print("remote   : stopped old quick tunnel during update (run './gemini remote' to start updated gateway)")
+        print("remote   : stopped old quick tunnel during update (run 'gsb remote' to start updated gateway)")
         return
 
     expires_epoch = prev_remote.get("expires_epoch")
@@ -676,7 +676,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         if len(parts) >= 2 and parts[-1] == "mcp":
             secret = parts[-2]
     if not secret:
-        print("remote   : stopped old remote gateway (run './gemini remote --fixed' to restart)")
+        print("remote   : stopped old remote gateway (run 'gsb remote --fixed' to restart)")
         return
 
     origin = str(prev_remote.get("public_origin") or cfg.get("url") or "")
@@ -684,7 +684,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
     token = (cfg.get("token") or None) if mode == "fixed" else None
     tunnel_name = (cfg.get("tunnel") or None) if (mode == "fixed" and not token) else None
     if mode == "fixed" and not token and not tunnel_name:
-        print("remote   : stopped old fixed gateway (credentials not saved; run './gemini remote --fixed ...' to restart)")
+        print("remote   : stopped old fixed gateway (credentials not saved; run 'gsb remote --fixed ...' to restart)")
         return
 
     rc = _start_remote_gateway(
@@ -699,7 +699,7 @@ def _restore_remote_after_install(prev_remote: dict | None) -> None:
         copy_url=False,
     )
     if rc != 0:
-        print("remote   : failed to auto-restart after update (run './gemini remote --fixed' manually)")
+        print("remote   : failed to auto-restart after update (run 'gsb remote --fixed' manually)")
 
 
 def cmd_uninstall() -> int:
@@ -805,7 +805,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         elif approver_started:
             print("  assistant: ACTIVE in menu bar (remote MCP ready; click menu bar to grant Accessibility for auto-prefill/approve)")
         else:
-            print("  assistant: off (run ./gemini install to set up the menu bar assistant)")
+            print("  assistant: off (run gsb install to set up the menu bar assistant)")
 
         quit_gemini()
         res = registrar.register(force=True, readonly_auto_allow=dangerous)
@@ -881,7 +881,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
                 else:
                     print(
                         "  warning  : shell.exec/shell.write are still registered with readonly auto-allow for running Gemini; "
-                        "run './gemini' to relaunch in safe manual-approve mode",
+                        "run 'gsb' to relaunch in safe manual-approve mode",
                         file=sys.stderr,
                     )
 
@@ -913,7 +913,7 @@ def cmd_stop() -> int:
         else:
             print(
                 "note     : shell.exec/shell.write are still registered with readonly auto-allow for the running Gemini session; "
-                "run './gemini' to relaunch in safe manual-approve mode"
+                "run 'gsb' to relaunch in safe manual-approve mode"
             )
     return 0
 
@@ -1046,7 +1046,7 @@ def _is_approver_lock_held() -> bool:
 def cmd_panel() -> int:
     """Open or bring forward the native 3-tab GeminiShellBridge preferences panel."""
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-        print(f"error: {config.APP_BUNDLE_NAME} not built; run './gemini install' first", file=sys.stderr)
+        print(f"error: {config.APP_BUNDLE_NAME} not built; run 'gsb install' first", file=sys.stderr)
         return 1
     if not agent_running(config.APPROVER_LABEL) and config.APPROVER_PLIST.exists():
         try:
@@ -1181,9 +1181,9 @@ def _sync_remote_to_gemini(
     if not str(mcp_url or "").lower().startswith("https://"):
         return False, "remote MCP URL must start with https://"
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-        return False, f"{config.APP_BUNDLE_NAME} not built; run './gemini install' first"
+        return False, f"{config.APP_BUNDLE_NAME} not built; run 'gsb install' first"
     if not registrar.gemini_running():
-        return False, "Gemini Mac App is not running; open Gemini and run './gemini remote sync'"
+        return False, "Gemini Mac App is not running; open Gemini and run 'gsb remote sync'"
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     result_file = config.DATA_DIR / f".sync-result-{os.getpid()}-{secrets.token_hex(4)}.json"
@@ -1220,8 +1220,8 @@ def _sync_remote_to_gemini(
             msg = str(data.get("message") or data.get("status") or "").strip()
             if not ok and "Accessibility" in msg:
                 msg = (
-                    f"{msg} (grant Accessibility via menu bar or './gemini --dangerously-skip-permissions', "
-                    "then run './gemini remote sync')"
+                    f"{msg} (grant Accessibility via menu bar or 'gsb --dangerously-skip-permissions', "
+                    "then run 'gsb remote sync')"
                 )
             return ok, msg or ("synced" if ok else "sync failed")
     except Exception as e:
@@ -1247,19 +1247,19 @@ def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace)
         if not sys.stdin.isatty():
             return
         if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-            print("sync      : skipped (app not installed; run './gemini install' first)")
+            print("sync      : skipped (app not installed; run 'gsb install' first)")
             return
         if not registrar.gemini_running():
-            print("sync      : skipped (Gemini Mac App not running; open Gemini and run './gemini remote sync')")
+            print("sync      : skipped (Gemini Mac App not running; open Gemini and run 'gsb remote sync')")
             return
         try:
             ans = input("是否自动同步到 Gemini（删旧并填入新链接，同步至网页版，约需 10-15 秒）? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
             print("")
-            print("sync      : skipped (run './gemini remote sync' anytime)")
+            print("sync      : skipped (run 'gsb remote sync' anytime)")
             return
         if not _parse_yes_no_confirm(ans):
-            print("sync      : skipped (run './gemini remote sync' anytime)")
+            print("sync      : skipped (run 'gsb remote sync' anytime)")
             return
 
     print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
@@ -1310,7 +1310,7 @@ def _start_remote_gateway(
 ) -> int:
     if not _ensure_helper_for_remote():
         print(
-            f"error: helper socket unreachable ({config.SOCKET_PATH}); run './gemini install' or check {config.HELPER_LOG}",
+            f"error: helper socket unreachable ({config.SOCKET_PATH}); run 'gsb install' or check {config.HELPER_LOG}",
             file=sys.stderr,
         )
         return 1
@@ -1454,7 +1454,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     if action == "sync":
         st = bridge_http.get_running_remote_state()
         if not st or not st.get("mcp_url"):
-            print("error: remote MCP is not running; start it first with './gemini remote'", file=sys.stderr)
+            print("error: remote MCP is not running; start it first with 'gsb remote'", file=sys.stderr)
             return 1
         print("sync      : syncing to Gemini Mac & Web (~10-15s)...", flush=True)
         ok, msg = _sync_remote_to_gemini(str(st["mcp_url"]))
@@ -1801,7 +1801,7 @@ def cmd_doctor() -> int:
     check(
         "companion app",
         update_reason is None,
-        f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs ./gemini install ({update_reason})",
+        f"v{config.APP_VERSION} ({config.APP_BUNDLE})" if update_reason is None else f"needs gsb install ({update_reason})",
     )
     check("helper plist", plist_matches_repo(config.HELPER_PLIST), str(config.HELPER_PLIST))
     check("approver plist", plist_matches_repo(config.APPROVER_PLIST), str(config.APPROVER_PLIST))
@@ -1819,7 +1819,7 @@ def cmd_doctor() -> int:
         else:
             print(
                 f"  [INFO] full disk: not granted to {config.APP_BUNDLE} "
-                "(optional; run ./gemini install --full-disk-access for Desktop/Documents/Mail)"
+                "(optional; run gsb install --full-disk-access for Desktop/Documents/Mail)"
             )
     check("gemini store", config.GEMINI_STORE.exists(), str(config.GEMINI_STORE))
     reg = registrar.inspect_registration()
@@ -1946,7 +1946,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
     if action == "add":
         if not name_arg:
-            print("error: provide an MCP name (e.g. ./gemini preregister add 'Keenable Web Search')", file=sys.stderr)
+            print("error: provide an MCP name (e.g. gsb preregister add 'Keenable Web Search')", file=sys.stderr)
             return 2
         mcps = cfg["mcps"]
         for item in mcps:
@@ -2231,9 +2231,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    prog_name = os.environ.get("GSB_CLI_PROG") or (
-        "gsb" if (sys.argv and os.path.basename(sys.argv[0]) == "gsb") else "./gemini"
-    )
+    prog_name = os.environ.get("GSB_CLI_PROG") or "gsb"
     p = argparse.ArgumentParser(
         prog=prog_name,
         description="Launch Gemini Mac App with an unsandboxed local shell MCP bridge.",

@@ -461,7 +461,7 @@ def invoke_app_subcommand(
     `-g` guarantees the host foreground application is never disturbed.
     """
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
-        return {"ok": False, "status": "error", "message": f"{config.APP_BUNDLE_NAME} not built; run './gemini install' first"}
+        return {"ok": False, "status": "error", "message": f"{config.APP_BUNDLE_NAME} not built; run 'gsb install' first"}
     if not registrar.gemini_running():
         return {"ok": False, "status": "error", "message": "Gemini Mac App is not running"}
 

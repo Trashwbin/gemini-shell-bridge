@@ -336,7 +336,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   /// Resolve the CLI executable:
   /// 1. Self-contained bundled `GeminiShellBridge.app/Contents/Resources/runtime/bin/gsb`
   /// 2. Explicit `GSB_REPO_DIR` override
-  /// 3. Development repo `./gemini` or `bin/gsb`
+  /// 3. Development repo `bin/gsb`
   private func resolveCliExecutable() -> (cli: URL, cwd: URL)? {
     let fm = FileManager.default
     if let resURL = Bundle.main.resourceURL {
@@ -347,30 +347,24 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
       let dir = URL(fileURLWithPath: custom)
-      for name in ["bin/gsb", "gemini"] {
-        let candidate = dir.appendingPathComponent(name)
-        if fm.isExecutableFile(atPath: candidate.path) {
-          return (candidate, dir)
-        }
+      let candidate = dir.appendingPathComponent("bin/gsb")
+      if fm.isExecutableFile(atPath: candidate.path) {
+        return (candidate, dir)
       }
     }
     let fromBundle = Bundle.main.bundleURL
       .deletingLastPathComponent()
       .deletingLastPathComponent()
-    for name in ["bin/gsb", "gemini"] {
-      let candidate = fromBundle.appendingPathComponent(name)
-      if fm.isExecutableFile(atPath: candidate.path) {
-        return (candidate, fromBundle)
-      }
+    let bundleCandidate = fromBundle.appendingPathComponent("bin/gsb")
+    if fm.isExecutableFile(atPath: bundleCandidate.path) {
+      return (bundleCandidate, fromBundle)
     }
     let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     var cur = execURL.deletingLastPathComponent()
     for _ in 0..<6 {
-      for name in ["bin/gsb", "gemini"] {
-        let candidate = cur.appendingPathComponent(name)
-        if fm.isExecutableFile(atPath: candidate.path) {
-          return (candidate, cur)
-        }
+      let candidate = cur.appendingPathComponent("bin/gsb")
+      if fm.isExecutableFile(atPath: candidate.path) {
+        return (candidate, cur)
       }
       cur = cur.deletingLastPathComponent()
     }

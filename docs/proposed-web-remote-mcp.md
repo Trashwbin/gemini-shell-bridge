@@ -12,7 +12,7 @@
 
 ### 1.2 核心设计原则
 - **共用同一本机终端**：本地 stdio（`src/bridge_mcp.py`）与远程 HTTP（`src/bridge_http.py`）共用 `src/mcp_core.py` 分发层，直连同一个 `exec.sock` 与唯一的 `TerminalManager`，不引入第二个会话 owner；
-- **默认关闭、后台托管、随开随关**：仅在用户显式运行 `./gemini remote`（别名 `./gemini remotemcp`）时后台开启，随时可 `./gemini remote stop` 关门，零离线队列；
+- **默认关闭、后台托管、随开随关**：仅在用户显式运行 `gsb remote`（别名 `gsb remotemcp`）时后台开启，随时可 `gsb remote stop` 关门，零离线队列；
 - **随机路径防扫描（免 CT 日志暴露风险）**：公网入口固定采用 `https://<host>/<256-bit-secret>/mcp` 格式；根路径 `/`、`/mcp` 及任意未知路径均返回 `404`，密钥比对使用 `hmac.compare_digest` 恒定时间比较，并支持 `--rotate` 一键轮换作废旧链接；
 - **本地与远程明确区分**：
   - Server 名称：本地为 `Gemini Shell Bridge`，远程为 `Gemini Shell Bridge Remote`；
@@ -56,33 +56,33 @@ flowchart TD
    - 配置文件保存于 `~/Library/Application Support/gemini-shell-bridge/remote-config.json`（权限 `0600`），运行时状态（PID、端口、公网 URL、到期时间）保存于 `remote-state.json`（权限 `0600`）；
    - 审计日志写入 `~/Library/Logs/gemini-shell-bridge/remote.log`（受 `rotate_log` 5 MiB 轮转约束），仅记录时间戳、方法、工具名与脱敏命令摘要，**绝不记录完整 `<secret>` 路径、解码后 URL 或命令敏感输出**。
 4. **生命周期与租约**：
-   - 默认后台启动并常驻直至用户执行 `./gemini remote stop`；
+   - 默认后台启动并常驻直至用户执行 `gsb remote stop`；
    - 支持可选 `--ttl <duration>`（如 `2h`、`30m`），到期后由本机进程自动关闭 `cloudflared` 与 HTTP 服务；
    - 进程异常退出或停止时自动清理 `cloudflared` 子进程与状态文件，绝不向已断开的会话保留离线队列。
 
-## 4. CLI 交互契约（`./gemini remote` / `./gemini remotemcp`）
+## 4. CLI 交互契约（`gsb remote` / `gsb remotemcp`）
 
 ```bash
 # 默认：后台启动 Quick Tunnel（临时公网域名 + 256-bit 随机路径），打印状态并自动 pbcopy
-./gemini remote
-./gemini remotemcp              # 等价别名
+gsb remote
+gsb remotemcp              # 等价别名
 
 # 状态、日志、轮换密钥、关停
-./gemini remote status          # 查看运行状态与链接（同步展示在 ./gemini status 总览）
-./gemini remote stop            # 立即关停隧道与本地 HTTP 服务
-./gemini remote rotate          # 轮换 /<secret>/mcp 随机路径密钥，旧链接立即 404
-./gemini remote logs            # 查看 remote.log 审计日志
+gsb remote status          # 查看运行状态与链接（同步展示在 gsb status 总览）
+gsb remote stop            # 立即关停隧道与本地 HTTP 服务
+gsb remote rotate          # 轮换 /<secret>/mcp 随机路径密钥，旧链接立即 404
+gsb remote logs            # 查看 remote.log 审计日志
 
 # 固定域名模式（Named Tunnel，支持 --save 持久化后免重复传参）
-./gemini remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.yourdomain.com --port 18765 --save
-./gemini remote --fixed         # 复用已保存的固定域名配置
-./gemini remote --fixed --tunnel <tunnel-name> --url https://mcp.yourdomain.com --port 18765
+gsb remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.yourdomain.com --port 18765 --save
+gsb remote --fixed         # 复用已保存的固定域名配置
+gsb remote --fixed --tunnel <tunnel-name> --url https://mcp.yourdomain.com --port 18765
 
 # 自备反代 / Tailscale Funnel / frp（仅启动本地 HTTP MCP，不拉 cloudflared）
-./gemini remote --no-tunnel --port 18765 --url https://mcp.yourdomain.com
+gsb remote --no-tunnel --port 18765 --url https://mcp.yourdomain.com
 
 # 可选开关
-./gemini remote --ttl 2h        # 2 小时后自动关闭
-./gemini remote --fg            # 前台运行（便于调试）
-./gemini remote --readonly      # 仅暴露 system.info 只读探针
+gsb remote --ttl 2h        # 2 小时后自动关闭
+gsb remote --fg            # 前台运行（便于调试）
+gsb remote --readonly      # 仅暴露 system.info 只读探针
 ```

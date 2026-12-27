@@ -888,7 +888,7 @@ class TerminalManager:
         resolved = config.resolve_pty_launcher()
         if resolved is None:
             raise RuntimeError(
-                "gsb-pty-launcher binary not found; run './app/build.sh --compile' or './gemini install --rebuild'"
+                "gsb-pty-launcher binary not found; run './app/build.sh --compile' or 'gsb install --rebuild'"
             )
         return resolved
 

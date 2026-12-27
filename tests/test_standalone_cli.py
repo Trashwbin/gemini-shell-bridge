@@ -133,13 +133,19 @@ class TestStandaloneAppAndCli(unittest.TestCase):
 
     def test_cmd_panel_invokes_open_new_instance(self) -> None:
         with mock.patch.object(config, "APP_BUNDLE", REPO_DIR), \
-             mock.patch.object(config, "APP_BIN", REPO_DIR / "gemini"), \
+             mock.patch.object(config, "APP_BIN", REPO_DIR / "bin" / "gsb"), \
              mock.patch.object(cli, "agent_running", return_value=True), \
              mock.patch.object(cli, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
             rc = cli.cmd_panel()
             self.assertEqual(rc, 0)
             m_run.assert_called_once_with(["open", "-n", "-a", str(REPO_DIR)])
 
+
+    def test_build_parser_default_prog_is_gsb(self) -> None:
+        with mock.patch.dict(cli.os.environ, {}, clear=False):
+            cli.os.environ.pop("GSB_CLI_PROG", None)
+            parser = cli.build_parser()
+            self.assertEqual(parser.prog, "gsb")
 
 if __name__ == "__main__":
     unittest.main()
