@@ -524,8 +524,9 @@ def handle_request(
         return _audit_exec_fail(str(exc))
 
     # Keep helper logs free of decoded URLs, huge scripts, and inline secrets.
-    raw_display_cmd = f"{command} {' '.join(args[:2])}".strip()
-    display_cmd = audit_log.redact_text(audit_log.collapse_ws(raw_display_cmd))
+    safe_cmd = audit_log.redact_text(audit_log.collapse_ws(command))
+    safe_args = audit_log.redact_argv(args[:2])
+    display_cmd = f"{safe_cmd} {' '.join(safe_args)}".strip()
     if len(display_cmd) > 120:
         display_cmd = display_cmd[:117] + "..."
 

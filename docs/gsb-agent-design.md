@@ -105,7 +105,7 @@ queued ──► dispatching ──► running ──► completed ──► cle
     "20261227-024500-a1b2": {
       "task_id": "20261227-024500-a1b2",
       "conv_id": "sidebar.conversation.c_xxxxxxxxxxxx",
-      "dir": "/Users/abin/Code/demo",
+      "dir": "/Users/<user>/Code/demo",
       "role": "代码审查",
       "status": "completed",
       "cleanup_policy": "ttl:30m",
@@ -114,7 +114,7 @@ queued ──► dispatching ──► running ──► completed ──► cle
       "last_active_at": 1798310920.0,
       "delete_after": 1798312720.0,
       "cleaned_at": null,
-      "result_path": "/Users/abin/.gsb/tasks/20261227-024500-a1b2/result.md",
+      "result_path": "/Users/<user>/.gsb/tasks/20261227-024500-a1b2/result.md",
       "runner_pid": 48120
     }
   }

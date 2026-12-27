@@ -236,7 +236,7 @@ final class SendInterceptor {
         if self.startGeneration != myGen {
           // start() timed out or stop() already ran; tear down immediately so no orphan tap leaks.
           self.stateLock.unlock()
-          box.owner = nil
+          box.clear()
           CGEvent.tapEnable(tap: tap, enable: false)
           if let src = source {
             CFRunLoopSourceInvalidate(src)
@@ -312,7 +312,7 @@ final class SendInterceptor {
     stateLock.unlock()
 
     // Sever weak owner immediately so no in-flight callback can re-enter after stop()/deinit.
-    box?.owner = nil
+    box?.clear()
 
     guard tap != nil || src != nil || rl != nil else { return }
 
@@ -1125,10 +1125,23 @@ final class SendInterceptor {
 }
 
 private final class TapCallbackBox {
-  weak var owner: SendInterceptor?
+  private let lock = NSLock()
+  private weak var owner: SendInterceptor?
 
   init(_ owner: SendInterceptor) {
     self.owner = owner
+  }
+
+  func load() -> SendInterceptor? {
+    lock.lock()
+    defer { lock.unlock() }
+    return owner
+  }
+
+  func clear() {
+    lock.lock()
+    owner = nil
+    lock.unlock()
   }
 }
 
@@ -1142,7 +1155,7 @@ private func sendInterceptorTapCallback(
     return Unmanaged.passUnretained(event)
   }
   let box = Unmanaged<TapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
-  guard let interceptor = box.owner else {
+  guard let interceptor = box.load() else {
     return Unmanaged.passUnretained(event)
   }
   return interceptor.handleEvent(proxy: proxy, type: type, event: event)

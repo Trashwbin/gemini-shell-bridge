@@ -968,7 +968,8 @@ def compute_audit_stats(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Compute summary statistics over a stream of audit records.
 
     Deduplicates `shell.exec` and `shell.exit` pairs by `sessionId` (preferring terminal `shell.exit`
-    state for outcomes/failures/slowest, and counting `byCmd` only on `shell.exec`).
+    state for outcomes/failures/slowest, and counting `byCmd` on `shell.exec` with fallback to
+    `shell.exit` when `shell.exec` falls outside the filtered window).
     """
     total = 0
     failed = 0
@@ -1026,6 +1027,10 @@ def compute_audit_stats(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         exit_rec = slot["exit"]
         chosen = exit_rec if exit_rec is not None else exec_rec
         assert chosen is not None
+        if exec_rec is None and exit_rec is not None:
+            fallback_cmd = exit_rec.get("cmd")
+            if isinstance(fallback_cmd, str) and fallback_cmd:
+                by_cmd[os.path.basename(fallback_cmd)] += 1
         if is_failed_record(chosen):
             failed += 1
         if chosen.get("exit") is not None:

@@ -28,8 +28,9 @@
 ./gemini --dangerously-skip-permissions       # 完全访问模式启动（自动批准所有工具调用）
 ./gemini --full-disk-access                   # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
 ./gemini new [--dangerously-skip-permissions] # 多开一个新窗口（不重启现有窗口）
-./gemini remote                               # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接；别名 remotemcp）
+./gemini remote                               # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接）
 ./gemini status                               # 查看本地服务、连接器与远程 MCP 状态
+./gemini logs [--stats|--failed|--transport]  # 查询结构化审计日志（支持 --stats / --failed / --transport，也可用 gsb logs）
 ./gemini stop                                 # 关闭菜单栏助手 / 自动审批，退回安全模式
 ./gemini doctor                               # 检查运行状态与权限
 ./gemini uninstall                            # 卸载服务、停用远程网关、移除 socket 与配置记录

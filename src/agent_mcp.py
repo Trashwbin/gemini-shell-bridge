@@ -24,12 +24,18 @@ from src import agent_runner, config
 
 AGENT_MCP_SERVER_NAME = "gsb-agent"
 AGENT_MCP_INSTRUCTIONS = (
-    "Delegate independent coding, review, test-writing, or research tasks to the local Gemini Mac App "
-    "as clean slotless background subagents. `spawn` and `send` are purely asynchronous (~3s return) "
-    "and immediately return `status='running'` with `task_id`, `conv_id`, and `result_path`. "
-    "Never spin-poll; check progress with `status(task_id)` every ~60s (or via a timer/schedule). "
-    "When finished and no further follow-up is needed, call `close(task_id)` to remove the temporary "
-    "sidebar conversation immediately."
+    "Delegate self-contained coding, review, test, or research slices to the local Gemini Mac App "
+    "as isolated, slotless background subagents to keep the main context clean. "
+    "Parallel fan-out: when work splits into independent angles or non-overlapping modules, spawn "
+    "multiple focused subagents concurrently with strictly disjoint write scopes rather than one broad task. "
+    "Every `spawn` starts fresh with zero parent history—provide a self-contained `prompt` (goal, allowed files, "
+    "verification commands) and pass context via file paths. Use `send` to iterate in the same conversation, "
+    "or a fresh `spawn` for unbiased review/verification. "
+    "`spawn` and `send` are purely asynchronous (~3s return with `status='running'`, `task_id`, `conv_id`, "
+    "`result_path`); never spin-poll—continue other work and check `status(task_id)` every ~60s. "
+    "Use `cleanup='after_done'` for one-shot tasks or default `ttl:30m` for iterative work, and call "
+    "`close(task_id)` or `cleanup(all_done=true)` once reviewed. Subagents verify their own slice; "
+    "the orchestrator owns cross-slice integration and final verification."
 )
 
 
@@ -38,11 +44,11 @@ def get_agent_tools() -> list[dict[str, Any]]:
         {
             "name": "spawn",
             "description": (
-                "Spawn a new clean Gemini Mac App subagent conversation asynchronously (~3s return). "
-                "Automatically attaches `@Gemini Shell Bridge` (plus any enabled pre-registered MCPs) "
-                "and instructs the subagent to write its structured report to `~/.gsb/tasks/<task_id>/result.md` "
-                "ending with a standalone `DONE` line. Returns immediately with `status='running'`, "
-                "`task_id`, `conv_id`, `result_path`, and `suggested_poll_seconds`."
+                "Spawn a new isolated Gemini Mac App subagent asynchronously (~3s return) with zero parent history. "
+                "Prefer parallel `spawn` calls for independent research, review lenses, or non-overlapping coding slices "
+                "(assign strictly disjoint write scopes to parallel writers). Auto-attaches `@Gemini Shell Bridge` "
+                "(plus enabled pre-registered MCPs) and directs the subagent to write `~/.gsb/tasks/<task_id>/result.md` "
+                "ending with `DONE`. Returns `status='running'`, `task_id`, `conv_id`, `result_path`, and `suggested_poll_seconds`."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -51,20 +57,20 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "dir": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute path to the workspace directory the subagent should operate in.",
+                        "description": "Absolute path to the workspace directory the subagent operates in.",
                     },
                     "prompt": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Clear task brief including scope, constraints, and verification commands.",
+                        "description": "Self-contained brief: goal, explicit read/write file boundaries (disjoint across parallel writers), verification commands, and artifact paths.",
                     },
                     "role": {
                         "type": "string",
-                        "description": "Optional short role label (e.g. 'Code Reviewer', 'Test Author').",
+                        "description": "Optional short role label (e.g. 'Security Reviewer', 'Test Author', 'Docs Specialist').",
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional Gemini model name (e.g. 'Neon', 'Hydrogen'); omit to keep current.",
+                        "description": "Optional Gemini model name (e.g. 'Neon', 'Hydrogen'); omit to keep the current model.",
                     },
                     "mcps": {
                         "type": "array",
@@ -74,8 +80,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "cleanup": {
                         "type": "string",
                         "description": (
-                            "Sidebar auto-cleanup policy: 'auto' (config default, ttl:30m), "
-                            "'after_done' (delete immediately on completion), 'ttl:<dur>' (e.g. 'ttl:30m'), or 'keep'."
+                            "Sidebar auto-cleanup policy: 'after_done' (recommended for one-shot review/research; deletes chat on completion), "
+                            "'auto' (config default, ttl:30m; recommended for iterative dev), 'ttl:<dur>' (e.g. 'ttl:30m'), or 'keep'."
                         ),
                     },
                     "timeout_min": {
@@ -92,7 +98,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "send",
             "description": (
                 "Send a follow-up message to an existing uncleaned subagent conversation asynchronously (~3s return). "
-                "Resets the task to `running` and refreshes its cleanup TTL."
+                "Use to iterate on the same slice where accumulated context helps; use a fresh `spawn` instead for "
+                "unbiased review or clean verification. Resets the task to `running` and refreshes its cleanup TTL."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -101,12 +108,12 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "task_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Task identifier returned by `spawn`.",
+                        "description": "Task identifier returned by `spawn` (must be an uncleaned conversation).",
                     },
                     "message": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Follow-up prompt or revision instructions.",
+                        "description": "Self-contained follow-up instructions, revision scope, or artifact paths.",
                     },
                     "timeout_min": {
                         "type": "integer",
@@ -121,8 +128,9 @@ def get_agent_tools() -> list[dict[str, Any]]:
         {
             "name": "status",
             "description": (
-                "Instant non-blocking status check. Pass `task_id` to inspect one task (returns inline `result` "
-                "when <=24 KB or truncated 16 KB preview + `result_path` when larger), or omit `task_id` to list tasks."
+                "Instant non-blocking status check. Never spin-poll; check every ~60s while `running`. "
+                "Pass `task_id` to inspect one task (returns inline `result` when <=24 KB, or a 16 KB preview "
+                "plus `result_path` when larger), or omit `task_id` to list active/uncleaned tasks."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -130,11 +138,11 @@ def get_agent_tools() -> list[dict[str, Any]]:
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "Optional specific task_id to inspect.",
+                        "description": "Optional specific task_id to inspect; omit to list tasks.",
                     },
                     "all": {
                         "type": "boolean",
-                        "description": "When listing tasks, include already-cleaned history entries.",
+                        "description": "When listing tasks, include already-cleaned history entries (default false).",
                     },
                 },
             },
@@ -142,8 +150,9 @@ def get_agent_tools() -> list[dict[str, Any]]:
         {
             "name": "close",
             "description": (
-                "Stop a subagent (if still running) and delete its temporary conversation from the Gemini sidebar. "
-                "Preserves on-disk `result.md` by default unless `purge_files` is true."
+                "Stop a subagent (if still running) and immediately delete its temporary conversation from the Gemini sidebar. "
+                "Call promptly once results are reviewed and no follow-up is needed; preserves on-disk `result.md` "
+                "by default unless `purge_files` is true."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -152,11 +161,11 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "task_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Task identifier to close and remove from Gemini sidebar.",
+                        "description": "Task identifier to stop (if running) and remove from the Gemini sidebar.",
                     },
                     "purge_files": {
                         "type": "boolean",
-                        "description": "Also delete `~/.gsb/tasks/<task_id>/` on disk (default false).",
+                        "description": "Also delete `~/.gsb/tasks/<task_id>/` on disk (default false; keep false to preserve `result.md`).",
                     },
                 },
                 "required": ["task_id"],
@@ -166,7 +175,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "cleanup",
             "description": (
                 "Batch delete finished or expired temporary `gsb agent` sidebar conversations "
-                "(strictly limited to ledger-tracked conversations; never touches user chats)."
+                "(strictly limited to ledger-tracked conversations; never touches user or currently selected chats). "
+                "Use `all_done=true` after a parallel batch completes."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -182,7 +192,7 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     },
                     "purge_files": {
                         "type": "boolean",
-                        "description": "Also delete corresponding `~/.gsb/tasks/<task_id>/` directories.",
+                        "description": "Also delete corresponding `~/.gsb/tasks/<task_id>/` directories on disk (default false).",
                     },
                 },
             },

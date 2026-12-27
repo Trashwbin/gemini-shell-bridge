@@ -28,8 +28,9 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 ./gemini --dangerously-skip-permissions       # Full-access mode (auto-approve all MCP tool calls)
 ./gemini --full-disk-access                   # Require macOS Full Disk Access before launch (for Desktop/Documents/Mail)
 ./gemini new [--dangerously-skip-permissions] # Open an additional Gemini window without restarting existing ones
-./gemini remote                               # Start remote HTTP MCP in background (Quick Tunnel + pbcopy; alias: remotemcp)
+./gemini remote                               # Start remote HTTP MCP in background (Quick Tunnel + pbcopy)
 ./gemini status                               # Show compact local, connector, and remote MCP status
+./gemini logs [--stats|--failed|--transport]  # Query structured audit logs (--stats / --failed / --transport; also `gsb logs`)
 ./gemini stop                                 # Stop menu bar assistant / auto-approver and return to safe mode
 ./gemini doctor                               # Verify services, socket, store, and permissions
 ./gemini uninstall                            # Unload services, stop remote gateway, and remove socket & connector entry
@@ -69,6 +70,7 @@ Two terminal tools are exposed to the model (alongside `system.info` for host en
 ./gemini remote status                        # Show runtime status and URL (also shown in ./gemini status)
 ./gemini remote logs                          # View redacted audit log (~/Library/Logs/gemini-shell-bridge/remote.log)
 ./gemini remote rotate                        # Rotate the 256-bit secret path (immediately invalidates the old URL)
+./gemini remote sync                          # Sync the running remote MCP URL into Gemini (replaces stale entry, syncs to Web)
 ./gemini remote stop                          # Stop both cloudflared and the local HTTP MCP gateway
 
 # Fixed domain (Cloudflare Named Tunnel; save once with --save, then just ./gemini remote --fixed)

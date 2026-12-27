@@ -998,6 +998,80 @@ class ReviewRegressionFixesTests(unittest.TestCase):
         self.assertIn("--cmd", err_buf.getvalue())
         self.assertIn("--source audit", err_buf.getvalue())
 
+    def test_p3_1_helper_display_cmd_redacts_spaced_password(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            data_dir = td_path / "data"
+            log_dir = td_path / "logs"
+            helper_log = log_dir / "helper.log"
+            audit_path = log_dir / "audit.jsonl"
+            sess_dir = td_path / "sessions"
+            mgr = terminal_manager.TerminalManager(
+                data_dir=data_dir,
+                session_log_dir=sess_dir,
+                socket_path=data_dir / "exec.sock",
+            )
+            try:
+                with mock.patch.object(config, "LOG_DIR", log_dir), \
+                     mock.patch.object(config, "HELPER_LOG", helper_log), \
+                     mock.patch.object(config, "AUDIT_LOG", audit_path):
+                    res = bridge_helper.handle_request(
+                        {
+                            "id": "p3-1",
+                            "op": "exec",
+                            "bridgeProtocol": config.HELPER_PROTOCOL_VERSION,
+                            "command": "/bin/echo",
+                            "args": ["--password", "my secret pass with spaces", "tail"],
+                            "yieldMs": 2000,
+                        },
+                        manager=mgr,
+                        peer_pid=os.getpid(),
+                    )
+                    self.assertTrue(res["ok"])
+                    text = helper_log.read_text(encoding="utf-8")
+                    self.assertIn("/bin/echo --password [REDACTED]", text)
+                    for leak in ("my secret", "secret pass", "with spaces"):
+                        self.assertNotIn(leak, text)
+            finally:
+                mgr.shutdown_all()
+
+    def test_p3_2_compute_audit_stats_exit_only_by_cmd_fallback(self) -> None:
+        records = [
+            {
+                "ts": "2026-12-27T10:05:00.000Z",
+                "event": "shell.exit",
+                "transport": "local",
+                "sessionId": "ses_exit_only",
+                "cmd": "/usr/bin/curl",
+                "exit": 0,
+                "status": "exited",
+                "ms": 300,
+            },
+            {
+                "ts": "2026-12-27T10:05:01.000Z",
+                "event": "shell.exec",
+                "transport": "local",
+                "sessionId": "ses_both",
+                "cmd": "/usr/bin/git",
+                "status": "running",
+                "ms": 10,
+            },
+            {
+                "ts": "2026-12-27T10:05:02.000Z",
+                "event": "shell.exit",
+                "transport": "local",
+                "sessionId": "ses_both",
+                "cmd": "/usr/bin/git",
+                "exit": 0,
+                "status": "exited",
+                "ms": 120,
+            },
+        ]
+        stats = audit_log.compute_audit_stats(records)
+        self.assertEqual(stats["byCmd"], {"curl": 1, "git": 1})
+        self.assertEqual(stats["byExit"], {"0": 2})
+        self.assertEqual(stats["failed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
