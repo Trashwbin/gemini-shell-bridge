@@ -51,6 +51,7 @@ final class ApproverEngine {
   private var lastBgSweep = Date.distantPast
   private var lastTapRetry = Date.distantPast
   private var lastBgCloudReload = Date.distantPast
+  private var lastRemotePeekScroll = Date.distantPast
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
   private var pendingHintReload = false
@@ -376,8 +377,8 @@ final class ApproverEngine {
     let hintMtime = Self.readFileMtime(remoteHintPath)
     if hintMtime > lastSeenRemoteHintMtime {
       lastSeenRemoteHintMtime = hintMtime
-      if now.timeIntervalSince1970 - hintMtime < 25.0 {
-        activeRemoteHintUntil = now.addingTimeInterval(20.0)
+      if now.timeIntervalSince1970 - hintMtime < 120.0 {
+        activeRemoteHintUntil = now.addingTimeInterval(120.0)
         pendingHintReload = true
         wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
       }
@@ -419,7 +420,7 @@ final class ApproverEngine {
       }
     }
     if reloadedAny {
-      TakeoverOverlayController.shared.triggerPulse(duration: 1.8, reason: "bg_reload")
+      // Keep silent cloud reload completely visual-free so it never flashes the border on side monitors.
       lastBgCloudReload = now
       pendingHintReload = false
       // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep on axWorkQueue.
@@ -442,8 +443,13 @@ final class ApproverEngine {
     defer { stateLock.unlock() }
     for (cid, phase) in bgAttentionState {
       switch phase {
-      case .hydrating, .renderedBackoff:
+      case .hydrating:
         bgAttentionState.removeValue(forKey: cid)
+      case .renderedBackoff(let streak, _):
+        // Preserve streak so repeated remote hints never reset a confirmed non-consent chat back to streak=1.
+        if !geminiInForeground && streak < 2 {
+          bgAttentionState[cid] = .renderedBackoff(streak: streak, nextRetryAt: now)
+        }
       case .parkedHumanInput(let sig, let parkedAt, _):
         if !geminiInForeground && now.timeIntervalSince(parkedAt) >= 60.0 {
           bgAttentionState[cid] = .parkedHumanInput(signature: sig, parkedAt: now, nextProbeAt: now)
@@ -466,6 +472,7 @@ final class ApproverEngine {
       unparked = true
     }
     stateLock.unlock()
+    TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: false)
     if unparked {
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=\(reason)\n", stderr)
     }
@@ -1055,27 +1062,88 @@ final class ApproverEngine {
     }
     stateLock.unlock()
     for cid in unparkedIds {
+      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=badge_cleared\n", stderr)
     }
     if let selectedCid = sidebarSnap.selectedId {
       unparkConversationOnUserInteraction(selectedCid, reason: "user_viewed")
     }
 
-    // If a fresh remote approval hint is active and Gemini is in the background, silently scroll
-    // the sidebar to top once in case the user previously scrolled down past recent cloud chats.
+    // If a fresh remote approval hint is active and Gemini is in the background, silently peek
+    // at the top of the sidebar and just past any tall pinned section (restoring scroll afterwards).
     var eligible = filterEligibleAttentionCandidates(
       sidebarSnap.attentionItems,
       now: now,
       geminiInForeground: geminiInForeground
     )
-    if eligible.isEmpty, now < activeRemoteHintUntil, !geminiInForeground {
-      AXSupport.scrollSidebarOutlineToTopSilently(window: window)
-      sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
-      eligible = filterEligibleAttentionCandidates(
-        sidebarSnap.attentionItems,
-        now: now,
-        geminiInForeground: geminiInForeground
-      )
+    var savedScrollToRestore: Double? = nil
+    let hasRemoteHint = now < activeRemoteHintUntil
+    let peekInterval: TimeInterval = hasRemoteHint ? 6.0 : (geminiInForeground ? 20.0 : 12.0)
+    let shouldPeekPastPinned = eligible.isEmpty
+      && (hasRemoteHint || sidebarSnap.allVisiblePinned)
+      && now.timeIntervalSince(lastRemotePeekScroll) >= peekInterval
+    if shouldPeekPastPinned {
+      lastRemotePeekScroll = now
+      let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
+      let visCount = AXSupport.findOutlineShallow(in: window).map { max(1, AXSupport.axVisibleRows($0).count) } ?? 10
+      let totalHint = AXSupport.sidebarOutlineRowCount(in: window)
+      let total = max(totalHint ?? (visCount * 4), visCount + 1)
+      let step = max(0.025, min(0.16, Double(max(1, visCount - 2)) / Double(max(1, total - visCount))))
+
+      var didScroll = false
+      var curPos: Double = 0.0
+      if hasRemoteHint, let orig = origScroll, orig > 0.02 {
+        AXSupport.scrollSidebarOutlineToTopSilently(window: window)
+        didScroll = true
+        usleep(60_000)
+        sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        eligible = filterEligibleAttentionCandidates(
+          sidebarSnap.attentionItems,
+          now: now,
+          geminiInForeground: geminiInForeground
+        )
+      }
+
+      // Step down 1 screen at a time using exact dynamic step until we cross past the pinned
+      // section (first non-pinned screen) or find an eligible attention item (max 4 steps).
+      var stepsTaken = 0
+      while eligible.isEmpty && stepsTaken < 4 {
+        // Stop once we've already seen non-pinned rows (so we don't scan deep history).
+        if stepsTaken > 0 && !sidebarSnap.allVisiblePinned {
+          break
+        }
+        let nextPos = min(1.0, curPos + step)
+        if nextPos <= curPos + 0.001 { break }
+        guard AXSupport.setSidebarVerticalScrollValue(nextPos, in: window) else { break }
+        didScroll = true
+        curPos = nextPos
+        stepsTaken += 1
+        usleep(65_000)
+        sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        eligible = filterEligibleAttentionCandidates(
+          sidebarSnap.attentionItems,
+          now: now,
+          geminiInForeground: geminiInForeground
+        )
+        if !eligible.isEmpty { break }
+        if let actual = AXSupport.sidebarVerticalScrollValue(in: window), actual < nextPos - 0.02 {
+          break
+        }
+      }
+
+      if didScroll {
+        fputs(
+          "[\(ts())] [bg-peek] fg=\(geminiInForeground) remoteHint=\(hasRemoteHint) allPinned=\(sidebarSnap.allVisiblePinned) step=\(String(format: "%.3f", step)) steps=\(stepsTaken) found=\(eligible.count)\n",
+          stderr
+        )
+        if eligible.isEmpty {
+          if let orig = origScroll {
+            _ = AXSupport.setSidebarVerticalScrollValue(orig, in: window)
+          }
+        } else {
+          savedScrollToRestore = origScroll
+        }
+      }
     }
     guard !eligible.isEmpty else { return }
 
@@ -1120,6 +1188,9 @@ final class ApproverEngine {
             self.heartbeat.beat()
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
+          }
+          if let origScroll = savedScrollToRestore {
+            _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
           }
           UiAutomationLock.shared.release()
           let doneAt = Date()
@@ -1213,6 +1284,7 @@ final class ApproverEngine {
           let elapsedMs = Int(doneItemAt.timeIntervalSince(t0) * 1000)
           if approved {
             phaseUpdates[item.id] = .approvedCooldown(until: doneItemAt.addingTimeInterval(4.0))
+            TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.id, clearDismissed: true)
           } else {
             switch lastClassification {
             case .humanInputRequired(let sig) where humanInputStreak >= 2 && doneItemAt.timeIntervalSince(t0) >= minHumanInputWindow:
@@ -1221,6 +1293,12 @@ final class ApproverEngine {
                 signature: sig,
                 parkedAt: doneItemAt,
                 nextProbeAt: doneItemAt.addingTimeInterval(parkSec)
+              )
+              TakeoverOverlayController.shared.upsertHumanAttentionItem(
+                convId: item.id,
+                title: SessionManager.cleanDisplayTitle(from: item.label),
+                reasonLabel: "提问",
+                detail: sig
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_parked sig=[\(sig)] ms=\(elapsedMs) cooldown=\(Int(parkSec))s\n",
@@ -1255,6 +1333,12 @@ final class ApproverEngine {
               phaseUpdates[item.id] = .renderedBackoff(
                 streak: nextStreak,
                 nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
+              )
+              TakeoverOverlayController.shared.upsertHumanAttentionItem(
+                convId: item.id,
+                title: SessionManager.cleanDisplayTitle(from: item.label),
+                reasonLabel: "需确认",
+                detail: ""
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=rendered_no_consent ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",

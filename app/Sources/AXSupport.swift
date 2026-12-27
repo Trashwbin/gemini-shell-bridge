@@ -140,6 +140,7 @@ struct SidebarAttentionSnapshot {
   let attentionItems: [AttentionConversationItem]
   let attentionIds: Set<String>
   let selectedId: String?
+  let allVisiblePinned: Bool
 }
 
 /// Cross-process + in-process FIFO UI automation lock so CLI `gsb agent`, `sync-remote-mcp`,
@@ -997,13 +998,14 @@ enum AXSupport {
   /// the selected conversation ID (if any), and non-selected attention items ready for background sweep.
   static func inspectVisibleSidebarConversations(in window: AXUIElement) -> SidebarAttentionSnapshot {
     guard let outline = findOutlineShallow(in: window) else {
-      return SidebarAttentionSnapshot(visibleIds: [], attentionItems: [], attentionIds: [], selectedId: nil)
+      return SidebarAttentionSnapshot(visibleIds: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
     }
     let visibleRows = axVisibleRows(outline)
     var visibleIds = Set<String>()
     var attentionIds = Set<String>()
     var attentionItems: [AttentionConversationItem] = []
     var selectedId: String? = nil
+    var pinnedCount = 0
 
     for row in visibleRows {
       guard let btn = findFirst(in: row, maxNodes: 16, matching: { el in
@@ -1018,6 +1020,9 @@ enum AXSupport {
         selectedId = id
       }
       let label = axLabel(btn)
+      if SessionManager.rowHasPinCue(row: row, button: btn, rawLabel: label) {
+        pinnedCount += 1
+      }
       if isNeedsAttentionSidebarLabel(label) {
         attentionIds.insert(id)
         if !selected {
@@ -1025,11 +1030,15 @@ enum AXSupport {
         }
       }
     }
+    let mostlyPinned = !visibleIds.isEmpty && (
+      pinnedCount == visibleIds.count || (pinnedCount >= 4 && pinnedCount >= visibleIds.count - 2)
+    )
     return SidebarAttentionSnapshot(
       visibleIds: visibleIds,
       attentionItems: attentionItems,
       attentionIds: attentionIds,
-      selectedId: selectedId
+      selectedId: selectedId,
+      allVisiblePinned: mostlyPinned
     )
   }
 
