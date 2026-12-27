@@ -316,8 +316,12 @@ enum AgentDispatcher {
     if toInject.isEmpty {
       return (rawPrompt, toAccount)
     }
-    let prefix = toInject.map { "@\($0.name)" }.joined(separator: " ")
-    return ("\(prefix)\n\(rawPrompt)", toAccount)
+    let suffix = toInject.map { "@\($0.name)" }.joined(separator: " ")
+    let trimmedEnd = rawPrompt.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+    if trimmedEnd.isEmpty {
+      return (suffix, toAccount)
+    }
+    return ("\(trimmedEnd)\n\n\(suffix)", toAccount)
   }
 
   private static func writeComposerAndSend(

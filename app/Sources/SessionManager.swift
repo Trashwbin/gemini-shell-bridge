@@ -186,6 +186,48 @@ enum SessionManager {
     if text.hasPrefix("“") && text.hasSuffix("”") && text.count >= 3 {
       text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    // Strip leading @MCP mentions (e.g. legacy dispatched chats or manual @-prefixed prompts)
+    // so the actual task role or conversation topic is shown first.
+    let beforeMentionStrip = text
+    let snap = McpPreregisterStore.shared.snapshot()
+    var knownNames = Set<String>(["Gemini Shell Bridge", "Gemini Shell Bridge Remote", "gemini-shell-bridge"])
+    for entry in snap.mcps {
+      let clean = McpPreregisterStore.cleanMcpName(entry.name)
+      if !clean.isEmpty { knownNames.insert(clean) }
+    }
+    for name in snap.discoveredRemoteMcps {
+      let clean = McpPreregisterStore.cleanMcpName(name)
+      if !clean.isEmpty { knownNames.insert(clean) }
+    }
+    let sortedTokens = knownNames
+      .map { "@" + $0 }
+      .sorted { $0.count > $1.count }
+
+    var stripped = true
+    while stripped {
+      stripped = false
+      let lower = text.lowercased()
+      for token in sortedTokens {
+        let lowerToken = token.lowercased()
+        guard lower.hasPrefix(lowerToken) else { continue }
+        let afterIdx = text.index(text.startIndex, offsetBy: token.count)
+        if afterIdx == text.endIndex {
+          text = ""
+          stripped = true
+          break
+        }
+        let nextChar = text[afterIdx]
+        if nextChar.isWhitespace || nextChar == "," || nextChar == "，" || nextChar == ":" || nextChar == "：" || nextChar == "·" {
+          text = String(text[afterIdx...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，:：·")))
+          stripped = true
+          break
+        }
+      }
+    }
+    if text.isEmpty {
+      text = beforeMentionStrip
+    }
     return text.isEmpty ? "未命名对话" : text
   }
 
