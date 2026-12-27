@@ -27,7 +27,7 @@
   │
   ├── MCP (stdio): gsb-agent (`gsb agent mcp`)
   │     tools: spawn / send / status / close / cleanup
-  └── CLI: gsb agent run | send | status | close | cleanup | config | setup
+  └── CLI: gsb agent run | send | status | close | cleanup | config | setup | mcp
   │
   ▼
 src/agent_runner.py (任务编排 + 状态机 + caffeinate 保活 + 交付监控)

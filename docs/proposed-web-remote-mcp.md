@@ -1,6 +1,6 @@
 # Gemini Web 远程 MCP：Cloudflare Tunnel 与随机路径接入设计
 
-> **状态声明：已定稿并进入实施（基于 2026-12-25 Gemini Web 真实联调抓包验证）。** 本设计通过本机 `cloudflared` 主动出站隧道暴露轻量 Streamable HTTP MCP 网关，与本地 Gemini Mac App（stdio MCP）共用同一个 `mcp_core` 分发层及本机唯一 `bridge_helper.py` / `TerminalManager`。
+> **状态声明：已实施上线（基于 2026-12-25 Gemini Web 真实联调抓包验证，现行入口为 `gsb remote`）。** 本设计通过本机 `cloudflared` 主动出站隧道暴露轻量 Streamable HTTP MCP 网关，与本地 Gemini Mac App（stdio MCP）共用同一个 `mcp_core` 分发层及本机唯一 `bridge_helper.py` / `TerminalManager`。
 
 ## 1. 目标、实测结论与设计边界
 
@@ -12,8 +12,8 @@
 
 ### 1.2 核心设计原则
 - **共用同一本机终端**：本地 stdio（`src/bridge_mcp.py`）与远程 HTTP（`src/bridge_http.py`）共用 `src/mcp_core.py` 分发层，直连同一个 `exec.sock` 与唯一的 `TerminalManager`，不引入第二个会话 owner；
-- **默认关闭、后台托管、随开随关**：仅在用户显式运行 `gsb remote`（别名 `gsb remotemcp`）时后台开启，随时可 `gsb remote stop` 关门，零离线队列；
-- **随机路径防扫描（免 CT 日志暴露风险）**：公网入口固定采用 `https://<host>/<256-bit-secret>/mcp` 格式；根路径 `/`、`/mcp` 及任意未知路径均返回 `404`，密钥比对使用 `hmac.compare_digest` 恒定时间比较，并支持 `--rotate` 一键轮换作废旧链接；
+- **默认关闭、后台托管、随开随关**：仅在用户显式运行 `gsb remote` 时后台开启，随时可 `gsb remote stop` 关门，零离线队列；
+- **随机路径防扫描（免 CT 日志暴露风险）**：公网入口固定采用 `https://<host>/<256-bit-secret>/mcp` 格式；根路径 `/`、`/mcp` 及任意未知路径均返回 `404`，密钥比对使用 `hmac.compare_digest` 恒定时间比较，并支持 `gsb remote rotate` 一键轮换作废旧链接；
 - **本地与远程明确区分**：
   - Server 名称：本地为 `Gemini Shell Bridge`，远程为 `Gemini Shell Bridge Remote`；
   - 图标：复用项目 [AppIcon.icns](../app/AppIcon.icns) 导出 PNG/ICO，通过 MCP `2025-11-25` 的 `serverInfo.icons` 及 `/favicon.png`、`/favicon.ico` 提供；
@@ -60,12 +60,11 @@ flowchart TD
    - 支持可选 `--ttl <duration>`（如 `2h`、`30m`），到期后由本机进程自动关闭 `cloudflared` 与 HTTP 服务；
    - 进程异常退出或停止时自动清理 `cloudflared` 子进程与状态文件，绝不向已断开的会话保留离线队列。
 
-## 4. CLI 交互契约（`gsb remote` / `gsb remotemcp`）
+## 4. CLI 交互契约（`gsb remote`）
 
 ```bash
 # 默认：后台启动 Quick Tunnel（临时公网域名 + 256-bit 随机路径），打印状态并自动 pbcopy
 gsb remote
-gsb remotemcp              # 等价别名
 
 # 状态、日志、轮换密钥、关停
 gsb remote status          # 查看运行状态与链接（同步展示在 gsb status 总览）
@@ -84,5 +83,4 @@ gsb remote --no-tunnel --port 18765 --url https://mcp.yourdomain.com
 # 可选开关
 gsb remote --ttl 2h        # 2 小时后自动关闭
 gsb remote --fg            # 前台运行（便于调试）
-gsb remote --readonly      # 仅暴露 system.info 只读探针
 ```

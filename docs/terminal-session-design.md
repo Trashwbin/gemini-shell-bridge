@@ -1,9 +1,9 @@
 # gemini-shell-bridge 终端会话设计文档
 
-- **状态**：已在 `feat/terminal-session` 分支实现并通过隔离集成测试（未提交；尚未重新安装到正在运行的 App/LaunchAgent）
+- **状态**：已合入并上线（现行仓库与已安装 `GeminiShellBridge.app` / LaunchAgent 均基于此终端会话模型运行）
 - **适用仓库**：`gemini-shell-bridge`（macOS：stdio MCP + 本地 Unix Socket + LaunchAgent Helper + Swift Approver）
 - **面向读者**：后续实现与维护工程师
-- **实现说明**：仓库现提供 `shell.exec` + `shell.write` 两个终端工具，底层由多线程 helper 持有真实 PTY、持续排空输出并保留有界会话；本文档是产品与实现契约及验收依据。远端 MCP 转发尚未包含在此实现中。
+- **实现说明**：仓库现提供 `shell.exec` + `shell.write` 两个终端工具，底层由多线程 helper 持有真实 PTY、持续排空输出并保留有界会话；本文档是产品与实现契约及验收依据。远端 MCP 转发（`gsb remote` / `src/bridge_http.py`）现已通过共享 `src/mcp_core.py` 复用同一 `TerminalManager` 与会话池。
 
 ## 1. 产品定位与设计原则
 

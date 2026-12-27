@@ -22,18 +22,21 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 
 ## Usage
 
-For a first-time install from source, run `./bin/gsb install`; once installed, use `gsb` globally (or use the standalone `GeminiShellBridge.app` menu bar to install the global `gsb` CLI with one click):
+For a first-time install from source, run `./bin/gsb install`, which automatically links the global `gsb` CLI into `~/.local/bin/gsb` (or use `gsb install-cli` / the standalone `GeminiShellBridge.app` menu bar or Preferences panel):
 
 ```sh
 ./bin/gsb install [--full-disk-access]        # First-time source install: assemble & sign GeminiShellBridge.app, install services & global gsb CLI
+gsb install-cli / gsb uninstall-cli           # Symlink / remove the global gsb CLI in ~/.local/bin (or --dir)
 gsb                                           # Safe mode (unsandboxed shell + menu bar assistant, manual approval)
 gsb --dangerously-skip-permissions            # Full-access mode (auto-approve all MCP tool calls)
 gsb --full-disk-access                        # Require macOS Full Disk Access before launch (for Desktop/Documents/Mail)
 gsb new [--dangerously-skip-permissions]      # Open an additional Gemini window without restarting existing ones
+gsb panel                                     # Open the native 3-Tab Preferences panel (General / MCP Pre-registration / Remote Terminal)
+gsb preregister [status|add|remove|toggle|mode|bump|clear]  # Manage automatic per-conversation MCP pre-registration
 gsb remote                                    # Start remote HTTP MCP in background (Quick Tunnel + pbcopy)
 gsb status                                    # Show compact local, connector, and remote MCP status
 gsb logs [--stats|--failed|--transport]       # Query structured audit logs (--stats / --failed / --transport)
-gsb stop                                      # Stop menu bar assistant / auto-approver and return to safe mode
+gsb stop                                      # Stop auto-approver/menu bar assistant and restore manual-approval annotations (if Gemini is running, relaunch 'gsb' for safe mode)
 gsb doctor                                    # Verify services, socket, store, and permissions
 gsb uninstall                                 # Unload services, stop remote gateway, and remove socket & connector entry
 ```
@@ -79,9 +82,10 @@ gsb remote stop                               # Stop both cloudflared and the lo
 gsb remote --fixed --token <CF_TUNNEL_TOKEN> --url https://mcp.example.com --port 18765 --save
 gsb remote --fixed
 
-# Extra flags: --tunnel <name> | --no-tunnel | --ttl 2h | --readonly | --fg
+# Extra flags: --sync | --no-sync | --tunnel <name> | --ttl 2h
 ```
 
+- **One-click auto-sync to Gemini Mac & Web**: after starting or rotating the remote URL in the terminal, you are prompted `[y/N]` (`y`/`yes` to sync, Enter to skip, or pass `--sync` / `--no-sync` to skip the prompt). Syncing expands any collapsed sidebar and “More” section, removes stale old entries to prevent duplicates, pastes the new URL, and returns to your original chat.
 - **Off by default & secret-path isolation**: requests must hit `/<256-bit-secret>/mcp` (constant-time verified); all other paths including `/` and `/mcp` return `404`. Proxy environment variables are stripped for `cloudflared` (preventing Clash/Mihomo loopback hijacking), and responses `>= 4 KiB` are gzip-compressed automatically.
 - **Upgrade hygiene**: `gsb install` stops any stale remote gateway before updating; `--fixed` / `--no-tunnel` gateways automatically restart in place keeping the same URL, while ephemeral Quick Tunnels stay stopped for manual restart.
 
@@ -89,15 +93,16 @@ gsb remote --fixed
 
 Running `gsb` keeps the **Gemini Shell Bridge** icon available in the macOS menu bar:
 
-- **Remote MCP controls (no Accessibility required)**: toggle remote MCP on/off (automatically uses `--fixed` if saved, otherwise Quick Tunnel), copy URL, rotate secret path, or open `remote.log`—fully synced with CLI state.
-- **Auto-prefill & auto-approval**: when Accessibility is not yet granted, the menu shows a one-click item to trigger the native macOS Accessibility prompt (which auto-registers the app so you only flip the switch—no drag-and-drop needed) and activates in place once granted; once trusted, toggle `@Gemini Shell Bridge` auto-prefill and consent card auto-approval anytime.
+- **Remote MCP controls (no Accessibility required)**: toggle remote MCP on/off (automatically uses `--fixed` if saved, otherwise Quick Tunnel), copy URL, rotate secret path, trigger “Sync to Gemini (Mac/Web)”, or open `remote.log`—fully synced with CLI state. When Accessibility is granted and Gemini is running, starting or rotating remote MCP also auto-syncs it to Gemini.
+- **Auto-prefill & auto-approval**: when Accessibility is not yet granted, the menu top shows an Accessibility authorization item that clears any stale signature entry and pops up a floating drag-card; drag the app icon straight into the Accessibility list to enable it and auto-dismiss the card. Once trusted, toggle `@Gemini Shell Bridge` auto-prefill and consent card auto-approval anytime.
 
 ## `gsb agent` Native Subagent Engine
 
 Turn your logged-in local Gemini Mac App into an async-first background subagent engine for Antigravity, Claude Code, Codex, Cursor, or shell scripts via `gsb agent` CLI, `gsb-agent` stdio MCP, and the thin `gsb-agent` Skill:
 
 ```sh
-gsb agent setup                                  # Auto-detect and register gsb-agent MCP & Skill
+gsb agent setup                                  # Auto-detect and register gsb-agent MCP & Skill (auto-links gsb CLI if missing)
+gsb agent config                                 # View or update default cleanup policy, model, timeout, and auto-GC
 gsb agent run "Review recent diff" --dir . --cleanup after_done
 gsb agent status [task_id]                       # Instant status & inline result (<=24 KB)
 gsb agent send <task_id> "Check edge cases too"  # Async follow-up in the same conversation

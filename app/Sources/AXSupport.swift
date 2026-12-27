@@ -597,18 +597,6 @@ enum AXSupport {
     )
   }
 
-  static func findNeedsAttentionBackgroundConversations(
-    in window: AXUIElement,
-    cooldowns: [String: Date],
-    now: Date
-  ) -> [AttentionConversationItem] {
-    let snap = inspectVisibleSidebarConversations(in: window)
-    return snap.attentionItems.filter { item in
-      if let until = cooldowns[item.id], until > now { return false }
-      return true
-    }
-  }
-
   static func captureActiveViewWithoutTogglingSidebar(window: AXUIElement) -> SavedGeminiView {
     let winTitle = axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
     if let outline = findOutlineShallow(in: window) {

@@ -13,7 +13,6 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
-REMOTE_SERVER_ID = "gemini-shell-bridge-remote"
 REMOTE_SERVER_NAME = "Gemini Shell Bridge Remote"
 APP_VERSION = "1.3.0"
 SERVER_VERSION = APP_VERSION
@@ -28,7 +27,6 @@ SUPPORTED_MCP_PROTOCOL_VERSIONS = (
 # an older forwarder would otherwise interpret a yielded terminal result as final.
 HELPER_PROTOCOL_VERSION = 2
 
-GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
 GEMINI_PROC_PATTERN = "Gemini.app/Contents/MacOS/Gemini$"
 GEMINI_STORE = (
     Path.home()
@@ -66,8 +64,6 @@ APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 DATA_DIR = Path(os.environ.get("GSB_DATA_DIR") or (Path.home() / "Library/Application Support" / APP_NAME))
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = Path(os.environ.get("GSB_SOCKET_PATH") or (DATA_DIR / "exec.sock"))
-HELPER_STATE_FILE = DATA_DIR / "helper-state.json"
-HELPER_LOCK_FILE = DATA_DIR / "helper.lock"
 REMOTE_CONFIG_FILE = DATA_DIR / "remote-config.json"
 REMOTE_STATE_FILE = DATA_DIR / "remote-state.json"
 REMOTE_APPROVAL_HINT_FILE = DATA_DIR / "remote-approval-hint"
@@ -372,8 +368,6 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
     ]
     return tools
 
-
-TOOLS = get_tools(readonly_auto_allow=False)
 
 
 def default_path() -> str:

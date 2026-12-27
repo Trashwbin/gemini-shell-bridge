@@ -22,18 +22,21 @@
 
 ## 使用
 
-首次从源码安装时运行 `./bin/gsb install`，安装完成后即可全局使用 `gsb` 命令（若直接运行独立打包的 `GeminiShellBridge.app`，也可在菜单栏中一键安装全局 `gsb` CLI）：
+首次从源码安装时运行 `./bin/gsb install`，会自动安装全局 `gsb` CLI 软链到 `~/.local/bin/gsb`（若独立运行 `GeminiShellBridge.app`，也可通过菜单栏 / 偏好面板或 `gsb install-cli` 一键安装）：
 
 ```sh
 ./bin/gsb install [--full-disk-access]        # 首次从源码安装：组装并签名 GeminiShellBridge.app，安装后台服务与全局 gsb CLI
+gsb install-cli / gsb uninstall-cli           # 在 ~/.local/bin（或 --dir）安装 / 移除全局 gsb CLI 软链
 gsb                                           # 安全模式启动（无沙盒 Shell + 菜单栏助手，手动点允许）
 gsb --dangerously-skip-permissions            # 完全访问模式启动（自动批准所有工具调用）
 gsb --full-disk-access                        # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
 gsb new [--dangerously-skip-permissions]      # 多开一个新窗口（不重启现有窗口）
+gsb panel                                     # 打开原生 3-Tab 偏好面板（通用 / MCP 预注册 / 远程终端）
+gsb preregister [status|add|remove|toggle|mode|bump|clear]  # 管理对话自动 MCP 预注册
 gsb remote                                    # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接）
 gsb status                                    # 查看本地服务、连接器与远程 MCP 状态
 gsb logs [--stats|--failed|--transport]       # 查询结构化审计日志（支持 --stats / --failed / --transport）
-gsb stop                                      # 关闭菜单栏助手 / 自动审批，退回安全模式
+gsb stop                                      # 停止自动审批/菜单栏助手，并在 Gemini 未运行时恢复手动审批注解（运行中需重启 gsb 切换回安全模式）
 gsb doctor                                    # 检查运行状态与权限
 gsb uninstall                                 # 卸载服务、停用远程网关、移除 socket 与配置记录
 ```
@@ -98,7 +101,8 @@ gsb remote --fixed
 通过 `gsb agent` CLI、`gsb-agent` stdio MCP 与 `gsb-agent` Skill，可将本机已登录的 Gemini Mac App 直接作为 Antigravity / Claude Code / Codex / Cursor 的异步后台 Subagent 引擎：
 
 ```sh
-gsb agent setup                                  # 自动探测并注册 gsb-agent MCP 与 Skill
+gsb agent setup                                  # 自动探测并注册 gsb-agent MCP 与 Skill（缺失时自动安装 gsb CLI 软链）
+gsb agent config                                 # 查看或修改默认清理策略、模型、超时与自动 GC
 gsb agent run "审查最近改动" --dir . --cleanup after_done
 gsb agent status [task_id]                       # 查看任务进度与内联结果（<=24 KB 直接返回）
 gsb agent send <task_id> "继续补充边界测试"      # 同会话异步追问并重置 TTL

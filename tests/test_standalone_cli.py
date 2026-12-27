@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -146,6 +146,154 @@ class TestStandaloneAppAndCli(unittest.TestCase):
             cli.os.environ.pop("GSB_CLI_PROG", None)
             parser = cli.build_parser()
             self.assertEqual(parser.prog, "gsb")
+
+    def test_cmd_install_auto_installs_cli_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            log_dir = data_dir / "logs"
+            launch_dir = Path(td) / "LaunchAgents"
+            link_dir = Path(td) / "local" / "bin"
+            fake_gsb = Path(td) / "GeminiShellBridge.app" / "Contents" / "Resources" / "runtime" / "bin" / "gsb"
+            fake_gsb.parent.mkdir(parents=True, exist_ok=True)
+            fake_gsb.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(fake_gsb, 0o755)
+            out = io.StringIO()
+            err = io.StringIO()
+            with ExitStack() as stack:
+                for attr, val in (
+                    ("IS_BUNDLED_APP", False),
+                    ("DATA_DIR", data_dir),
+                    ("LOG_DIR", log_dir),
+                    ("LAUNCH_AGENTS_DIR", launch_dir),
+                    ("HELPER_PLIST", launch_dir / "helper.plist"),
+                    ("APPROVER_PLIST", launch_dir / "approver.plist"),
+                    ("LEGACY_APPROVER_PLIST", launch_dir / "legacy.plist"),
+                    ("DEFAULT_CLI_LINK_DIR", link_dir),
+                    ("DEFAULT_CLI_LINK", link_dir / "gsb"),
+                    ("BRIDGE_ENTRYPOINT", fake_gsb),
+                ):
+                    stack.enter_context(mock.patch.object(config, attr, val))
+                stack.enter_context(mock.patch.object(cli, "resolve_cli_link_target", return_value=fake_gsb))
+                stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "render_template"))
+                stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                stack.enter_context(mock.patch.dict(cli.os.environ, {"PATH": "/usr/bin:/bin"}, clear=False))
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(redirect_stderr(err))
+                rc = cli.cmd_install(skip_fda=True)
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            link_path = link_dir / "gsb"
+            self.assertTrue(link_path.is_symlink())
+            self.assertEqual(link_path.resolve(), fake_gsb.resolve())
+            self.assertIn("cli       : installed", out.getvalue())
+            self.assertIn("PATH", out.getvalue())
+
+    def test_cmd_install_warns_and_skips_non_symlink_cli_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            log_dir = data_dir / "logs"
+            launch_dir = Path(td) / "LaunchAgents"
+            link_dir = Path(td) / "local" / "bin"
+            link_dir.mkdir(parents=True, exist_ok=True)
+            regular = link_dir / "gsb"
+            regular.write_text("user binary", encoding="utf-8")
+            out = io.StringIO()
+            err = io.StringIO()
+            with ExitStack() as stack:
+                for attr, val in (
+                    ("IS_BUNDLED_APP", False),
+                    ("DATA_DIR", data_dir),
+                    ("LOG_DIR", log_dir),
+                    ("LAUNCH_AGENTS_DIR", launch_dir),
+                    ("HELPER_PLIST", launch_dir / "helper.plist"),
+                    ("APPROVER_PLIST", launch_dir / "approver.plist"),
+                    ("LEGACY_APPROVER_PLIST", launch_dir / "legacy.plist"),
+                    ("DEFAULT_CLI_LINK_DIR", link_dir),
+                    ("DEFAULT_CLI_LINK", regular),
+                    ("BRIDGE_ENTRYPOINT", regular),
+                ):
+                    stack.enter_context(mock.patch.object(config, attr, val))
+                stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "render_template"))
+                stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(redirect_stderr(err))
+                rc = cli.cmd_install(skip_fda=True)
+            self.assertEqual(rc, 0)
+            self.assertFalse(regular.is_symlink())
+            self.assertEqual(regular.read_text(encoding="utf-8"), "user binary")
+            self.assertIn("warning", err.getvalue().lower())
+
+    def test_app_update_reason_checks_launcher_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app_bin = root / "GeminiShellBridge"
+            app_bin.write_bytes(b"bin")
+            entry = root / "gsb"
+            entry.write_bytes(b"#!/bin/sh\n")
+            launcher = root / "gsb-pty-launcher"
+            launcher.write_bytes(b"launcher-v1")
+            with mock.patch.object(config, "IS_BUNDLED_APP", False), \
+                 mock.patch.object(config, "APP_BIN", app_bin), \
+                 mock.patch.object(config, "APP_CLI_ENTRYPOINT", entry), \
+                 mock.patch.object(config, "PREBUILT_BIN", app_bin), \
+                 mock.patch.object(config, "PREBUILT_LAUNCHER_BIN", launcher), \
+                 mock.patch.object(cli, "installed_app_meta", return_value=(config.APP_VERSION, cli.file_sha256(app_bin))), \
+                 mock.patch.object(cli, "compute_runtime_sha", return_value="rtsha"), \
+                 mock.patch.object(cli, "installed_app_runtime_sha", return_value="rtsha"):
+                # Missing GSBLauncherSHA256 in plist while launcher exists triggers update
+                with mock.patch.object(cli, "installed_app_launcher_sha", return_value=None):
+                    self.assertEqual(cli.app_update_reason(), "prebuilt launcher updated")
+                # Mismatched GSBLauncherSHA256 triggers update
+                with mock.patch.object(cli, "installed_app_launcher_sha", return_value="stale"):
+                    self.assertEqual(cli.app_update_reason(), "prebuilt launcher updated")
+                # Matching GSBLauncherSHA256 does not trigger update
+                with mock.patch.object(cli, "installed_app_launcher_sha", return_value=cli.file_sha256(launcher)):
+                    self.assertIsNone(cli.app_update_reason())
+
+    def test_compute_runtime_sha_excludes_ds_store(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "src" / "assets").mkdir(parents=True)
+            (base / "skills").mkdir(parents=True)
+            (base / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (base / "src" / "assets" / "icon.txt").write_text("icon\n", encoding="utf-8")
+            (base / "skills" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            sha_before = cli.compute_runtime_sha(base)
+            self.assertIsNotNone(sha_before)
+            (base / "src" / ".DS_Store").write_bytes(b"junk1")
+            (base / "src" / "assets" / ".DS_Store").write_bytes(b"junk2")
+            (base / "skills" / ".DS_Store").write_bytes(b"junk3")
+            sha_after = cli.compute_runtime_sha(base)
+            self.assertEqual(sha_before, sha_after)
+
+    def test_cli_help_alignment(self) -> None:
+        parser = cli.build_parser()
+        buf_top = io.StringIO()
+        parser.print_help(file=buf_top)
+        self.assertIn("menu bar assistant / auto-approver", buf_top.getvalue())
+
+        sub_action = next(a for a in parser._actions if isinstance(a, cli.argparse._SubParsersAction))
+        buf_pre = io.StringIO()
+        sub_action.choices["preregister"].print_help(file=buf_pre)
+        pre_help = buf_pre.getvalue()
+        self.assertIn("mode <value>", pre_help)
+        self.assertIn("bump [name]", pre_help)
+
+        buf_rem = io.StringIO()
+        sub_action.choices["remote"].print_help(file=buf_rem)
+        rem_help = buf_rem.getvalue()
+        self.assertIn("--no-tunnel", rem_help)
+        self.assertIn("--fg", rem_help)
+        self.assertIn("--foreground", rem_help)
 
 if __name__ == "__main__":
     unittest.main()

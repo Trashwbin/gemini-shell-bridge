@@ -1,5 +1,7 @@
 # Gemini Mac App 逻辑逆向分析（MCP、OAuth 与工具参数 URL 限制）
 
+> **历史快照说明**：本文档基于 Gemini Mac App `1.159.5.1849` 的静态逆向快照，部分细节可能随宿主版本迭代变化。
+>
 > 样本：`/Applications/Gemini.app/Contents/MacOS/Gemini`，SHA-256 `b689a4ad2a79c1885f2847e6a5750589aef47447a2b366249d6dd89ef2d7aa38`，`com.google.GeminiMacOS` 1.159.5.1849，Mach-O 64-bit arm64，未加壳。所有虚拟地址以 `__TEXT` 加载基址 `0x100000000`（`fileoff=0`）为基准，`VA = 文件偏移 + 0x100000000`。原始文件未改动。
 
 ## 1. 结论先行

@@ -148,6 +148,18 @@ def installed_app_runtime_sha() -> str | None:
         return None
 
 
+def installed_app_launcher_sha() -> str | None:
+    if not config.APP_INFO_PLIST.is_file():
+        return None
+    try:
+        with open(config.APP_INFO_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+        val = pl.get("GSBLauncherSHA256")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
 def compute_runtime_sha(root: Path | None = None) -> str | None:
     """Deterministic SHA-256 over the runtime files bundled into GeminiShellBridge.app."""
     base = root or config.REPO_DIR
@@ -157,7 +169,7 @@ def compute_runtime_sha(root: Path | None = None) -> str | None:
         for p in sorted(src_dir.rglob("*")):
             if not p.is_file():
                 continue
-            if "__pycache__" in p.parts or p.suffix == ".pyc":
+            if "__pycache__" in p.parts or p.suffix == ".pyc" or p.name == ".DS_Store":
                 continue
             rel_paths.append(p.relative_to(base).as_posix())
     for rel in ("bin/gemini-shell-bridge-mcp", "bin/gsb"):
@@ -197,6 +209,11 @@ def app_update_reason() -> str | None:
     prebuilt_sha = file_sha256(config.PREBUILT_BIN)
     if prebuilt_sha and inst_sha != prebuilt_sha:
         return "prebuilt binary updated"
+    launcher_sha = file_sha256(config.PREBUILT_LAUNCHER_BIN)
+    if launcher_sha:
+        inst_launcher_sha = installed_app_launcher_sha()
+        if inst_launcher_sha != launcher_sha:
+            return "prebuilt launcher updated"
     if not config.APP_CLI_ENTRYPOINT.is_file():
         return "bundled runtime missing"
     repo_rt_sha = compute_runtime_sha()
@@ -637,6 +654,14 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"assistant: installed ({config.APPROVER_LABEL})")
     _restore_remote_after_install(prev_remote)
+    cli_link = config.DEFAULT_CLI_LINK_DIR / "gsb"
+    if cli_link.exists() and not cli_link.is_symlink():
+        print(
+            f"warning   : skipped installing global CLI symlink; existing non-symlink file: {cli_link}",
+            file=sys.stderr,
+        )
+    else:
+        cmd_install_cli(as_json=False)
     print("\nNext:")
     print("  gsb                                       # auto-update, menubar assistant + safe mode")
     print("  gsb --dangerously-skip-permissions        # full-access mode (auto-approve all MCP tools)")
@@ -2299,7 +2324,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
-    sub.add_parser("stop", help="Stop the auto-approver (exit full-access mode).")
+    sub.add_parser("stop", help="Stop the menu bar assistant / auto-approver (exit full-access mode).")
     p_status = sub.add_parser("status", help="Show current runtime status.")
     p_status.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON status.")
     sub.add_parser("doctor", help="Run full environment and connectivity checks.")
@@ -2343,12 +2368,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--fixed", action="store_true", help="Use a fixed Cloudflare Named Tunnel domain.")
     p_remote.add_argument("--token", default="", help="Cloudflare Named Tunnel token (implies --fixed).")
     p_remote.add_argument("--tunnel", default="", help="Local cloudflared Named Tunnel name (implies --fixed).")
-    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--no-tunnel", dest="no_tunnel", action="store_true", help="Run local 127.0.0.1 HTTP server only without Cloudflare Tunnel.")
     p_remote.add_argument("--url", default="", help="Fixed public origin URL (e.g. https://mcp.example.com).")
     p_remote.add_argument("--port", type=int, default=None, help="Local 127.0.0.1 HTTP port (default: random for quick, 18765 for fixed).")
     p_remote.add_argument("--save", action="store_true", help="Persist fixed tunnel settings to remote-config.json (0600).")
     p_remote.add_argument("--ttl", default=None, help="Auto-stop after duration (e.g. 30m, 2h).")
-    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help=argparse.SUPPRESS)
+    p_remote.add_argument("--fg", "--foreground", dest="foreground", action="store_true", help="Run in the foreground instead of as a background daemon.")
     p_remote.add_argument("--no-copy", dest="no_copy", action="store_true", help="Do not copy URL to clipboard.")
     p_remote.add_argument("--sync", dest="sync", action="store_true", help="Auto-sync remote URL to Gemini Mac & Web without prompting.")
     p_remote.add_argument("--no-sync", dest="no_sync", action="store_true", help="Skip the Gemini auto-sync prompt.")
@@ -2363,7 +2388,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], or clear.",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode <value>, bump [name], or clear.",
     )
     p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
 

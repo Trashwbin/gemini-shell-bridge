@@ -239,24 +239,6 @@ final class McpPreregisterStore {
     notifyConfigChanged()
   }
 
-  func toggleMcp(name: String) {
-    lock.lock()
-    reloadIfChangedLocked()
-    let trimmed = Self.cleanMcpName(name)
-    guard !trimmed.isEmpty else {
-      lock.unlock()
-      return
-    }
-    if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-      config.mcps[idx].enabled.toggle()
-    } else {
-      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
-    }
-    saveToDiskLocked()
-    lock.unlock()
-    notifyConfigChanged()
-  }
-
   func setMcpEnabled(name: String, enabled: Bool) {
     lock.lock()
     reloadIfChangedLocked()
@@ -328,20 +310,6 @@ final class McpPreregisterStore {
     fputs("[\(ts())] [preregister] bumped epoch name=[\(mcpName)] epoch=\(newEpoch)\n", stderr)
     notifyConfigChanged()
     return newEpoch
-  }
-
-  /// Bump epoch on all configured MCPs so every conversation lazily re-registers on next message.
-  func bumpAllEpochs() {
-    lock.lock()
-    reloadIfChangedLocked()
-    for i in config.mcps.indices {
-      config.mcps[i].epoch += 1
-    }
-    let count = config.mcps.count
-    saveToDiskLocked()
-    lock.unlock()
-    fputs("[\(ts())] [preregister] bumped all MCP epochs (count=\(count))\n", stderr)
-    notifyConfigChanged()
   }
 
   func setDiscoveredRemoteMcps(_ names: [String]) {
