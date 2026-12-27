@@ -1323,6 +1323,31 @@ enum AXSupport {
     return AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: clamped)) == .success
   }
 
+  /// Return the screen-coordinate frame (Quartz top-left) of the sidebar's scroll viewport.
+  static func sidebarScrollAreaFrame(in window: AXUIElement) -> CGRect? {
+    guard let outline = findOutlineShallow(in: window) else { return nil }
+    if let parent = parentOf(outline), axRole(parent) == "AXScrollArea", let fr = axFrame(parent) {
+      return fr
+    }
+    return axFrame(outline)
+  }
+
+  /// Inspect currently visible sidebar rows to find the 0-based index of the first conversation row.
+  /// Used to auto-calibrate how many top navigation rows ("发起新对话"..."笔记本") sit above "全部".
+  static func firstVisibleConversationRowIndex(in window: AXUIElement) -> (firstConvIdx: Int?, visibleRowCount: Int) {
+    guard let outline = findOutlineShallow(in: window) else { return (nil, 0) }
+    let rows = axVisibleRows(outline)
+    for (idx, row) in rows.enumerated() {
+      let hasConv = findFirst(in: row, maxNodes: 16, matching: { el in
+        axRole(el) == "AXButton" && axId(el).hasPrefix("sidebar.conversation.")
+      }) != nil
+      if hasConv {
+        return (idx, rows.count)
+      }
+    }
+    return (nil, rows.count)
+  }
+
   /// Read total row count reported by the sidebar AXOutline (if available).
   static func sidebarOutlineRowCount(in window: AXUIElement) -> Int? {
     guard let outline = findOutlineShallow(in: window) else { return nil }
