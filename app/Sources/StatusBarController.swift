@@ -105,7 +105,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
     self.axTrusted = axTrusted
     self.geminiAppState = AXSupport.checkGeminiAppState()
-    self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     super.init()
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
     TakeoverOverlayController.shared.start()
@@ -278,14 +278,69 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   // MARK: - Status Bar Button & Right-Click Context Menu
 
+  private func makeMenuBarTemplateIcon(active: Bool) -> NSImage {
+    let size = NSSize(width: 22, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+      NSColor.black.set()
+
+      // Left: Gemini 4-point sparkle star (solid when active, crisp outline when paused/untrusted)
+      let cx: CGFloat = 5.6
+      let cy: CGFloat = 9.0
+      let rx: CGFloat = 4.6
+      let ry: CGFloat = 5.2
+      let pinch: CGFloat = 1.05
+      let star = NSBezierPath()
+      star.move(to: NSPoint(x: cx, y: cy + ry))
+      star.curve(
+        to: NSPoint(x: cx + rx, y: cy),
+        controlPoint1: NSPoint(x: cx + pinch * 0.45, y: cy + pinch),
+        controlPoint2: NSPoint(x: cx + pinch, y: cy + pinch * 0.45)
+      )
+      star.curve(
+        to: NSPoint(x: cx, y: cy - ry),
+        controlPoint1: NSPoint(x: cx + pinch, y: cy - pinch * 0.45),
+        controlPoint2: NSPoint(x: cx + pinch * 0.45, y: cy - pinch)
+      )
+      star.curve(
+        to: NSPoint(x: cx - rx, y: cy),
+        controlPoint1: NSPoint(x: cx - pinch * 0.45, y: cy - pinch),
+        controlPoint2: NSPoint(x: cx - pinch, y: cy - pinch * 0.45)
+      )
+      star.curve(
+        to: NSPoint(x: cx, y: cy + ry),
+        controlPoint1: NSPoint(x: cx - pinch, y: cy + pinch * 0.45),
+        controlPoint2: NSPoint(x: cx - pinch * 0.45, y: cy + pinch)
+      )
+      star.close()
+      if active {
+        star.fill()
+      } else {
+        star.lineWidth = 1.2
+        star.lineJoinStyle = .round
+        star.stroke()
+      }
+
+      // Right: crisp >_ terminal prompt mark
+      let prompt = NSBezierPath()
+      prompt.move(to: NSPoint(x: 11.7, y: 12.8))
+      prompt.line(to: NSPoint(x: 15.2, y: 9.1))
+      prompt.line(to: NSPoint(x: 11.7, y: 5.4))
+      prompt.move(to: NSPoint(x: 16.3, y: 5.4))
+      prompt.line(to: NSPoint(x: 20.7, y: 5.4))
+      prompt.lineWidth = 1.75
+      prompt.lineCapStyle = .round
+      prompt.lineJoinStyle = .round
+      prompt.stroke()
+      return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = "Gemini Shell Bridge"
+    return img
+  }
+
   private func setupStatusButtonAndContextMenu() {
     if let btn = statusItem.button {
-      if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Gemini Shell Bridge") {
-        img.isTemplate = true
-        btn.image = img
-      } else {
-        btn.title = "GSB"
-      }
+      btn.image = makeMenuBarTemplateIcon(active: axTrusted && (autoPrefillEnabled || autoApproveEnabled))
       btn.target = self
       btn.action = #selector(handleStatusBarClick(_:))
       btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -742,13 +797,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       summary = "已暂停"
     }
     headerItem.title = "Gemini Shell Bridge · \(summary)"
-    statusItem.button?.toolTip = "Gemini Shell Bridge · \(summary)（左键打开面板，右键快捷菜单）"
+    statusItem.button?.toolTip = "Gemini Shell Bridge"
     if let btn = statusItem.button {
-      let sym = modes.isEmpty ? "terminal" : "terminal.fill"
-      if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Gemini Shell Bridge") {
-        img.isTemplate = true
-        btn.image = img
-      }
+      btn.image = makeMenuBarTemplateIcon(active: !modes.isEmpty)
     }
 
     preferencesPanel?.refreshAll(refreshAsync: false)

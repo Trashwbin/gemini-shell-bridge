@@ -190,6 +190,9 @@ chmod +x "$MACOS/gsb-pty-launcher"
 if [ -f "$DIR/AppIcon.icns" ]; then
   cp "$DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
+if [ -f "$DIR/CapsuleIcon.png" ]; then
+  cp "$DIR/CapsuleIcon.png" "$RESOURCES/CapsuleIcon.png"
+fi
 
 resolve_codesign_identity() {
   # 1. Explicit env override (set GSB_CODESIGN_IDENTITY=- to force ad-hoc)

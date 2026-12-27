@@ -150,8 +150,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
         {
             "name": "close",
             "description": (
-                "Stop a subagent (if still running) and immediately delete its temporary conversation from the Gemini sidebar. "
-                "Automatically skips user-adopted conversations (use CLI `--force` to override). "
+                "Stop a subagent (if still running) and delete its temporary conversation from the Gemini sidebar "
+                "(automatically skips user-adopted conversations and defers UI deletion to background GC during foreground/video/active periods). "
                 "Call promptly once results are reviewed and no follow-up is needed; preserves on-disk `result.md` "
                 "by default unless `purge_files` is true."
             ),
@@ -453,9 +453,10 @@ class AgentMcpServer:
                 task_id=tid,
                 purge_files=bool(args.get("purge_files", False)),
             )
-            if res.get("ok") and tid:
+            deferred = str(res.get("delete_status") or "") in agent_runner.DEFERRED_DELETE_STATUSES
+            if (res.get("ok") or deferred) and tid:
                 self._unwatch_tasks([tid])
-            return self._tool_reply(res, is_error=not bool(res.get("ok")))
+            return self._tool_reply(res, is_error=(not bool(res.get("ok")) and not deferred))
 
         if name == "cleanup":
             res = agent_runner.cleanup_tasks(

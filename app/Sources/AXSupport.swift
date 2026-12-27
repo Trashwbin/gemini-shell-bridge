@@ -151,9 +151,10 @@ final class UiAutomationLock {
   private let lockFilePath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
-  private var _onLocalLockChange: ((Bool) -> Void)?
+  private var currentReason: String = ""
+  private var _onLocalLockChange: ((Bool, String) -> Void)?
 
-  var onLocalLockChange: ((Bool) -> Void)? {
+  var onLocalLockChange: ((Bool, String) -> Void)? {
     get {
       lock.lock()
       defer { lock.unlock() }
@@ -185,7 +186,7 @@ final class UiAutomationLock {
   }
 
   /// Acquire exclusive cross-process UI automation ownership (waits up to `timeout` seconds).
-  func acquire(timeout: TimeInterval = 5.0) -> Bool {
+  func acquire(timeout: TimeInterval = 5.0, reason: String = "") -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while true {
       lock.lock()
@@ -195,12 +196,14 @@ final class UiAutomationLock {
           if flock(fd, LOCK_EX | LOCK_NB) == 0 {
             heldFd = fd
             localHolders = 1
+            currentReason = reason
             let cb = _onLocalLockChange
             lock.unlock()
-            cb?(true)
+            cb?(true, reason)
+            let payload = reason.isEmpty ? "active" : "active:\(reason)"
             DistributedNotificationCenter.default().postNotificationName(
               GSBTakeoverStateNotification,
-              object: "active",
+              object: payload,
               userInfo: nil,
               deliverImmediately: true
             )
@@ -227,11 +230,12 @@ final class UiAutomationLock {
       _ = flock(heldFd, LOCK_UN)
       close(heldFd)
       heldFd = -1
+      currentReason = ""
       released = true
     }
     let cb = released ? _onLocalLockChange : nil
     lock.unlock()
-    cb?(false)
+    cb?(false, "")
     if released {
       DistributedNotificationCenter.default().postNotificationName(
         GSBTakeoverStateNotification,

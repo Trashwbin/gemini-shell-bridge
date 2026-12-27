@@ -583,7 +583,7 @@ enum AgentDispatcher {
     let queueTicket = registerDispatchQueueTicket()
     defer { removeDispatchQueueTicket(queueTicket) }
 
-    guard UiAutomationLock.shared.acquire(timeout: 20.0) else {
+    guard UiAutomationLock.shared.acquire(timeout: 20.0, reason: "agent_dispatch") else {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",
         message: "Timed out waiting for Gemini UI automation lock"
@@ -752,7 +752,7 @@ enum AgentDispatcher {
     let queueTicket = registerDispatchQueueTicket()
     defer { removeDispatchQueueTicket(queueTicket) }
 
-    guard UiAutomationLock.shared.acquire(timeout: 20.0) else {
+    guard UiAutomationLock.shared.acquire(timeout: 20.0, reason: "agent_dispatch") else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
     }
     defer { UiAutomationLock.shared.release() }
@@ -818,7 +818,7 @@ enum AgentDispatcher {
     guard let (_, _, window) = findGeminiMainWindow() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
-    guard UiAutomationLock.shared.acquire(timeout: 15.0) else {
+    guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "agent_dispatch") else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
     }
     defer { UiAutomationLock.shared.release() }
@@ -1171,7 +1171,7 @@ enum AgentDispatcher {
       }
     }
     if acquireLock {
-      guard UiAutomationLock.shared.acquire(timeout: 15.0) else {
+      guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "agent_gc") else {
         return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "UI lock busy")
       }
     }
@@ -1680,7 +1680,7 @@ enum AgentDispatcher {
       if !dueTasks.isEmpty {
         if let blocked = checkBackgroundDeleteAllowed() {
           fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status))\n", stderr)
-        } else if UiAutomationLock.shared.acquire(timeout: 3.0) {
+        } else if UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_gc") {
           defer { UiAutomationLock.shared.release() }
           let batchWindow = findGeminiMainWindow()?.window
           let batchSavedView: SavedGeminiView? = batchWindow.map {

@@ -147,9 +147,9 @@ final class ApproverEngine {
     stopped = false
     stateLock.unlock()
 
-    UiAutomationLock.shared.onLocalLockChange = { [weak self] busy in
+    UiAutomationLock.shared.onLocalLockChange = { [weak self] busy, reason in
       self?.sendInterceptor.setUiAutomationBusy(busy)
-      TakeoverOverlayController.shared.setSustainedTakeover(busy, reason: "ui_lock")
+      TakeoverOverlayController.shared.setSustainedTakeover(busy, reason: reason.isEmpty ? "ui_lock" : reason)
     }
 
     sendInterceptor.onGeminiActivated = { [weak self] pid in
@@ -1103,7 +1103,7 @@ final class ApproverEngine {
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
       autoreleasepool {
-        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25)
+        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep")
         if !acquiredLock {
           self.stateLock.lock()
           self.lastBgSweep = Date()

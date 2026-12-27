@@ -579,7 +579,7 @@ enum RemoteMcpSyncer {
         message: geminiState.blockingMessage ?? "Gemini 桌面端未运行"
       )
     }
-    guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
+    guard UiAutomationLock.shared.acquire(timeout: 5.0, reason: "sync_remote") else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
@@ -824,7 +824,7 @@ enum RemoteMcpSyncer {
           let geminiApp = NSRunningApplication(processIdentifier: geminiPid) else {
       return (false, [], geminiState.blockingMessage ?? "Gemini 桌面端未运行")
     }
-    guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
+    guard UiAutomationLock.shared.acquire(timeout: 5.0, reason: "discover_remote") else {
       return (false, [], "另一项 UI 同步任务正在运行，请稍后重试")
     }
     defer { UiAutomationLock.shared.release() }

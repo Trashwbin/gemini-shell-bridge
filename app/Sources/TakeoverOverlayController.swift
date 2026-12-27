@@ -330,6 +330,222 @@ private final class TakeoverMetalView: NSView {
   }
 }
 
+private final class TakeoverCapsuleView: NSView {
+  static let notchHeight: CGFloat = 32.0
+  private static let shoulderRadius: CGFloat = 11.0
+  private static let bottomRadius: CGFloat = 13.0
+
+  private let fillLayer = CAShapeLayer()
+  private let rimLayer = CAShapeLayer()
+  private let iconBadge = NSView()
+  private let iconView = NSImageView()
+  private let brandLabel = NSTextField(labelWithString: "GSB")
+  private let statusLabel = NSTextField(labelWithString: "正在操作你的 Gemini")
+  private let pulseDot = NSView()
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    buildUI()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    wantsLayer = true
+    autoresizingMask = [.width, .height]
+
+    fillLayer.fillColor = NSColor(red: 0.055, green: 0.062, blue: 0.088, alpha: 0.94).cgColor
+    fillLayer.strokeColor = nil
+    layer?.addSublayer(fillLayer)
+
+    rimLayer.fillColor = nil
+    rimLayer.strokeColor = NSColor(red: 0.28, green: 0.80, blue: 1.0, alpha: 0.48).cgColor
+    rimLayer.lineWidth = 1.0
+    rimLayer.lineCap = .round
+    rimLayer.lineJoin = .round
+    layer?.addSublayer(rimLayer)
+
+    iconBadge.wantsLayer = true
+    iconBadge.layer?.cornerRadius = 10
+    iconBadge.layer?.masksToBounds = true
+    iconBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.95).cgColor
+    iconBadge.translatesAutoresizingMaskIntoConstraints = false
+
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+    iconBadge.addSubview(iconView)
+
+    if let customPath = Bundle.main.path(forResource: "CapsuleIcon", ofType: "png"),
+       let customImg = NSImage(contentsOfFile: customPath) {
+      iconView.image = customImg
+      iconView.imageScaling = .scaleProportionallyUpOrDown
+      NSLayoutConstraint.activate([
+        iconView.topAnchor.constraint(equalTo: iconBadge.topAnchor),
+        iconView.bottomAnchor.constraint(equalTo: iconBadge.bottomAnchor),
+        iconView.leadingAnchor.constraint(equalTo: iconBadge.leadingAnchor),
+        iconView.trailingAnchor.constraint(equalTo: iconBadge.trailingAnchor),
+      ])
+    } else {
+      if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "GSB") {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        iconView.image = sym.withSymbolConfiguration(cfg)
+      }
+      iconView.contentTintColor = NSColor(red: 0.14, green: 0.52, blue: 1.0, alpha: 1.0)
+      NSLayoutConstraint.activate([
+        iconView.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
+        iconView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+      ])
+    }
+
+    NSLayoutConstraint.activate([
+      iconBadge.widthAnchor.constraint(equalToConstant: 20),
+      iconBadge.heightAnchor.constraint(equalToConstant: 20),
+    ])
+
+    brandLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    brandLabel.textColor = NSColor.white.withAlphaComponent(0.96)
+    brandLabel.setContentHuggingPriority(.required, for: .horizontal)
+    brandLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+    statusLabel.textColor = NSColor.white.withAlphaComponent(0.68)
+    statusLabel.lineBreakMode = .byTruncatingTail
+    statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    pulseDot.wantsLayer = true
+    pulseDot.layer?.cornerRadius = 3.0
+    pulseDot.layer?.backgroundColor = NSColor(red: 0.28, green: 0.86, blue: 1.0, alpha: 1.0).cgColor
+    pulseDot.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      pulseDot.widthAnchor.constraint(equalToConstant: 6),
+      pulseDot.heightAnchor.constraint(equalToConstant: 6),
+    ])
+
+    let row = NSStackView(views: [iconBadge, brandLabel, statusLabel, pulseDot])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 6
+    row.setCustomSpacing(5, after: brandLabel)
+    row.setCustomSpacing(7, after: statusLabel)
+    row.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(row)
+
+    let sidePad = Self.shoulderRadius + 12.0
+    NSLayoutConstraint.activate([
+      row.centerXAnchor.constraint(equalTo: centerXAnchor),
+      row.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -0.5),
+      row.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: sidePad),
+      row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -sidePad),
+    ])
+  }
+
+  override func layout() {
+    super.layout()
+    updateNotchPaths()
+  }
+
+  private func updateNotchPaths() {
+    let w = bounds.width
+    let h = bounds.height
+    guard w > (Self.shoulderRadius + Self.bottomRadius) * 2.0 + 4.0, h > 8.0 else { return }
+
+    let rOut = Self.shoulderRadius
+    let rIn = Self.bottomRadius
+    let y0: CGFloat = 0.5
+
+    let fillPath = CGMutablePath()
+    fillPath.move(to: CGPoint(x: 0, y: h))
+    fillPath.addLine(to: CGPoint(x: w, y: h))
+    fillPath.addArc(
+      center: CGPoint(x: w, y: h - rOut),
+      radius: rOut,
+      startAngle: .pi / 2.0,
+      endAngle: .pi,
+      clockwise: false
+    )
+    fillPath.addArc(
+      center: CGPoint(x: w - rOut - rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: 0,
+      endAngle: -.pi / 2.0,
+      clockwise: true
+    )
+    fillPath.addArc(
+      center: CGPoint(x: rOut + rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: -.pi / 2.0,
+      endAngle: -.pi,
+      clockwise: true
+    )
+    fillPath.addArc(
+      center: CGPoint(x: 0, y: h - rOut),
+      radius: rOut,
+      startAngle: 0,
+      endAngle: .pi / 2.0,
+      clockwise: false
+    )
+    fillPath.closeSubpath()
+
+    // Open-contour rim along curved shoulders and bottom only (flat top fuses with window edge).
+    let rimPath = CGMutablePath()
+    rimPath.move(to: CGPoint(x: w, y: h))
+    rimPath.addArc(
+      center: CGPoint(x: w, y: h - rOut),
+      radius: rOut,
+      startAngle: .pi / 2.0,
+      endAngle: .pi,
+      clockwise: false
+    )
+    rimPath.addArc(
+      center: CGPoint(x: w - rOut - rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: 0,
+      endAngle: -.pi / 2.0,
+      clockwise: true
+    )
+    rimPath.addArc(
+      center: CGPoint(x: rOut + rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: -.pi / 2.0,
+      endAngle: -.pi,
+      clockwise: true
+    )
+    rimPath.addArc(
+      center: CGPoint(x: 0, y: h - rOut),
+      radius: rOut,
+      startAngle: 0,
+      endAngle: .pi / 2.0,
+      clockwise: false
+    )
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    fillLayer.frame = bounds
+    fillLayer.path = fillPath
+    rimLayer.frame = bounds
+    rimLayer.path = rimPath
+    CATransaction.commit()
+  }
+
+  func setStatusText(_ text: String) {
+    if statusLabel.stringValue != text {
+      statusLabel.stringValue = text
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+  }
+
+  func updatePulse(elapsed: Float) {
+    let wave = 0.45 + 0.55 * (0.5 + 0.5 * sin(elapsed * 4.2))
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    pulseDot.layer?.opacity = wave
+    CATransaction.commit()
+  }
+}
+
 final class TakeoverOverlayController {
   static let shared = TakeoverOverlayController()
   static let defaultsKey = "GSBTakeoverOverlayEnabled"
@@ -340,6 +556,8 @@ final class TakeoverOverlayController {
   // Main-thread UI & animation state.
   private var panel: TakeoverOverlayPanel?
   private var metalView: TakeoverMetalView?
+  private var capsulePanel: TakeoverOverlayPanel?
+  private var capsuleView: TakeoverCapsuleView?
   private var renderTimer: Timer?
   private var workspaceTokens: [NSObjectProtocol] = []
   private var distObserver: NSObjectProtocol?
@@ -357,6 +575,21 @@ final class TakeoverOverlayController {
   private var lastLockPollTime: CFTimeInterval = 0
   private var currentTargetFrame: NSRect = .zero
   private var currentTargetWindowNumber: Int = 0
+  private var currentStatusText: String = "正在操作你的 Gemini"
+
+  private static func displayLabel(for reason: String) -> String {
+    switch reason {
+    case "discover_remote": return "正在扫描远端 MCP…"
+    case "sync_remote": return "正在同步远端配置…"
+    case "auto_approve": return "已自动审批"
+    case "bg_reload": return "正在后台同步会话…"
+    case "bg_sweep": return "正在巡检待审批会话…"
+    case "agent_dispatch": return "正在派发后台任务…"
+    case "agent_gc": return "正在清理历史子任务…"
+    case "preregister": return "已挂载 MCP"
+    default: return "正在操作你的 Gemini"
+    }
+  }
 
   private init() {
     if UserDefaults.standard.object(forKey: Self.defaultsKey) == nil {
@@ -415,6 +648,12 @@ final class TakeoverOverlayController {
       let wasActive = self.sustainedActive || (now < self.pulseUntil)
       self.sustainedActive = active
       if active {
+        if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+          self.currentStatusText = Self.displayLabel(for: reason)
+        } else if !wasActive {
+          self.currentStatusText = Self.displayLabel(for: reason)
+        }
+        self.capsuleView?.setStatusText(self.currentStatusText)
         self.lastLockPollTime = now
         if !wasActive || self.masterAlpha < 0.05 {
           self.beginFreshSweepOnMain()
@@ -478,6 +717,9 @@ final class TakeoverOverlayController {
       let state = (note.object as? String) ?? ""
       if state == "active" {
         self.setSustainedTakeover(true, reason: "ipc_lock")
+      } else if state.hasPrefix("active:") {
+        let subReason = String(state.dropFirst("active:".count))
+        self.setSustainedTakeover(true, reason: subReason.isEmpty ? "ipc_lock" : subReason)
       } else if state == "idle" {
         let stillHeld = UiAutomationLock.shared.isLocallyHeld || UiAutomationLock.shared.isBusy()
         self.setSustainedTakeover(stillHeld, reason: "ipc_unlock")
@@ -505,6 +747,10 @@ final class TakeoverOverlayController {
     guard isEnabled else { return }
     let now = CACurrentMediaTime()
     let wasIdle = !sustainedActive && now >= pulseUntil && masterAlpha < 0.05
+    if !sustainedActive || forceFreshSweep {
+      currentStatusText = Self.displayLabel(for: reason)
+      capsuleView?.setStatusText(currentStatusText)
+    }
     pulseUntil = max(pulseUntil, now + max(0.6, duration))
     if wasIdle || forceFreshSweep {
       beginFreshSweepOnMain()
@@ -523,6 +769,7 @@ final class TakeoverOverlayController {
 
   private func ensurePanelOnMain() -> (TakeoverOverlayPanel, TakeoverMetalView)? {
     if let p = panel, let v = metalView {
+      _ = ensureCapsulePanelOnMain()
       return (p, v)
     }
     let view = TakeoverMetalView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
@@ -546,7 +793,78 @@ final class TakeoverOverlayController {
     p.contentView = view
     panel = p
     metalView = view
+    _ = ensureCapsulePanelOnMain()
     return (p, view)
+  }
+
+  private func ensureCapsulePanelOnMain() -> (TakeoverOverlayPanel, TakeoverCapsuleView) {
+    if let cp = capsulePanel, let cv = capsuleView {
+      return (cp, cv)
+    }
+    let h = TakeoverCapsuleView.notchHeight
+    let cv = TakeoverCapsuleView(frame: NSRect(x: 0, y: 0, width: 210, height: h))
+    cv.setStatusText(currentStatusText)
+
+    let cp = TakeoverOverlayPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 210, height: h),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    cp.isOpaque = false
+    cp.backgroundColor = .clear
+    cp.hasShadow = true
+    cp.ignoresMouseEvents = true
+    cp.hidesOnDeactivate = false
+    cp.isFloatingPanel = true
+    cp.level = .floating
+    cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    cp.contentView = cv
+    capsulePanel = cp
+    capsuleView = cv
+    return (cp, cv)
+  }
+
+  private func updateCapsuleOnMain(
+    borderPanel: TakeoverOverlayPanel,
+    elapsed: Float,
+    needsReorder: Bool
+  ) {
+    let (cp, cv) = ensureCapsulePanelOnMain()
+    cv.setStatusText(currentStatusText)
+    cv.updatePulse(elapsed: elapsed)
+    cv.layoutSubtreeIfNeeded()
+
+    let fitSize = cv.fittingSize
+    let w = max(164.0, ceil(fitSize.width))
+    let h = TakeoverCapsuleView.notchHeight
+
+    // Flush against the top-center inner rim of Gemini's window (never protruding above it).
+    var x = round(currentTargetFrame.midX - w * 0.5)
+    var y = round(currentTargetFrame.maxY - h)
+
+    let isFullscreen = targetCornerRadiusPt(for: currentTargetFrame) == 0.0
+    let center = NSPoint(x: currentTargetFrame.midX, y: currentTargetFrame.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main {
+      let vf = screen.visibleFrame
+      let maxY = (isFullscreen ? screen.frame.maxY : vf.maxY) - h
+      if y > maxY { y = maxY }
+      if y < vf.minY + 4.0 { y = vf.minY + 4.0 }
+      let minX = vf.minX + 8.0
+      let maxX = vf.maxX - w - 8.0
+      if maxX >= minX {
+        x = min(max(x, minX), maxX)
+      }
+    }
+
+    let targetRect = NSRect(x: x, y: y, width: w, height: h)
+    if cp.frame != targetRect {
+      cp.setFrame(targetRect, display: true)
+    }
+    cp.alphaValue = CGFloat(min(max(masterAlpha, 0.0), 1.0))
+    if !cp.isVisible || needsReorder {
+      cp.order(.above, relativeTo: borderPanel.windowNumber)
+    }
   }
 
   private func ensureRenderLoopOnMain() {
@@ -576,6 +894,7 @@ final class TakeoverOverlayController {
       isCurrentlyVisible = false
       fputs("[\(ts())] [overlay] hidden (idle)\n", stderr)
     }
+    capsulePanel?.orderOut(nil)
     panel?.orderOut(nil)
   }
 
@@ -731,12 +1050,14 @@ final class TakeoverOverlayController {
           isCurrentlyVisible = false
           fputs("[\(ts())] [overlay] hidden (no on-screen Gemini window)\n", stderr)
         }
+        capsulePanel?.orderOut(nil)
         p.orderOut(nil)
         return
       }
     }
 
     guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
+      capsulePanel?.orderOut(nil)
       p.orderOut(nil)
       return
     }
@@ -800,5 +1121,6 @@ final class TakeoverOverlayController {
     )
 
     view.render(uniforms: uniforms)
+    updateCapsuleOnMain(borderPanel: p, elapsed: elapsed, needsReorder: needsReorder)
   }
 }
