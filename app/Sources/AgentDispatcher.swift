@@ -51,7 +51,7 @@ enum AgentDispatcher {
     let wins = AXSupport.axWindows(pid: pid)
     for win in wins where !isAuxiliaryPopup(win) {
       if AXSupport.findOutlineShallow(in: win) != nil
-        || AXSupport.findById("sidebar_toggle", in: win) != nil
+        || AXSupport.findSidebarToggle(in: win) != nil
         || AXSupport.findInChatAreaPruned(in: win, maxNodes: 180, matching: {
           AXSupport.axRole($0) == (kAXTextAreaRole as String)
         }) != nil {
@@ -596,7 +596,7 @@ enum AgentDispatcher {
 
     // Ensure sidebar is visible long enough to snapshot existingIds and capture the new conv_id.
     var didExpandSidebar = false
-    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
@@ -611,7 +611,7 @@ enum AgentDispatcher {
         clearDispatchSavedView()
       }
       if !hasNextWaiter, didExpandSidebar, AXSupport.isSidebarVisible(in: window),
-         let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+         let toggle = AXSupport.findSidebarToggle(in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
     }
@@ -760,7 +760,7 @@ enum AgentDispatcher {
     AXUIElementSetMessagingTimeout(window, 1.5)
     let savedView = acquireOrReuseDispatchSavedView(window: window, pid: pid)
     var didExpandSidebar = false
-    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
@@ -774,7 +774,7 @@ enum AgentDispatcher {
         clearDispatchSavedView()
       }
       if !hasNextWaiter, didExpandSidebar, AXSupport.isSidebarVisible(in: window),
-         let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+         let toggle = AXSupport.findSidebarToggle(in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
     }
@@ -826,7 +826,7 @@ enum AgentDispatcher {
     AXUIElementSetMessagingTimeout(window, 1.5)
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     var didExpandSidebar = false
-    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
@@ -834,7 +834,7 @@ enum AgentDispatcher {
     defer {
       AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
       if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
-         let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+         let toggle = AXSupport.findSidebarToggle(in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
     }
@@ -1206,14 +1206,14 @@ enum AgentDispatcher {
     AXUIElementSetMessagingTimeout(window, 1.5)
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     var didExpandSidebar = false
-    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
     }
     defer {
       if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
-         let toggle = AXSupport.findById("sidebar_toggle", in: window) {
+         let toggle = AXSupport.findSidebarToggle(in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       }
     }

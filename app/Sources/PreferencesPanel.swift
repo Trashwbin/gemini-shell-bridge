@@ -26,6 +26,7 @@ protocol PreferencesPanelBridge: AnyObject {
   var autoApproveEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
   var isSleepAssertionActive: Bool { get }
+  var takeoverOverlayEnabled: Bool { get }
   var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
@@ -36,6 +37,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func requestFullDiskAccessPermissionFromPanel()
   func setAutoApproveFromPanel(_ enabled: Bool)
   func setPreventSleepFromPanel(_ enabled: Bool)
+  func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
   func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
   func startRemoteFromPanel(
@@ -163,6 +165,7 @@ private final class GeneralTabView: NSView {
   private var autoApproveSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
   private let preventSleepSubtitleLabel = NSTextField(labelWithString: "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）")
+  private var takeoverOverlaySwitch: NSSwitch!
 
   private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
   private var cliActionBtn: NSButton!
@@ -244,7 +247,28 @@ private final class GeneralTabView: NSView {
     preventSleepRow.orientation = .horizontal
     preventSleepRow.alignment = .centerY
 
-    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow])
+    let takeoverOverlayTitle = NSTextField(labelWithString: "接管边框动效")
+    takeoverOverlayTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let takeoverOverlaySubtitle = NSTextField(labelWithString: "GSB 接管操作 Gemini 时显示流光边框提示")
+    takeoverOverlaySubtitle.font = NSFont.systemFont(ofSize: 11)
+    takeoverOverlaySubtitle.textColor = .secondaryLabelColor
+    takeoverOverlaySubtitle.lineBreakMode = .byTruncatingTail
+
+    let takeoverOverlayTextStack = NSStackView(views: [takeoverOverlayTitle, takeoverOverlaySubtitle])
+    takeoverOverlayTextStack.orientation = .vertical
+    takeoverOverlayTextStack.alignment = .leading
+    takeoverOverlayTextStack.spacing = 2
+
+    takeoverOverlaySwitch = NSSwitch()
+    takeoverOverlaySwitch.controlSize = .small
+    takeoverOverlaySwitch.target = self
+    takeoverOverlaySwitch.action = #selector(onToggleTakeoverOverlay)
+
+    let takeoverOverlayRow = NSStackView(views: [takeoverOverlayTextStack, makeFlexSpacer(), takeoverOverlaySwitch])
+    takeoverOverlayRow.orientation = .horizontal
+    takeoverOverlayRow.alignment = .centerY
+
+    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow, makeRowSeparator(), takeoverOverlayRow])
     behaviorStack.orientation = .vertical
     behaviorStack.alignment = .leading
     behaviorStack.spacing = 10
@@ -353,6 +377,9 @@ private final class GeneralTabView: NSView {
       preventSleepSubtitleLabel.stringValue = "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）"
     }
 
+    takeoverOverlaySwitch.isEnabled = true
+    takeoverOverlaySwitch.state = bridge.takeoverOverlayEnabled ? .on : .off
+
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
         fdaDot.layer?.backgroundColor = (fda ? NSColor.systemGreen : NSColor.systemOrange).cgColor
@@ -429,6 +456,11 @@ private final class GeneralTabView: NSView {
 
   @objc private func onTogglePreventSleep() {
     bridge?.setPreventSleepFromPanel(preventSleepSwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
+  @objc private func onToggleTakeoverOverlay() {
+    bridge?.setTakeoverOverlayFromPanel(takeoverOverlaySwitch.state == .on)
     reloadUI(refreshAsync: false)
   }
 
@@ -1223,7 +1255,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 476, height: 496),
+      contentRect: NSRect(x: 0, y: 0, width: 476, height: 538),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1233,7 +1265,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 440, height: 458)
+    win.minSize = NSSize(width: 440, height: 500)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]

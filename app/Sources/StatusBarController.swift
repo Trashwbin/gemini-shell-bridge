@@ -100,6 +100,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     super.init()
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
+    TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
     if axTrusted {
       activateAxEngine()
@@ -182,6 +183,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if let obs = openPanelObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    TakeoverOverlayController.shared.stop()
     sleepController?.releaseNow()
     engine?.stop()
   }
@@ -910,6 +912,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   @objc private func stopAssistant() {
     fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
+    TakeoverOverlayController.shared.stop()
     sleepController?.releaseNow()
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -928,6 +931,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   var isSleepAssertionActive: Bool {
     sleepController?.isAssertionActive ?? false
+  }
+
+  var takeoverOverlayEnabled: Bool {
+    TakeoverOverlayController.shared.isEnabled
   }
 
   var isSendInterceptorActive: Bool {
@@ -1004,6 +1011,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     sleepController.setEnabled(enabled, remoteRunning: remoteState != nil) { [weak self] in
       self?.refreshUI()
     }
+    refreshUI()
+  }
+
+  func setTakeoverOverlayFromPanel(_ enabled: Bool) {
+    TakeoverOverlayController.shared.setEnabled(enabled, previewIfOn: enabled)
     refreshUI()
   }
 

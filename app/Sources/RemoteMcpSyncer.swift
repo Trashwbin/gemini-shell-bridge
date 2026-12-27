@@ -32,11 +32,14 @@ enum RemoteMcpSyncer {
 
   private static func findMainWindow(pid: pid_t) -> AXUIElement? {
     let wins = AXSupport.axWindows(pid: pid)
+    // Fast path (<2ms): main Gemini window has `sidebar_toggle` directly inside its AXToolbar.
+    for win in wins {
+      if AXSupport.findSidebarToggle(in: win) != nil {
+        return win
+      }
+    }
     for win in wins where !isCustomMcpPopup(win) {
-      if AXSupport.findFirst(in: win, maxNodes: 220, matching: { el in
-        let id = AXSupport.axId(el)
-        return id == "sidebar_toggle" || id == "customize_tab_connectors" || AXSupport.axRole(el) == "AXOutline"
-      }) != nil {
+      if AXSupport.findOutlineShallow(in: win) != nil {
         return win
       }
     }
@@ -57,21 +60,26 @@ enum RemoteMcpSyncer {
   }
 
   private static func findAddCustomButton(in win: AXUIElement) -> AXUIElement? {
-    AXSupport.findFirst(in: win) { el in
-      guard AXSupport.axRole(el) == "AXButton" else { return false }
-      let id = AXSupport.axId(el)
-      if id == "tab_stop_自定义" || id == "tab_stop_Custom" { return true }
+    var found: AXUIElement?
+    AXSupport.walkWithInfo(root: win, maxNodes: 320, pruneOutline: true, pruneToolbar: true) { el, role, id in
+      guard role == "AXButton" else { return true }
+      if id == "tab_stop_自定义" || id == "tab_stop_Custom" {
+        found = el
+        return false
+      }
       if id.hasPrefix("tab_stop_")
           && !id.hasPrefix("tab_stop_item_row_")
           && !id.hasPrefix("tab_stop_back_header_") {
         let label = AXSupport.axLabel(el)
         let help = AXSupport.axHelp(el)
         if label == "自定义" || label == "Custom" || help == "自定义" || help == "Custom" {
-          return true
+          found = el
+          return false
         }
       }
-      return false
+      return true
     }
+    return found
   }
 
   private static func scrollSidebarToTop(
@@ -137,24 +145,38 @@ enum RemoteMcpSyncer {
     window: AXUIElement,
     pid: pid_t,
     geminiApp: NSRunningApplication,
-    didExpandMore: inout Bool
+    didExpandMore: inout Bool,
+    knownNotOnConnectors: Bool = false
   ) -> Bool {
-    if let backBtn = AXSupport.findBackButton(in: window) {
-      _ = AXSupport.press(backBtn)
-      _ = AXSupport.waitFor(timeout: 3.0) { AXSupport.findBackButton(in: window) == nil ? true : nil }
-    }
-
-    if AXSupport.findById("customize_tab_connectors", in: window) == nil {
-      if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findById("sidebar_toggle", in: window) {
-        _ = AXSupport.press(toggle)
-        _ = AXSupport.waitFor(timeout: 2.5) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+    let connectorsPageIds: Set<String> = [
+      "customize_tab_connectors",
+      "customize_connectors_reset_mcp_button",
+      "tab_stop_自定义",
+      "tab_stop_Custom"
+    ]
+    var hit: (id: String, element: AXUIElement)? = nil
+    if !knownNotOnConnectors {
+      if let backBtn = AXSupport.findBackButton(in: window) {
+        _ = AXSupport.press(backBtn)
+        _ = AXSupport.waitFor(timeout: 2.5, pollMs: 60) { AXSupport.findBackButton(in: window) == nil ? true : nil }
       }
-      // Always scroll the sidebar back to top first so scrolled-off Customize / More rows become visible & clickable.
-      scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
-
+      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true)
+    }
+    if hit == nil {
+      if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
+        _ = AXSupport.press(toggle)
+        _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+      }
+      // Check visible sidebar rows first; only scroll sidebar to top if Customize/More aren't already visible.
       var sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
-      if sideBtn == nil, let moreBtn = AXSupport.findSidebarMoreButton(in: window) {
-        _ = activateSidebarButton(moreBtn, window: window, pid: pid, geminiApp: geminiApp) {
+      var moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
+      if sideBtn == nil && moreBtn == nil {
+        scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp)
+        sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
+        moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
+      }
+      if sideBtn == nil, let mb = moreBtn {
+        _ = activateSidebarButton(mb, window: window, pid: pid, geminiApp: geminiApp) {
           AXSupport.findSidebarCustomizeButton(in: window) != nil
         }
         didExpandMore = true
@@ -162,35 +184,44 @@ enum RemoteMcpSyncer {
       }
       guard let btn = sideBtn else { return false }
       let opened = activateSidebarButton(btn, window: window, pid: pid, geminiApp: geminiApp) {
-        AXSupport.findById("customize_tab_connectors", in: window) != nil
+        AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true) != nil
       }
       guard opened else { return false }
+      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true)
     }
 
-    if findAddCustomButton(in: window) == nil
-        && AXSupport.findById("customize_connectors_reset_mcp_button", in: window) == nil {
-      if let tabBtn = AXSupport.findById("customize_tab_connectors", in: window) {
-        _ = AXSupport.press(tabBtn)
-      }
+    let readyIds: Set<String> = ["customize_connectors_reset_mcp_button", "tab_stop_自定义", "tab_stop_Custom"]
+    if let h = hit, readyIds.contains(h.id) {
+      return true
+    }
+    if let tabBtn = (hit?.id == "customize_tab_connectors" ? hit?.element : nil)
+        ?? AXSupport.findById("customize_tab_connectors", in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true) {
+      _ = AXSupport.press(tabBtn)
     }
 
-    return AXSupport.waitFor(timeout: 5.0) {
-      (findAddCustomButton(in: window) != nil
-        || AXSupport.findById("customize_connectors_reset_mcp_button", in: window) != nil)
+    return AXSupport.waitFor(timeout: 4.0, pollMs: 60) {
+      (AXSupport.findAnyById(readyIds, in: window, maxNodes: 240, pruneOutline: true, pruneToolbar: true, pruneCells: true) != nil
+        || findAddCustomButton(in: window) != nil)
         ? true : nil
     } != nil
   }
 
   private static func hasMaterializedCustomRows(in window: AXUIElement, serverName: String) -> Bool {
-    let customRows = AXSupport.findAll(in: window, maxNodes: 900) { el in
-      guard AXSupport.axRole(el) == "AXButton" else { return false }
-      let id = AXSupport.axId(el)
-      guard id.hasPrefix("tab_stop_item_row_") else { return false }
-      if id == localBridgeRowId || AXSupport.axLabel(el) == serverName { return true }
+    var found = false
+    AXSupport.walkWithInfo(root: window, maxNodes: 550, pruneOutline: true, pruneToolbar: true) { el, role, id in
+      guard role == "AXButton", id.hasPrefix("tab_stop_item_row_") else { return true }
+      if id == localBridgeRowId || AXSupport.axLabel(el) == serverName {
+        found = true
+        return false
+      }
       let suffix = String(id.dropFirst("tab_stop_item_row_".count))
-      return suffix.count >= 32 && suffix.allSatisfy { $0.isHexDigit }
+      if suffix.count >= 32 && suffix.allSatisfy({ $0.isHexDigit }) {
+        found = true
+        return false
+      }
+      return true
     }
-    return !customRows.isEmpty
+    return found
   }
 
   private static func scrollConnectorsToBottom(
@@ -227,7 +258,7 @@ enum RemoteMcpSyncer {
     geminiApp: NSRunningApplication,
     text: String
   ) {
-    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp)
+    AXSupport.bringAppToFront(pid: pid, window: window, app: geminiApp, requireKeyboardFocus: true)
     usleep(80_000)
 
     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -261,7 +292,32 @@ enum RemoteMcpSyncer {
 
     // Cmd+V bypasses IME completely and immediately updates SwiftUI @State bindings.
     AXSupport.sendKeyCombo(keyCode: 9, flags: .maskCommand) // Cmd+V
-    usleep(180_000)
+    usleep(160_000)
+  }
+
+  /// Try pure-AX kAXValueAttribute write first (zero clipboard touch, zero focus steal / Stage Manager jump);
+  /// returns true if SwiftUI enabled the Next button or showed the already-connected notice.
+  private static func tryFillUrlViaAX(
+    _ field: AXUIElement,
+    popup: AXUIElement,
+    text: String
+  ) -> (nextReady: Bool, alreadyExists: Bool) {
+    _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    let err = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFTypeRef)
+    guard err == .success else { return (false, false) }
+    let matched = AXSupport.waitFor(timeout: 0.55, pollMs: 60) { () -> String? in
+      if let btn = AXSupport.findById("custom_mcp_url_next_button", in: popup, maxNodes: 100, pruneOutline: true, pruneToolbar: true),
+         AXSupport.axEnabled(btn) {
+        return "next"
+      }
+      if hasAlreadyConnectedNotice(in: popup) {
+        return "exists"
+      }
+      return nil
+    }
+    if matched == "next" { return (true, false) }
+    if matched == "exists" { return (false, true) }
+    return (false, false)
   }
 
   private static func extractDetailUrl(in window: AXUIElement) -> String? {
@@ -354,11 +410,14 @@ enum RemoteMcpSyncer {
 
   private static func dismissPopupIfPresent(pid: pid_t) {
     if let popup = findCustomMcpPopup(pid: pid) {
-      if let cancelBtn = AXSupport.findById("custom_mcp_url_cancel_button", in: popup)
-          ?? AXSupport.findById("custom_mcp_consent_cancel_button", in: popup)
-          ?? AXSupport.findById("custom_mcp_review_cancel_button", in: popup) {
-        _ = AXSupport.press(cancelBtn)
-        _ = AXSupport.waitFor(timeout: 2.5) { findCustomMcpPopup(pid: pid) == nil ? true : nil }
+      let cancelIds: Set<String> = [
+        "custom_mcp_url_cancel_button",
+        "custom_mcp_consent_cancel_button",
+        "custom_mcp_review_cancel_button"
+      ]
+      if let hit = AXSupport.findAnyById(cancelIds, in: popup, maxNodes: 120, pruneOutline: true, pruneToolbar: true) {
+        _ = AXSupport.press(hit.element)
+        _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { findCustomMcpPopup(pid: pid) == nil ? true : nil }
       }
     }
   }
@@ -477,7 +536,8 @@ enum RemoteMcpSyncer {
 
     let previousFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
     defer {
-      if let prev = previousFrontApp, prev.processIdentifier != geminiPid, !prev.isTerminated {
+      let curFrontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+      if curFrontPid == geminiPid, let prev = previousFrontApp, prev.processIdentifier != geminiPid, !prev.isTerminated {
         AXSupport.runOnMainSync { _ = prev.activate() }
       }
     }
@@ -485,12 +545,13 @@ enum RemoteMcpSyncer {
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     func remaining() -> TimeInterval { max(1.0, deadline.timeIntervalSinceNow) }
 
-    AXSupport.bringAppToFront(pid: geminiPid, window: nil, app: geminiApp)
-    usleep(180_000)
+    let existingWin = findMainWindow(pid: geminiPid)
+    AXSupport.bringAppToFront(pid: geminiPid, window: existingWin, app: geminiApp)
+    usleep(120_000)
 
     dismissPopupIfPresent(pid: geminiPid)
 
-    guard let mainWin = AXSupport.waitFor(timeout: 3.0, { findMainWindow(pid: geminiPid) }) else {
+    guard let mainWin = existingWin ?? AXSupport.waitFor(timeout: 3.0, { findMainWindow(pid: geminiPid) }) else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
@@ -498,7 +559,6 @@ enum RemoteMcpSyncer {
         message: "Gemini main window not found (open a Gemini window first)"
       )
     }
-    _ = AXUIElementPerformAction(mainWin, kAXRaiseAction as CFString)
 
     let (savedView, didExpandSidebar) = AXSupport.captureCurrentView(window: mainWin)
     var didExpandMore = false
@@ -512,7 +572,9 @@ enum RemoteMcpSyncer {
       )
     }
 
-    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore) else {
+    let knownNotOnConnectors: Bool
+    if case .connectors = savedView { knownNotOnConnectors = false } else if case .unknown = savedView { knownNotOnConnectors = false } else { knownNotOnConnectors = true }
+    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore, knownNotOnConnectors: knownNotOnConnectors) else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
@@ -565,20 +627,22 @@ enum RemoteMcpSyncer {
       )
     }
 
-    var nextReady = false
-    var alreadyExists = false
-    for _ in 0..<2 {
-      pasteIntoTextField(urlField, window: popup, pid: geminiPid, geminiApp: geminiApp, text: targetUrl)
-      if AXSupport.waitFor(timeout: 2.0, pollMs: 80, { () -> Bool? in
-        guard let btn = AXSupport.findById("custom_mcp_url_next_button", in: popup) else { return nil }
-        return AXSupport.axEnabled(btn) ? true : nil
-      }) != nil {
-        nextReady = true
-        break
-      }
-      if hasAlreadyConnectedNotice(in: popup) {
-        alreadyExists = true
-        break
+    // Prefer pure-AX value write (zero clipboard mutation, zero focus/Stage Manager disruption).
+    var (nextReady, alreadyExists) = tryFillUrlViaAX(urlField, popup: popup, text: targetUrl)
+    if !nextReady && !alreadyExists {
+      for _ in 0..<2 {
+        pasteIntoTextField(urlField, window: popup, pid: geminiPid, geminiApp: geminiApp, text: targetUrl)
+        if AXSupport.waitFor(timeout: 2.0, pollMs: 70, { () -> Bool? in
+          guard let btn = AXSupport.findById("custom_mcp_url_next_button", in: popup, maxNodes: 100, pruneOutline: true, pruneToolbar: true) else { return nil }
+          return AXSupport.axEnabled(btn) ? true : nil
+        }) != nil {
+          nextReady = true
+          break
+        }
+        if hasAlreadyConnectedNotice(in: popup) {
+          alreadyExists = true
+          break
+        }
       }
     }
 
@@ -694,6 +758,7 @@ enum RemoteMcpSyncer {
   /// the user's original Gemini view and frontmost app.
   static func discoverRemoteMcps(timeoutSeconds: TimeInterval = 20.0) -> (ok: Bool, names: [String], message: String) {
     return autoreleasepool {
+    let t0 = CFAbsoluteTimeGetCurrent()
     guard AXIsProcessTrusted() else {
       return (false, [], "Accessibility permission required to scan Gemini Connected Apps")
     }
@@ -723,57 +788,78 @@ enum RemoteMcpSyncer {
         didExpandSidebar: savedState.didExpandSidebar,
         didExpandMore: didExpandMore
       )
-      if let prev = prevFrontApp, prev.processIdentifier != geminiPid {
+      let curFrontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+      if curFrontPid == geminiPid, let prev = prevFrontApp, prev.processIdentifier != geminiPid {
         AXSupport.runOnMainSync { _ = prev.activate() }
       }
+      let totalMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+      fputs("[discover] total=\(totalMs)ms\n", stderr)
     }
 
-    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore) else {
+    let knownNotOnConnectors: Bool
+    if case .connectors = savedState.view { knownNotOnConnectors = false } else if case .unknown = savedState.view { knownNotOnConnectors = false } else { knownNotOnConnectors = true }
+    guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore, knownNotOnConnectors: knownNotOnConnectors) else {
       return (false, [], "failed to open Gemini Customize -> Connected Apps")
     }
 
+    let axApp = AXUIElementCreateApplication(geminiPid)
+    AXUIElementSetMessagingTimeout(axApp, 1.2)
+
     // Scroll custom apps list to materialize remote MCP rows (tab_stop_item_row_<32+hex>).
     AXSupport.bringAppToFront(pid: geminiPid, window: mainWin, app: geminiApp)
-    let groups = AXSupport.findAll(in: mainWin, maxNodes: 600) { AXSupport.axRole($0) == "AXOpaqueProviderGroup" }
-    for g in groups {
+    var providerGroups: [AXUIElement] = []
+    AXSupport.walkWithInfo(root: mainWin, maxNodes: 350, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXOpaqueProviderGroup" { providerGroups.append(el) }
+      return true
+    }
+    for g in providerGroups {
       _ = AXUIElementPerformAction(g, "AXScrollToBottom" as CFString)
     }
-    usleep(140_000)
+    usleep(100_000)
 
     var foundNames: [String] = []
     var seenLower = Set<String>()
     var remoteFingerprints: [String: String] = [:]
 
-    func collectVisibleRemoteRows() {
-      let rows = AXSupport.findAll(in: mainWin, maxNodes: 900) { el in
-        guard AXSupport.axRole(el) == "AXButton" else { return false }
-        let id = AXSupport.axId(el)
-        guard id.hasPrefix("tab_stop_item_row_") else { return false }
+    func collectVisibleRemoteRows() -> Int {
+      var added = 0
+      AXSupport.walkWithInfo(root: mainWin, maxNodes: 600, pruneOutline: true, pruneToolbar: true) { el, role, id in
+        guard role == "AXButton", id.hasPrefix("tab_stop_item_row_") else { return true }
         let suffix = String(id.dropFirst("tab_stop_item_row_".count))
-        return suffix.count >= 32 && suffix.allSatisfy { $0.isHexDigit }
-      }
-      for row in rows {
-        let lbl = AXSupport.axLabel(row).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lbl.isEmpty else { continue }
-        let id = AXSupport.axId(row)
-        let hexId = String(id.dropFirst("tab_stop_item_row_".count))
+        guard suffix.count >= 32 && suffix.allSatisfy({ $0.isHexDigit }) else { return true }
+        let lbl = AXSupport.axLabel(el).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lbl.isEmpty else { return true }
         let key = lbl.lowercased()
         if seenLower.insert(key).inserted {
           foundNames.append(lbl)
-          remoteFingerprints[lbl] = "remote:\(hexId)"
+          remoteFingerprints[lbl] = "remote:\(suffix)"
+          added += 1
         }
+        return true
       }
+      return added
     }
 
-    collectVisibleRemoteRows()
+    _ = collectVisibleRemoteRows()
     if let fr = AXSupport.axFrame(mainWin) {
       let scrollPt = CGPoint(x: fr.minX + fr.width * 0.65, y: fr.minY + fr.height * 0.65)
+      var staleRounds = 0
       for _ in 0..<5 {
         if Date() >= deadline { break }
+        var added = 0
         autoreleasepool {
-          AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 3)
-          usleep(160_000)
-          collectVisibleRemoteRows()
+          AXSupport.scrollDownAt(scrollPt, notches: -24, repeatCount: 2)
+          usleep(100_000)
+          added = collectVisibleRemoteRows()
+        }
+        if added == 0 {
+          staleRounds += 1
+          // Stop early once scrolling yields no new remote MCP rows.
+          if (!foundNames.isEmpty && staleRounds >= 1) || staleRounds >= 2 {
+            break
+          }
+        } else {
+          staleRounds = 0
         }
       }
     }
@@ -846,4 +932,39 @@ func runSyncRemoteMcpMode(args: [String]) -> Never {
 
   app.run()
   exit(finalResult.ok ? 0 : 1)
+}
+
+func runDiscoverRemoteMcpsMode(args: [String]) -> Never {
+  var timeoutSec: TimeInterval = 20.0
+  var i = 0
+  while i < args.count {
+    if args[i] == "--timeout", i + 1 < args.count, let v = Double(args[i + 1]), v >= 5 {
+      timeoutSec = v
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+
+  var ok = false
+  DispatchQueue.global(qos: .userInitiated).async {
+    autoreleasepool {
+      let res = RemoteMcpSyncer.discoverRemoteMcps(timeoutSeconds: timeoutSec)
+      ok = res.ok
+      if res.ok {
+        print("\(res.message): \(res.names.joined(separator: ", "))")
+      } else {
+        fputs("error: \(res.message)\n", stderr)
+      }
+    }
+    DispatchQueue.main.async {
+      NSApp.terminate(nil)
+    }
+  }
+
+  app.run()
+  exit(ok ? 0 : 1)
 }
