@@ -1017,5 +1017,95 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(mon_entry["status"], "completed")
         self.assertIsNone(mon_entry["delete_after"])
 
+    def test_close_task_unified_anti_disturbance_gate(self) -> None:
+        now = time.time()
+        agent_runner.update_agent_config({"cleanup_idle_seconds": 180})
+
+        def seed(tasks: dict) -> None:
+            for tid in ("t_cls_gate", "t_cls_force", "t_cls_zero"):
+                tasks[tid] = {
+                    "task_id": tid,
+                    "conv_id": f"sidebar.conversation.{tid}",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:30m",
+                    "human_adopted": False,
+                    "created_at": now - 20,
+                    "finished_at": now - 5,
+                    "last_active_at": now - 5,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(config.AGENT_TASKS_ROOT / tid / "result.md"),
+                }
+
+        agent_runner.mutate_ledger(seed)
+
+        # 1. Default close_task (force=False) passes --respect-idle and defers to GC queue when user is active.
+        seen_gate: list[list[str]] = []
+
+        def fake_busy(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            seen_gate.append(list(extra_args))
+            return {"ok": False, "status": "skipped_user_active", "message": "User active"}
+
+        t_before = time.time()
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_busy):
+            res = agent_runner.close_task(task_id="t_cls_gate")
+        t_after = time.time()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["delete_status"], "skipped_user_active")
+        self.assertEqual(len(seen_gate), 1)
+        self.assertIn("--respect-idle", seen_gate[0])
+        self.assertNotIn("--allow-foreground", seen_gate[0])
+        entry = agent_runner.load_ledger()["tasks"]["t_cls_gate"]
+        self.assertIsNone(entry["cleaned_at"])
+        self.assertGreaterEqual(entry["delete_after"], t_before - 1.0)
+        self.assertLessEqual(entry["delete_after"], t_after + 1.0)
+
+        # 2. Explicit force=True bypasses --respect-idle and passes --allow-foreground.
+        seen_force: list[list[str]] = []
+
+        def fake_ok(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            seen_force.append(list(extra_args))
+            return {"ok": True, "status": "deleted", "message": "deleted"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ok):
+            res_f = agent_runner.close_task(task_id="t_cls_force", force=True)
+        self.assertTrue(res_f["ok"])
+        self.assertNotIn("--respect-idle", seen_force[0])
+        self.assertIn("--allow-foreground", seen_force[0])
+
+        # 3. When cleanup_idle_seconds == 0, non-forced close omits --respect-idle.
+        agent_runner.update_agent_config({"cleanup_idle_seconds": 0})
+        seen_zero: list[list[str]] = []
+
+        def fake_zero(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            seen_zero.append(list(extra_args))
+            return {"ok": True, "status": "deleted", "message": "deleted"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_zero):
+            res_z = agent_runner.close_task(task_id="t_cls_zero")
+        self.assertTrue(res_z["ok"])
+        self.assertNotIn("--respect-idle", seen_zero[0])
+
+        # 4. MCP close treats deferred anti-disturbance statuses as non-error and unwatches the task.
+        agent_runner.update_agent_config({"cleanup_idle_seconds": 180})
+        buf = io.StringIO()
+        server = agent_mcp.AgentMcpServer(stdout_stream=buf, watcher_interval=0.05)
+        server._watch_task("t_cls_gate", 1)
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_busy):
+            reply = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "close", "arguments": {"task_id": "t_cls_gate"}},
+                }
+            )
+        assert reply is not None
+        self.assertFalse(reply["result"]["isError"])
+        payload = json.loads(reply["result"]["content"][0]["text"])
+        self.assertEqual(payload["delete_status"], "skipped_user_active")
+        self.assertNotIn("t_cls_gate", server._watched_tasks)
+
+
 if __name__ == "__main__":
     unittest.main()

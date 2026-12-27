@@ -77,6 +77,51 @@ func findGeminiPIDs() -> [pid_t] {
   return Array(pids)
 }
 
+enum GeminiAppState: Equatable {
+  case running(pid: pid_t)
+  case noWindow(pid: pid_t)
+  case notRunning
+  case notInstalled
+
+  var isReady: Bool {
+    if case .running = self { return true }
+    return false
+  }
+
+  var pid: pid_t? {
+    switch self {
+    case .running(let p), .noWindow(let p): return p
+    case .notRunning, .notInstalled: return nil
+    }
+  }
+
+  var statusLabel: String {
+    switch self {
+    case .running: return "运行中"
+    case .noWindow: return "无打开窗口"
+    case .notRunning: return "未运行"
+    case .notInstalled: return "未安装"
+    }
+  }
+
+  var actionTitle: String? {
+    switch self {
+    case .running, .notInstalled: return nil
+    case .noWindow: return "打开窗口"
+    case .notRunning: return "打开 Gemini"
+    }
+  }
+
+  var blockingMessage: String? {
+    switch self {
+    case .running: return nil
+    case .noWindow: return "Gemini 桌面端已运行但没有打开的窗口"
+    case .notRunning: return "Gemini 桌面端未运行"
+    case .notInstalled: return "未检测到 Gemini 桌面端应用"
+    }
+  }
+}
+
 enum SavedGeminiView: Equatable {
   case connectors
   case newChat
@@ -106,9 +151,9 @@ final class UiAutomationLock {
   private let lockFilePath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
-  private var _onLocalLockChange: ((Bool) -> Void)?
+  private var _onLocalLockChange: ((Bool, String) -> Void)?
 
-  var onLocalLockChange: ((Bool) -> Void)? {
+  var onLocalLockChange: ((Bool, String) -> Void)? {
     get {
       lock.lock()
       defer { lock.unlock() }
@@ -140,7 +185,7 @@ final class UiAutomationLock {
   }
 
   /// Acquire exclusive cross-process UI automation ownership (waits up to `timeout` seconds).
-  func acquire(timeout: TimeInterval = 5.0) -> Bool {
+  func acquire(timeout: TimeInterval = 5.0, reason: String = "") -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while true {
       lock.lock()
@@ -152,7 +197,14 @@ final class UiAutomationLock {
             localHolders = 1
             let cb = _onLocalLockChange
             lock.unlock()
-            cb?(true)
+            cb?(true, reason)
+            let payload = reason.isEmpty ? "active" : "active:\(reason)"
+            DistributedNotificationCenter.default().postNotificationName(
+              GSBTakeoverStateNotification,
+              object: payload,
+              userInfo: nil,
+              deliverImmediately: true
+            )
             return true
           }
           close(fd)
@@ -180,7 +232,15 @@ final class UiAutomationLock {
     }
     let cb = released ? _onLocalLockChange : nil
     lock.unlock()
-    cb?(false)
+    cb?(false, "")
+    if released {
+      DistributedNotificationCenter.default().postNotificationName(
+        GSBTakeoverStateNotification,
+        object: "idle",
+        userInfo: nil,
+        deliverImmediately: true
+      )
+    }
   }
 
   /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
@@ -205,6 +265,53 @@ final class UiAutomationLock {
 }
 
 enum AXSupport {
+  static func geminiAppURL() -> URL? {
+    NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.GeminiMacOS")
+  }
+
+  private static func hasAnyNormalWindow(pid: pid_t) -> Bool {
+    if let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+      for info in list {
+        guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid else {
+          continue
+        }
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+        if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+           let rect = CGRect(dictionaryRepresentation: boundsDict),
+           rect.width >= 200, rect.height >= 160 {
+          return true
+        }
+      }
+    }
+    if AXIsProcessTrusted() {
+      return !axWindows(pid: pid).isEmpty
+    }
+    return false
+  }
+
+  /// Unified Gemini Mac App readiness check used by StatusBarController, PreferencesPanel, and RemoteMcpSyncer.
+  static func checkGeminiAppState() -> GeminiAppState {
+    if let pid = findGeminiPIDs().first {
+      return hasAnyNormalWindow(pid: pid) ? .running(pid: pid) : .noWindow(pid: pid)
+    }
+    return geminiAppURL() != nil ? .notRunning : .notInstalled
+  }
+
+  /// Launch Gemini Mac App or reopen its main window if running without any open windows.
+  static func launchOrOpenGeminiApp(completion: ((Bool) -> Void)? = nil) {
+    guard let url = geminiAppURL() else {
+      DispatchQueue.main.async { completion?(false) }
+      return
+    }
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = true
+    NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in
+      DispatchQueue.main.async {
+        completion?(app != nil && err == nil)
+      }
+    }
+  }
+
   static func axId(_ el: AXUIElement) -> String { attr(el, "AXIdentifier") }
   static func axRole(_ el: AXUIElement) -> String { attr(el, kAXRoleAttribute as String) }
   static func axTitle(_ el: AXUIElement) -> String { attr(el, kAXTitleAttribute as String) }
@@ -281,23 +388,60 @@ enum AXSupport {
     AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
   }
 
-  /// Breadth-first AX traversal. Prunes `AXOutline` by default so callers never force SwiftUI's
-  /// virtualized sidebar list to materialize offscreen rows (which causes visible sidebar scroll/jitter).
+  private static let roleIdAttrKeys: CFArray = [
+    kAXRoleAttribute as CFString,
+    "AXIdentifier" as CFString
+  ] as CFArray
+
+  /// Fetch Role + Identifier in a single Mach IPC round-trip WITHOUT touching kAXChildrenAttribute.
+  /// Pruning MUST happen before calling `axChildren` so SwiftUI virtualized containers (e.g. AXOutline)
+  /// never materialize offscreen rows.
+  static func axRoleAndId(_ el: AXUIElement) -> (role: String, id: String) {
+    var valuesRef: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(el, roleIdAttrKeys, [], &valuesRef)
+    guard err == .success, let arr = valuesRef as? [Any], arr.count == 2 else {
+      return (axRole(el), axId(el))
+    }
+    let role = (arr[0] as? String) ?? ""
+    let id = (arr[1] as? String) ?? ""
+    return (role, id)
+  }
+
+  /// Breadth-first AX traversal using batched multi-attribute IPC.
+  /// Prunes `AXOutline` and leaf roles BEFORE fetching children so SwiftUI never materializes offscreen rows.
   static func walk(
     root: AXUIElement,
     maxNodes: Int = 1200,
     pruneOutline: Bool = true,
+    pruneToolbar: Bool = false,
     visit: (AXUIElement) -> Bool
+  ) {
+    walkWithInfo(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline, pruneToolbar: pruneToolbar) { el, _, _ in
+      visit(el)
+    }
+  }
+
+  /// Batched BFS exposing pre-fetched `(element, role, id)` so predicates incur zero extra IPC.
+  static func walkWithInfo(
+    root: AXUIElement,
+    maxNodes: Int = 1200,
+    pruneOutline: Bool = true,
+    pruneToolbar: Bool = false,
+    pruneCells: Bool = false,
+    visit: (AXUIElement, String, String) -> Bool
   ) {
     var queue: [AXUIElement] = [root]
     var head = 0
     while head < queue.count && head < maxNodes {
       let cur = queue[head]
       head += 1
-      if !visit(cur) { return }
-      let role = axRole(cur)
-      if role == "AXMenuBar" || role == "AXScrollBar" { continue }
+      let (role, id) = axRoleAndId(cur)
+      if !visit(cur, role, id) { return }
+      if role == "AXMenuBar" || role == "AXScrollBar" || role == "AXSplitter" { continue }
+      if role == "AXStaticText" || role == "AXImage" || role == "AXButton" || role == "AXTextField" || role == "AXCheckBox" { continue }
       if pruneOutline && role == "AXOutline" { continue }
+      if pruneToolbar && role == "AXToolbar" { continue }
+      if pruneCells && (role == "AXCell" || role == "AXWebArea") { continue }
       let kids = axChildren(cur)
       if !kids.isEmpty {
         queue.append(contentsOf: kids)
@@ -309,10 +453,11 @@ enum AXSupport {
     in root: AXUIElement,
     maxNodes: Int = 1200,
     pruneOutline: Bool = true,
+    pruneToolbar: Bool = false,
     matching predicate: (AXUIElement) -> Bool
   ) -> AXUIElement? {
     var found: AXUIElement?
-    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { el in
+    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline, pruneToolbar: pruneToolbar) { el in
       if predicate(el) {
         found = el
         return false
@@ -326,10 +471,11 @@ enum AXSupport {
     in root: AXUIElement,
     maxNodes: Int = 1200,
     pruneOutline: Bool = true,
+    pruneToolbar: Bool = false,
     matching predicate: (AXUIElement) -> Bool
   ) -> [AXUIElement] {
     var results: [AXUIElement] = []
-    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { el in
+    walk(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline, pruneToolbar: pruneToolbar) { el in
       if predicate(el) { results.append(el) }
       return true
     }
@@ -337,12 +483,56 @@ enum AXSupport {
   }
 
   static func findById(
-    _ id: String,
+    _ targetId: String,
     in root: AXUIElement,
     maxNodes: Int = 1200,
-    pruneOutline: Bool = true
+    pruneOutline: Bool = true,
+    pruneToolbar: Bool = false,
+    pruneCells: Bool = false
   ) -> AXUIElement? {
-    findFirst(in: root, maxNodes: maxNodes, pruneOutline: pruneOutline) { axId($0) == id }
+    var found: AXUIElement?
+    walkWithInfo(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline, pruneToolbar: pruneToolbar, pruneCells: pruneCells) { el, _, id in
+      if id == targetId {
+        found = el
+        return false
+      }
+      return true
+    }
+    return found
+  }
+
+  /// Single-pass lookup matching any identifier in `targetIds` without scanning the window multiple times.
+  static func findAnyById(
+    _ targetIds: Set<String>,
+    in root: AXUIElement,
+    maxNodes: Int = 600,
+    pruneOutline: Bool = true,
+    pruneToolbar: Bool = true,
+    pruneCells: Bool = false
+  ) -> (id: String, element: AXUIElement)? {
+    var found: (String, AXUIElement)?
+    walkWithInfo(root: root, maxNodes: maxNodes, pruneOutline: pruneOutline, pruneToolbar: pruneToolbar, pruneCells: pruneCells) { el, _, id in
+      if !id.isEmpty && targetIds.contains(id) {
+        found = (id, el)
+        return false
+      }
+      return true
+    }
+    return found
+  }
+
+  /// Direct AXToolbar-first lookup for `sidebar_toggle` (<2ms; never enters AXSplitGroup or chat scroll area).
+  static func findSidebarToggle(in win: AXUIElement) -> AXUIElement? {
+    for child in axChildren(win) {
+      let (role, id) = axRoleAndId(child)
+      if id == "sidebar_toggle" { return child }
+      if role == "AXToolbar" {
+        if let hit = findById("sidebar_toggle", in: child, maxNodes: 40, pruneOutline: true, pruneToolbar: false) {
+          return hit
+        }
+      }
+    }
+    return findById("sidebar_toggle", in: win, maxNodes: 60, pruneOutline: true, pruneToolbar: false, pruneCells: true)
   }
 
   static func waitFor<T>(
@@ -387,6 +577,85 @@ enum AXSupport {
     up.post(tap: .cghidEventTap)
   }
 
+  /// Pure-AX vertical scroll by setting `kAXValueAttribute` (0.0 = top, 1.0 = bottom) on vertical AXScrollBars.
+  /// When `excludeSidebar` is true, skips any scrollbar whose parent AXScrollArea owns an AXOutline (the sidebar).
+  /// Returns true if at least one vertical scrollbar accepted the value without activating the window.
+  @discardableResult
+  static func setVerticalScrollBarValue(
+    in root: AXUIElement,
+    value: Double,
+    maxNodes: Int = 260,
+    excludeSidebar: Bool = true
+  ) -> Bool {
+    var changed = false
+    walkWithInfo(root: root, maxNodes: maxNodes, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXScrollBar" {
+        let orientation = attr(el, kAXOrientationAttribute as String)
+        if orientation != "AXHorizontalOrientation" {
+          if excludeSidebar, let parent = parentOf(el) {
+            let isSidebarScrollArea = axChildren(parent).contains { axRole($0) == "AXOutline" }
+            if isSidebarScrollArea { return true }
+          }
+          if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: value)) == .success {
+            changed = true
+          }
+        }
+      }
+      return true
+    }
+    return changed
+  }
+
+  /// Capture the topmost normal desktop app window (e.g. Chrome) excluding our own panel and Gemini.
+  /// Used to restore Stage Manager's active stage cleanly if a foreground fallback had to activate Gemini.
+  static func captureUnderlyingNormalApp(excluding pids: Set<pid_t>) -> NSRunningApplication? {
+    guard let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]] else {
+      return nil
+    }
+    for info in list {
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+            !pids.contains(ownerPid) else {
+        continue
+      }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
+      if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+         let rect = CGRect(dictionaryRepresentation: boundsDict),
+         rect.width >= 200, rect.height >= 160 {
+        if let app = NSRunningApplication(processIdentifier: ownerPid),
+           !app.isTerminated,
+           app.activationPolicy == .regular {
+          return app
+        }
+      }
+    }
+    return nil
+  }
+
+  /// If a foreground fallback activated Gemini, restore the underlying normal app (Stage Manager stage)
+  /// first and then the previous frontmost app (e.g. our GSB preferences panel).
+  static func restorePreviousFrontApp(
+    geminiPid: pid_t,
+    previousFrontApp: NSRunningApplication?,
+    underlyingApp: NSRunningApplication?
+  ) {
+    let curFrontPid = runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    guard curFrontPid == geminiPid else { return }
+    if let under = underlyingApp,
+       under.processIdentifier != geminiPid,
+       under.processIdentifier != previousFrontApp?.processIdentifier,
+       !under.isTerminated {
+      runOnMainSync { _ = under.activate() }
+      usleep(60_000)
+    }
+    if let prev = previousFrontApp, prev.processIdentifier != geminiPid, !prev.isTerminated {
+      runOnMainSync { _ = prev.activate() }
+    }
+  }
+
   static func scrollDownAt(_ pt: CGPoint, notches: Int32 = -12, repeatCount: Int = 3) {
     guard let src = CGEventSource(stateID: .hidSystemState) else { return }
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
@@ -402,20 +671,62 @@ enum AXSupport {
     }
   }
 
-  static func bringAppToFront(pid: pid_t, window: AXUIElement?, app: NSRunningApplication) {
+  private static func hasVisibleOnScreenMainWindow(pid: pid_t) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]] else {
+      return false
+    }
+    for info in list {
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid else {
+        continue
+      }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
+      if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+         let rect = CGRect(dictionaryRepresentation: boundsDict),
+         rect.width >= 360, rect.height >= 280 {
+        return true
+      }
+    }
+    return false
+  }
+
+  static func bringAppToFront(
+    pid: pid_t,
+    window: AXUIElement?,
+    app: NSRunningApplication,
+    requireKeyboardFocus: Bool = false
+  ) {
+    let alreadyVisible = hasVisibleOnScreenMainWindow(pid: pid)
+    // Under macOS 14+ Stage Manager with multiple displays, calling `app.activate()`,
+    // setting `kAXFrontmostAttribute`, OR even `kAXRaiseAction` on a window sitting on a
+    // secondary display causes WindowManager to animate/pull that window onto the primary
+    // display's active Stage. When the window is already visible on-screen and we only need
+    // AX actions or pointer scroll events (not keyboard input), do not touch window focus at all.
+    if alreadyVisible && !requireKeyboardFocus {
+      return
+    }
+
     let appEl = AXUIElementCreateApplication(pid)
     _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     _ = app.activate()
     if let win = window {
+      _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
       _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
     }
-    // Under macOS 14+ Stage Manager, plain activate() from a background LSUIElement may not switch Stages;
-    // wait briefly and nudge via LaunchServices open if still not frontmost.
-    let deadline = Date().addingTimeInterval(0.6)
+    let deadline = Date().addingTimeInterval(0.45)
     while Date() < deadline {
       let frontPid = runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
       if frontPid == pid { return }
-      usleep(50_000)
+      usleep(45_000)
+    }
+    if alreadyVisible {
+      if let win = window {
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+      }
+      return
     }
     if let url = app.bundleURL {
       let proc = Process()
@@ -465,9 +776,15 @@ enum AXSupport {
   }
 
   static func findBackButton(in win: AXUIElement) -> AXUIElement? {
-    findFirst(in: win) { el in
-      axRole(el) == "AXButton" && axId(el).hasPrefix("tab_stop_back_header_")
+    var found: AXUIElement?
+    walkWithInfo(root: win, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true) { el, role, id in
+      if role == "AXButton" && id.hasPrefix("tab_stop_back_header_") {
+        found = el
+        return false
+      }
+      return true
     }
+    return found
   }
 
   static func isOnConnectorsOrDetailPage(window: AXUIElement) -> Bool {
@@ -668,14 +985,29 @@ enum AXSupport {
   }
 
   static func captureCurrentView(window: AXUIElement) -> (view: SavedGeminiView, didExpandSidebar: Bool) {
+    // Fast path: check currently visible sidebar selection first (~20ms) so we avoid walking
+    // into a heavy chat message list just to check whether we're on the Connectors page.
+    if let outline = findOutlineShallow(in: window) {
+      let visible: Bool
+      if let fr = axFrame(outline) { visible = fr.width > 40 && fr.height > 40 } else { visible = true }
+      if visible {
+        for row in axVisibleRows(outline) {
+          if let btn = findFirst(in: row, maxNodes: 16, matching: { el in
+            axRole(el) == "AXButton" && axId(el).hasPrefix("sidebar.conversation.")
+          }), isConversationRowSelected(btn) {
+            return (.conversation(id: axId(btn)), false)
+          }
+        }
+      }
+    }
     if isOnConnectorsOrDetailPage(window: window) {
       return (.connectors, false)
     }
     var didExpandSidebar = false
-    if !isSidebarVisible(in: window), let toggle = findById("sidebar_toggle", in: window) {
+    if !isSidebarVisible(in: window), let toggle = findSidebarToggle(in: window) {
       _ = press(toggle)
       didExpandSidebar = true
-      _ = waitFor(timeout: 2.0) { isSidebarVisible(in: window) ? true : nil }
+      _ = waitFor(timeout: 2.0, pollMs: 60) { isSidebarVisible(in: window) ? true : nil }
     }
     return (captureActiveViewWithoutTogglingSidebar(window: window), didExpandSidebar)
   }
@@ -687,43 +1019,70 @@ enum AXSupport {
     didExpandMore: Bool
   ) {
     if case .connectors = saved {
-      if didExpandSidebar, isSidebarVisible(in: window), let toggle = findById("sidebar_toggle", in: window) {
+      if didExpandSidebar, isSidebarVisible(in: window), let toggle = findSidebarToggle(in: window) {
         _ = press(toggle)
       }
       return
     }
     if let backBtn = findBackButton(in: window) {
       _ = press(backBtn)
-      _ = waitFor(timeout: 2.0) { findBackButton(in: window) == nil ? true : nil }
+      _ = waitFor(timeout: 1.8, pollMs: 60) { findBackButton(in: window) == nil ? true : nil }
     }
-    if !isSidebarVisible(in: window), let toggle = findById("sidebar_toggle", in: window) {
+    if !isSidebarVisible(in: window), let toggle = findSidebarToggle(in: window) {
       _ = press(toggle)
-      _ = waitFor(timeout: 2.0) { isSidebarVisible(in: window) ? true : nil }
+      _ = waitFor(timeout: 1.8, pollMs: 60) { isSidebarVisible(in: window) ? true : nil }
     }
     if didExpandMore, let lessBtn = findSidebarLessButton(in: window) {
       _ = press(lessBtn)
-      usleep(120_000)
+      usleep(80_000)
     }
 
+    let connectorsGone: () -> Bool? = {
+      findById("customize_tab_connectors", in: window, maxNodes: 120, pruneOutline: true, pruneToolbar: true, pruneCells: true) == nil ? true : nil
+    }
     switch saved {
     case .conversation(let convId):
-      if let convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId }) {
+      var convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId })
+      if convBtn == nil {
+        scrollSidebarOutlineToTopSilently(window: window)
+        usleep(80_000)
+        convBtn = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId })
+      }
+      if let convBtn {
         _ = press(convBtn)
-        _ = waitFor(timeout: 2.5) { findById("customize_tab_connectors", in: window) == nil ? true : nil }
+        // Verify via sidebar selection state (<2ms/poll) instead of walking into the newly loaded heavy chat view.
+        _ = waitFor(timeout: 1.2, pollMs: 50) { () -> Bool? in
+          if isConversationRowSelected(convBtn) { return true }
+          if let fresh = findInVisibleSidebarRows(in: window, matching: { axId($0) == convId }),
+             isConversationRowSelected(fresh) {
+            return true
+          }
+          return nil
+        }
       }
     case .newChat:
       if let newBtn = findNewChatButton(in: window) {
         _ = press(newBtn)
       }
-      if waitFor(timeout: 1.8, { findById("customize_tab_connectors", in: window) == nil ? true : nil }) == nil {
-        sendKeyCombo(keyCode: 31, flags: [.maskCommand, .maskShift])
-        _ = waitFor(timeout: 2.0) { findById("customize_tab_connectors", in: window) == nil ? true : nil }
+      let newChatReady: () -> Bool? = {
+        let t = axTitle(window).lowercased()
+        if t == "gemini" || t == "gemini - 新对话" || t == "gemini - new chat" { return true }
+        return connectorsGone()
+      }
+      if waitFor(timeout: 1.2, pollMs: 60, newChatReady) == nil {
+        var winPid: pid_t = 0
+        AXUIElementGetPid(window, &winPid)
+        let frontPid = runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        if winPid > 0 && frontPid == winPid {
+          sendKeyCombo(keyCode: 31, flags: [.maskCommand, .maskShift])
+          _ = waitFor(timeout: 1.5, pollMs: 60, newChatReady)
+        }
       }
     case .connectors, .unknown:
       break
     }
 
-    if didExpandSidebar, isSidebarVisible(in: window), let toggle = findById("sidebar_toggle", in: window) {
+    if didExpandSidebar, isSidebarVisible(in: window), let toggle = findSidebarToggle(in: window) {
       _ = press(toggle)
     }
   }
@@ -741,8 +1100,7 @@ enum AXSupport {
     return ids
   }
 
-  /// Shallow BFS over chat content that prunes AXOutline / AXMenuBar / AXToolbar so callers
-  /// never force virtualized sidebar rows to re-materialize.
+  /// Shallow BFS over chat content that prunes AXOutline / AXMenuBar / AXToolbar BEFORE fetching children.
   static func findInChatAreaPruned(
     in root: AXUIElement,
     maxNodes: Int = 260,
@@ -753,21 +1111,22 @@ enum AXSupport {
     while head < queue.count && head < maxNodes {
       let cur = queue[head]
       head += 1
+      let (role, id) = axRoleAndId(cur)
       if head > 1 {
-        let role = axRole(cur)
         if role == "AXOutline"
             || role == "AXMenuBar"
             || role == "AXToolbar"
             || role == "AXScrollBar"
             || role == "AXSplitter"
-            || axId(cur).hasPrefix("sidebar.") {
+            || id.hasPrefix("sidebar.") {
           continue
         }
         if predicate(cur) { return cur }
-        if role == "AXStaticText" || role == "AXImage" { continue }
+        if role == "AXStaticText" || role == "AXImage" || role == "AXButton" || role == "AXTextField" || role == "AXCheckBox" { continue }
       }
-      for child in axChildren(cur) {
-        queue.append(child)
+      let kids = axChildren(cur)
+      if !kids.isEmpty {
+        queue.append(contentsOf: kids)
       }
     }
     return nil
@@ -804,12 +1163,15 @@ enum AXSupport {
   }
 
   /// Pure-AX scroll of the sidebar outline to the top without activating the app or moving the cursor.
-  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) {
-    guard let outline = findOutlineShallow(in: window) else { return }
-    _ = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString)
+  @discardableResult
+  static func scrollSidebarOutlineToTopSilently(window: AXUIElement) -> Bool {
+    guard let outline = findOutlineShallow(in: window) else { return false }
+    var ok = AXUIElementPerformAction(outline, "AXScrollToTop" as CFString) == .success
     if let parent = parentOf(outline), axRole(parent) == "AXScrollArea" {
-      _ = AXUIElementPerformAction(parent, "AXScrollToTop" as CFString)
+      if AXUIElementPerformAction(parent, "AXScrollToTop" as CFString) == .success { ok = true }
+      if setVerticalScrollBarValue(in: parent, value: 0.0, maxNodes: 24, excludeSidebar: false) { ok = true }
     }
+    return ok
   }
 
   /// Pure-background restore after millisecond background approval sweep (never steals focus).

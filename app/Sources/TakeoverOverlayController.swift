@@ -1,0 +1,1106 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import Metal
+import QuartzCore
+
+// MARK: - Ego-Inspired Native Metal Agent Takeover Border Overlay
+
+let GSBTakeoverStateNotification = Notification.Name("com.gemini-shell-bridge.takeoverState")
+
+private struct TakeoverShaderUniforms {
+  var resolution: SIMD2<Float>
+  var outerStroke: Float
+  var outerBlur: Float
+  var outerRadius: Float
+  var outerFade: Float
+  var outerScrollOffset: Float
+  var innerStroke: Float
+  var innerBlur: Float
+  var innerRadius: Float
+  var innerFade: Float
+  var innerScrollOffset: Float
+  var outerAccent: SIMD4<Float>
+  var innerAccent: SIMD4<Float>
+  var sweepA: SIMD4<Float>       // x, y: origin; z: radius; w: band opacity
+  var sweepB: SIMD4<Float>       // x: lead feather; y: tail; z: bend amp; w: elapsed sec
+  var sweepColorA: SIMD4<Float>
+  var sweepColorB: SIMD4<Float>
+  var sweepColorC: SIMD4<Float>
+  var sweepD: SIMD4<Float>       // x: squash; y: half straight mid; z: dips/px; w: active (0 or 1)
+  var rimBoost: Float
+  var scrim: Float
+  var masterAlpha: Float
+  var time: Float
+}
+
+private let takeoverMetalShaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+  float2 resolution;
+  float outerStroke;
+  float outerBlur;
+  float outerRadius;
+  float outerFade;
+  float outerScrollOffset;
+  float innerStroke;
+  float innerBlur;
+  float innerRadius;
+  float innerFade;
+  float innerScrollOffset;
+  float4 outerAccent;
+  float4 innerAccent;
+  float4 sweepA;
+  float4 sweepB;
+  float4 sweepColorA;
+  float4 sweepColorB;
+  float4 sweepColorC;
+  float4 sweepD;
+  float rimBoost;
+  float scrim;
+  float masterAlpha;
+  float time;
+};
+
+struct VertexOut {
+  float4 position [[position]];
+};
+
+vertex VertexOut takeoverVertex(uint vid [[vertex_id]]) {
+  float2 verts[3] = {
+    float2(-1.0, -1.0),
+    float2( 3.0, -1.0),
+    float2(-1.0,  3.0)
+  };
+  VertexOut out;
+  out.position = float4(verts[vid], 0.0, 1.0);
+  return out;
+}
+
+static inline float hash21(float2 p) {
+  float2 q = fract(p * float2(0.3183099, 0.3678794)) + 0.1;
+  q = q + dot(q, q + 19.19);
+  return fract(q.x * q.y);
+}
+
+static inline float sq(float x) {
+  return x * x;
+}
+
+static inline float scrimAlpha(float fromBottom) {
+  if (fromBottom < 0.18) {
+    return mix(0.28, 0.18, fromBottom / 0.18);
+  }
+  if (fromBottom < 0.36) {
+    return mix(0.18, 0.075, (fromBottom - 0.18) / 0.18);
+  }
+  if (fromBottom < 0.48) {
+    return mix(0.075, 0.02, (fromBottom - 0.36) / 0.12);
+  }
+  return mix(0.02, 0.0, clamp((fromBottom - 0.48) / 0.08, 0.0, 1.0));
+}
+
+static inline float ringDist(float2 pIn, float2 res, float radius) {
+  float r = max(radius, 0.0);
+  float2 halfRes = res * 0.5;
+  if (r <= 0.5) {
+    float2 d = halfRes - abs(pIn - halfRes);
+    return min(d.x, d.y);
+  }
+  // Match Apple's .continuous (squircle) window corner curve so the luminous rim
+  // hugs CAMetalLayer's native continuous mask cleanly on macOS 26 Tahoe and earlier.
+  float rEff = min(r * 1.08, min(halfRes.x, halfRes.y));
+  float2 p = abs(pIn - halfRes) - (halfRes - float2(rEff));
+  float2 q = max(p, float2(0.0));
+  const float n = 2.38;
+  float outside = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n);
+  float inside = min(max(p.x, p.y), 0.0);
+  return -(outside + inside - rEff);
+}
+
+fragment float4 takeoverFragment(VertexOut in [[stage_in]],
+                                 constant Uniforms &u [[buffer(0)]]) {
+  // Convert Metal top-left position to bottom-left fragcoord so sweep rises upward from bottom.
+  float2 fragcoord = float2(in.position.x, u.resolution.y - in.position.y);
+
+  // Analytical inward distance from rounded window border (d >= 0 inside, d < 0 outside corners).
+  float dIn = ringDist(fragcoord, u.resolution, u.outerRadius);
+  float insideMask = smoothstep(-0.75, 0.75, dIn);
+  if (insideMask <= 0.001) {
+    return float4(0.0);
+  }
+
+  float dPos = max(dIn, 0.0);
+  float rimWidth = max(u.innerStroke, 2.0);
+  float auraSpread = max(u.outerBlur, 8.0);
+
+  // Crisp luminous border stroke + velvety exponential inward aura (clearly visible on Light & Dark mode).
+  float crispRim = exp(-sq(dPos / rimWidth));
+  float softAura = exp(-dPos / auraSpread);
+  float outerMask = clamp(crispRim * 0.96 + softAura * 0.62, 0.0, 1.0);
+
+  float reveal = 1.0;
+  float4 band = float4(0.0);
+  if (u.sweepD.w > 0.5) {
+    float2 q = fragcoord - u.sweepA.xy;
+    float2 v = float2(max(abs(q.x * u.sweepD.x) - u.sweepD.y, 0.0), q.y);
+    float l = max(length(v), 0.001);
+    float2 grad = float2(v.x * sign(q.x) * u.sweepD.x, v.y) / l;
+    float g = max(length(grad), 0.001);
+    float along = q.x * u.sweepD.z;
+    float wt = u.sweepB.w;
+    float bend = 0.6 * sin(along * 0.0062 + wt * 1.3)
+               + 0.4 * sin(along * 0.0131 - wt * 1.7 + 1.9);
+    float d = (l - u.sweepA.z) / g + u.sweepB.z * bend;
+    float lead = max(u.sweepB.x, 1.0);
+    float tail = max(u.sweepB.y, 1.0);
+
+    reveal = 1.0 - smoothstep(-lead * 0.7, lead * 0.5, d);
+
+    if (u.sweepA.w > 0.001 && d < lead) {
+      float lobes = 0.5 + 0.5 * sin(along * 0.0088 + wt * 1.5)
+                              * cos(along * 0.0041 - wt * 0.8 + 1.1);
+      float a;
+      if (d >= 0.0) {
+        float k = 1.0 - d / lead;
+        a = k * k * k * (k * (k * 6.0 - 15.0) + 10.0);
+      } else {
+        float tt = clamp(-d / (tail * mix(0.55, 1.25, lobes)), 0.0, 1.0);
+        a = pow(1.0 - tt, 2.0);
+      }
+      a = a * u.sweepA.w * mix(0.24, 0.88, outerMask);
+
+      float dc = d * u.sweepD.z;
+      float tailDips = tail * u.sweepD.z;
+      float w1 = 0.5 + 0.5 * sin(along * 0.0047 + wt * 0.8 + dc * 0.006);
+      float3 col = mix(u.sweepColorA.rgb, u.sweepColorB.rgb, w1);
+      col = mix(col, u.sweepColorC.rgb, 0.75 * clamp(-dc / max(tailDips * 0.7, 1.0), 0.0, 1.0));
+      col = mix(col, float3(1.0), 0.45 * exp(-sq((dc + 6.0) / 18.0)));
+      band = float4(col * a, a);
+    }
+  }
+
+  // Animated flowing electric-blue / cyan / violet perimeter gradient.
+  float angle = atan2(fragcoord.y - u.resolution.y * 0.5, fragcoord.x - u.resolution.x * 0.5);
+  float flow1 = 0.5 + 0.5 * sin(angle * 2.0 + u.time * 2.2);
+  float flow2 = 0.5 + 0.5 * cos(angle * 3.0 - u.time * 1.6 + (fragcoord.y + u.outerScrollOffset) * 0.003);
+  float3 borderCol = mix(u.outerAccent.rgb, u.sweepColorB.rgb, flow1 * 0.65);
+  borderCol = mix(borderCol, u.sweepColorC.rgb, flow2 * 0.45);
+  // Brighten the innermost crisp core toward cool white-cyan so it pops on dark & light backgrounds.
+  float3 rimCol = mix(borderCol, float3(0.76, 0.95, 1.0), crispRim * 0.52);
+
+  float pulse = 0.86 + 0.14 * sin(u.time * 3.1 + angle);
+  float rimAlpha = clamp(crispRim * 0.96 * pulse * reveal * u.rimBoost, 0.0, 1.0);
+  float auraAlpha = clamp(softAura * 0.52 * pulse * reveal * u.rimBoost, 0.0, 0.78);
+  float glowAlpha = clamp(rimAlpha + auraAlpha * (1.0 - rimAlpha), 0.0, 1.0);
+  float3 glowRgb = mix(borderCol, rimCol, crispRim);
+  float4 glow = float4(glowRgb * glowAlpha, glowAlpha);
+
+  float fromBottom = clamp(fragcoord.y / max(u.resolution.y, 1.0), 0.0, 1.0);
+  float scrim = scrimAlpha(fromBottom) * clamp(u.scrim, 0.0, 1.0) * 0.45;
+  glow = glow + float4(0.0, 0.0, 0.0, scrim) * (1.0 - glow.a);
+
+  float4 finalCol = band + glow * (1.0 - band.a);
+  return finalCol * clamp(u.masterAlpha, 0.0, 1.0) * insideMask;
+}
+"""
+
+private final class TakeoverOverlayPanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+private final class TakeoverMetalView: NSView {
+  private let metalLayer = CAMetalLayer()
+  private var device: MTLDevice?
+  private var commandQueue: MTLCommandQueue?
+  private var pipelineState: MTLRenderPipelineState?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layerContentsRedrawPolicy = .duringViewResize
+    setupMetal()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func makeBackingLayer() -> CALayer {
+    return metalLayer
+  }
+
+  override func layout() {
+    super.layout()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    metalLayer.frame = bounds
+    CATransaction.commit()
+  }
+
+  private func setupMetal() {
+    guard let dev = MTLCreateSystemDefaultDevice(),
+          let queue = dev.makeCommandQueue() else {
+      fputs("[\(ts())] [overlay] Metal unavailable; takeover border animation disabled\n", stderr)
+      return
+    }
+    metalLayer.device = dev
+    metalLayer.pixelFormat = .bgra8Unorm
+    metalLayer.framebufferOnly = true
+    metalLayer.isOpaque = false
+    metalLayer.backgroundColor = NSColor.clear.cgColor
+    metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+    do {
+      let lib = try dev.makeLibrary(source: takeoverMetalShaderSource, options: nil)
+      guard let vfn = lib.makeFunction(name: "takeoverVertex"),
+            let ffn = lib.makeFunction(name: "takeoverFragment") else {
+        return
+      }
+      let desc = MTLRenderPipelineDescriptor()
+      desc.vertexFunction = vfn
+      desc.fragmentFunction = ffn
+      desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+      desc.colorAttachments[0].isBlendingEnabled = false
+      pipelineState = try dev.makeRenderPipelineState(descriptor: desc)
+      device = dev
+      commandQueue = queue
+    } catch {
+      fputs("[\(ts())] [overlay] Metal shader compile failed: \(error)\n", stderr)
+    }
+  }
+
+  var isReady: Bool {
+    device != nil && commandQueue != nil && pipelineState != nil
+  }
+
+  func updateDrawableSize(boundsSize: CGSize, scale: CGFloat, cornerRadius: CGFloat) {
+    let s = max(scale, 1.0)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if metalLayer.frame.size != boundsSize {
+      metalLayer.frame = CGRect(origin: .zero, size: boundsSize)
+    }
+    if metalLayer.contentsScale != s {
+      metalLayer.contentsScale = s
+    }
+    if metalLayer.cornerRadius != cornerRadius {
+      metalLayer.cornerRadius = cornerRadius
+    }
+    if metalLayer.cornerCurve != .continuous {
+      metalLayer.cornerCurve = .continuous
+    }
+    if !metalLayer.masksToBounds {
+      metalLayer.masksToBounds = true
+    }
+    CATransaction.commit()
+    let pxW = max(1, Int((boundsSize.width * s).rounded()))
+    let pxH = max(1, Int((boundsSize.height * s).rounded()))
+    if Int(metalLayer.drawableSize.width) != pxW || Int(metalLayer.drawableSize.height) != pxH {
+      metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
+    }
+  }
+
+  func render(uniforms: TakeoverShaderUniforms) {
+    guard let queue = commandQueue,
+          let pipeline = pipelineState,
+          let drawable = metalLayer.nextDrawable() else {
+      return
+    }
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = drawable.texture
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].storeAction = .store
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+    guard let cmdBuf = queue.makeCommandBuffer(),
+          let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else {
+      return
+    }
+    enc.setRenderPipelineState(pipeline)
+    var u = uniforms
+    enc.setFragmentBytes(&u, length: MemoryLayout<TakeoverShaderUniforms>.stride, index: 0)
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    enc.endEncoding()
+    cmdBuf.present(drawable)
+    cmdBuf.commit()
+  }
+}
+
+private final class TakeoverCapsuleView: NSView {
+  static let notchHeight: CGFloat = 32.0
+  private static let shoulderRadius: CGFloat = 11.0
+  private static let bottomRadius: CGFloat = 13.0
+
+  private let fillLayer = CAShapeLayer()
+  private let rimLayer = CAShapeLayer()
+  private let iconBadge = NSView()
+  private let iconView = NSImageView()
+  private let brandLabel = NSTextField(labelWithString: "GSB")
+  private let statusLabel = NSTextField(labelWithString: "正在操作你的 Gemini")
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    buildUI()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    wantsLayer = true
+    autoresizingMask = [.width, .height]
+
+    fillLayer.fillColor = NSColor(red: 0.055, green: 0.062, blue: 0.088, alpha: 0.94).cgColor
+    fillLayer.strokeColor = nil
+    layer?.addSublayer(fillLayer)
+
+    rimLayer.fillColor = nil
+    rimLayer.strokeColor = NSColor(red: 0.28, green: 0.80, blue: 1.0, alpha: 0.48).cgColor
+    rimLayer.lineWidth = 1.0
+    rimLayer.lineCap = .round
+    rimLayer.lineJoin = .round
+    layer?.addSublayer(rimLayer)
+
+    iconBadge.wantsLayer = true
+    iconBadge.layer?.cornerRadius = 10
+    iconBadge.layer?.masksToBounds = true
+    iconBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.95).cgColor
+    iconBadge.translatesAutoresizingMaskIntoConstraints = false
+
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+    iconBadge.addSubview(iconView)
+
+    if let customPath = Bundle.main.path(forResource: "CapsuleIcon", ofType: "png"),
+       let customImg = NSImage(contentsOfFile: customPath) {
+      iconView.image = customImg
+      iconView.imageScaling = .scaleProportionallyUpOrDown
+      NSLayoutConstraint.activate([
+        iconView.topAnchor.constraint(equalTo: iconBadge.topAnchor),
+        iconView.bottomAnchor.constraint(equalTo: iconBadge.bottomAnchor),
+        iconView.leadingAnchor.constraint(equalTo: iconBadge.leadingAnchor),
+        iconView.trailingAnchor.constraint(equalTo: iconBadge.trailingAnchor),
+      ])
+    } else {
+      if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "GSB") {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        iconView.image = sym.withSymbolConfiguration(cfg)
+      }
+      iconView.contentTintColor = NSColor(red: 0.14, green: 0.52, blue: 1.0, alpha: 1.0)
+      NSLayoutConstraint.activate([
+        iconView.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
+        iconView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+      ])
+    }
+
+    NSLayoutConstraint.activate([
+      iconBadge.widthAnchor.constraint(equalToConstant: 20),
+      iconBadge.heightAnchor.constraint(equalToConstant: 20),
+    ])
+
+    brandLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    brandLabel.textColor = NSColor.white.withAlphaComponent(0.96)
+    brandLabel.setContentHuggingPriority(.required, for: .horizontal)
+    brandLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+    statusLabel.textColor = NSColor.white.withAlphaComponent(0.68)
+    statusLabel.lineBreakMode = .byTruncatingTail
+    statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    let row = NSStackView(views: [iconBadge, brandLabel, statusLabel])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 6
+    row.setCustomSpacing(5, after: brandLabel)
+    row.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(row)
+
+    let sidePad = Self.shoulderRadius + 12.0
+    NSLayoutConstraint.activate([
+      row.centerXAnchor.constraint(equalTo: centerXAnchor),
+      row.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -0.5),
+      row.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: sidePad),
+      row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -sidePad),
+    ])
+  }
+
+  override func layout() {
+    super.layout()
+    updateNotchPaths()
+  }
+
+  private func updateNotchPaths() {
+    let w = bounds.width
+    let h = bounds.height
+    guard w > (Self.shoulderRadius + Self.bottomRadius) * 2.0 + 4.0, h > 8.0 else { return }
+
+    let rOut = Self.shoulderRadius
+    let rIn = Self.bottomRadius
+    let y0: CGFloat = 0.5
+
+    let fillPath = CGMutablePath()
+    fillPath.move(to: CGPoint(x: 0, y: h))
+    fillPath.addLine(to: CGPoint(x: w, y: h))
+    fillPath.addArc(
+      center: CGPoint(x: w, y: h - rOut),
+      radius: rOut,
+      startAngle: .pi / 2.0,
+      endAngle: .pi,
+      clockwise: false
+    )
+    fillPath.addArc(
+      center: CGPoint(x: w - rOut - rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: 0,
+      endAngle: -.pi / 2.0,
+      clockwise: true
+    )
+    fillPath.addArc(
+      center: CGPoint(x: rOut + rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: -.pi / 2.0,
+      endAngle: -.pi,
+      clockwise: true
+    )
+    fillPath.addArc(
+      center: CGPoint(x: 0, y: h - rOut),
+      radius: rOut,
+      startAngle: 0,
+      endAngle: .pi / 2.0,
+      clockwise: false
+    )
+    fillPath.closeSubpath()
+
+    // Open-contour rim along curved shoulders and bottom only (flat top fuses with window edge).
+    let rimPath = CGMutablePath()
+    rimPath.move(to: CGPoint(x: w, y: h))
+    rimPath.addArc(
+      center: CGPoint(x: w, y: h - rOut),
+      radius: rOut,
+      startAngle: .pi / 2.0,
+      endAngle: .pi,
+      clockwise: false
+    )
+    rimPath.addArc(
+      center: CGPoint(x: w - rOut - rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: 0,
+      endAngle: -.pi / 2.0,
+      clockwise: true
+    )
+    rimPath.addArc(
+      center: CGPoint(x: rOut + rIn, y: y0 + rIn),
+      radius: rIn,
+      startAngle: -.pi / 2.0,
+      endAngle: -.pi,
+      clockwise: true
+    )
+    rimPath.addArc(
+      center: CGPoint(x: 0, y: h - rOut),
+      radius: rOut,
+      startAngle: 0,
+      endAngle: .pi / 2.0,
+      clockwise: false
+    )
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    fillLayer.frame = bounds
+    fillLayer.path = fillPath
+    rimLayer.frame = bounds
+    rimLayer.path = rimPath
+    CATransaction.commit()
+  }
+
+  func setStatusText(_ text: String) {
+    if statusLabel.stringValue != text {
+      statusLabel.stringValue = text
+      invalidateIntrinsicContentSize()
+      needsLayout = true
+    }
+  }
+}
+
+final class TakeoverOverlayController {
+  static let shared = TakeoverOverlayController()
+  static let defaultsKey = "GSBTakeoverOverlayEnabled"
+
+  private let lock = NSLock()
+  private var _enabled: Bool
+
+  // Main-thread UI & animation state.
+  private var panel: TakeoverOverlayPanel?
+  private var metalView: TakeoverMetalView?
+  private var capsulePanel: TakeoverOverlayPanel?
+  private var capsuleView: TakeoverCapsuleView?
+  private var renderTimer: Timer?
+  private var workspaceTokens: [NSObjectProtocol] = []
+  private var distObserver: NSObjectProtocol?
+  private var started = false
+
+  private var sustainedActive = false
+  private var pulseUntil: CFTimeInterval = 0
+  private var isCurrentlyVisible = false
+  private var animationStart: CFTimeInterval = 0
+  private var sweepStart: CFTimeInterval = 0
+  private var masterAlpha: Float = 0
+  private var scrimLevel: Float = 0
+  private var lastTickTime: CFTimeInterval = 0
+  private var lastFrameSyncTime: CFTimeInterval = 0
+  private var lastLockPollTime: CFTimeInterval = 0
+  private var currentTargetFrame: NSRect = .zero
+  private var currentTargetWindowNumber: Int = 0
+  private var currentStatusText: String = "正在操作你的 Gemini"
+
+  private static func displayLabel(for reason: String) -> String {
+    switch reason {
+    case "discover_remote": return "正在扫描远端 MCP…"
+    case "sync_remote": return "正在同步远端配置…"
+    case "auto_approve": return "已自动审批"
+    case "bg_reload": return "正在后台同步会话…"
+    case "bg_sweep": return "正在巡检待审批会话…"
+    case "agent_dispatch": return "正在派发后台任务…"
+    case "agent_gc": return "正在清理历史子任务…"
+    case "preregister": return "已挂载 MCP"
+    default: return "正在操作你的 Gemini"
+    }
+  }
+
+  private init() {
+    if UserDefaults.standard.object(forKey: Self.defaultsKey) == nil {
+      self._enabled = true
+    } else {
+      self._enabled = UserDefaults.standard.bool(forKey: Self.defaultsKey)
+    }
+  }
+
+  var isEnabled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _enabled
+  }
+
+  func setEnabled(_ enabled: Bool, previewIfOn: Bool = false) {
+    lock.lock()
+    _enabled = enabled
+    lock.unlock()
+    UserDefaults.standard.set(enabled, forKey: Self.defaultsKey)
+    fputs("[\(ts())] [overlay] enabled=\(enabled)\n", stderr)
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if !enabled {
+        self.stopRenderAndHide()
+      } else if previewIfOn {
+        self.triggerPulseOnMain(duration: 2.5, reason: "preview", forceFreshSweep: true)
+      }
+    }
+  }
+
+  func start() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, !self.started else { return }
+      self.started = true
+      self.installObserversOnMain()
+    }
+  }
+
+  func stop() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.started = false
+      self.removeObserversOnMain()
+      self.stopRenderAndHide()
+    }
+  }
+
+  /// Called when in-process or cross-process UI automation begins or ends.
+  func setSustainedTakeover(_ active: Bool, reason: String = "") {
+    guard isEnabled || !active else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      let now = CACurrentMediaTime()
+      let wasActive = self.sustainedActive || (now < self.pulseUntil)
+      self.sustainedActive = active
+      if active {
+        if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+          self.currentStatusText = Self.displayLabel(for: reason)
+        } else if !wasActive {
+          self.currentStatusText = Self.displayLabel(for: reason)
+        }
+        self.capsuleView?.setStatusText(self.currentStatusText)
+        self.lastLockPollTime = now
+        if !wasActive || self.masterAlpha < 0.05 {
+          self.beginFreshSweepOnMain()
+        }
+        self.ensureRenderLoopOnMain()
+      }
+    }
+  }
+
+  /// Trigger a timed takeover glow pulse (e.g., auto-approve click, silent pre-send MCP injection, prefill).
+  func triggerPulse(duration: TimeInterval = 2.0, reason: String = "") {
+    guard isEnabled else { return }
+    DispatchQueue.main.async { [weak self] in
+      self?.triggerPulseOnMain(duration: duration, reason: reason, forceFreshSweep: false)
+    }
+  }
+
+  // MARK: - Main-Thread Lifecycle & Observers
+
+  private func installObserversOnMain() {
+    let wsNc = NSWorkspace.shared.notificationCenter
+    let act = wsNc.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self else { return }
+      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      self.handleFrontmostAppChanged(bundleId: app?.bundleIdentifier)
+    }
+    let hide = wsNc.addObserver(
+      forName: NSWorkspace.didHideApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self else { return }
+      if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+         app.bundleIdentifier == "com.google.GeminiMacOS" {
+        self.handleFrontmostAppChanged(bundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+      }
+    }
+    let term = wsNc.addObserver(
+      forName: NSWorkspace.didTerminateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self else { return }
+      if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+         app.bundleIdentifier == "com.google.GeminiMacOS" {
+        self.handleFrontmostAppChanged(bundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+      }
+    }
+    workspaceTokens = [act, hide, term]
+
+    distObserver = DistributedNotificationCenter.default().addObserver(
+      forName: GSBTakeoverStateNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self else { return }
+      let state = (note.object as? String) ?? ""
+      if state == "active" {
+        self.setSustainedTakeover(true, reason: "ipc_lock")
+      } else if state.hasPrefix("active:") {
+        let subReason = String(state.dropFirst("active:".count))
+        self.setSustainedTakeover(true, reason: subReason.isEmpty ? "ipc_lock" : subReason)
+      } else if state == "idle" {
+        let stillHeld = UiAutomationLock.shared.isLocallyHeld || UiAutomationLock.shared.isBusy()
+        self.setSustainedTakeover(stillHeld, reason: "ipc_unlock")
+      }
+    }
+  }
+
+  private func removeObserversOnMain() {
+    let wsNc = NSWorkspace.shared.notificationCenter
+    for tok in workspaceTokens {
+      wsNc.removeObserver(tok)
+    }
+    workspaceTokens.removeAll()
+    if let obs = distObserver {
+      DistributedNotificationCenter.default().removeObserver(obs)
+      distObserver = nil
+    }
+  }
+
+  private func handleFrontmostAppChanged(bundleId: String?) {
+    lastFrameSyncTime = 0
+  }
+
+  private func triggerPulseOnMain(duration: TimeInterval, reason: String, forceFreshSweep: Bool) {
+    guard isEnabled else { return }
+    let now = CACurrentMediaTime()
+    let wasIdle = !sustainedActive && now >= pulseUntil && masterAlpha < 0.05
+    if !sustainedActive || forceFreshSweep {
+      currentStatusText = Self.displayLabel(for: reason)
+      capsuleView?.setStatusText(currentStatusText)
+    }
+    pulseUntil = max(pulseUntil, now + max(0.6, duration))
+    if wasIdle || forceFreshSweep {
+      beginFreshSweepOnMain()
+    }
+    ensureRenderLoopOnMain()
+  }
+
+  private func beginFreshSweepOnMain() {
+    let now = CACurrentMediaTime()
+    if animationStart == 0 || masterAlpha < 0.05 {
+      animationStart = now
+    }
+    sweepStart = now
+    lastTickTime = now
+  }
+
+  private func ensurePanelOnMain() -> (TakeoverOverlayPanel, TakeoverMetalView)? {
+    if let p = panel, let v = metalView {
+      _ = ensureCapsulePanelOnMain()
+      return (p, v)
+    }
+    let view = TakeoverMetalView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+    guard view.isReady else { return nil }
+    view.autoresizingMask = [.width, .height]
+
+    let p = TakeoverOverlayPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 400, height: 400),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = false
+    p.ignoresMouseEvents = true
+    p.hidesOnDeactivate = false
+    p.isFloatingPanel = true
+    p.level = .floating
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    p.contentView = view
+    panel = p
+    metalView = view
+    _ = ensureCapsulePanelOnMain()
+    return (p, view)
+  }
+
+  private func ensureCapsulePanelOnMain() -> (TakeoverOverlayPanel, TakeoverCapsuleView) {
+    if let cp = capsulePanel, let cv = capsuleView {
+      return (cp, cv)
+    }
+    let h = TakeoverCapsuleView.notchHeight
+    let cv = TakeoverCapsuleView(frame: NSRect(x: 0, y: 0, width: 210, height: h))
+    cv.setStatusText(currentStatusText)
+
+    let cp = TakeoverOverlayPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 210, height: h),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    cp.isOpaque = false
+    cp.backgroundColor = .clear
+    cp.hasShadow = true
+    cp.ignoresMouseEvents = true
+    cp.hidesOnDeactivate = false
+    cp.isFloatingPanel = true
+    cp.level = .floating
+    cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    cp.contentView = cv
+    capsulePanel = cp
+    capsuleView = cv
+    return (cp, cv)
+  }
+
+  private func updateCapsuleOnMain(
+    borderPanel: TakeoverOverlayPanel,
+    needsReorder: Bool
+  ) {
+    let (cp, cv) = ensureCapsulePanelOnMain()
+    cv.setStatusText(currentStatusText)
+    cv.layoutSubtreeIfNeeded()
+
+    let fitSize = cv.fittingSize
+    let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
+    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let h = TakeoverCapsuleView.notchHeight
+
+    // Flush against the top-center inner rim of Gemini's window (never protruding above it).
+    var x = round(currentTargetFrame.midX - w * 0.5)
+    var y = round(currentTargetFrame.maxY - h)
+
+    let isFullscreen = targetCornerRadiusPt(for: currentTargetFrame) == 0.0
+    let center = NSPoint(x: currentTargetFrame.midX, y: currentTargetFrame.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main {
+      let vf = screen.visibleFrame
+      let maxY = (isFullscreen ? screen.frame.maxY : vf.maxY) - h
+      if y > maxY { y = maxY }
+      if y < vf.minY + 4.0 { y = vf.minY + 4.0 }
+      let minX = vf.minX + 8.0
+      let maxX = vf.maxX - w - 8.0
+      if maxX >= minX {
+        x = min(max(x, minX), maxX)
+      }
+    }
+
+    let targetRect = NSRect(x: x, y: y, width: w, height: h)
+    if cp.frame != targetRect {
+      cp.setFrame(targetRect, display: true)
+    }
+    cp.alphaValue = CGFloat(min(max(masterAlpha, 0.0), 1.0))
+    if !cp.isVisible || needsReorder {
+      cp.order(.above, relativeTo: borderPanel.windowNumber)
+    }
+  }
+
+  private func ensureRenderLoopOnMain() {
+    guard isEnabled else { return }
+    guard ensurePanelOnMain() != nil else { return }
+    if renderTimer == nil {
+      lastTickTime = CACurrentMediaTime()
+      lastFrameSyncTime = 0
+      let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        self?.renderTickOnMain()
+      }
+      RunLoop.main.add(timer, forMode: .common)
+      renderTimer = timer
+    }
+    renderTickOnMain()
+  }
+
+  private func stopRenderAndHide() {
+    renderTimer?.invalidate()
+    renderTimer = nil
+    masterAlpha = 0
+    scrimLevel = 0
+    sustainedActive = false
+    pulseUntil = 0
+    currentTargetWindowNumber = 0
+    if isCurrentlyVisible {
+      isCurrentlyVisible = false
+      fputs("[\(ts())] [overlay] hidden (idle)\n", stderr)
+    }
+    capsulePanel?.orderOut(nil)
+    panel?.orderOut(nil)
+  }
+
+  // MARK: - Window Frame Lookup (Pure WindowServer, Zero AX IPC)
+
+  private func currentGeminiMainWindowCocoaFrame() -> (frame: NSRect, scale: CGFloat, windowNumber: Int)? {
+    let pids = Set(findGeminiPIDs())
+    guard !pids.isEmpty else { return nil }
+    guard let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID
+    ) as? [[String: Any]] else {
+      return nil
+    }
+    let selfPid = getpid()
+    var bestRect: CGRect?
+    var bestWinNum = 0
+    var bestArea: CGFloat = 0
+    var bestIndex = Int.max
+    for (idx, info) in list.enumerated() {
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, pids.contains(ownerPid) else {
+        continue
+      }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      guard let winNum = info[kCGWindowNumber as String] as? Int, winNum > 0 else { continue }
+      guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            let rect = CGRect(dictionaryRepresentation: boundsDict),
+            rect.width >= 360, rect.height >= 280 else {
+        continue
+      }
+      let area = rect.width * rect.height
+      if area > bestArea {
+        bestArea = area
+        bestRect = rect
+        bestWinNum = winNum
+        bestIndex = idx
+      }
+    }
+    guard let qRect = bestRect, bestWinNum > 0, bestArea > 0 else { return nil }
+    // Do not float over another app's opaque window that is actively covering Gemini.
+    for idx in 0..<bestIndex {
+      let info = list[idx]
+      guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+            ownerPid != selfPid, !pids.contains(ownerPid) else {
+        continue
+      }
+      guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+      if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
+      if let ownerName = info[kCGWindowOwnerName as String] as? String,
+         ownerName == "WindowManager" || ownerName == "Dock" || ownerName == "SystemUIServer" {
+        continue
+      }
+      guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            let otherRect = CGRect(dictionaryRepresentation: boundsDict) else {
+        continue
+      }
+      let inter = qRect.intersection(otherRect)
+      if !inter.isNull && (inter.width * inter.height) / bestArea > 0.35 {
+        return nil
+      }
+    }
+    let screens = NSScreen.screens
+    guard let primaryHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? screens.first?.frame.height else {
+      return nil
+    }
+    let cocoaRect = NSRect(
+      x: qRect.minX,
+      y: primaryHeight - qRect.maxY,
+      width: qRect.width,
+      height: qRect.height
+    )
+    let center = NSPoint(x: cocoaRect.midX, y: cocoaRect.midY)
+    let scale = screens.first(where: { $0.frame.contains(center) })?.backingScaleFactor
+      ?? NSScreen.main?.backingScaleFactor
+      ?? 2.0
+    return (cocoaRect, scale, bestWinNum)
+  }
+
+  // MARK: - 60fps Metal Frame Render
+
+  private func targetCornerRadiusPt(for frame: NSRect) -> CGFloat {
+    let center = NSPoint(x: frame.midX, y: frame.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main {
+      // Native fullscreen windows lose rounded corners on macOS.
+      if abs(frame.width - screen.frame.width) <= 2.0 && abs(frame.height - screen.frame.height) <= 2.0 {
+        return 0.0
+      }
+    }
+    if #available(macOS 26.0, *) {
+      return 26.0
+    }
+    return 12.0
+  }
+
+  private func renderTickOnMain() {
+    guard isEnabled else {
+      stopRenderAndHide()
+      return
+    }
+    let now = CACurrentMediaTime()
+    let dt = Float(min(max(now - lastTickTime, 0.001), 0.1))
+    lastTickTime = now
+
+    // Safety poll for cross-process lock release in case a CLI subprocess exited unexpectedly.
+    if sustainedActive && (now - lastLockPollTime) >= 0.35 {
+      lastLockPollTime = now
+      if !UiAutomationLock.shared.isLocallyHeld && !UiAutomationLock.shared.isBusy() {
+        sustainedActive = false
+      }
+    }
+
+    let wantsActive = sustainedActive || (now < pulseUntil)
+    if wantsActive {
+      masterAlpha = min(1.0, masterAlpha + dt / 0.14)
+    } else {
+      masterAlpha = max(0.0, masterAlpha - dt / 0.45)
+    }
+
+    let targetScrim: Float = sustainedActive ? 0.45 : 0.0
+    if scrimLevel < targetScrim {
+      scrimLevel = min(targetScrim, scrimLevel + dt / 0.35)
+    } else {
+      scrimLevel = max(targetScrim, scrimLevel - dt / 0.35)
+    }
+
+    if !wantsActive && masterAlpha <= 0.002 {
+      stopRenderAndHide()
+      return
+    }
+
+    guard let (p, view) = ensurePanelOnMain() else {
+      stopRenderAndHide()
+      return
+    }
+
+    // Refresh Gemini window bounds & windowNumber at ~30Hz via zero-IPC CGWindowList.
+    var backingScale: CGFloat = p.backingScaleFactor
+    var needsReorder = false
+    if (now - lastFrameSyncTime) >= 0.032 || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+      lastFrameSyncTime = now
+      if let found = currentGeminiMainWindowCocoaFrame() {
+        backingScale = found.scale
+        if currentTargetFrame != found.frame {
+          currentTargetFrame = found.frame
+          p.setFrame(found.frame, display: false)
+        }
+        if currentTargetWindowNumber != found.windowNumber {
+          currentTargetWindowNumber = found.windowNumber
+          needsReorder = true
+        }
+      } else {
+        if isCurrentlyVisible {
+          isCurrentlyVisible = false
+          fputs("[\(ts())] [overlay] hidden (no on-screen Gemini window)\n", stderr)
+        }
+        capsulePanel?.orderOut(nil)
+        p.orderOut(nil)
+        return
+      }
+    }
+
+    guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
+      capsulePanel?.orderOut(nil)
+      p.orderOut(nil)
+      return
+    }
+
+    if !p.isVisible || needsReorder {
+      p.orderFrontRegardless()
+    }
+    if !isCurrentlyVisible {
+      isCurrentlyVisible = true
+      fputs("[\(ts())] [overlay] visible frame=\(NSStringFromRect(currentTargetFrame)) win=\(currentTargetWindowNumber) scale=\(backingScale) sustained=\(sustainedActive)\n", stderr)
+    }
+
+    let scale = Float(max(backingScale, 1.0))
+    let wPx = Float(currentTargetFrame.width) * scale
+    let hPx = Float(currentTargetFrame.height) * scale
+    let cornerRadiusPt = targetCornerRadiusPt(for: currentTargetFrame)
+    let cornerRadiusPx = Float(cornerRadiusPt) * scale
+    view.updateDrawableSize(boundsSize: currentTargetFrame.size, scale: backingScale, cornerRadius: cornerRadiusPt)
+
+    let elapsed = Float(now - animationStart)
+    let sweepElapsed = Float(now - sweepStart)
+    let sweepDuration: Float = 0.95
+    let sweepPlaying = sweepElapsed >= 0 && sweepElapsed < sweepDuration
+
+    let diag = hypot(wPx, hPx)
+    let sweepProgress = min(max(sweepElapsed / sweepDuration, 0.0), 1.0)
+    // Cubic ease-out expansion for the ego-style rising wavefront.
+    let easedProgress = 1.0 - pow(1.0 - sweepProgress, 3.0)
+    let sweepRadius = easedProgress * (diag * 1.15)
+    let sweepOpacity: Float = sweepPlaying
+      ? (1.0 - pow(sweepProgress, 2.0)) * 0.95
+      : 0.0
+    let rimBoost: Float = sweepPlaying
+      ? (1.25 + 0.65 * (1.0 - sweepProgress))
+      : 1.2
+
+    let uniforms = TakeoverShaderUniforms(
+      resolution: SIMD2<Float>(wPx, hPx),
+      outerStroke: 10.0 * scale,
+      outerBlur: 20.0 * scale,
+      outerRadius: cornerRadiusPx,
+      outerFade: 1.0,
+      outerScrollOffset: elapsed * 180.0 * scale,
+      innerStroke: 5.5 * scale,
+      innerBlur: 10.0 * scale,
+      innerRadius: cornerRadiusPx,
+      innerFade: 1.0,
+      innerScrollOffset: -elapsed * 210.0 * scale,
+      outerAccent: SIMD4<Float>(0.14, 0.52, 1.0, 1.0),
+      innerAccent: SIMD4<Float>(0.38, 0.88, 1.0, 1.0),
+      sweepA: SIMD4<Float>(wPx * 0.5, -24.0 * scale, sweepRadius, sweepOpacity),
+      sweepB: SIMD4<Float>(42.0 * scale, 185.0 * scale, 22.0 * scale, sweepElapsed),
+      sweepColorA: SIMD4<Float>(0.14, 0.52, 1.0, 1.0),
+      sweepColorB: SIMD4<Float>(0.24, 0.92, 1.0, 1.0),
+      sweepColorC: SIMD4<Float>(0.60, 0.36, 1.0, 1.0),
+      sweepD: SIMD4<Float>(0.55, wPx * 0.16, 1.0 / scale, sweepPlaying ? 1.0 : 0.0),
+      rimBoost: rimBoost,
+      scrim: scrimLevel,
+      masterAlpha: masterAlpha,
+      time: elapsed
+    )
+
+    view.render(uniforms: uniforms)
+    updateCapsuleOnMain(borderPanel: p, needsReorder: needsReorder)
+  }
+}

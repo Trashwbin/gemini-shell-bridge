@@ -147,8 +147,9 @@ final class ApproverEngine {
     stopped = false
     stateLock.unlock()
 
-    UiAutomationLock.shared.onLocalLockChange = { [weak self] busy in
+    UiAutomationLock.shared.onLocalLockChange = { [weak self] busy, reason in
       self?.sendInterceptor.setUiAutomationBusy(busy)
+      TakeoverOverlayController.shared.setSustainedTakeover(busy, reason: reason.isEmpty ? "ui_lock" : reason)
     }
 
     sendInterceptor.onGeminiActivated = { [weak self] pid in
@@ -299,7 +300,11 @@ final class ApproverEngine {
     if isSweepingBg { return }
 
     // Refresh cross-process UI automation lock state in memory so CGEventTap never needs flock().
-    sendInterceptor.setUiAutomationBusy(UiAutomationLock.shared.isBusy())
+    let lockBusy = UiAutomationLock.shared.isBusy()
+    sendInterceptor.setUiAutomationBusy(lockBusy)
+    if lockBusy {
+      TakeoverOverlayController.shared.setSustainedTakeover(true, reason: "lock_poll")
+    }
 
     if !AXIsProcessTrusted() {
       if !trustRevokedLogged {
@@ -414,6 +419,7 @@ final class ApproverEngine {
       }
     }
     if reloadedAny {
+      TakeoverOverlayController.shared.triggerPulse(duration: 1.8, reason: "bg_reload")
       lastBgCloudReload = now
       pendingHintReload = false
       // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep on axWorkQueue.
@@ -913,6 +919,7 @@ final class ApproverEngine {
             if err == .success {
               let countNow = recordClick(dedupeKey)
               clicked = true
+              TakeoverOverlayController.shared.triggerPulse(duration: 2.2, reason: "auto_approve")
               let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
               fputs(
                 "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
@@ -963,6 +970,7 @@ final class ApproverEngine {
         if err == .success {
           let countNow = recordClick(dedupeKey)
           clicked = true
+          TakeoverOverlayController.shared.triggerPulse(duration: 2.2, reason: "auto_approve")
           let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
           let streak = clickStreak(dedupeKey)
           let backoffNote = streak >= 2 ? " backoff=60s" : ""
@@ -1095,7 +1103,7 @@ final class ApproverEngine {
     bgSweepQueue.async { [weak self] in
       guard let self = self else { return }
       autoreleasepool {
-        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25)
+        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep")
         if !acquiredLock {
           self.stateLock.lock()
           self.lastBgSweep = Date()

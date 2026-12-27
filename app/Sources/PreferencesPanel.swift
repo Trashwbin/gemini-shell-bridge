@@ -21,21 +21,57 @@ struct PreferencesGeneralAsyncStatus {
   let cliPath: String
 }
 
+enum PanelBannerLevel {
+  case error
+  case warning
+  case info
+  case success
+}
+
+enum PanelBannerAction {
+  case openGemini
+  case requestAccessibility
+}
+
+struct PanelBannerMessage {
+  let level: PanelBannerLevel
+  let text: String
+  let action: PanelBannerAction?
+  let autoDismissSeconds: TimeInterval?
+
+  init(
+    level: PanelBannerLevel,
+    text: String,
+    action: PanelBannerAction? = nil,
+    autoDismissSeconds: TimeInterval? = nil
+  ) {
+    self.level = level
+    self.text = text
+    self.action = action
+    self.autoDismissSeconds = autoDismissSeconds
+  }
+}
+
 protocol PreferencesPanelBridge: AnyObject {
   var axTrusted: Bool { get }
+  var geminiAppState: GeminiAppState { get }
   var autoApproveEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
   var isSleepAssertionActive: Bool { get }
+  var takeoverOverlayEnabled: Bool { get }
   var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
 
   func remoteSnapshot() -> PreferencesRemoteSnapshot
+  func clearRemoteErrorFromPanel()
+  func launchGeminiFromPanel()
   func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void)
   func requestAccessibilityPermissionFromPanel()
   func requestFullDiskAccessPermissionFromPanel()
   func setAutoApproveFromPanel(_ enabled: Bool)
   func setPreventSleepFromPanel(_ enabled: Bool)
+  func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
   func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
   func startRemoteFromPanel(
@@ -147,6 +183,7 @@ private func makeFlexSpacer() -> NSView {
 
 private final class GeneralTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
+  private let onBanner: (PanelBannerMessage) -> Void
 
   private let axDot = makeStatusDot()
   private let axStatusLabel = NSTextField(labelWithString: "")
@@ -160,22 +197,25 @@ private final class GeneralTabView: NSView {
   private let helperStatusLabel = NSTextField(labelWithString: "检测中…")
   private var helperActionBtn: NSButton!
 
+  private let geminiDot = makeStatusDot()
+  private let geminiStatusLabel = NSTextField(labelWithString: "")
+  private var geminiActionBtn: NSButton!
+
   private var autoApproveSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
   private let preventSleepSubtitleLabel = NSTextField(labelWithString: "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）")
+  private var takeoverOverlaySwitch: NSSwitch!
 
   private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
   private var cliActionBtn: NSButton!
 
-  private let footerLabel = NSTextField(labelWithString: "")
-
   private var asyncStatus: PreferencesGeneralAsyncStatus?
   private var isWorking = false
-  private var noticeText: String?
   private var statusGeneration: UInt64 = 0
 
-  init(bridge: PreferencesPanelBridge) {
+  init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
     self.bridge = bridge
+    self.onBanner = onBanner
     super.init(frame: .zero)
     buildUI()
   }
@@ -197,12 +237,18 @@ private final class GeneralTabView: NSView {
     helperActionBtn.bezelStyle = .rounded
     helperActionBtn.controlSize = .small
 
+    geminiActionBtn = NSButton(title: "打开 Gemini", target: self, action: #selector(onLaunchGemini))
+    geminiActionBtn.bezelStyle = .rounded
+    geminiActionBtn.controlSize = .small
+
     let permStack = NSStackView(views: [
       makeServiceRow(title: "辅助功能", dot: axDot, status: axStatusLabel, button: axActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: "完全磁盘访问", dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: "本地终端服务", dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
+      makeRowSeparator(),
+      makeServiceRow(title: "Gemini 桌面端", dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
     ])
     permStack.orientation = .vertical
     permStack.alignment = .leading
@@ -244,7 +290,28 @@ private final class GeneralTabView: NSView {
     preventSleepRow.orientation = .horizontal
     preventSleepRow.alignment = .centerY
 
-    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow])
+    let takeoverOverlayTitle = NSTextField(labelWithString: "接管边框动效")
+    takeoverOverlayTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let takeoverOverlaySubtitle = NSTextField(labelWithString: "GSB 接管操作 Gemini 时显示流光边框提示")
+    takeoverOverlaySubtitle.font = NSFont.systemFont(ofSize: 11)
+    takeoverOverlaySubtitle.textColor = .secondaryLabelColor
+    takeoverOverlaySubtitle.lineBreakMode = .byTruncatingTail
+
+    let takeoverOverlayTextStack = NSStackView(views: [takeoverOverlayTitle, takeoverOverlaySubtitle])
+    takeoverOverlayTextStack.orientation = .vertical
+    takeoverOverlayTextStack.alignment = .leading
+    takeoverOverlayTextStack.spacing = 2
+
+    takeoverOverlaySwitch = NSSwitch()
+    takeoverOverlaySwitch.controlSize = .small
+    takeoverOverlaySwitch.target = self
+    takeoverOverlaySwitch.action = #selector(onToggleTakeoverOverlay)
+
+    let takeoverOverlayRow = NSStackView(views: [takeoverOverlayTextStack, makeFlexSpacer(), takeoverOverlaySwitch])
+    takeoverOverlayRow.orientation = .horizontal
+    takeoverOverlayRow.alignment = .centerY
+
+    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow, makeRowSeparator(), takeoverOverlayRow])
     behaviorStack.orientation = .vertical
     behaviorStack.alignment = .leading
     behaviorStack.spacing = 10
@@ -275,10 +342,6 @@ private final class GeneralTabView: NSView {
     let cliCard = makeGlassCard(content: cliRow)
 
     // Footer
-    footerLabel.font = NSFont.systemFont(ofSize: 11)
-    footerLabel.textColor = .secondaryLabelColor
-    footerLabel.lineBreakMode = .byTruncatingTail
-
     let logBtn = NSButton(title: "日志", target: self, action: #selector(onOpenLogMenu(_:)))
     logBtn.bezelStyle = .rounded
     logBtn.controlSize = .small
@@ -287,7 +350,7 @@ private final class GeneralTabView: NSView {
     quitBtn.bezelStyle = .rounded
     quitBtn.controlSize = .small
 
-    let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn, quitBtn])
+    let footerRow = NSStackView(views: [makeFlexSpacer(), logBtn, quitBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
@@ -339,6 +402,16 @@ private final class GeneralTabView: NSView {
     axStatusLabel.stringValue = axOk ? "已授权" : "未授权"
     axActionBtn.isHidden = axOk
 
+    let gState = bridge.geminiAppState
+    geminiDot.layer?.backgroundColor = (gState.isReady ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+    geminiStatusLabel.stringValue = gState.statusLabel
+    if let actionTitle = gState.actionTitle {
+      geminiActionBtn.title = actionTitle
+      geminiActionBtn.isHidden = false
+    } else {
+      geminiActionBtn.isHidden = true
+    }
+
     autoApproveSwitch.isEnabled = axOk
     autoApproveSwitch.state = (axOk && bridge.autoApproveEnabled) ? .on : .off
 
@@ -352,6 +425,9 @@ private final class GeneralTabView: NSView {
     } else {
       preventSleepSubtitleLabel.stringValue = "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）"
     }
+
+    takeoverOverlaySwitch.isEnabled = true
+    takeoverOverlaySwitch.state = bridge.takeoverOverlayEnabled ? .on : .off
 
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
@@ -384,12 +460,6 @@ private final class GeneralTabView: NSView {
       cliActionBtn.isEnabled = false
     }
 
-    if let notice = noticeText, !notice.isEmpty {
-      footerLabel.stringValue = notice
-    } else {
-      footerLabel.stringValue = ""
-    }
-
     if refreshAsync {
       statusGeneration &+= 1
       let gen = statusGeneration
@@ -409,15 +479,23 @@ private final class GeneralTabView: NSView {
     bridge?.requestFullDiskAccessPermissionFromPanel()
   }
 
+  @objc private func onLaunchGemini() {
+    bridge?.launchGeminiFromPanel()
+  }
+
   @objc private func onStartHelper() {
     guard !isWorking else { return }
     isWorking = true
-    noticeText = "正在启动本地终端服务…"
+    onBanner(PanelBannerMessage(level: .info, text: "正在启动本地终端服务…"))
     reloadUI(refreshAsync: false)
     bridge?.startHelperFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
-      self.noticeText = ok ? "本地终端服务已就绪" : msg
+      if ok {
+        self.onBanner(PanelBannerMessage(level: .success, text: "本地终端服务已就绪", autoDismissSeconds: 3.5))
+      } else {
+        self.onBanner(PanelBannerMessage(level: .error, text: msg))
+      }
       self.reloadUI(refreshAsync: true)
     }
   }
@@ -432,16 +510,25 @@ private final class GeneralTabView: NSView {
     reloadUI(refreshAsync: false)
   }
 
+  @objc private func onToggleTakeoverOverlay() {
+    bridge?.setTakeoverOverlayFromPanel(takeoverOverlaySwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
   @objc private func onToggleCli() {
     guard !isWorking else { return }
     let shouldInstall = !(asyncStatus?.cliInstalled ?? false)
     isWorking = true
-    noticeText = shouldInstall ? "正在安装 gsb…" : "正在移除 gsb…"
+    onBanner(PanelBannerMessage(level: .info, text: shouldInstall ? "正在安装 gsb…" : "正在移除 gsb…"))
     reloadUI(refreshAsync: false)
     bridge?.setCliInstalledFromPanel(shouldInstall) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
-      self.noticeText = ok ? (shouldInstall ? "已安装 gsb" : "已移除 gsb") : msg
+      if ok {
+        self.onBanner(PanelBannerMessage(level: .success, text: shouldInstall ? "已安装 gsb" : "已移除 gsb", autoDismissSeconds: 3.5))
+      } else {
+        self.onBanner(PanelBannerMessage(level: .error, text: msg))
+      }
       self.reloadUI(refreshAsync: true)
     }
   }
@@ -495,6 +582,7 @@ private final class GeneralTabView: NSView {
 
 private final class RemoteMcpTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
+  private let onBanner: (PanelBannerMessage) -> Void
 
   private var cfMissingCard: NSView!
   private var cfInstallBtn: NSButton!
@@ -522,11 +610,11 @@ private final class RemoteMcpTabView: NSView {
   private var saveBtn: NSButton!
 
   private let footerLabel = NSTextField(labelWithString: "")
-  private var noticeText: String?
   private var loadedConfigOnce = false
 
-  init(bridge: PreferencesPanelBridge) {
+  init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
     self.bridge = bridge
+    self.onBanner = onBanner
     super.init(frame: .zero)
     buildUI()
     loadSavedRemoteConfig()
@@ -760,7 +848,7 @@ private final class RemoteMcpTabView: NSView {
     var portVal = 18765
     if !rawPort.isEmpty {
       guard let parsedPort = Int(rawPort), (1...65535).contains(parsedPort) else {
-        noticeText = "本地端口须为 1–65535 之间的整数"
+        onBanner(PanelBannerMessage(level: .error, text: "本地端口须为 1–65535 之间的整数"))
         return false
       }
       portVal = parsedPort
@@ -768,11 +856,11 @@ private final class RemoteMcpTabView: NSView {
 
     if isFixed {
       guard domain.lowercased().hasPrefix("https://") else {
-        noticeText = "公网域名必须以 https:// 开头"
+        onBanner(PanelBannerMessage(level: .error, text: "公网域名必须以 https:// 开头"))
         return false
       }
       guard !token.isEmpty || !tunnel.isEmpty else {
-        noticeText = "固定域名模式需填写 Token 或隧道名称"
+        onBanner(PanelBannerMessage(level: .error, text: "固定域名模式需填写 Token 或隧道名称"))
         return false
       }
     }
@@ -822,7 +910,7 @@ private final class RemoteMcpTabView: NSView {
       writeOk = true
       return true
     } catch {
-      noticeText = "保存配置失败：\(error.localizedDescription)"
+      onBanner(PanelBannerMessage(level: .error, text: "保存配置失败：\(error.localizedDescription)"))
       return false
     }
   }
@@ -866,7 +954,7 @@ private final class RemoteMcpTabView: NSView {
       urlField.stringValue = mcpUrl
       copyBtn.isEnabled = true
       rotateBtn.isEnabled = true
-      syncBtn.isEnabled = mcpUrl.lowercased().hasPrefix("https://") && bridge.axTrusted
+      syncBtn.isEnabled = mcpUrl.lowercased().hasPrefix("https://")
     } else {
       statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       statusTitleLabel.stringValue = "未开启"
@@ -879,27 +967,18 @@ private final class RemoteMcpTabView: NSView {
       syncBtn.isEnabled = false
     }
 
-    if let err = snap.errorText, !err.isEmpty {
-      footerLabel.stringValue = err
-      footerLabel.textColor = .systemRed
-    } else if let notice = noticeText, !notice.isEmpty {
-      footerLabel.stringValue = notice
-      footerLabel.textColor = .secondaryLabelColor
-    } else {
-      footerLabel.stringValue = snap.isRunning ? "可同步到 Gemini 桌面端与网页版" : "通过 Cloudflare Tunnel 暴露当前本地终端"
-      footerLabel.textColor = .secondaryLabelColor
-    }
+    footerLabel.stringValue = snap.isRunning ? "可同步到 Gemini 桌面端与网页版" : "通过 Cloudflare Tunnel 暴露当前本地终端"
+    footerLabel.textColor = .secondaryLabelColor
   }
 
   @objc private func onModeChanged() {
-    noticeText = nil
     updateFixedFormVisibility()
     reloadUI()
   }
 
   @objc private func onSaveConfig() {
     if saveRemoteConfigToDisk() {
-      noticeText = "已保存远程配置"
+      onBanner(PanelBannerMessage(level: .success, text: "已保存远程配置", autoDismissSeconds: 3.5))
     }
     reloadUI()
   }
@@ -908,7 +987,6 @@ private final class RemoteMcpTabView: NSView {
     guard let bridge = bridge else { return }
     let snap = bridge.remoteSnapshot()
     if snap.isRunning {
-      noticeText = nil
       bridge.stopRemoteFromPanel()
       return
     }
@@ -919,7 +997,6 @@ private final class RemoteMcpTabView: NSView {
         return
       }
     }
-    noticeText = nil
     let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -936,12 +1013,16 @@ private final class RemoteMcpTabView: NSView {
   @objc private func onInstallCloudflared() {
     guard !isInstallingCf else { return }
     isInstallingCf = true
-    noticeText = "正在通过 Homebrew 安装 cloudflared…"
+    onBanner(PanelBannerMessage(level: .info, text: "正在通过 Homebrew 安装 cloudflared…"))
     reloadUI()
     bridge?.installCloudflaredFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isInstallingCf = false
-      self.noticeText = ok ? "cloudflared 安装完成，可开启远程终端" : msg
+      if ok {
+        self.onBanner(PanelBannerMessage(level: .success, text: "cloudflared 安装完成，可开启远程终端", autoDismissSeconds: 4.0))
+      } else {
+        self.onBanner(PanelBannerMessage(level: .error, text: msg))
+      }
       self.reloadUI()
     }
   }
@@ -950,7 +1031,7 @@ private final class RemoteMcpTabView: NSView {
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.setString("brew install cloudflared", forType: .string)
-    noticeText = "已复制安装命令：brew install cloudflared"
+    onBanner(PanelBannerMessage(level: .success, text: "已复制安装命令：brew install cloudflared", autoDismissSeconds: 3.5))
     reloadUI()
   }
 
@@ -962,18 +1043,30 @@ private final class RemoteMcpTabView: NSView {
 
   @objc private func onCopyUrl() {
     bridge?.copyRemoteUrlFromPanel()
-    noticeText = "已复制远程终端链接"
+    onBanner(PanelBannerMessage(level: .success, text: "已复制远程终端链接", autoDismissSeconds: 3.0))
     reloadUI()
   }
 
   @objc private func onRotateUrl() {
-    noticeText = nil
     bridge?.rotateRemoteFromPanel()
   }
 
   @objc private func onSyncGemini() {
-    noticeText = nil
-    bridge?.syncRemoteFromPanel()
+    guard let bridge = bridge else { return }
+    guard bridge.axTrusted else {
+      onBanner(PanelBannerMessage(level: .warning, text: "需要辅助功能权限才能同步到 Gemini", action: .requestAccessibility))
+      return
+    }
+    let gState = bridge.geminiAppState
+    if !gState.isReady {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: gState.blockingMessage ?? "Gemini 桌面端未运行",
+        action: gState.actionTitle != nil ? .openGemini : nil
+      ))
+      return
+    }
+    bridge.syncRemoteFromPanel()
   }
 
   @objc private func onOpenLog() {
@@ -1141,6 +1234,117 @@ private final class LiquidGlassTabBar: NSView {
   }
 }
 
+// MARK: - Shared Top Alert / Status Banner (Below Tab Bar, Shared Across All 3 Tabs)
+
+private final class PanelAlertBanner: NSView {
+  private let dot = makeStatusDot()
+  private let messageLabel = NSTextField(wrappingLabelWithString: "")
+  private var actionBtn: NSButton!
+  private var dismissBtn: NSButton!
+
+  private var onActionHandler: (() -> Void)?
+  private var onDismissHandler: (() -> Void)?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    buildUI()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func buildUI() {
+    translatesAutoresizingMaskIntoConstraints = false
+
+    messageLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    messageLabel.textColor = .labelColor
+    messageLabel.maximumNumberOfLines = 2
+    messageLabel.lineBreakMode = .byTruncatingTail
+    messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    messageLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+    actionBtn = NSButton(title: "", target: self, action: #selector(onActionClicked))
+    actionBtn.bezelStyle = .rounded
+    actionBtn.controlSize = .small
+    actionBtn.setContentHuggingPriority(.required, for: .horizontal)
+    actionBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    dismissBtn = NSButton(title: "×", target: self, action: #selector(onDismissClicked))
+    dismissBtn.bezelStyle = .rounded
+    dismissBtn.controlSize = .small
+    dismissBtn.toolTip = "关闭提示"
+    dismissBtn.setContentHuggingPriority(.required, for: .horizontal)
+    dismissBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    let row = NSStackView(views: [dot, messageLabel, actionBtn, dismissBtn])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 8
+    row.translatesAutoresizingMaskIntoConstraints = false
+
+    let card = makeGlassCard(
+      content: row,
+      padding: NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 10),
+      cornerRadius: 11
+    )
+    addSubview(card)
+    NSLayoutConstraint.activate([
+      card.topAnchor.constraint(equalTo: topAnchor),
+      card.leadingAnchor.constraint(equalTo: leadingAnchor),
+      card.trailingAnchor.constraint(equalTo: trailingAnchor),
+      card.bottomAnchor.constraint(equalTo: bottomAnchor),
+    ])
+  }
+
+  func configure(
+    level: PanelBannerLevel,
+    text: String,
+    actionTitle: String?,
+    dismissible: Bool,
+    onAction: @escaping () -> Void,
+    onDismiss: @escaping () -> Void
+  ) {
+    onActionHandler = onAction
+    onDismissHandler = onDismiss
+
+    switch level {
+    case .error:
+      dot.layer?.backgroundColor = NSColor.systemRed.cgColor
+      messageLabel.textColor = .systemRed
+    case .warning:
+      dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+      messageLabel.textColor = .labelColor
+    case .info:
+      dot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+      messageLabel.textColor = .labelColor
+    case .success:
+      dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+      messageLabel.textColor = .labelColor
+    }
+
+    messageLabel.stringValue = text
+    messageLabel.toolTip = text
+
+    if let title = actionTitle, !title.isEmpty {
+      actionBtn.title = title
+      actionBtn.isHidden = false
+    } else {
+      actionBtn.isHidden = true
+    }
+
+    dismissBtn.isHidden = !dismissible
+  }
+
+  @objc private func onActionClicked() {
+    onActionHandler?()
+  }
+
+  @objc private func onDismissClicked() {
+    onDismissHandler?()
+  }
+}
+
 // MARK: - Unified Apple Liquid Glass 3-Tab Panel Controller
 
 final class PreferencesPanelController: NSObject, NSWindowDelegate {
@@ -1163,10 +1367,14 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
   private var window: NSWindow?
   private var tabBar: LiquidGlassTabBar!
+  private var sharedBanner: PanelAlertBanner!
   private var generalTab: GeneralTabView!
   private var preregisterTab: McpPreregisterTabView!
   private var remoteTab: RemoteMcpTabView!
   private var currentTab: Tab = .general
+
+  private var transientBanner: PanelBannerMessage?
+  private var bannerDismissWorkItem: DispatchWorkItem?
 
   init(bridge: PreferencesPanelBridge, preregisterStore: McpPreregisterStore = .shared) {
     self.bridge = bridge
@@ -1208,11 +1416,41 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  func showBanner(_ message: PanelBannerMessage) {
+    if !Thread.isMainThread {
+      DispatchQueue.main.async { [weak self] in
+        self?.showBanner(message)
+      }
+      return
+    }
+    bannerDismissWorkItem?.cancel()
+    bannerDismissWorkItem = nil
+    transientBanner = message
+    if let seconds = message.autoDismissSeconds, seconds > 0 {
+      let item = DispatchWorkItem { [weak self] in
+        self?.transientBanner = nil
+        self?.bannerDismissWorkItem = nil
+        self?.updateSharedBanner()
+      }
+      bannerDismissWorkItem = item
+      DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+    updateSharedBanner()
+  }
+
+  func clearTransientBanner() {
+    bannerDismissWorkItem?.cancel()
+    bannerDismissWorkItem = nil
+    transientBanner = nil
+    updateSharedBanner()
+  }
+
   func refreshAll(refreshAsync: Bool = false) {
     guard window != nil else { return }
     generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
     preregisterTab.reloadUI()
     remoteTab.reloadUI()
+    updateSharedBanner()
   }
 
   func windowDidBecomeKey(_ notification: Notification) {
@@ -1220,10 +1458,115 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     refreshAll(refreshAsync: true)
   }
 
+  private func bannerActionTitle(for action: PanelBannerAction?, bridge: PreferencesPanelBridge) -> String? {
+    guard let action = action else { return nil }
+    switch action {
+    case .openGemini:
+      return bridge.geminiAppState.actionTitle ?? "打开 Gemini"
+    case .requestAccessibility:
+      return "去授权"
+    }
+  }
+
+  private func handleBannerAction(_ action: PanelBannerAction?) {
+    guard let action = action, let bridge = bridge else { return }
+    switch action {
+    case .openGemini:
+      bridge.launchGeminiFromPanel()
+    case .requestAccessibility:
+      bridge.requestAccessibilityPermissionFromPanel()
+    }
+  }
+
+  private func updateSharedBanner() {
+    guard window != nil, let bridge = bridge, let banner = sharedBanner else { return }
+
+    // Auto-clear transient prerequisite warnings once the underlying state recovers.
+    if let t = transientBanner {
+      if t.action == .openGemini && bridge.geminiAppState.isReady {
+        bannerDismissWorkItem?.cancel()
+        bannerDismissWorkItem = nil
+        transientBanner = nil
+      } else if t.action == .requestAccessibility && bridge.axTrusted {
+        bannerDismissWorkItem?.cancel()
+        bannerDismissWorkItem = nil
+        transientBanner = nil
+      }
+    }
+
+    if let t = transientBanner {
+      let actionTitle = bannerActionTitle(for: t.action, bridge: bridge)
+      banner.configure(
+        level: t.level,
+        text: t.text,
+        actionTitle: actionTitle,
+        dismissible: true,
+        onAction: { [weak self] in self?.handleBannerAction(t.action) },
+        onDismiss: { [weak self] in self?.clearTransientBanner() }
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if let remoteErr = bridge.remoteSnapshot().errorText, !remoteErr.isEmpty {
+      let action: PanelBannerAction?
+      if !bridge.axTrusted {
+        action = .requestAccessibility
+      } else if !bridge.geminiAppState.isReady
+          && (remoteErr.contains("Gemini") || remoteErr.contains("窗口") || remoteErr.contains("未运行")) {
+        action = bridge.geminiAppState.actionTitle != nil ? .openGemini : nil
+      } else {
+        action = nil
+      }
+      banner.configure(
+        level: .error,
+        text: remoteErr,
+        actionTitle: bannerActionTitle(for: action, bridge: bridge),
+        dismissible: true,
+        onAction: { [weak self] in self?.handleBannerAction(action) },
+        onDismiss: { [weak self] in
+          self?.bridge?.clearRemoteErrorFromPanel()
+          self?.updateSharedBanner()
+        }
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if !bridge.axTrusted {
+      banner.configure(
+        level: .warning,
+        text: "未授权辅助功能，自动审批与远端同步暂不可用",
+        actionTitle: "去授权",
+        dismissible: false,
+        onAction: { [weak self] in self?.bridge?.requestAccessibilityPermissionFromPanel() },
+        onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if !bridge.geminiAppState.isReady {
+      let msg = bridge.geminiAppState.blockingMessage ?? "Gemini 桌面端未运行"
+      banner.configure(
+        level: .warning,
+        text: msg,
+        actionTitle: bridge.geminiAppState.actionTitle,
+        dismissible: false,
+        onAction: { [weak self] in self?.bridge?.launchGeminiFromPanel() },
+        onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
+    banner.isHidden = true
+  }
+
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 476, height: 496),
+      contentRect: NSRect(x: 0, y: 0, width: 476, height: 576),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1233,7 +1576,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 440, height: 458)
+    win.minSize = NSSize(width: 448, height: 540)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -1253,14 +1596,31 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     }
     backdrop.addSubview(tabBar)
 
+    sharedBanner = PanelAlertBanner()
+    sharedBanner.isHidden = true
+    sharedBanner.setContentHuggingPriority(.required, for: .vertical)
+
     let contentHost = NSView()
     contentHost.translatesAutoresizingMaskIntoConstraints = false
-    backdrop.addSubview(contentHost)
+    contentHost.setContentHuggingPriority(.defaultLow, for: .vertical)
 
-    generalTab = GeneralTabView(bridge: bridge)
+    let bodyStack = NSStackView(views: [sharedBanner, contentHost])
+    bodyStack.orientation = .vertical
+    bodyStack.alignment = .leading
+    bodyStack.spacing = 10
+    bodyStack.translatesAutoresizingMaskIntoConstraints = false
+    backdrop.addSubview(bodyStack)
+
+    let bannerCallback: (PanelBannerMessage) -> Void = { [weak self] msg in
+      self?.showBanner(msg)
+    }
+
+    generalTab = GeneralTabView(bridge: bridge, onBanner: bannerCallback)
     preregisterTab = McpPreregisterTabView(
       store: preregisterStore,
       isTapActiveProvider: { [weak self] in self?.bridge?.isSendInterceptorActive ?? false },
+      geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
+      onBanner: bannerCallback,
       onChange: { [weak self] in self?.bridge?.preregisterChangedFromPanel() },
       onRequestBringToFront: { [weak self] in
         NSApp.activate()
@@ -1268,7 +1628,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         self?.window?.orderFrontRegardless()
       }
     )
-    remoteTab = RemoteMcpTabView(bridge: bridge)
+    remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
 
     for v in [generalTab!, preregisterTab!, remoteTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
@@ -1293,10 +1653,13 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       tabBar.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
       tabBar.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
 
-      contentHost.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 14),
-      contentHost.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
-      contentHost.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
-      contentHost.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -16),
+      bodyStack.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 12),
+      bodyStack.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
+      bodyStack.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+      bodyStack.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -16),
+
+      sharedBanner.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+      contentHost.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
     ])
 
     self.window = win

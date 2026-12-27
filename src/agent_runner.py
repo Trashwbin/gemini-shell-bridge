@@ -1020,10 +1020,13 @@ def close_task(
     del_ok = True
     del_msg = "already cleaned"
     if task.get("cleaned_at") is None and conv_id.startswith("sidebar.conversation."):
+        cfg = load_agent_config()
+        idle_seconds = int(cfg.get("cleanup_idle_seconds", DEFAULT_CLEANUP_IDLE_SECONDS))
         del_res = _delete_conversation_via_ax(
             conv_id,
             allow_selected=allow_selected,
             allow_foreground=force,
+            respect_idle=(not force and idle_seconds > 0),
             timeout=25.0,
         )
         del_ok = bool(del_res.get("ok"))

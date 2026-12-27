@@ -17,6 +17,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var autoPrefillEnabled: Bool
   private(set) var autoApproveEnabled: Bool
   private(set) var axTrusted: Bool
+  private(set) var geminiAppState: GeminiAppState = .notRunning
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
@@ -27,6 +28,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     title: "打开设置面板…",
     action: #selector(openPreferencesPanel),
     keyEquivalent: ","
+  )
+  private let openGeminiItem = NSMenuItem(
+    title: "打开 Gemini",
+    action: #selector(launchGeminiFromMenu),
+    keyEquivalent: ""
   )
   private let grantAxItem = NSMenuItem(
     title: "授权辅助功能权限…",
@@ -86,6 +92,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var verifiedRemotePidStart: String?
   private var refreshTimer: Timer?
   private var openPanelObserver: NSObjectProtocol?
+  private var workspaceObservers: [NSObjectProtocol] = []
   private var sleepController: SleepAssertionController!
   private var sleepEvalTickCounter: Int = 0
 
@@ -97,9 +104,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.autoApproveEnabled = autoApproveEnabled
     self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
     self.axTrusted = axTrusted
-    self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    self.geminiAppState = AXSupport.checkGeminiAppState()
+    self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     super.init()
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
+    TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
     if axTrusted {
       activateAxEngine()
@@ -128,6 +137,30 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       self?.showPreferencesPanel()
     }
 
+    let wsCenter = NSWorkspace.shared.notificationCenter
+    let launchObs = wsCenter.addObserver(
+      forName: NSWorkspace.didLaunchApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
+      self?.syncGeminiAppStateAndRefresh()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        self?.syncGeminiAppStateAndRefresh()
+      }
+    }
+    let termObs = wsCenter.addObserver(
+      forName: NSWorkspace.didTerminateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
+      self?.syncGeminiAppStateAndRefresh()
+    }
+    workspaceObservers = [launchObs, termObs]
+
     refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       let nowTrusted = AXIsProcessTrusted()
@@ -146,6 +179,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       } else if !nowTrusted {
         self.axTrusted = false
         self.axWatchDeadline = nil
+        uiDirty = true
+      }
+      let nextGemini = AXSupport.checkGeminiAppState()
+      if nextGemini != self.geminiAppState {
+        self.geminiAppState = nextGemini
+        if nextGemini.isReady, let err = self.remoteSyncError, err.contains("Gemini") {
+          self.remoteSyncError = nil
+        }
         uiDirty = true
       }
       if uiDirty {
@@ -182,8 +223,25 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if let obs = openPanelObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    let wsCenter = NSWorkspace.shared.notificationCenter
+    for obs in workspaceObservers {
+      wsCenter.removeObserver(obs)
+    }
+    TakeoverOverlayController.shared.stop()
     sleepController?.releaseNow()
     engine?.stop()
+  }
+
+  private func syncGeminiAppStateAndRefresh() {
+    let next = AXSupport.checkGeminiAppState()
+    if next != geminiAppState {
+      geminiAppState = next
+      if next.isReady, let err = remoteSyncError, err.contains("Gemini") {
+        remoteSyncError = nil
+      }
+      fputs("[\(ts())] [gemini-state] \(next.statusLabel)\n", stderr)
+    }
+    refreshUI()
   }
 
   // MARK: - AX Engine Lifecycle
@@ -220,14 +278,69 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   // MARK: - Status Bar Button & Right-Click Context Menu
 
+  private func makeMenuBarTemplateIcon(active: Bool) -> NSImage {
+    let size = NSSize(width: 22, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+      NSColor.black.set()
+
+      // Left: Gemini 4-point sparkle star (solid when active, crisp outline when paused/untrusted)
+      let cx: CGFloat = 5.6
+      let cy: CGFloat = 9.0
+      let rx: CGFloat = 4.6
+      let ry: CGFloat = 5.2
+      let pinch: CGFloat = 1.05
+      let star = NSBezierPath()
+      star.move(to: NSPoint(x: cx, y: cy + ry))
+      star.curve(
+        to: NSPoint(x: cx + rx, y: cy),
+        controlPoint1: NSPoint(x: cx + pinch * 0.45, y: cy + pinch),
+        controlPoint2: NSPoint(x: cx + pinch, y: cy + pinch * 0.45)
+      )
+      star.curve(
+        to: NSPoint(x: cx, y: cy - ry),
+        controlPoint1: NSPoint(x: cx + pinch, y: cy - pinch * 0.45),
+        controlPoint2: NSPoint(x: cx + pinch * 0.45, y: cy - pinch)
+      )
+      star.curve(
+        to: NSPoint(x: cx - rx, y: cy),
+        controlPoint1: NSPoint(x: cx - pinch * 0.45, y: cy - pinch),
+        controlPoint2: NSPoint(x: cx - pinch, y: cy - pinch * 0.45)
+      )
+      star.curve(
+        to: NSPoint(x: cx, y: cy + ry),
+        controlPoint1: NSPoint(x: cx - pinch, y: cy + pinch * 0.45),
+        controlPoint2: NSPoint(x: cx - pinch * 0.45, y: cy + pinch)
+      )
+      star.close()
+      if active {
+        star.fill()
+      } else {
+        star.lineWidth = 1.2
+        star.lineJoinStyle = .round
+        star.stroke()
+      }
+
+      // Right: crisp >_ terminal prompt mark
+      let prompt = NSBezierPath()
+      prompt.move(to: NSPoint(x: 11.7, y: 12.8))
+      prompt.line(to: NSPoint(x: 15.2, y: 9.1))
+      prompt.line(to: NSPoint(x: 11.7, y: 5.4))
+      prompt.move(to: NSPoint(x: 16.3, y: 5.4))
+      prompt.line(to: NSPoint(x: 20.7, y: 5.4))
+      prompt.lineWidth = 1.75
+      prompt.lineCapStyle = .round
+      prompt.lineJoinStyle = .round
+      prompt.stroke()
+      return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = "Gemini Shell Bridge"
+    return img
+  }
+
   private func setupStatusButtonAndContextMenu() {
     if let btn = statusItem.button {
-      if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Gemini Shell Bridge") {
-        img.isTemplate = true
-        btn.image = img
-      } else {
-        btn.title = "GSB"
-      }
+      btn.image = makeMenuBarTemplateIcon(active: axTrusted && (autoPrefillEnabled || autoApproveEnabled))
       btn.target = self
       btn.action = #selector(handleStatusBarClick(_:))
       btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -240,10 +353,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     contextMenu.addItem(.separator())
 
     openPanelItem.target = self
+    openGeminiItem.target = self
     grantAxItem.target = self
     prefillItem.target = self
     approveItem.target = self
     contextMenu.addItem(openPanelItem)
+    contextMenu.addItem(openGeminiItem)
     contextMenu.addItem(grantAxItem)
     contextMenu.addItem(.separator())
     contextMenu.addItem(prefillItem)
@@ -318,6 +433,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       axTrusted = false
       axWatchDeadline = nil
     }
+    geminiAppState = AXSupport.checkGeminiAppState()
     if !remoteBusy {
       reloadRemoteState()
     }
@@ -604,6 +720,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   private func refreshUI() {
     grantAxItem.isHidden = axTrusted
+    if let actionTitle = geminiAppState.actionTitle {
+      openGeminiItem.title = actionTitle
+      openGeminiItem.isHidden = false
+    } else {
+      openGeminiItem.isHidden = true
+    }
     let preregSnap = preregisterStore.snapshot()
     autoPrefillEnabled = preregSnap.enabled
     let activeCount = preregSnap.mcps.filter(\.enabled).count
@@ -675,13 +797,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       summary = "已暂停"
     }
     headerItem.title = "Gemini Shell Bridge · \(summary)"
-    statusItem.button?.toolTip = "Gemini Shell Bridge · \(summary)（左键打开面板，右键快捷菜单）"
+    statusItem.button?.toolTip = "Gemini Shell Bridge"
     if let btn = statusItem.button {
-      let sym = modes.isEmpty ? "terminal" : "terminal.fill"
-      if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Gemini Shell Bridge") {
-        img.isTemplate = true
-        btn.image = img
-      }
+      btn.image = makeMenuBarTemplateIcon(active: !modes.isEmpty)
     }
 
     preferencesPanel?.refreshAll(refreshAsync: false)
@@ -757,12 +875,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         guard let self = self else { return }
         self.remoteBusy = false
         self.remoteBusyLabel = ""
+        self.geminiAppState = AXSupport.checkGeminiAppState()
         self.reloadRemoteState()
         if result.ok {
           self.remoteSyncError = nil
+          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: "已同步到 Gemini 桌面端与网页版", autoDismissSeconds: 4.0))
           fputs("[\(ts())] [menu] remote auto-sync \(result.status): \(result.message)\n", stderr)
         } else {
-          self.remoteSyncError = "同步失败"
+          self.remoteSyncError = "同步失败：\(result.message)"
           fputs("[\(ts())] [menu] remote auto-sync failed: \(result.message)\n", stderr)
         }
         self.refreshUI()
@@ -872,10 +992,20 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     )
   }
 
+  @objc private func launchGeminiFromMenu() {
+    launchGeminiFromPanel()
+  }
+
   @objc private func syncRemoteToGemini() {
     guard !remoteBusy else { return }
     guard axTrusted else {
       requestAccessibilityPermission()
+      return
+    }
+    geminiAppState = AXSupport.checkGeminiAppState()
+    guard geminiAppState.isReady else {
+      remoteSyncError = geminiAppState.blockingMessage ?? "Gemini 桌面端未运行"
+      refreshUI()
       return
     }
     reloadRemoteState()
@@ -910,6 +1040,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   @objc private func stopAssistant() {
     fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
+    TakeoverOverlayController.shared.stop()
     sleepController?.releaseNow()
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -928,6 +1059,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   var isSleepAssertionActive: Bool {
     sleepController?.isAssertionActive ?? false
+  }
+
+  var takeoverOverlayEnabled: Bool {
+    TakeoverOverlayController.shared.isEnabled
   }
 
   var isSendInterceptorActive: Bool {
@@ -950,6 +1085,28 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       mode: remoteState?.mode,
       mcpUrl: remoteState?.mcpUrl
     )
+  }
+
+  func clearRemoteErrorFromPanel() {
+    remoteSyncError = nil
+    remoteLastError = nil
+    refreshUI()
+  }
+
+  func launchGeminiFromPanel() {
+    AXSupport.launchOrOpenGeminiApp { [weak self] ok in
+      guard let self = self else { return }
+      if !ok {
+        self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: "未能打开 Gemini 桌面端，请确认已安装"))
+      }
+      self.syncGeminiAppStateAndRefresh()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        self?.syncGeminiAppStateAndRefresh()
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        self?.syncGeminiAppStateAndRefresh()
+      }
+    }
   }
 
   func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void) {
@@ -1004,6 +1161,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     sleepController.setEnabled(enabled, remoteRunning: remoteState != nil) { [weak self] in
       self?.refreshUI()
     }
+    refreshUI()
+  }
+
+  func setTakeoverOverlayFromPanel(_ enabled: Bool) {
+    TakeoverOverlayController.shared.setEnabled(enabled, previewIfOn: enabled)
     refreshUI()
   }
 
