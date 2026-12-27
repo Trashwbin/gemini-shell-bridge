@@ -105,10 +105,19 @@ static inline float scrimAlpha(float fromBottom) {
 static inline float ringDist(float2 pIn, float2 res, float radius) {
   float r = max(radius, 0.0);
   float2 halfRes = res * 0.5;
-  float2 p = abs(pIn - halfRes) - (halfRes - float2(r));
-  float outside = length(max(p, float2(0.0)));
+  if (r <= 0.5) {
+    float2 d = halfRes - abs(pIn - halfRes);
+    return min(d.x, d.y);
+  }
+  // Match Apple's .continuous (squircle) window corner curve so the luminous rim
+  // hugs CAMetalLayer's native continuous mask cleanly on macOS 26 Tahoe and earlier.
+  float rEff = min(r * 1.08, min(halfRes.x, halfRes.y));
+  float2 p = abs(pIn - halfRes) - (halfRes - float2(rEff));
+  float2 q = max(p, float2(0.0));
+  const float n = 2.38;
+  float outside = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n);
   float inside = min(max(p.x, p.y), 0.0);
-  return -(outside + inside - r);
+  return -(outside + inside - rEff);
 }
 
 fragment float4 takeoverFragment(VertexOut in [[stage_in]],
@@ -268,7 +277,7 @@ private final class TakeoverMetalView: NSView {
     device != nil && commandQueue != nil && pipelineState != nil
   }
 
-  func updateDrawableSize(boundsSize: CGSize, scale: CGFloat) {
+  func updateDrawableSize(boundsSize: CGSize, scale: CGFloat, cornerRadius: CGFloat) {
     let s = max(scale, 1.0)
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -277,6 +286,15 @@ private final class TakeoverMetalView: NSView {
     }
     if metalLayer.contentsScale != s {
       metalLayer.contentsScale = s
+    }
+    if metalLayer.cornerRadius != cornerRadius {
+      metalLayer.cornerRadius = cornerRadius
+    }
+    if metalLayer.cornerCurve != .continuous {
+      metalLayer.cornerCurve = .continuous
+    }
+    if !metalLayer.masksToBounds {
+      metalLayer.masksToBounds = true
     }
     CATransaction.commit()
     let pxW = max(1, Int((boundsSize.width * s).rounded()))
@@ -638,6 +656,20 @@ final class TakeoverOverlayController {
 
   // MARK: - 60fps Metal Frame Render
 
+  private func targetCornerRadiusPt(for frame: NSRect) -> CGFloat {
+    let center = NSPoint(x: frame.midX, y: frame.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main {
+      // Native fullscreen windows lose rounded corners on macOS.
+      if abs(frame.width - screen.frame.width) <= 2.0 && abs(frame.height - screen.frame.height) <= 2.0 {
+        return 0.0
+      }
+    }
+    if #available(macOS 26.0, *) {
+      return 26.0
+    }
+    return 12.0
+  }
+
   private func renderTickOnMain() {
     guard isEnabled else {
       stopRenderAndHide()
@@ -720,7 +752,9 @@ final class TakeoverOverlayController {
     let scale = Float(max(backingScale, 1.0))
     let wPx = Float(currentTargetFrame.width) * scale
     let hPx = Float(currentTargetFrame.height) * scale
-    view.updateDrawableSize(boundsSize: currentTargetFrame.size, scale: backingScale)
+    let cornerRadiusPt = targetCornerRadiusPt(for: currentTargetFrame)
+    let cornerRadiusPx = Float(cornerRadiusPt) * scale
+    view.updateDrawableSize(boundsSize: currentTargetFrame.size, scale: backingScale, cornerRadius: cornerRadiusPt)
 
     let elapsed = Float(now - animationStart)
     let sweepElapsed = Float(now - sweepStart)
@@ -743,12 +777,12 @@ final class TakeoverOverlayController {
       resolution: SIMD2<Float>(wPx, hPx),
       outerStroke: 10.0 * scale,
       outerBlur: 20.0 * scale,
-      outerRadius: 12.0 * scale,
+      outerRadius: cornerRadiusPx,
       outerFade: 1.0,
       outerScrollOffset: elapsed * 180.0 * scale,
       innerStroke: 5.5 * scale,
       innerBlur: 10.0 * scale,
-      innerRadius: 12.0 * scale,
+      innerRadius: cornerRadiusPx,
       innerFade: 1.0,
       innerScrollOffset: -elapsed * 210.0 * scale,
       outerAccent: SIMD4<Float>(0.14, 0.52, 1.0, 1.0),

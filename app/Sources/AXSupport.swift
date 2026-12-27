@@ -77,6 +77,51 @@ func findGeminiPIDs() -> [pid_t] {
   return Array(pids)
 }
 
+enum GeminiAppState: Equatable {
+  case running(pid: pid_t)
+  case noWindow(pid: pid_t)
+  case notRunning
+  case notInstalled
+
+  var isReady: Bool {
+    if case .running = self { return true }
+    return false
+  }
+
+  var pid: pid_t? {
+    switch self {
+    case .running(let p), .noWindow(let p): return p
+    case .notRunning, .notInstalled: return nil
+    }
+  }
+
+  var statusLabel: String {
+    switch self {
+    case .running: return "运行中"
+    case .noWindow: return "无打开窗口"
+    case .notRunning: return "未运行"
+    case .notInstalled: return "未安装"
+    }
+  }
+
+  var actionTitle: String? {
+    switch self {
+    case .running, .notInstalled: return nil
+    case .noWindow: return "打开窗口"
+    case .notRunning: return "打开 Gemini"
+    }
+  }
+
+  var blockingMessage: String? {
+    switch self {
+    case .running: return nil
+    case .noWindow: return "Gemini 桌面端已运行但没有打开的窗口"
+    case .notRunning: return "Gemini 桌面端未运行"
+    case .notInstalled: return "未检测到 Gemini 桌面端应用"
+    }
+  }
+}
+
 enum SavedGeminiView: Equatable {
   case connectors
   case newChat
@@ -219,6 +264,53 @@ final class UiAutomationLock {
 }
 
 enum AXSupport {
+  static func geminiAppURL() -> URL? {
+    NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.GeminiMacOS")
+  }
+
+  private static func hasAnyNormalWindow(pid: pid_t) -> Bool {
+    if let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+      for info in list {
+        guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid else {
+          continue
+        }
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+        if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+           let rect = CGRect(dictionaryRepresentation: boundsDict),
+           rect.width >= 200, rect.height >= 160 {
+          return true
+        }
+      }
+    }
+    if AXIsProcessTrusted() {
+      return !axWindows(pid: pid).isEmpty
+    }
+    return false
+  }
+
+  /// Unified Gemini Mac App readiness check used by StatusBarController, PreferencesPanel, and RemoteMcpSyncer.
+  static func checkGeminiAppState() -> GeminiAppState {
+    if let pid = findGeminiPIDs().first {
+      return hasAnyNormalWindow(pid: pid) ? .running(pid: pid) : .noWindow(pid: pid)
+    }
+    return geminiAppURL() != nil ? .notRunning : .notInstalled
+  }
+
+  /// Launch Gemini Mac App or reopen its main window if running without any open windows.
+  static func launchOrOpenGeminiApp(completion: ((Bool) -> Void)? = nil) {
+    guard let url = geminiAppURL() else {
+      DispatchQueue.main.async { completion?(false) }
+      return
+    }
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = true
+    NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in
+      DispatchQueue.main.async {
+        completion?(app != nil && err == nil)
+      }
+    }
+  }
+
   static func axId(_ el: AXUIElement) -> String { attr(el, "AXIdentifier") }
   static func axRole(_ el: AXUIElement) -> String { attr(el, kAXRoleAttribute as String) }
   static func axTitle(_ el: AXUIElement) -> String { attr(el, kAXTitleAttribute as String) }

@@ -104,29 +104,34 @@ enum RemoteMcpSyncer {
   }
 
   private static func activateSidebarButton(
-    _ btn: AXUIElement,
+    _ initialBtn: AXUIElement,
     window: AXUIElement,
     pid: pid_t,
     geminiApp: NSRunningApplication,
+    refindButton: () -> AXUIElement?,
     waitCondition: () -> Bool
   ) -> Bool {
-    _ = AXUIElementPerformAction(btn, "AXScrollToVisible" as CFString)
+    _ = AXUIElementPerformAction(initialBtn, "AXScrollToVisible" as CFString)
     usleep(80_000)
-    _ = AXSupport.press(btn)
+    _ = AXSupport.press(initialBtn)
     if AXSupport.waitFor(timeout: 1.8, pollMs: 80, { waitCondition() ? true : nil }) != nil {
       return true
     }
-    // Silent retry: scroll sidebar to top via pure AX before resorting to foreground pointer events.
+    // Silent retry: scroll sidebar to top via pure AX and re-resolve button before resorting to foreground events.
     scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: false)
-    _ = AXUIElementPerformAction(btn, "AXScrollToVisible" as CFString)
+    let retryBtn = refindButton() ?? initialBtn
+    _ = AXUIElementPerformAction(retryBtn, "AXScrollToVisible" as CFString)
     usleep(80_000)
-    _ = AXSupport.press(btn)
+    _ = AXSupport.press(retryBtn)
     if AXSupport.waitFor(timeout: 1.5, pollMs: 80, { waitCondition() ? true : nil }) != nil {
       return true
     }
-    // Foreground fallback: bring window forward, scroll physically, and click directly.
+    // Foreground fallback: keep secondary-display windows in place (avoid requireKeyboardFocus under Stage Manager).
     scrollSidebarToTop(window: window, pid: pid, geminiApp: geminiApp, allowForegroundFallback: true)
-    if let fr = AXSupport.axFrame(btn),
+    let fgBtn = refindButton() ?? retryBtn
+    _ = AXUIElementPerformAction(fgBtn, "AXScrollToVisible" as CFString)
+    usleep(60_000)
+    if let fr = AXSupport.axFrame(fgBtn),
        let winFr = AXSupport.axFrame(window),
        fr.width > 10, fr.height > 10,
        winFr.contains(CGPoint(x: fr.midX, y: fr.midY)) {
@@ -134,7 +139,8 @@ enum RemoteMcpSyncer {
       AXSupport.clickPoint(CGPoint(x: fr.midX, y: fr.midY))
       return AXSupport.waitFor(timeout: 2.5, pollMs: 80, { waitCondition() ? true : nil }) != nil
     }
-    return false
+    _ = AXSupport.press(fgBtn)
+    return AXSupport.waitFor(timeout: 2.0, pollMs: 80, { waitCondition() ? true : nil }) != nil
   }
 
   private static func ensureOnConnectorsPage(
@@ -156,7 +162,7 @@ enum RemoteMcpSyncer {
         _ = AXSupport.press(backBtn)
         _ = AXSupport.waitFor(timeout: 2.5, pollMs: 60) { AXSupport.findBackButton(in: window) == nil ? true : nil }
       }
-      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true)
+      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true)
     }
     if hit == nil {
       if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
@@ -177,18 +183,30 @@ enum RemoteMcpSyncer {
         moreBtn = sideBtn == nil ? AXSupport.findSidebarMoreButton(in: window) : nil
       }
       if sideBtn == nil, let mb = moreBtn {
-        _ = activateSidebarButton(mb, window: window, pid: pid, geminiApp: geminiApp) {
+        _ = activateSidebarButton(
+          mb,
+          window: window,
+          pid: pid,
+          geminiApp: geminiApp,
+          refindButton: { AXSupport.findSidebarMoreButton(in: window) }
+        ) {
           AXSupport.findSidebarCustomizeButton(in: window) != nil
         }
         didExpandMore = true
         sideBtn = AXSupport.findSidebarCustomizeButton(in: window)
       }
       guard let btn = sideBtn else { return false }
-      let opened = activateSidebarButton(btn, window: window, pid: pid, geminiApp: geminiApp) {
-        AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true) != nil
+      let opened = activateSidebarButton(
+        btn,
+        window: window,
+        pid: pid,
+        geminiApp: geminiApp,
+        refindButton: { AXSupport.findSidebarCustomizeButton(in: window) }
+      ) {
+        AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true) != nil
       }
       guard opened else { return false }
-      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true)
+      hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true)
     }
 
     let readyIds: Set<String> = ["customize_connectors_reset_mcp_button", "tab_stop_自定义", "tab_stop_Custom"]
@@ -196,12 +214,12 @@ enum RemoteMcpSyncer {
       return true
     }
     if let tabBtn = (hit?.id == "customize_tab_connectors" ? hit?.element : nil)
-        ?? AXSupport.findById("customize_tab_connectors", in: window, maxNodes: 220, pruneOutline: true, pruneToolbar: true, pruneCells: true) {
+        ?? AXSupport.findById("customize_tab_connectors", in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true) {
       _ = AXSupport.press(tabBtn)
     }
 
     return AXSupport.waitFor(timeout: 4.0, pollMs: 60) {
-      (AXSupport.findAnyById(readyIds, in: window, maxNodes: 240, pruneOutline: true, pruneToolbar: true, pruneCells: true) != nil
+      (AXSupport.findAnyById(readyIds, in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true) != nil
         || findAddCustomButton(in: window) != nil)
         ? true : nil
     } != nil
@@ -541,26 +559,32 @@ enum RemoteMcpSyncer {
     return autoreleasepool {
     let targetUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard targetUrl.lowercased().hasPrefix("https://") else {
-      return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "remote MCP URL must start with https://")
+      return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "远程 MCP 链接必须以 https:// 开头")
     }
     guard AXIsProcessTrusted() else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
         removed: 0,
-        message: "Accessibility permission not granted to GeminiShellBridge.app"
+        message: "需要辅助功能权限才能同步到 Gemini"
       )
     }
-    guard let geminiPid = findGeminiPIDs().first,
+    let geminiState = AXSupport.checkGeminiAppState()
+    guard case .running(let geminiPid) = geminiState,
           let geminiApp = NSRunningApplication(processIdentifier: geminiPid) else {
-      return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "Gemini Mac App is not running")
+      return RemoteMcpSyncResult(
+        ok: false,
+        status: "error",
+        removed: 0,
+        message: geminiState.blockingMessage ?? "Gemini 桌面端未运行"
+      )
     }
     guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
         removed: 0,
-        message: "another UI automation task is currently running; please retry shortly"
+        message: "另一项 UI 同步任务正在运行，请稍后重试"
       )
     }
     defer { UiAutomationLock.shared.release() }
@@ -589,7 +613,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "Gemini main window not found (open a Gemini window first)"
+        message: "Gemini 桌面端已运行但没有打开的窗口"
       )
     }
 
@@ -612,7 +636,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "could not navigate to Gemini Customize -> Connected Apps page"
+        message: "无法打开 Gemini 的「自定义 → 关联应用」页面"
       )
     }
 
@@ -623,7 +647,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "could not locate 'Custom' MCP add button"
+        message: "未找到「自定义」添加 MCP 按钮"
       )
     }
     _ = AXSupport.press(addBtn)
@@ -633,7 +657,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "Connect to MCP server dialog did not open"
+        message: "未能打开「连接到 MCP 服务器」弹窗"
       )
     }
 
@@ -643,7 +667,7 @@ enum RemoteMcpSyncer {
           ok: false,
           status: "error",
           removed: 0,
-          message: "Cloud MCP tab not found in dialog"
+          message: "弹窗中未找到远端链接标签页"
         )
       }
       _ = AXSupport.press(cloudTab)
@@ -656,7 +680,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "server URL text field did not appear"
+        message: "弹窗中未出现服务器 URL 输入框"
       )
     }
 
@@ -691,7 +715,7 @@ enum RemoteMcpSyncer {
         deadline: deadline,
         didExpandMore: &didExpandMore
       )
-      let note = removedCount > 0 ? "already up to date (removed \(removedCount) old)" : "already up to date"
+      let note = removedCount > 0 ? "已是最新（已清理 \(removedCount) 个旧条目）" : "已是最新"
       return RemoteMcpSyncResult(ok: true, status: "up_to_date", removed: removedCount, message: note)
     }
 
@@ -700,7 +724,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "Continue button stayed disabled after filling URL"
+        message: "填入链接后「继续」按钮仍不可用，请检查远程链接是否有效"
       )
     }
     _ = AXSupport.press(nextBtn)
@@ -712,7 +736,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "timed out waiting for Gemini to reach remote MCP URL (existing entries untouched)"
+        message: "等待 Gemini 连接远程 MCP 超时（现有配置未受影响）"
       )
     }
     _ = AXSupport.press(checkbox)
@@ -728,7 +752,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "Connect button did not enable after checking consent"
+        message: "勾选同意后「连接」按钮未启用"
       )
     }
     _ = AXSupport.press(allowBtn)
@@ -744,7 +768,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "timed out waiting for MCP tool discovery (existing entries untouched)"
+        message: "等待 MCP 工具发现超时（现有配置未受影响）"
       )
     }
     _ = AXSupport.press(saveBtn)
@@ -757,7 +781,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "clicked Save but MCP dialog did not close in time"
+        message: "已点击保存，但 MCP 弹窗未按时关闭"
       )
     }
 
@@ -776,12 +800,12 @@ enum RemoteMcpSyncer {
     // conversations lazily re-register the new connector ID on their next message.
     _ = McpPreregisterStore.shared.bumpEpochIfConfigured(name: serverName)
 
-    let suffix = removedCount > 0 ? " (removed \(removedCount) old)" : ""
+    let suffix = removedCount > 0 ? "（已清理 \(removedCount) 个旧条目）" : ""
     return RemoteMcpSyncResult(
       ok: true,
       status: "synced",
       removed: removedCount,
-      message: "synced \(serverName) to Gemini Mac & Web\(suffix)"
+      message: "已同步 \(serverName) 到 Gemini 桌面端与网页版\(suffix)"
     )
     }
   }
@@ -793,7 +817,12 @@ enum RemoteMcpSyncer {
     return autoreleasepool {
     let t0 = CFAbsoluteTimeGetCurrent()
     guard AXIsProcessTrusted() else {
-      return (false, [], "Accessibility permission required to scan Gemini Connected Apps")
+      return (false, [], "需要辅助功能权限才能扫描远端 MCP")
+    }
+    let geminiState = AXSupport.checkGeminiAppState()
+    guard case .running(let geminiPid) = geminiState,
+          let geminiApp = NSRunningApplication(processIdentifier: geminiPid) else {
+      return (false, [], geminiState.blockingMessage ?? "Gemini 桌面端未运行")
     }
     guard UiAutomationLock.shared.acquire(timeout: 5.0) else {
       return (false, [], "另一项 UI 同步任务正在运行，请稍后重试")
@@ -802,17 +831,11 @@ enum RemoteMcpSyncer {
 
     let selfPid = ProcessInfo.processInfo.processIdentifier
     let prevFrontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
-    guard let geminiApp = NSRunningApplication.runningApplications(
-      withBundleIdentifier: "com.google.GeminiMacOS"
-    ).first else {
-      return (false, [], "Gemini Mac App is not running")
-    }
-    let geminiPid = geminiApp.processIdentifier
     let prevUnderlyingApp = prevFrontApp?.processIdentifier == selfPid
       ? AXSupport.captureUnderlyingNormalApp(excluding: [selfPid, geminiPid])
       : nil
     guard let mainWin = findMainWindow(pid: geminiPid) else {
-      return (false, [], "Gemini main window not found")
+      return (false, [], "Gemini 桌面端已运行但没有打开的窗口")
     }
 
     let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -838,7 +861,7 @@ enum RemoteMcpSyncer {
     let knownNotOnConnectors: Bool
     if case .connectors = savedState.view { knownNotOnConnectors = false } else if case .unknown = savedState.view { knownNotOnConnectors = false } else { knownNotOnConnectors = true }
     guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore, knownNotOnConnectors: knownNotOnConnectors) else {
-      return (false, [], "failed to open Gemini Customize -> Connected Apps")
+      return (false, [], "无法打开 Gemini 的「自定义 → 关联应用」页面")
     }
 
     let axApp = AXUIElementCreateApplication(geminiPid)

@@ -212,6 +212,8 @@ final class McpPreregisterTabView: NSView {
   private let store: McpPreregisterStore
   private let onChange: () -> Void
   private let isTapActiveProvider: () -> Bool
+  private let geminiStateProvider: () -> GeminiAppState
+  private let onBanner: (PanelBannerMessage) -> Void
   private let onRequestBringToFront: () -> Void
 
   private var enabledSwitch: NSSwitch!
@@ -222,7 +224,6 @@ final class McpPreregisterTabView: NSView {
   private var footerStatusLabel: NSTextField!
 
   private var isScanningRemote = false
-  private var noticeText: String?
   private var cachedLocalItems: [DiscoveredMcpItem] = []
   private var cachedRemoteItems: [DiscoveredMcpItem] = []
   private var scanGeneration: Int = 0
@@ -230,11 +231,15 @@ final class McpPreregisterTabView: NSView {
   init(
     store: McpPreregisterStore = .shared,
     isTapActiveProvider: @escaping () -> Bool,
+    geminiStateProvider: @escaping () -> GeminiAppState,
+    onBanner: @escaping (PanelBannerMessage) -> Void,
     onChange: @escaping () -> Void,
     onRequestBringToFront: @escaping () -> Void
   ) {
     self.store = store
     self.isTapActiveProvider = isTapActiveProvider
+    self.geminiStateProvider = geminiStateProvider
+    self.onBanner = onBanner
     self.onChange = onChange
     self.onRequestBringToFront = onRequestBringToFront
     super.init(frame: .zero)
@@ -405,12 +410,10 @@ final class McpPreregisterTabView: NSView {
     }
     modeSegment.isEnabled = snap.enabled
 
-    scanRemoteButton.isEnabled = !isScanningRemote && AXIsProcessTrusted()
+    scanRemoteButton.isEnabled = !isScanningRemote
     scanRemoteButton.title = isScanningRemote ? "扫描中…" : "扫描远端"
 
-    if let notice = noticeText, !notice.isEmpty {
-      footerStatusLabel.stringValue = notice
-    } else if !snap.enabled {
+    if !snap.enabled {
       footerStatusLabel.stringValue = "已暂停"
     } else if snap.mode.usesSendInterceptor && !isTapActiveProvider() {
       footerStatusLabel.stringValue = "空框预填回退 · \(snap.conversations.count) 个会话"
@@ -530,7 +533,6 @@ final class McpPreregisterTabView: NSView {
 
   @objc private func toggleGlobalEnabled() {
     store.setEnabled(enabledSwitch.state == .on)
-    noticeText = nil
     onChange()
     reloadUI()
   }
@@ -543,7 +545,6 @@ final class McpPreregisterTabView: NSView {
     default: mode = .prefill
     }
     store.setMode(mode)
-    noticeText = nil
     onChange()
     reloadUI()
   }
@@ -551,7 +552,6 @@ final class McpPreregisterTabView: NSView {
   @objc private func toggleMcpRow(_ sender: NSButton) {
     guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
     store.setMcpEnabled(name: name, enabled: sender.state == .on)
-    noticeText = nil
     onChange()
     reloadUI()
   }
@@ -559,7 +559,7 @@ final class McpPreregisterTabView: NSView {
   @objc private func deleteCustomRow(_ sender: NSButton) {
     guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
     store.removeMcp(name: name)
-    noticeText = "已删除 \(name)"
+    onBanner(PanelBannerMessage(level: .success, text: "已删除 \(name)", action: nil, autoDismissSeconds: 3.5))
     onChange()
     reloadUI()
   }
@@ -569,15 +569,28 @@ final class McpPreregisterTabView: NSView {
     guard !cleaned.isEmpty else { return }
     store.addOrEnableMcp(name: cleaned)
     customNameField.stringValue = ""
-    noticeText = "已添加 \(cleaned)"
+    onBanner(PanelBannerMessage(level: .success, text: "已添加 \(cleaned)", action: nil, autoDismissSeconds: 3.5))
     onChange()
     reloadUI()
   }
 
   @objc private func scanRemoteMcps() {
     guard !isScanningRemote else { return }
+    guard AXIsProcessTrusted() else {
+      onBanner(PanelBannerMessage(level: .warning, text: "需要辅助功能权限才能扫描远端 MCP", action: .requestAccessibility))
+      return
+    }
+    let geminiState = geminiStateProvider()
+    if !geminiState.isReady {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: geminiState.blockingMessage ?? "Gemini 桌面端未运行",
+        action: geminiState.actionTitle != nil ? .openGemini : nil
+      ))
+      return
+    }
     isScanningRemote = true
-    noticeText = "正在扫描远端 MCP…"
+    onBanner(PanelBannerMessage(level: .info, text: "正在扫描远端 MCP…", action: nil))
     reloadUI()
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -585,7 +598,12 @@ final class McpPreregisterTabView: NSView {
       DispatchQueue.main.async {
         guard let self = self else { return }
         self.isScanningRemote = false
-        self.noticeText = result.ok ? result.message : "扫描失败：\(result.message)"
+        if result.ok {
+          self.onBanner(PanelBannerMessage(level: .success, text: result.message, action: nil, autoDismissSeconds: 4.0))
+        } else {
+          let action: PanelBannerAction? = !self.geminiStateProvider().isReady ? .openGemini : nil
+          self.onBanner(PanelBannerMessage(level: .error, text: "扫描失败：\(result.message)", action: action))
+        }
         self.onChange()
         self.reloadUI()
         self.onRequestBringToFront()
