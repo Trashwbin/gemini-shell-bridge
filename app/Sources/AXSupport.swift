@@ -1348,6 +1348,23 @@ enum AXSupport {
     return (nil, rows.count)
   }
 
+  /// Estimate visible-to-total height ratio from the sidebar vertical scrollbar's thumb (`AXValueIndicator`).
+  static func sidebarScrollBarThumbRatio(in window: AXUIElement) -> Double? {
+    guard let bar = findSidebarVerticalScrollBar(in: window),
+          let barFrame = axFrame(bar), barFrame.height > 10 else {
+      return nil
+    }
+    for child in axChildren(bar) {
+      if axRole(child) == "AXValueIndicator", let thumbFrame = axFrame(child), thumbFrame.height > 0 {
+        let ratio = Double(thumbFrame.height / barFrame.height)
+        if ratio.isFinite && ratio > 0.01 && ratio < 0.99 {
+          return ratio
+        }
+      }
+    }
+    return nil
+  }
+
   /// Read total row count reported by the sidebar AXOutline (if available).
   static func sidebarOutlineRowCount(in window: AXUIElement) -> Int? {
     guard let outline = findOutlineShallow(in: window) else { return nil }

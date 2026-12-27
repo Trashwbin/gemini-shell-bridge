@@ -57,6 +57,8 @@ final class ApproverEngine {
   private var lastManualSidebarScrollAt = Date.distantPast
   private var lastSidebarAutoRestAt = Date.distantPast
   private var cachedSidebarNavRowsToSkip: Int = 8
+  private var cachedOptimalSidebarScroll: Double? = nil
+  private var pinnedCrowdsTop: Bool = false
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
   private var pendingHintReload = false
@@ -1036,12 +1038,18 @@ final class ApproverEngine {
     )
   }
 
-  /// Maintain the sidebar's optimal resting scroll position ("全部" / first conversation docked at top,
-  /// skipping the 8-row top nav block) so background sweeps see ~2x more conversations with zero scrolling.
-  /// Strictly yields to manual scrolling and cursor hover in the sidebar (25s foreground / 8s background cooldown).
+  /// Strategy B smart sidebar resting position:
+  /// - When pinned chats crowd the top viewport (`allVisiblePinned`), quietly rest at `"全部"` top
+  ///   (skipping the 8-row top nav block) so ~2x more conversations stay visible with zero scrolling.
+  /// - When pinned chats are few, keep the top nav items visible and only return to `0.0` if the
+  ///   user scrolled deep into history (`curScroll > 0.25`).
+  /// - Does NOT depend on `AXRowCount` (which SwiftUI AXOutline leaves nil); estimates via thumb
+  ///   ratio / empirical nudge calibration and caches the exact scroll value.
+  /// - Strictly yields to manual scrolling and cursor hover (25s foreground / 8s background cooldown).
   @discardableResult
   private func maintainOptimalSidebarRestingPosition(
     window: AXUIElement,
+    sidebarSnap: SidebarAttentionSnapshot,
     now: Date,
     geminiInForeground: Bool
   ) -> Bool {
@@ -1067,11 +1075,18 @@ final class ApproverEngine {
     } else {
       lastKnownSidebarScroll = curScroll
     }
+    if curScroll <= 0.02 {
+      pinnedCrowdsTop = sidebarSnap.allVisiblePinned
+    } else if sidebarSnap.allVisiblePinned && curScroll <= 0.20 {
+      pinnedCrowdsTop = true
+    }
+    let crowdsTop = pinnedCrowdsTop
     var navRowsToSkip = cachedSidebarNavRowsToSkip
+    let cachedTarget = cachedOptimalSidebarScroll
     stateLock.unlock()
 
     // Auto-calibrate how many nav rows sit above "全部" whenever the sidebar is near the top.
-    if curScroll <= 0.015 {
+    if curScroll <= 0.02 {
       let (firstConvIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
       if let idx = firstConvIdx, idx >= 2 {
         let calibrated = min(12, max(0, idx - 1))
@@ -1082,19 +1097,6 @@ final class ApproverEngine {
       }
     }
 
-    guard navRowsToSkip > 0,
-          let outline = AXSupport.findOutlineShallow(in: window) else {
-      return false
-    }
-    let visCount = max(1, AXSupport.axVisibleRows(outline).count)
-    guard let totalRows = AXSupport.sidebarOutlineRowCount(in: window),
-          totalRows > visCount + 1 else {
-      return false
-    }
-
-    let targetScroll = min(0.35, max(0.0, Double(navRowsToSkip) / Double(totalRows - visCount)))
-    guard abs(curScroll - targetScroll) > 0.018 else { return false }
-
     let idleCooldown: TimeInterval = geminiInForeground ? 25.0 : 8.0
     stateLock.lock()
     let sinceManual = now.timeIntervalSince(lastManualSidebarScrollAt)
@@ -1102,20 +1104,75 @@ final class ApproverEngine {
     stateLock.unlock()
     guard sinceManual >= idleCooldown, sinceLastRest >= 4.0 else { return false }
 
-    if AXSupport.setSidebarVerticalScrollValue(targetScroll, in: window) {
-      usleep(50_000)
-      let actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? targetScroll
-      stateLock.lock()
-      lastSidebarAutoRestAt = now
-      lastKnownSidebarScroll = actual
-      stateLock.unlock()
-      fputs(
-        "[\(ts())] [bg-sidebar] auto-rested to conversation top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) skipNav=\(navRowsToSkip) fg=\(geminiInForeground))\n",
-        stderr
-      )
-      return true
+    // Case 1: Pinned rows do NOT crowd the top — keep top nav visible; only return from deep history.
+    if !crowdsTop {
+      guard curScroll > 0.25 else { return false }
+      if AXSupport.setSidebarVerticalScrollValue(0.0, in: window) {
+        usleep(50_000)
+        let actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? 0.0
+        stateLock.lock()
+        lastSidebarAutoRestAt = now
+        lastKnownSidebarScroll = actual
+        stateLock.unlock()
+        fputs(
+          "[\(ts())] [bg-sidebar] auto-rested from deep history to top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) fg=\(geminiInForeground))\n",
+          stderr
+        )
+        return true
+      }
+      return false
     }
-    return false
+
+    // Case 2: Pinned rows crowd the top — dock `"全部"` / first conversation at top of sidebar.
+    guard navRowsToSkip > 0,
+          let outline = AXSupport.findOutlineShallow(in: window) else {
+      return false
+    }
+    let visCount = max(1, AXSupport.axVisibleRows(outline).count)
+
+    var targetScroll: Double
+    if let cached = cachedTarget, cached > 0.015, cached <= 0.35 {
+      targetScroll = cached
+    } else {
+      let estimatedTotal: Double
+      if let exactTotal = AXSupport.sidebarOutlineRowCount(in: window), exactTotal > visCount + 1 {
+        estimatedTotal = Double(exactTotal)
+      } else if let thumbRatio = AXSupport.sidebarScrollBarThumbRatio(in: window), thumbRatio < 0.95 {
+        estimatedTotal = max(Double(visCount + 2), Double(visCount) / thumbRatio)
+      } else {
+        estimatedTotal = Double(max(visCount * 3, 45))
+      }
+      targetScroll = min(0.35, max(0.03, Double(navRowsToSkip) / max(1.0, estimatedTotal - Double(visCount))))
+    }
+
+    guard abs(curScroll - targetScroll) > 0.018 else { return false }
+
+    guard AXSupport.setSidebarVerticalScrollValue(targetScroll, in: window) else { return false }
+    usleep(55_000)
+
+    // If not yet calibrated (or if nav rows are still showing at top), nudge cleanly until firstConvIdx <= 1.
+    var actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? targetScroll
+    if cachedTarget == nil {
+      for _ in 0..<3 {
+        let (firstIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
+        guard let idx = firstIdx, idx >= 2 else { break }
+        let nudged = min(0.35, actual + 0.03)
+        guard nudged > actual + 0.002, AXSupport.setSidebarVerticalScrollValue(nudged, in: window) else { break }
+        usleep(50_000)
+        actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? nudged
+      }
+    }
+
+    stateLock.lock()
+    lastSidebarAutoRestAt = now
+    lastKnownSidebarScroll = actual
+    cachedOptimalSidebarScroll = actual
+    stateLock.unlock()
+    fputs(
+      "[\(ts())] [bg-sidebar] auto-rested to conversation top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) skipNav=\(navRowsToSkip) fg=\(geminiInForeground))\n",
+      stderr
+    )
+    return true
   }
 
   /// Background millisecond-level sweep with single-conversation parking & edge-triggered unpark.
@@ -1199,7 +1256,7 @@ final class ApproverEngine {
     // Quietly settle the visible sidebar to the optimal conversation-list top ("全部" docked at top)
     // once manual scroll/hover cooldown expires, then re-inspect so newly revealed badges are caught immediately.
     if !didTempExpandSidebar && eligible.isEmpty {
-      if maintainOptimalSidebarRestingPosition(window: window, now: now, geminiInForeground: geminiInForeground) {
+      if maintainOptimalSidebarRestingPosition(window: window, sidebarSnap: sidebarSnap, now: now, geminiInForeground: geminiInForeground) {
         sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
         eligible = filterEligibleAttentionCandidates(
           sidebarSnap.attentionItems,
