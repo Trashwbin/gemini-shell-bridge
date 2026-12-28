@@ -726,9 +726,14 @@ final class TakeoverOverlayController {
   private var globalClickMonitor: Any?
   private var localClickMonitor: Any?
   private var renderTimer: Timer?
+  private var renderTimerInterval: TimeInterval = 0
   private var workspaceTokens: [NSObjectProtocol] = []
   private var distObserver: NSObjectProtocol?
   private var started = false
+
+  private let waiterCheckQueue = DispatchQueue(label: "com.gemini-shell-bridge.waiter-check", qos: .utility)
+  private var waiterCheckInFlight = false
+  private var cachedHasOtherWaiters = false
 
   private var sustainedActive = false
   private var pulseUntil: CFTimeInterval = 0
@@ -1306,17 +1311,26 @@ final class TakeoverOverlayController {
     }
   }
 
+  private func setRenderTimerIntervalOnMain(_ interval: TimeInterval) {
+    if renderTimer != nil && abs(renderTimerInterval - interval) < 0.001 {
+      return
+    }
+    renderTimer?.invalidate()
+    renderTimerInterval = interval
+    let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+      self?.renderTickOnMain()
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    renderTimer = timer
+  }
+
   private func ensureRenderLoopOnMain() {
     guard isEnabled else { return }
     guard ensurePanelOnMain() != nil else { return }
     if renderTimer == nil {
       lastTickTime = CACurrentMediaTime()
       lastFrameSyncTime = 0
-      let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-        self?.renderTickOnMain()
-      }
-      RunLoop.main.add(timer, forMode: .common)
-      renderTimer = timer
+      setRenderTimerIntervalOnMain(1.0 / 60.0)
     }
     renderTickOnMain()
   }
@@ -1324,6 +1338,8 @@ final class TakeoverOverlayController {
   private func stopRenderAndHide() {
     renderTimer?.invalidate()
     renderTimer = nil
+    renderTimerInterval = 0
+    cachedHasOtherWaiters = false
     masterAlpha = 0
     scrimLevel = 0
     sustainedActive = false
@@ -1455,13 +1471,29 @@ final class TakeoverOverlayController {
 
     // If another task is waiting in the FIFO queue right after a release, keep the overlay
     // steady (up to graceCapUntil) until the next holder acquires and swaps the notch title.
+    // Check queue waiters asynchronously on a utility queue so the main RunLoop never blocks on disk I/O.
     if !sustainedActive && now >= idleGraceUntil && now < graceCapUntil && masterAlpha >= 0.08 {
-      if (now - lastWaiterCheckTime) >= 0.10 {
+      if cachedHasOtherWaiters {
+        idleGraceUntil = min(graceCapUntil, now + 0.22)
+      }
+      if (now - lastWaiterCheckTime) >= 0.10 && !waiterCheckInFlight {
         lastWaiterCheckTime = now
-        if UiAutomationLock.shared.hasOtherWaiters() {
-          idleGraceUntil = min(graceCapUntil, now + 0.22)
-        } else {
-          graceCapUntil = 0
+        waiterCheckInFlight = true
+        waiterCheckQueue.async { [weak self] in
+          let hasWaiters = UiAutomationLock.shared.hasOtherWaiters()
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.waiterCheckInFlight = false
+            self.cachedHasOtherWaiters = hasWaiters
+            if hasWaiters {
+              let t = CACurrentMediaTime()
+              if !self.sustainedActive && t < self.graceCapUntil {
+                self.idleGraceUntil = min(self.graceCapUntil, t + 0.22)
+              }
+            } else {
+              self.graceCapUntil = 0
+            }
+          }
         }
       }
     }
@@ -1489,7 +1521,8 @@ final class TakeoverOverlayController {
           isCurrentlyVisible = false
           panel?.orderOut(nil)
         }
-        let syncInterval: CFTimeInterval = isAttentionDrawerExpanded ? 0.032 : 0.10
+        let syncInterval: CFTimeInterval = isAttentionDrawerExpanded ? 0.04 : 0.10
+        setRenderTimerIntervalOnMain(syncInterval)
         var needsReorder = false
         if (now - lastFrameSyncTime) >= syncInterval || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
           lastFrameSyncTime = now
@@ -1525,7 +1558,8 @@ final class TakeoverOverlayController {
       return
     }
 
-    // Takeover animation active: collapse drawer so it never overlaps takeover.
+    // Takeover animation active: restore 60fps timer and collapse drawer so it never overlaps takeover.
+    setRenderTimerIntervalOnMain(1.0 / 60.0)
     if isAttentionModeVisible || isAttentionDrawerExpanded {
       isAttentionModeVisible = false
       collapseAttentionDrawerOnMain()

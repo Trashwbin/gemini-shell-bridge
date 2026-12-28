@@ -1883,6 +1883,91 @@ def _find_jsonc_object_span(text: str, key: str, start: int = 0, end: int | None
     return None
 
 
+def _find_jsonc_root_object_bounds(text: str) -> tuple[int, int] | None:
+    """Locate the top-level `{ ... }` bounds in JSONC while ignoring comments and strings."""
+    i = 0
+    n = len(text)
+    depth = 0
+    root_open = -1
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                root_open = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and root_open >= 0:
+                return root_open, i
+            if depth < 0:
+                return None
+        i += 1
+    return None
+
+
+def _last_jsonc_token_end(text: str, start: int, end: int) -> int:
+    """Return index right after the last non-whitespace, non-comment token in `text[start:end]`."""
+    i = start
+    last_end = start
+    in_str = False
+    escaped = False
+    while i < end:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            last_end = i
+            continue
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < end and text[i + 1] == "/":
+            i += 2
+            while i < end and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < end and text[i + 1] == "*":
+            i += 2
+            while i + 1 < end and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+        i += 1
+        last_end = i
+    return last_end
+
+
 def _update_opencode_jsonc_config(
     path: Path,
     *,
@@ -1928,10 +2013,10 @@ def _update_opencode_jsonc_config(
         return True, f"registered gsb-agent in {path}"
 
     # Comment-preserving splice inside the target JSONC object.
-    root_open = existing.find("{")
-    root_close = existing.rfind("}")
-    if root_open < 0 or root_close <= root_open:
+    root_bounds = _find_jsonc_root_object_bounds(existing)
+    if not root_bounds:
         return False, f"refused to modify malformed JSONC at {path}"
+    root_open, root_close = root_bounds
 
     mcp_span = _find_jsonc_object_span(existing, "mcp", root_open, root_close + 1)
     target_span = mcp_span
@@ -1992,22 +2077,29 @@ def _update_opencode_jsonc_config(
         if key_span:
             updated = existing[: key_span[0]] + formatted_prop.lstrip() + existing[key_span[2] + 1 :]
         else:
-            # Insert before closing brace of target_span.
+            # Insert before closing brace of target_span (splice comma before trailing comments).
             close_pos = target_span[2]
             inner = existing[target_span[1] + 1 : close_pos]
             has_other = bool(_strip_jsonc(inner).strip())
-            prefix = existing[:close_pos].rstrip()
-            needs_comma = has_other and not prefix.endswith(",")
             closing_indent = "    " if uses_v2_servers else "  "
-            sep = ",\n" if needs_comma else "\n"
-            updated = prefix + sep + formatted_prop + "\n" + closing_indent + existing[close_pos:]
+            if has_other:
+                tok_end = _last_jsonc_token_end(existing, target_span[1] + 1, close_pos)
+                needs_comma = tok_end > target_span[1] + 1 and existing[tok_end - 1] != ","
+                before = existing[:tok_end] + ("," if needs_comma else "") + existing[tok_end:close_pos].rstrip()
+            else:
+                before = existing[:close_pos].rstrip()
+            updated = before + "\n" + formatted_prop + "\n" + closing_indent + existing[close_pos:]
     else:
-        # No top-level `mcp` block yet -> append inside root object.
-        prefix = existing[:root_close].rstrip()
+        # No top-level `mcp` block yet -> append inside root object (splice comma before trailing comments).
         has_other = bool(_strip_jsonc(existing[root_open + 1 : root_close]).strip())
-        sep = ",\n" if (has_other and not prefix.endswith(",")) else "\n"
+        if has_other:
+            tok_end = _last_jsonc_token_end(existing, root_open + 1, root_close)
+            needs_comma = tok_end > root_open + 1 and existing[tok_end - 1] != ","
+            before = existing[:tok_end] + ("," if needs_comma else "") + existing[tok_end:root_close].rstrip()
+        else:
+            before = existing[:root_close].rstrip()
         mcp_block = f'  "mcp": {{\n{formatted_prop}\n  }}'
-        updated = prefix + sep + mcp_block + "\n" + existing[root_close:]
+        updated = before + "\n" + mcp_block + "\n" + existing[root_close:]
 
     try:
         _parse_jsonc(updated)
@@ -2098,7 +2190,7 @@ def _update_dsh_cordis_patch(
         _write_private_text_atomic(path, cleaned)
         return True, f"removed mcp-gsb-agent from {path}"
 
-    escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
+    quoted_cmd = json.dumps(command, ensure_ascii=False)
     block = (
         "# >>> gsb-agent >>>\n"
         "- insert:\n"
@@ -2107,12 +2199,12 @@ def _update_dsh_cordis_patch(
         "      config:\n"
         "        serverName: gsb-agent\n"
         "        transport: stdio\n"
-        f'        command: "{escaped_cmd}"\n'
+        f"        command: {quoted_cmd}\n"
         '        args: ["agent", "mcp"]\n'
         "# <<< gsb-agent <<<\n"
     )
     if _DSH_SENTINEL_RE.search(existing):
-        updated = _DSH_SENTINEL_RE.sub(block, existing, count=1)
+        updated = _DSH_SENTINEL_RE.sub(lambda _: block, existing, count=1)
     else:
         non_comment_lines = [
             ln.strip() for ln in existing.splitlines() if ln.strip() and not ln.strip().startswith("#")
@@ -2143,11 +2235,17 @@ def _resolve_trae_config_path(home: Path) -> Path:
     app_support = home / "Library" / "Application Support"
     trae_intl = app_support / "Trae"
     trae_cn = app_support / "Trae CN"
+    intl_cfg = trae_intl / "User" / "mcp.json"
+    cn_cfg = trae_cn / "User" / "mcp.json"
+    if intl_cfg.is_file():
+        return intl_cfg
+    if cn_cfg.is_file():
+        return cn_cfg
     if trae_intl.exists():
-        return trae_intl / "User" / "mcp.json"
+        return intl_cfg
     if trae_cn.exists():
-        return trae_cn / "User" / "mcp.json"
-    return trae_intl / "User" / "mcp.json"
+        return cn_cfg
+    return intl_cfg
 
 
 def _spec_detected(spec: dict[str, Any]) -> bool:

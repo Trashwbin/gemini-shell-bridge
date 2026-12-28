@@ -366,6 +366,15 @@ final class SubagentTabView: NSView {
     autoGcSwitch.isEnabled = !isWorking && hasSnap
     idlePopup.isEnabled = !isWorking && hasSnap && gcOn
     idleLabel.textColor = gcOn ? .labelColor : .tertiaryLabelColor
+    for view in harnessListStack.arrangedSubviews {
+      if let row = view as? NSStackView {
+        for sub in row.arrangedSubviews {
+          if let btn = sub as? NSButton {
+            btn.isEnabled = !isWorking
+          }
+        }
+      }
+    }
   }
 
   private func renderSnapshot(_ snap: SubagentSnapshot) {
@@ -479,7 +488,7 @@ final class SubagentTabView: NSView {
     if let snap = snapshot {
       renderSnapshot(snap)
     }
-    if isHarnessesExpanded {
+    if isHarnessesExpanded && !isWorking {
       fetchSnapshot()
     }
   }

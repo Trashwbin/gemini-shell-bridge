@@ -195,7 +195,12 @@ final class UiAutomationLock {
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     self.lockFilePath = dir + "/ui-automation.lock"
     self.queueDirPath = dir + "/ui-automation-queue"
-    try? FileManager.default.createDirectory(atPath: self.queueDirPath, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(
+      atPath: self.queueDirPath,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.queueDirPath)
   }
 
   private func nextTicketName() -> String {
@@ -203,21 +208,23 @@ final class UiAutomationLock {
     ticketSeq &+= 1
     let seq = ticketSeq
     lock.unlock()
-    let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
-    return String(format: "%013llu-%06d-%06llu.ticket", nowMs, getpid(), seq)
+    let nowNs = clock_gettime_nsec_np(CLOCK_REALTIME)
+    return String(format: "%019llu-%06d-%06llu.ticket", nowNs, getpid(), seq)
   }
 
-  private func isTicketAlive(_ filename: String, nowMs: UInt64) -> Bool {
+  private func isTicketAlive(_ filename: String, nowNs: UInt64) -> Bool {
     guard filename.hasSuffix(".ticket") else { return false }
     let base = String(filename.dropLast(".ticket".count))
     let parts = base.split(separator: "-")
     guard parts.count >= 2,
-          let tsMs = UInt64(parts[0]),
+          let tsVal = UInt64(parts[0]),
           let pidVal = Int32(parts[1]) else {
       return false
     }
+    // Support both nanosecond (19-digit) and legacy millisecond (13-digit) ticket timestamps.
+    let tsNs = tsVal > 1_000_000_000_000_000 ? tsVal : tsVal &* 1_000_000
     // Prune stale tickets older than 180s or belonging to dead processes so crashes never deadlock the queue.
-    if nowMs > tsMs && (nowMs - tsMs) > 180_000 {
+    if nowNs > tsNs && (nowNs - tsNs) > 180_000_000_000 {
       return false
     }
     if pidVal > 1 && kill(pidVal, 0) != 0 && errno == ESRCH {
@@ -231,10 +238,10 @@ final class UiAutomationLock {
     guard let entries = try? fm.contentsOfDirectory(atPath: queueDirPath), !entries.isEmpty else {
       return []
     }
-    let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+    let nowNs = clock_gettime_nsec_np(CLOCK_REALTIME)
     var alive: [String] = []
     for name in entries where name.hasSuffix(".ticket") {
-      if isTicketAlive(name, nowMs: nowMs) {
+      if isTicketAlive(name, nowNs: nowNs) {
         alive.append(name)
       } else {
         try? fm.removeItem(atPath: queueDirPath + "/" + name)
@@ -286,7 +293,7 @@ final class UiAutomationLock {
       if myTurn {
         lock.lock()
         if localHolders == 0 {
-          let fd = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+          let fd = open(lockFilePath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
           if fd >= 0 {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
               heldFd = fd
@@ -359,7 +366,7 @@ final class UiAutomationLock {
     }
     lock.unlock()
 
-    let fd = open(lockFilePath, O_RDONLY)
+    let fd = open(lockFilePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     if fd < 0 { return false }
     defer { close(fd) }
     if flock(fd, LOCK_EX | LOCK_NB) == 0 {

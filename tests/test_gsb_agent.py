@@ -470,7 +470,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             return {"ok": True, "conv_id": "sidebar.conversation.c_mon1", "status": "deleted", "message": "deleted"}
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc = agent_runner.run_monitor("t_mon_ok")
         self.assertEqual(rc, 0)
         self.assertEqual(calls, ["agent-delete"])
@@ -503,7 +503,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         )
         calls.clear()
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc2 = agent_runner.run_monitor("t_mon_to")
         self.assertEqual(rc2, 0)
         self.assertEqual(calls, ["agent-stop", "agent-delete"])
@@ -715,7 +715,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
 
             t_before = time.time()
             with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-                 mock.patch("os.path.isfile", return_value=False):
+                 mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
                 rc = agent_runner.run_monitor(tid)
             t_after = time.time()
             self.assertEqual(rc, 0)
@@ -739,7 +739,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             return {"ok": True, "status": "deleted", "message": "deleted"}
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax_off), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc_off = agent_runner.run_monitor("t_idle_off")
         self.assertEqual(rc_off, 0)
         self.assertEqual(len(seen_off), 1)
@@ -799,7 +799,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
 
         # 1. _monitor must skip after_done deletion for adopted conversation.
         with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax, \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc = agent_runner.run_monitor("t_ad_mon")
         self.assertEqual(rc, 0)
         mock_ax.assert_not_called()
@@ -1335,6 +1335,88 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         m_spawn.assert_called_once()
         out = json.loads(buf.getvalue())
         self.assertEqual(out["task_id"], "20261228-190000-abcd")
+
+
+    def test_opencode_jsonc_braces_in_comments_and_trailing_line_comment(self) -> None:
+        fake_home = self.root / "home_jsonc_edge"
+        oc_dir = fake_home / ".config" / "opencode"
+        oc_dir.mkdir(parents=True)
+        oc_file = oc_dir / "opencode.jsonc"
+        # Leading/trailing comments with braces + trailing // comment on last entry without comma.
+        oc_file.write_text(
+            "// leading comment with { fake } braces\n"
+            "{\n"
+            '  "mcp": {\n'
+            '    "existing": { "type": "local", "command": ["echo", "hi"] } // trailing comment\n'
+            "  }\n"
+            "}\n"
+            "// trailing comment with } brace\n",
+            encoding="utf-8",
+        )
+        res = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"], msg=res)
+        updated = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// leading comment with { fake } braces", updated)
+        self.assertIn("// trailing comment", updated)
+        self.assertIn("// trailing comment with } brace", updated)
+        parsed = agent_runner._parse_jsonc(updated)
+        self.assertIn("existing", parsed["mcp"])
+        self.assertIn("gsb-agent", parsed["mcp"])
+
+        # Also test root-level insertion (no `mcp` block yet) with trailing // comment on last root property.
+        oc_file.write_text(
+            "/* { header } */\n"
+            "{\n"
+            '  "theme": "dark" // root comment\n'
+            "}\n"
+            "/* } footer */\n",
+            encoding="utf-8",
+        )
+        res2 = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res2["ok"], msg=res2)
+        parsed2 = agent_runner._parse_jsonc(oc_file.read_text(encoding="utf-8"))
+        self.assertEqual(parsed2["theme"], "dark")
+        self.assertIn("gsb-agent", parsed2["mcp"])
+
+    def test_dsh_cordis_patch_backslash_backref_and_trae_cn_preference(self) -> None:
+        fake_home = self.root / "home_dsh_edge"
+        (fake_home / ".dsh").mkdir(parents=True)
+        dsh_patch = fake_home / ".dsh" / "cordis.patch.yml"
+        cmd_with_backrefs = r'/tmp/a\1\g<0>"b/gsb'
+        res1 = agent_runner.setup_harnesses(
+            clients=["dsh"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command=cmd_with_backrefs,
+        )
+        self.assertTrue(res1["ok"])
+        # Re-update existing sentinel block (exercises re.sub replacement path with backrefs).
+        res2 = agent_runner.setup_harnesses(
+            clients=["dsh"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command=cmd_with_backrefs,
+        )
+        self.assertTrue(res2["ok"])
+        text = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn(f"command: {json.dumps(cmd_with_backrefs, ensure_ascii=False)}", text)
+
+        # When both Trae and Trae CN directories exist, prefer the one with existing User/mcp.json.
+        (fake_home / "Library" / "Application Support" / "Trae").mkdir(parents=True)
+        cn_cfg = fake_home / "Library" / "Application Support" / "Trae CN" / "User" / "mcp.json"
+        cn_cfg.parent.mkdir(parents=True)
+        cn_cfg.write_text('{"mcpServers": {}}', encoding="utf-8")
+        self.assertEqual(agent_runner._resolve_trae_config_path(fake_home), cn_cfg)
 
 
 if __name__ == "__main__":

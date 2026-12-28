@@ -12,7 +12,7 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 | **SwiftData Injection** (`registrar.py`) | Eliminates manual UI configuration | Automatically registers `Gemini Shell Bridge` with Full Access for files and network |
 | **On-Demand Auto-Approver & Menu Bar Assistant** (Accessibility API + `NSStatusBar`) | Every tool call requires clicking Allow manually; no quick toggle | Menu bar icon lets you toggle auto-prefill, auto-approval, and remote MCP anytime; stays available for remote MCP even before Accessibility is granted, with 1-click native permission prompt |
 | **Dynamic Island Attention Notch & Metal Takeover Overlay** (`HumanAttentionDrawer` + Metal) | Background questions or manual confirmations are easy to miss; automated actions lack visual feedback | Zero-GPU amber notch docks to Gemini's top edge when a background chat needs human input, with an expandable jump-to-chat drawer; automatically yields to the 60fps Metal border overlay during active automation |
-| **Smart Sidebar & 4-Tab Session Management** (Strategy B auto-rest + `gsb panel`) | Pinned chats hide new threads, collapsed sidebars miss mobile tasks, and bulk chat cleanup is tedious | Quietly docks "All" to the top after manual-scroll cooldown when pinned chats crowd the viewport; silent background sync; temporarily expands hidden sidebars on background remote hints; 4-Tab panel adds full scan, search, jump, and protected batch delete |
+| **Smart Sidebar & 5-Tab Preferences Panel** (Strategy B auto-rest + `gsb panel`) | Pinned chats hide new threads, collapsed sidebars miss mobile tasks, and bulk chat cleanup is tedious | Quietly docks "All" to the top after manual-scroll cooldown when pinned chats crowd the viewport; silent background sync; temporarily expands hidden sidebars on background remote hints; 5-Tab panel adds full scan, search, jump, protected batch delete, and Subagent harness management |
 | **Remote HTTP MCP** (`bridge_http.py` + Cloudflare Tunnel) | Cloud clients like Gemini Web cannot connect to local stdio MCP | Exposes `Gemini Shell Bridge Remote` over `/<256-bit-secret>/mcp` via outbound `cloudflared`, sharing the exact same host `TerminalManager` and session pool |
 | **`/tmp` Dual-Write Fallback** (`stdin` + `returnFiles`) | MCP host drops returned `image` blocks and truncates large outputs | Stages images, PDFs, and binary/large outputs under `/tmp/gemini-shell-bridge-<uid>/media/` for direct inspection via `view_file` |
 
@@ -33,7 +33,7 @@ gsb                                           # Safe mode (unsandboxed shell + m
 gsb --dangerously-skip-permissions            # Full-access mode (auto-approve all MCP tool calls)
 gsb --full-disk-access                        # Require macOS Full Disk Access before launch (for Desktop/Documents/Mail)
 gsb new [--dangerously-skip-permissions]      # Open an additional Gemini window without restarting existing ones
-gsb panel                                     # Open the native 4-Tab Preferences panel (General / MCP Pre-registration / Remote Terminal / Session Management)
+gsb panel                                     # Open the native 5-Tab Preferences panel (General / MCP Pre-registration / Remote Terminal / Session Management / Subagent)
 gsb preregister [status|add|remove|toggle|mode|bump|clear]  # Manage automatic per-conversation MCP pre-registration
 gsb remote                                    # Start remote HTTP MCP in background (Quick Tunnel + pbcopy)
 gsb status                                    # Show compact local, connector, and remote MCP status
@@ -99,16 +99,16 @@ Running `gsb` keeps the **Gemini Shell Bridge** icon available in the macOS menu
 - **Auto-prefill & auto-approval**: when Accessibility is not yet granted, the menu top shows an Accessibility authorization item that clears any stale signature entry and pops up a floating drag-card; drag the app icon straight into the Accessibility list to enable it and auto-dismiss the card. Once trusted, toggle `@Gemini Shell Bridge` auto-prefill and consent card auto-approval anytime.
 - **Dynamic Island human-attention notch & drawer**: when a background conversation asks a question or requires manual confirmation, a zero-GPU amber capsule docks to the top center of Gemini's window; click to expand the drawer, jump straight to that chat, or dismiss it. Automatically yields to the 60fps Metal takeover border while GSB is actively operating Gemini.
 - **Smart sidebar & silent background approval**: background cloud sync runs silently without flashing borders; when pinned chats crowd the top viewport, the sidebar quietly docks the conversation list to the top after manual-scroll/hover cooldown (25s foreground / 8s background) to reveal ~2x more chats; if you keep the sidebar collapsed, incoming mobile/remote hints while Gemini is in the background trigger a silent temporary expand-approve-collapse pass.
-- **Session Management (4-Tab Preferences panel)**: open `gsb panel` and switch to **Session Management** to scan the full sidebar, search/filter chats, spot pinned and GSB subagent badges, jump straight to any conversation, or run safe batch deletion with automatic protection for pinned and active chats.
+- **Session Management & Subagent (5-Tab Preferences panel)**: open `gsb panel` and switch to **Session Management** to scan the full sidebar, search/filter chats, spot pinned and GSB subagent badges, jump straight to any conversation, or run safe batch deletion with automatic protection for pinned and active chats; use the **Subagent** tab to connect external AI harnesses and configure anti-disturbance background GC.
 
 ## `gsb agent` Native Subagent Engine
 
-Turn your logged-in local Gemini Mac App into an async-first background subagent engine for Antigravity, Claude Code, Codex, Cursor, or shell scripts via `gsb agent` CLI, `gsb-agent` stdio MCP, and the thin `gsb-agent` Skill:
+Turn your logged-in local Gemini Mac App into an async-first background subagent engine for Antigravity, Claude Code, Codex, OpenCode, Cursor, ZCode, DeepSeek Harness, or shell scripts via `gsb agent` CLI, `gsb-agent` stdio MCP, and the thin `gsb-agent` Skill:
 
 ```sh
-gsb agent setup                                  # Auto-detect and register gsb-agent MCP & Skill (auto-links gsb CLI if missing)
+gsb agent setup [--status|--snippet]             # Auto-detect and register gsb-agent MCP & Skill (or inspect status / print universal JSON snippet)
 gsb agent config                                 # View or update default cleanup policy, model, timeout, and auto-GC
-gsb agent run "Review recent diff" --dir . --cleanup after_done
+gsb agent run "Review recent diff" --dir . --cleanup after_done  # Also supports `gsb agent spawn` alias
 gsb agent status [task_id]                       # Instant status & inline result (<=24 KB)
 gsb agent send <task_id> "Check edge cases too"  # Async follow-up in the same conversation
 gsb agent close <task_id>                        # Stop and delete temporary sidebar conversation

@@ -1084,7 +1084,7 @@ private final class RemoteMcpTabView: NSView {
 
 }
 
-// MARK: - Custom 3-Equal-Segment Liquid Glass Tab Bar (No Icons, Smooth Sliding Pill)
+// MARK: - Custom Equal-Segment Liquid Glass Tab Bar (No Icons, Smooth Sliding Pill)
 
 private final class LiquidGlassTabBar: NSView {
   private let titles: [String]

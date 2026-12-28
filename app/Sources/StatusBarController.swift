@@ -22,7 +22,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
   private var fdaWatchDeadline: Date?
+  private let fdaKickstartLock = NSLock()
   private var lastFdaHelperKickstartAt: Date = .distantPast
+  private var isKickstartingHelper = false
 
   private let contextMenu = NSMenu()
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
@@ -109,7 +111,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.geminiAppState = AXSupport.checkGeminiAppState()
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     super.init()
-    rotateApproverLogIfNeeded()
+    rotateApproverLogIfNeeded(isStartup: true)
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
     TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
@@ -530,8 +532,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   private func runCliCapture(
     args: [String],
-    timeoutSeconds: TimeInterval = 20.0,
-    extraEnv: [String: String] = [:]
+    timeoutSeconds: TimeInterval = 20.0
   ) -> (exitCode: Int32, output: String) {
     guard let resolved = resolveCliExecutable() else {
       return (-1, "未找到 gsb 命令行入口")
@@ -540,11 +541,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     proc.executableURL = resolved.cli
     proc.arguments = args
     proc.currentDirectoryURL = resolved.cwd
-    var env = buildCliEnvironment()
-    for (k, v) in extraEnv {
-      env[k] = v
-    }
-    proc.environment = env
+    proc.environment = buildCliEnvironment()
 
     let pipe = Pipe()
     proc.standardOutput = pipe
@@ -947,22 +944,52 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     return false
   }
 
-  private func kickstartHelperLaunchAgent() -> Bool {
+  private func tryBeginFdaHelperKickstart(cooldownSeconds: TimeInterval = 12.0) -> Bool {
+    fdaKickstartLock.lock()
+    defer { fdaKickstartLock.unlock() }
+    let now = Date()
+    if isKickstartingHelper || now.timeIntervalSince(lastFdaHelperKickstartAt) < cooldownSeconds {
+      return false
+    }
+    isKickstartingHelper = true
+    lastFdaHelperKickstartAt = now
+    return true
+  }
+
+  private func endFdaHelperKickstart() {
+    fdaKickstartLock.lock()
+    isKickstartingHelper = false
+    fdaKickstartLock.unlock()
+  }
+
+  private func kickstartHelperLaunchAgent(timeoutSeconds: TimeInterval = 5.0) -> Bool {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
     proc.arguments = ["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
+    let doneSem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in doneSem.signal() }
     do {
       try proc.run()
-      proc.waitUntilExit()
+      if doneSem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        if proc.isRunning {
+          proc.terminate()
+          if doneSem.wait(timeout: .now() + 1.5) == .timedOut && proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            _ = doneSem.wait(timeout: .now() + 0.5)
+          }
+        }
+        fputs("[\(ts())] [fda] launchctl kickstart helper timed out after \(Int(timeoutSeconds))s\n", stderr)
+        return false
+      }
       return proc.terminationStatus == 0
     } catch {
       return false
     }
   }
 
-  private func rotateApproverLogIfNeeded(maxBytes: Int64 = 5 * 1024 * 1024, backupCount: Int = 3) {
+  private func rotateApproverLogIfNeeded(maxBytes: Int64 = 5 * 1024 * 1024, backupCount: Int = 3, isStartup: Bool = false) {
     let logPath = logDirURL().appendingPathComponent("approver.log").path
     var errStat = Darwin.stat()
     var fileStat = Darwin.stat()
@@ -983,7 +1010,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     let firstBackup = "\(logPath).1"
     guard Darwin.rename(logPath, firstBackup) == 0 else { return }
-    let newFd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+    let newFd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard newFd >= 0 else { return }
     var outStat = Darwin.stat()
     let stdoutSameFile = (Darwin.fstat(STDOUT_FILENO, &outStat) == 0)
@@ -994,7 +1021,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       _ = Darwin.dup2(newFd, STDOUT_FILENO)
     }
     Darwin.close(newFd)
-    setbuf(stderr, nil)
+    if isStartup {
+      setbuf(stderr, nil)
+    }
     fputs("[\(ts())] [log] rotated approver.log (prev_size=\(errStat.st_size) bytes)\n", stderr)
   }
 
@@ -1228,8 +1257,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     } else {
       watchingFda = false
     }
-    let canKickstartHelper = now.timeIntervalSince(lastFdaHelperKickstartAt) >= 12.0
-
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
@@ -1241,12 +1268,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
       // If helper is still running with fda=false while either (a) user just returned from FDA prompt
       // or (b) this app process itself already has FDA, kickstart helper once so it picks up the grant.
-      if result.helperRunning && result.fullDiskAccess == false && canKickstartHelper {
+      if result.helperRunning && result.fullDiskAccess == false {
         let shouldRefreshHelper = watchingFda || Self.currentProcessHasFullDiskAccess()
-        if shouldRefreshHelper {
-          DispatchQueue.main.async { [weak self] in
-            self?.lastFdaHelperKickstartAt = Date()
-          }
+        if shouldRefreshHelper && self.tryBeginFdaHelperKickstart() {
+          defer { self.endFdaHelperKickstart() }
           fputs("[\(ts())] [fda] helper reports fda=false; kickstarting helper to pick up TCC grant (watching=\(watchingFda))\n", stderr)
           if self.kickstartHelperLaunchAgent() {
             Thread.sleep(forTimeInterval: 0.85)

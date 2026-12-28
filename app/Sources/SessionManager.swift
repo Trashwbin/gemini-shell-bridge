@@ -50,6 +50,7 @@ final class SessionStore {
   static let didUpdateNotification = Notification.Name("GSBSessionStoreDidUpdate")
 
   private let lock = NSLock()
+  private let ioQueue = DispatchQueue(label: "com.gemini-shell-bridge.session-store.io", qos: .utility)
   private let cachePath: String
   private var items: [GeminiSessionItem] = []
   private var reachedEnd: Bool = true
@@ -155,10 +156,12 @@ final class SessionStore {
 
     var newPinned: [GeminiSessionItem] = []
     var newRegular: [GeminiSessionItem] = []
+    var pinStateChanged = false
     let hint = scrollValue ?? 0.0
+    let knownMcpTokens = SessionManager.knownMcpMentionTokens()
 
     for v in visible {
-      let title = SessionManager.cleanDisplayTitle(from: v.rawLabel)
+      let title = SessionManager.cleanDisplayTitle(from: v.rawLabel, knownMcpTokens: knownMcpTokens)
       let status = SessionManager.classifyStatus(rawLabel: v.rawLabel, isPinned: v.isPinned)
       let roleRaw = roles[v.id]
       let isGsb = roleRaw != nil
@@ -178,6 +181,9 @@ final class SessionStore {
           scrollHint: scrollValue ?? old.scrollHint
         )
         if updated != old {
+          if old.isPinned != updated.isPinned {
+            pinStateChanged = true
+          }
           items[idx] = updated
           changed = true
         }
@@ -203,6 +209,9 @@ final class SessionStore {
       }
     }
 
+    if pinStateChanged {
+      items = items.filter(\.isPinned) + items.filter { !$0.isPinned }
+    }
     if !newPinned.isEmpty || !newRegular.isEmpty {
       if !newPinned.isEmpty {
         items.insert(contentsOf: newPinned, at: 0)
@@ -211,6 +220,8 @@ final class SessionStore {
         let insertAt = items.firstIndex(where: { !$0.isPinned }) ?? items.count
         items.insert(contentsOf: newRegular, at: insertAt)
       }
+    }
+    if pinStateChanged || !newPinned.isEmpty || !newRegular.isEmpty {
       normalizeIndicesLocked()
     }
 
@@ -292,11 +303,39 @@ final class SessionStore {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .secondsSince1970
     guard let data = try? encoder.encode(snap) else { return }
-    let url = URL(fileURLWithPath: cachePath)
-    let dir = url.deletingLastPathComponent().path
-    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cachePath)
+    let targetPath = cachePath
+    ioQueue.async {
+      let dir = (targetPath as NSString).deletingLastPathComponent
+      try? FileManager.default.createDirectory(
+        atPath: dir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let tmpPath = "\(dir)/.session-cache.\(getpid()).\(UUID().uuidString).tmp"
+      let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { return }
+      var writeOk = true
+      data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        var written = 0
+        while written < rawBuf.count {
+          let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+          if n <= 0 {
+            writeOk = false
+            break
+          }
+          written += n
+        }
+      }
+      _ = Darwin.close(fd)
+      if writeOk {
+        if Darwin.rename(tmpPath, targetPath) != 0 {
+          _ = Darwin.unlink(tmpPath)
+        }
+      } else {
+        _ = Darwin.unlink(tmpPath)
+      }
+    }
   }
 
   private func notifyDidUpdate() {
@@ -417,7 +456,23 @@ enum SessionManager {
     return found
   }
 
-  static func cleanDisplayTitle(from rawLabel: String) -> String {
+  static func knownMcpMentionTokens() -> [String] {
+    let snap = McpPreregisterStore.shared.snapshot()
+    var knownNames = Set<String>(["Gemini Shell Bridge", "Gemini Shell Bridge Remote", "gemini-shell-bridge"])
+    for entry in snap.mcps {
+      let clean = McpPreregisterStore.cleanMcpName(entry.name)
+      if !clean.isEmpty { knownNames.insert(clean) }
+    }
+    for name in snap.discoveredRemoteMcps {
+      let clean = McpPreregisterStore.cleanMcpName(name)
+      if !clean.isEmpty { knownNames.insert(clean) }
+    }
+    return knownNames
+      .map { "@" + $0 }
+      .sorted { $0.count > $1.count }
+  }
+
+  static func cleanDisplayTitle(from rawLabel: String, knownMcpTokens: [String]? = nil) -> String {
     // Collapse newlines, tabs, and repeated whitespace into a single space so titles never wrap across lines.
     var text = rawLabel
       .components(separatedBy: .whitespacesAndNewlines)
@@ -464,19 +519,7 @@ enum SessionManager {
     // Strip leading @MCP mentions (e.g. legacy dispatched chats or manual @-prefixed prompts)
     // so the actual task role or conversation topic is shown first.
     let beforeMentionStrip = text
-    let snap = McpPreregisterStore.shared.snapshot()
-    var knownNames = Set<String>(["Gemini Shell Bridge", "Gemini Shell Bridge Remote", "gemini-shell-bridge"])
-    for entry in snap.mcps {
-      let clean = McpPreregisterStore.cleanMcpName(entry.name)
-      if !clean.isEmpty { knownNames.insert(clean) }
-    }
-    for name in snap.discoveredRemoteMcps {
-      let clean = McpPreregisterStore.cleanMcpName(name)
-      if !clean.isEmpty { knownNames.insert(clean) }
-    }
-    let sortedTokens = knownNames
-      .map { "@" + $0 }
-      .sorted { $0.count > $1.count }
+    let sortedTokens = knownMcpTokens ?? knownMcpMentionTokens()
 
     var stripped = true
     while stripped {
@@ -797,11 +840,11 @@ enum SessionManager {
              let toggle = AXSupport.findSidebarToggle(in: window) {
             _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
           }
-          if let prev = prevFrontApp, !prev.isTerminated {
-            AXSupport.runOnMainSync {
-              if NSWorkspace.shared.frontmostApplication?.processIdentifier == geminiPid {
-                _ = prev.activate()
-              }
+        }
+        if let prev = prevFrontApp, !prev.isTerminated {
+          AXSupport.runOnMainSync {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == geminiPid {
+              _ = prev.activate()
             }
           }
         }
@@ -932,7 +975,7 @@ enum SessionManager {
           let (pid, app, window) = AgentDispatcher.findGeminiMainWindow() else {
       return false
     }
-    guard UiAutomationLock.shared.acquire(timeout: 5.0, reason: "session_open") else {
+    guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "session_open") else {
       return false
     }
     defer { UiAutomationLock.shared.release() }
