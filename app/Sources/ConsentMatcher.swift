@@ -37,37 +37,26 @@ enum AttentionPageClassification: Equatable {
 
 func isHumanInputWaitingText(_ text: String) -> Bool {
   if text.isEmpty || text.count > 160 { return false }
-  let lower = text.lowercased()
-  return text.contains("正在等待输入")
-    || text.contains("需要输入内容")
-    || text.contains("需要您的输入")
-    || lower.contains("waiting for input")
-    || lower.contains("waiting for your input")
+  return GeminiLexicon.containsAny(text, terms: GeminiLexicon.shared.current.waitingForInputTerms)
 }
 
 func isHydrationLoadingText(_ text: String) -> Bool {
   if text.isEmpty || text.count > 120 { return false }
-  let lower = text.lowercased()
-  return text.contains("正在加载")
-    || text.contains("加载中")
-    || lower == "loading"
-    || lower.hasPrefix("loading...")
-    || lower.hasPrefix("loading…")
-    || lower == "connecting"
-    || lower.hasPrefix("connecting...")
-    || lower.hasPrefix("connecting…")
+  let norm = GeminiLexicon.normalize(text)
+  if norm == "connecting" || norm.hasPrefix("connecting...") || norm.hasPrefix("connecting…") {
+    return true
+  }
+  return GeminiLexicon.containsAny(text, terms: GeminiLexicon.shared.current.loadingTerms)
 }
 
 func isChoiceSkipLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 40 { return false }
-  let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  return lower == "跳过" || lower == "skip"
+  return GeminiLexicon.shared.current.skipLabels.contains(GeminiLexicon.normalize(text))
 }
 
 func isChoiceSubmitLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 40 { return false }
-  let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  return lower == "提交" || lower == "submit" || lower == "确认" || lower == "confirm"
+  return GeminiLexicon.shared.current.submitLabels.contains(GeminiLexicon.normalize(text))
 }
 
 let scanMetaAttrs: CFArray = [
@@ -203,63 +192,22 @@ func isClickableRole(_ element: AXUIElement, role: String) -> Bool {
 
 func isAlwaysAllowLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  let lower = text.lowercased()
-  return text == "始终允许"
-    || text.hasPrefix("始终允许，")
-    || lower == "always allow"
-    || lower.hasPrefix("always allow,")
-    || lower == "allow always"
-    || lower.hasPrefix("allow always,")
+  return GeminiLexicon.matchesButtonLabel(text, in: GeminiLexicon.shared.current.alwaysAllowLabels)
 }
 
 func isNeedsAttentionSidebarLabel(_ text: String) -> Bool {
   if text.isEmpty { return false }
-  let lower = text.lowercased()
-  return text.contains("需要注意")
-    || text.contains("需要批准")
-    || text.contains("等待批准")
-    || lower.contains("needs attention")
-    || lower.contains("needs approval")
-    || lower.contains("waiting for approval")
-    || lower.contains("action required")
+  return GeminiLexicon.containsAny(text, terms: GeminiLexicon.shared.current.needsAttentionTerms)
 }
 
 func matchesAllowLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  let lower = text.lowercased()
-  return text == "允许"
-    || text.hasPrefix("允许，")
-    || text == "允许一次"
-    || text.hasPrefix("允许一次，")
-    || text == "仅允许一次"
-    || text.hasPrefix("仅允许一次，")
-    || text == "始终允许"
-    || text.hasPrefix("始终允许，")
-    || lower == "allow"
-    || lower.hasPrefix("allow,")
-    || lower == "allow once"
-    || lower.hasPrefix("allow once,")
-    || lower == "always allow"
-    || lower.hasPrefix("always allow,")
-    || lower == "allow always"
-    || lower.hasPrefix("allow always,")
+  return GeminiLexicon.matchesButtonLabel(text, in: GeminiLexicon.shared.current.allowLabels)
 }
 
 func matchesCancelLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
-  let norm = text.lowercased().replacingOccurrences(of: "’", with: "'")
-  return text == "取消"
-    || text.hasPrefix("取消，")
-    || text == "拒绝"
-    || text.hasPrefix("拒绝，")
-    || text == "不允许"
-    || text.hasPrefix("不允许，")
-    || norm == "cancel"
-    || norm.hasPrefix("cancel,")
-    || norm == "deny"
-    || norm.hasPrefix("deny,")
-    || norm == "don't allow"
-    || norm.hasPrefix("don't allow,")
+  return GeminiLexicon.matchesButtonLabel(text, in: GeminiLexicon.shared.current.cancelOrDenyLabels)
 }
 
 func matchedAllowLabel(_ element: AXUIElement, role: String, texts: [String]) -> String? {
@@ -278,6 +226,7 @@ func hasShortcutHint(_ text: String) -> Bool {
   let lower = text.lowercased()
   return text.contains("键盘快捷键")
     || text.contains("，")
+    || text.contains("、")
     || lower.contains("keyboard shortcut")
     || lower.contains(",")
 }
@@ -387,18 +336,18 @@ func matchConsentCard(
 
 func isComposerDescription(_ desc: String) -> Bool {
   let low = desc.lowercased()
+  if GeminiLexicon.containsAny(desc, terms: GeminiLexicon.shared.current.whatsNextTerms) {
+    return true
+  }
   return desc.contains("分配任务")
-    || desc.contains("接下来做什么")
-    || desc.contains("下一步做什么")
     || desc.contains("问问")
     || low.contains("assign")
     || low.contains("ask")
-    || low.contains("what's next")
 }
 
 func isNewTaskComposerDescription(_ desc: String) -> Bool {
   let low = desc.lowercased()
-  if desc.contains("接下来做什么") || desc.contains("下一步做什么") || low.contains("what's next") {
+  if GeminiLexicon.containsAny(desc, terms: GeminiLexicon.shared.current.whatsNextTerms) {
     return false
   }
   return desc.contains("分配任务")

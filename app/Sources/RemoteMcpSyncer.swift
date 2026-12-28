@@ -60,19 +60,20 @@ enum RemoteMcpSyncer {
   }
 
   private static func findAddCustomButton(in win: AXUIElement) -> AXUIElement? {
+    let lex = GeminiLexicon.shared.current
     var found: AXUIElement?
     AXSupport.walkWithInfo(root: win, maxNodes: 320, pruneOutline: true, pruneToolbar: true) { el, role, id in
       guard role == "AXButton" else { return true }
-      if id == "tab_stop_自定义" || id == "tab_stop_Custom" {
+      if lex.customTabIds.contains(id) {
         found = el
         return false
       }
       if id.hasPrefix("tab_stop_")
           && !id.hasPrefix("tab_stop_item_row_")
           && !id.hasPrefix("tab_stop_back_header_") {
-        let label = AXSupport.axLabel(el)
-        let help = AXSupport.axHelp(el)
-        if label == "自定义" || label == "Custom" || help == "自定义" || help == "Custom" {
+        let label = GeminiLexicon.normalize(AXSupport.axLabel(el))
+        let help = GeminiLexicon.normalize(AXSupport.axHelp(el))
+        if lex.customTabLabels.contains(label) || lex.customTabLabels.contains(help) {
           found = el
           return false
         }
@@ -150,12 +151,12 @@ enum RemoteMcpSyncer {
     didExpandMore: inout Bool,
     knownNotOnConnectors: Bool = false
   ) -> Bool {
-    let connectorsPageIds: Set<String> = [
+    let lex = GeminiLexicon.shared.current
+    var connectorsPageIds: Set<String> = [
       "customize_tab_connectors",
-      "customize_connectors_reset_mcp_button",
-      "tab_stop_自定义",
-      "tab_stop_Custom"
+      "customize_connectors_reset_mcp_button"
     ]
+    connectorsPageIds.formUnion(lex.customTabIds)
     var hit: (id: String, element: AXUIElement)? = nil
     if !knownNotOnConnectors {
       if let backBtn = AXSupport.findBackButton(in: window) {
@@ -209,7 +210,8 @@ enum RemoteMcpSyncer {
       hit = AXSupport.findAnyById(connectorsPageIds, in: window, maxNodes: 420, pruneOutline: true, pruneToolbar: false, pruneCells: true)
     }
 
-    let readyIds: Set<String> = ["customize_connectors_reset_mcp_button", "tab_stop_自定义", "tab_stop_Custom"]
+    var readyIds: Set<String> = ["customize_connectors_reset_mcp_button"]
+    readyIds.formUnion(lex.customTabIds)
     if let h = hit, readyIds.contains(h.id) {
       return true
     }
@@ -384,10 +386,10 @@ enum RemoteMcpSyncer {
   }
 
   private static func findDeleteMenuItem(moreBtn: AXUIElement, window: AXUIElement) -> AXUIElement? {
+    let deleteTerms = GeminiLexicon.shared.current.deleteMenuTerms
     let directItems = AXSupport.findAll(in: moreBtn, maxNodes: 80) { AXSupport.axRole($0) == "AXMenuItem" }
     if let exact = directItems.first(where: { item in
-      let t = AXSupport.axLabel(item).lowercased()
-      return t.contains("删除") || t.contains("移除") || t.contains("delete") || t.contains("remove")
+      GeminiLexicon.containsAny(AXSupport.axLabel(item), terms: deleteTerms)
     }) {
       return exact
     }
@@ -399,8 +401,7 @@ enum RemoteMcpSyncer {
     }) {
       let items = AXSupport.findAll(in: menu, maxNodes: 40) { AXSupport.axRole($0) == "AXMenuItem" }
       if let exact = items.first(where: { item in
-        let t = AXSupport.axLabel(item).lowercased()
-        return t.contains("删除") || t.contains("移除") || t.contains("delete") || t.contains("remove")
+        GeminiLexicon.containsAny(AXSupport.axLabel(item), terms: deleteTerms)
       }) {
         return exact
       }
@@ -450,10 +451,15 @@ enum RemoteMcpSyncer {
   }
 
   private static func hasAlreadyConnectedNotice(in popup: AXUIElement) -> Bool {
-    AXSupport.findFirst(in: popup, maxNodes: 80) { el in
+    let notices = GeminiLexicon.shared.current.alreadyConnectedNotices
+    return AXSupport.findFirst(in: popup, maxNodes: 100) { el in
       guard AXSupport.axRole(el) == "AXStaticText" else { return false }
-      let t = AXSupport.axValueStr(el).lowercased()
-      return t.contains("已关联此 mcp") || t.contains("already connected") || t.contains("already linked")
+      for candidate in [AXSupport.axValueStr(el), AXSupport.axTitle(el), AXSupport.axDesc(el)] {
+        if GeminiLexicon.containsAny(candidate, terms: notices) {
+          return true
+        }
+      }
+      return false
     } != nil
   }
 
@@ -703,7 +709,7 @@ enum RemoteMcpSyncer {
       }
     }
 
-    if alreadyExists {
+    func finishAlreadyConnected() -> RemoteMcpSyncResult {
       dismissPopupIfPresent(pid: geminiPid)
       // Ensure the existing matching entry is connected and clean up any other stale duplicates.
       let removedCount = cleanupStaleRemoteEntries(
@@ -719,6 +725,10 @@ enum RemoteMcpSyncer {
       return RemoteMcpSyncResult(ok: true, status: "up_to_date", removed: removedCount, message: note)
     }
 
+    if alreadyExists {
+      return finishAlreadyConnected()
+    }
+
     guard nextReady, let nextBtn = AXSupport.findById("custom_mcp_url_next_button", in: popup) else {
       return RemoteMcpSyncResult(
         ok: false,
@@ -729,9 +739,26 @@ enum RemoteMcpSyncer {
     }
     _ = AXSupport.press(nextBtn)
 
-    guard let checkbox = AXSupport.waitFor(timeout: min(16.0, remaining()), pollMs: 120, {
-      AXSupport.findById("custom_mcp_consent_checkbox", in: popup)
-    }) else {
+    enum PostNextOutcome {
+      case consent(AXUIElement)
+      case alreadyConnected
+    }
+    let postNext = AXSupport.waitFor(timeout: min(16.0, remaining()), pollMs: 120) { () -> PostNextOutcome? in
+      if let cb = AXSupport.findById("custom_mcp_consent_checkbox", in: popup) {
+        return .consent(cb)
+      }
+      if hasAlreadyConnectedNotice(in: popup) {
+        return .alreadyConnected
+      }
+      return nil
+    }
+    let checkbox: AXUIElement
+    switch postNext {
+    case .consent(let cb):
+      checkbox = cb
+    case .alreadyConnected:
+      return finishAlreadyConnected()
+    case nil:
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",

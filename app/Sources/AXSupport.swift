@@ -927,10 +927,10 @@ enum AXSupport {
   }
 
   static func findNewChatButton(in win: AXUIElement) -> AXUIElement? {
+    let newChatLabels = GeminiLexicon.shared.current.sidebarNewChatLabels
     let matchExact: (AXUIElement) -> Bool = { el in
       guard axRole(el) == "AXButton" else { return false }
-      let label = axLabel(el)
-      return label == "发起新对话" || label == "New chat" || label == "New Chat"
+      return newChatLabels.contains(GeminiLexicon.normalize(axLabel(el)))
     }
     if let exact = findFirst(in: win, maxNodes: 250, matching: matchExact) {
       return exact
@@ -948,29 +948,29 @@ enum AXSupport {
   }
 
   static func findSidebarCustomizeButton(in win: AXUIElement) -> AXUIElement? {
-    findInVisibleSidebarRows(in: win) { el in
+    let customizeLabels = GeminiLexicon.shared.current.sidebarCustomizeLabels
+    return findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
-      let label = axLabel(el)
-      return label == "自定义" || label == "Customize"
+      return customizeLabels.contains(GeminiLexicon.normalize(axLabel(el)))
     }
   }
 
   static func findSidebarMoreButton(in win: AXUIElement) -> AXUIElement? {
-    findInVisibleSidebarRows(in: win) { el in
+    let moreLabels = GeminiLexicon.shared.current.sidebarMoreLabels
+    return findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
       if axHelp(el).lowercased().contains("shows more items in the sidebar") { return true }
-      let label = axLabel(el)
-      return label == "更多" || label == "More"
+      return moreLabels.contains(GeminiLexicon.normalize(axLabel(el)))
     }
   }
 
   static func findSidebarLessButton(in win: AXUIElement) -> AXUIElement? {
-    findInVisibleSidebarRows(in: win) { el in
+    let lessLabels = GeminiLexicon.shared.current.sidebarLessLabels
+    return findInVisibleSidebarRows(in: win) { el in
       guard axRole(el) == "AXButton" else { return false }
       let help = axHelp(el).lowercased()
       if help.contains("shows fewer") || help.contains("hide extra") { return true }
-      let label = axLabel(el)
-      return label == "收起" || label == "更少" || label == "Less" || label == "Show less"
+      return lessLabels.contains(GeminiLexicon.normalize(axLabel(el)))
     }
   }
 
@@ -1079,14 +1079,13 @@ enum AXSupport {
       if let selected = convButtons.first(where: { isConversationRowSelected($0) }) {
         return .conversation(id: axId(selected))
       }
+      let lex = GeminiLexicon.shared.current
       if winTitle.hasPrefix("Gemini - ") {
         let suffix = String(winTitle.dropFirst("Gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerSuffix = suffix.lowercased()
+        let normSuffix = GeminiLexicon.normalize(suffix)
         if !suffix.isEmpty
-            && suffix != "新对话"
-            && lowerSuffix != "new chat"
-            && suffix != "自定义"
-            && lowerSuffix != "customize" {
+            && !lex.sidebarNewChatLabels.contains(normSuffix)
+            && !lex.sidebarCustomizeLabels.contains(normSuffix) {
           if let exact = convButtons.first(where: { axLabel($0) == suffix }) {
             return .conversation(id: axId(exact))
           }
@@ -1099,10 +1098,14 @@ enum AXSupport {
         }
       }
     }
-    let lowerTitle = winTitle.lowercased()
-    if winTitle == "Gemini"
-        || winTitle == "Gemini - 新对话"
-        || lowerTitle == "gemini - new chat"
+    let lexTitle = GeminiLexicon.shared.current
+    let isNewChatTitle: Bool = {
+      if winTitle == "Gemini" { return true }
+      guard winTitle.hasPrefix("Gemini - ") else { return false }
+      let suffix = GeminiLexicon.normalize(String(winTitle.dropFirst("Gemini - ".count)))
+      return lexTitle.sidebarNewChatLabels.contains(suffix)
+    }()
+    if isNewChatTitle
         || findInChatAreaPruned(in: window, maxNodes: 160, matching: { el in
           let id = axId(el)
           return id == "chat-input-mode-ask" || id == "chat-input-mode-assign"
@@ -1192,9 +1195,11 @@ enum AXSupport {
       if let newBtn = findNewChatButton(in: window) {
         _ = press(newBtn)
       }
+      let newChatLabels = GeminiLexicon.shared.current.sidebarNewChatLabels
       let newChatReady: () -> Bool? = {
-        let t = axTitle(window).lowercased()
-        if t == "gemini" || t == "gemini - 新对话" || t == "gemini - new chat" { return true }
+        let t = axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+        if t == "Gemini" { return true }
+        if t.hasPrefix("Gemini - "), newChatLabels.contains(GeminiLexicon.normalize(String(t.dropFirst("Gemini - ".count)))) { return true }
         return connectorsGone()
       }
       if waitFor(timeout: 1.2, pollMs: 60, newChatReady) == nil {
@@ -1272,14 +1277,15 @@ enum AXSupport {
           CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
       return false
     }
+    let lex = GeminiLexicon.shared.current
     let menuBar = unsafeBitCast(mbObj, to: AXUIElement.self)
     for barItem in axChildren(menuBar) {
       let barTitle = axTitle(barItem)
-      if barTitle == "Apple" || barTitle == "帮助" || barTitle == "Help" { continue }
+      if barTitle == "Apple" || lex.helpMenuLabels.contains(GeminiLexicon.normalize(barTitle)) { continue }
       for submenu in axChildren(barItem) {
         for mi in axChildren(submenu) {
-          let title = axTitle(mi).trimmingCharacters(in: .whitespacesAndNewlines)
-          if title == "重新加载" || title == "Reload" {
+          let title = GeminiLexicon.normalize(axTitle(mi))
+          if lex.reloadMenuLabels.contains(title) {
             guard axEnabled(mi) else { return false }
             let err = AXUIElementPerformAction(mi, kAXPressAction as CFString)
             return err == .success || err.rawValue == -25200 || err.rawValue == -25205
@@ -1424,19 +1430,20 @@ enum AXSupport {
         if restored != nil || attempt == 1 { break }
       }
     case .newChat:
+      let newChatLabels = GeminiLexicon.shared.current.sidebarNewChatLabels
       for attempt in 0..<2 {
         if let newBtn = findInChatAreaPruned(in: window, maxNodes: 160, matching: { el in
           guard axRole(el) == "AXButton" else { return false }
-          let lbl = axLabel(el)
-          let low = lbl.lowercased()
-          if lbl == "Gemini" || low == "gemini" { return false }
-          return lbl == "发起新对话" || low == "new chat"
+          let norm = GeminiLexicon.normalize(axLabel(el))
+          if norm == "gemini" { return false }
+          return newChatLabels.contains(norm)
         }) {
           _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
         }
         let restored = waitFor(timeout: 0.45, pollMs: 50) { () -> Bool? in
-          let t = axTitle(window).lowercased()
-          if t == "gemini - 新对话" || t == "gemini - new chat" || t == "gemini" { return true }
+          let t = axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+          if t == "Gemini" { return true }
+          if t.hasPrefix("Gemini - "), newChatLabels.contains(GeminiLexicon.normalize(String(t.dropFirst("Gemini - ".count)))) { return true }
           if findInChatAreaPruned(in: window, maxNodes: 200, matching: { axId($0) == "chat-input-mode-ask" }) != nil {
             return true
           }
