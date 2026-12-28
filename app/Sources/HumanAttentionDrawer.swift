@@ -9,6 +9,7 @@ struct HumanAttentionItem: Equatable {
   let reasonLabel: String   // e.g. "提问" / "需确认"
   let detail: String        // short snippet for tooltip
   let detectedAt: Date
+  let scrollHint: Double?
 }
 
 private final class HumanAttentionRowView: NSView {

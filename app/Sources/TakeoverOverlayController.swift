@@ -885,7 +885,8 @@ final class TakeoverOverlayController {
     convId: String,
     title: String,
     reasonLabel: String,
-    detail: String = ""
+    detail: String = "",
+    scrollHint: Double? = nil
   ) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
@@ -897,7 +898,8 @@ final class TakeoverOverlayController {
         title: displayTitle,
         reasonLabel: reasonLabel,
         detail: detail,
-        detectedAt: Date()
+        detectedAt: Date(),
+        scrollHint: scrollHint
       )
       if let idx = self.humanAttentionItems.firstIndex(where: { $0.convId == convId }) {
         self.humanAttentionItems[idx] = newItem
@@ -1165,8 +1167,9 @@ final class TakeoverOverlayController {
     collapseAttentionDrawerOnMain()
     let removed = humanAttentionItems.first(where: { $0.convId == convId })
     humanAttentionItems.removeAll { $0.convId == convId }
+    let scrollHint = removed?.scrollHint
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let opened = SessionManager.openSession(convId: convId)
+      let opened = SessionManager.openSession(convId: convId, scrollHint: scrollHint)
       if !opened, let restore = removed {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, !self.dismissedAttentionIds.contains(convId) else { return }

@@ -975,6 +975,8 @@ enum SessionManager {
           let (pid, app, window) = AgentDispatcher.findGeminiMainWindow() else {
       return false
     }
+    // Activate Gemini immediately so the user sees instant feedback rather than waiting on lock/scroll.
+    AXSupport.runOnMainSync { _ = app.activate() }
     guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "session_open") else {
       return false
     }
@@ -996,7 +998,10 @@ enum SessionManager {
       return false
     }
     _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-    AXSupport.bringAppToFront(pid: pid, window: window, app: app, requireKeyboardFocus: true)
+    let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    if frontPid != pid {
+      AXSupport.bringAppToFront(pid: pid, window: window, app: app, requireKeyboardFocus: true)
+    }
     return true
   }
 }
