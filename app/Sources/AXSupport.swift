@@ -135,8 +135,16 @@ struct AttentionConversationItem {
   let button: AXUIElement
 }
 
+struct VisibleSidebarConversation {
+  let id: String
+  let rawLabel: String
+  let isPinned: Bool
+  let isSelected: Bool
+}
+
 struct SidebarAttentionSnapshot {
   let visibleIds: Set<String>
+  let visibleItems: [VisibleSidebarConversation]
   let attentionItems: [AttentionConversationItem]
   let attentionIds: Set<String>
   let selectedId: String?
@@ -998,10 +1006,11 @@ enum AXSupport {
   /// the selected conversation ID (if any), and non-selected attention items ready for background sweep.
   static func inspectVisibleSidebarConversations(in window: AXUIElement) -> SidebarAttentionSnapshot {
     guard let outline = findOutlineShallow(in: window) else {
-      return SidebarAttentionSnapshot(visibleIds: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
+      return SidebarAttentionSnapshot(visibleIds: [], visibleItems: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
     }
     let visibleRows = axVisibleRows(outline)
     var visibleIds = Set<String>()
+    var visibleItems: [VisibleSidebarConversation] = []
     var pinnedIds = Set<String>()
     var attentionIds = Set<String>()
     var attentionItems: [AttentionConversationItem] = []
@@ -1014,14 +1023,18 @@ enum AXSupport {
         continue
       }
       let id = axId(btn)
-      visibleIds.insert(id)
+      let isNewInPass = visibleIds.insert(id).inserted
       let selected = isConversationRowSelected(btn)
       if selected {
         selectedId = id
       }
       let label = axLabel(btn)
-      if SessionManager.rowHasPinCue(row: row, button: btn, rawLabel: label) {
+      let isPinned = SessionManager.rowHasPinCue(row: row, button: btn, rawLabel: label)
+      if isPinned {
         pinnedIds.insert(id)
+      }
+      if isNewInPass {
+        visibleItems.append(VisibleSidebarConversation(id: id, rawLabel: label, isPinned: isPinned, isSelected: selected))
       }
       if isNeedsAttentionSidebarLabel(label) {
         attentionIds.insert(id)
@@ -1036,6 +1049,7 @@ enum AXSupport {
     )
     return SidebarAttentionSnapshot(
       visibleIds: visibleIds,
+      visibleItems: visibleItems,
       attentionItems: attentionItems,
       attentionIds: attentionIds,
       selectedId: selectedId,

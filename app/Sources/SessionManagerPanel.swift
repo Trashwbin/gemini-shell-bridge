@@ -73,6 +73,9 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
   private var reachedEnd: Bool = true
   private var lastScrollValue: Double = 0.0
   private var hasScannedOnce: Bool = false
+  private var lastFullScanAt: Date? = nil
+  private var lastUpdatedAt: Date = .distantPast
+  private var storeObserver: NSObjectProtocol? = nil
 
   private let cancelLock = NSLock()
   private var _cancelDeleteRequested = false
@@ -100,6 +103,36 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     self.onRequestBringToFront = onRequestBringToFront
     super.init(frame: .zero)
     buildUI()
+    syncFromGlobalStore()
+    storeObserver = NotificationCenter.default.addObserver(
+      forName: SessionStore.didUpdateNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self = self, !self.isScanning, !self.isDeleting else { return }
+      self.syncFromGlobalStore()
+    }
+  }
+
+  deinit {
+    if let obs = storeObserver {
+      NotificationCenter.default.removeObserver(obs)
+      storeObserver = nil
+    }
+  }
+
+  private func syncFromGlobalStore() {
+    let snap = SessionStore.shared.snapshot()
+    if !snap.items.isEmpty || snap.lastFullScanAt != nil {
+      allItems = snap.items
+      reachedEnd = snap.reachedEnd
+      lastScrollValue = snap.lastScrollValue
+      lastFullScanAt = snap.lastFullScanAt
+      lastUpdatedAt = snap.lastUpdatedAt
+      hasScannedOnce = true
+      let validIds = Set(snap.items.map(\.id))
+      selectedIds = selectedIds.intersection(validIds)
+    }
     reloadUI()
   }
 
@@ -390,10 +423,11 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
       summaryLabel.stringValue = "尚未扫描"
     } else {
       let suffix = reachedEnd ? "" : "（还有更早）"
+      let freshNote = formatCacheAgeNote()
       if selectedIds.isEmpty {
-        summaryLabel.stringValue = "共 \(allItems.count) 条 · 显示 \(filteredItems.count) 条\(suffix)"
+        summaryLabel.stringValue = "共 \(allItems.count) 条 · 显示 \(filteredItems.count) 条\(suffix)\(freshNote)"
       } else {
-        summaryLabel.stringValue = "共 \(allItems.count) 条 · 已选 \(selectedIds.count) 条\(suffix)"
+        summaryLabel.stringValue = "共 \(allItems.count) 条 · 已选 \(selectedIds.count) 条\(suffix)\(freshNote)"
       }
     }
 
@@ -408,6 +442,21 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     deleteProgressLabel.isHidden = !isDeleting
     stopDeleteButton.isHidden = !isDeleting
     stopDeleteButton.isEnabled = isDeleting && !cancelDeleteRequested
+  }
+
+  private func formatCacheAgeNote() -> String {
+    let ref = lastFullScanAt ?? (lastUpdatedAt > .distantPast ? lastUpdatedAt : nil)
+    guard let date = ref else { return "" }
+    let sec = max(0, Int(Date().timeIntervalSince(date)))
+    let prefix = lastFullScanAt != nil ? " · 同步于 " : " · 实时缓存 "
+    if sec < 60 {
+      return "\(prefix)刚刚"
+    } else if sec < 3600 {
+      return "\(prefix)\(sec / 60) 分钟前"
+    } else if sec < 86400 {
+      return "\(prefix)\(sec / 3600) 小时前"
+    }
+    return "\(prefix)\(sec / 86400) 天前"
   }
 
   // MARK: - NSTableViewDataSource & NSTableViewDelegate
@@ -590,6 +639,8 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
           self.allItems = result.items
           self.reachedEnd = result.reachedEnd
           self.lastScrollValue = result.lastScrollValue
+          self.lastFullScanAt = Date()
+          self.lastUpdatedAt = Date()
           if !silentSuccessBanner {
             let sec = String(format: "%.1f", Double(result.elapsedMs) / 1000.0)
             let msg = result.reachedEnd
@@ -696,6 +747,8 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
           self.allItems = scan.items
           self.reachedEnd = scan.reachedEnd
           self.lastScrollValue = scan.lastScrollValue
+          self.lastFullScanAt = Date()
+          self.lastUpdatedAt = Date()
           self.hasScannedOnce = true
           self.selectedIds.removeAll()
         } else if !result.deletedIds.isEmpty {

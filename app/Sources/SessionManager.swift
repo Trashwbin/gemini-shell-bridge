@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Gemini Sidebar Session Management (Pure-AX Scan + Batch Delete)
 
-enum GeminiSessionStatus: String, CaseIterable {
+enum GeminiSessionStatus: String, CaseIterable, Codable {
   case pinned
   case running
   case needsAttention
@@ -22,7 +22,7 @@ enum GeminiSessionStatus: String, CaseIterable {
   }
 }
 
-struct GeminiSessionItem: Identifiable, Equatable {
+struct GeminiSessionItem: Identifiable, Equatable, Codable {
   let id: String              // "sidebar.conversation.c_..."
   let title: String           // Cleaned display title
   let rawLabel: String        // Raw AX label (preserved for tooltip/search)
@@ -33,6 +33,277 @@ struct GeminiSessionItem: Identifiable, Equatable {
   let gsbRole: String?
   let sidebarIndex: Int       // 0 = top of sidebar
   let scrollHint: Double      // Sidebar vertical AXScrollBar value (0.0...1.0)
+}
+
+struct SessionCacheSnapshot: Codable {
+  let items: [GeminiSessionItem]
+  let reachedEnd: Bool
+  let lastScrollValue: Double
+  let lastFullScanAt: Date?
+  let lastUpdatedAt: Date
+}
+
+/// Global in-memory + disk-backed session list cache shared by SessionManagerTabView,
+/// ApproverEngine (zero-cost incremental visible-row updates), Dynamic Island jumps, and GC.
+final class SessionStore {
+  static let shared = SessionStore()
+  static let didUpdateNotification = Notification.Name("GSBSessionStoreDidUpdate")
+
+  private let lock = NSLock()
+  private let cachePath: String
+  private var items: [GeminiSessionItem] = []
+  private var reachedEnd: Bool = true
+  private var lastScrollValue: Double = 0.0
+  private var lastFullScanAt: Date? = nil
+  private var lastUpdatedAt: Date = .distantPast
+  private var lastDiskWriteAt: Date = .distantPast
+  private var cachedGsbRoles: [String: String] = [:]
+  private var lastGsbRolesLoadAt: Date = .distantPast
+
+  private init() {
+    let dataDir: String
+    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+      dataDir = custom
+    } else {
+      dataDir = NSHomeDirectory() + "/Library/Application Support/gemini-shell-bridge"
+    }
+    self.cachePath = dataDir + "/session-cache.json"
+    loadFromDiskLocked()
+  }
+
+  func snapshot() -> SessionCacheSnapshot {
+    lock.lock()
+    defer { lock.unlock() }
+    return SessionCacheSnapshot(
+      items: items,
+      reachedEnd: reachedEnd,
+      lastScrollValue: lastScrollValue,
+      lastFullScanAt: lastFullScanAt,
+      lastUpdatedAt: lastUpdatedAt
+    )
+  }
+
+  func scrollHint(for convId: String) -> Double? {
+    lock.lock()
+    defer { lock.unlock() }
+    return items.first(where: { $0.id == convId })?.scrollHint
+  }
+
+  func replaceFromFullScan(_ result: SessionScanResult) {
+    guard result.ok else { return }
+    let now = Date()
+    let snap: SessionCacheSnapshot
+    lock.lock()
+    items = result.items
+    reachedEnd = result.reachedEnd
+    lastScrollValue = result.lastScrollValue
+    lastFullScanAt = now
+    lastUpdatedAt = now
+    lastDiskWriteAt = now
+    snap = SessionCacheSnapshot(
+      items: items,
+      reachedEnd: reachedEnd,
+      lastScrollValue: lastScrollValue,
+      lastFullScanAt: lastFullScanAt,
+      lastUpdatedAt: lastUpdatedAt
+    )
+    lock.unlock()
+    persistToDisk(snap)
+    notifyDidUpdate()
+  }
+
+  func mergeVisibleConversations(_ visible: [VisibleSidebarConversation], scrollValue: Double?) {
+    guard !visible.isEmpty else { return }
+    let now = Date()
+    let roles: [String: String]
+    lock.lock()
+    let needRolesReload = now.timeIntervalSince(lastGsbRolesLoadAt) >= 15.0
+    let prevRoles = cachedGsbRoles
+    lock.unlock()
+    if needRolesReload {
+      let fresh = SessionManager.loadGsbTaskRolesByConvId()
+      lock.lock()
+      cachedGsbRoles = fresh
+      lastGsbRolesLoadAt = now
+      lock.unlock()
+      roles = fresh
+    } else {
+      roles = prevRoles
+    }
+
+    var snapToPersist: SessionCacheSnapshot? = nil
+    var changed = false
+
+    lock.lock()
+    var indexById: [String: Int] = [:]
+    for (idx, it) in items.enumerated() {
+      indexById[it.id] = idx
+    }
+    let selectedVisibleId = visible.first(where: { $0.isSelected })?.id
+    if let selId = selectedVisibleId {
+      for i in items.indices where items[i].isSelected && items[i].id != selId {
+        let old = items[i]
+        items[i] = GeminiSessionItem(
+          id: old.id, title: old.title, rawLabel: old.rawLabel,
+          status: old.status, isPinned: old.isPinned, isSelected: false,
+          isGsbSubagent: old.isGsbSubagent, gsbRole: old.gsbRole,
+          sidebarIndex: old.sidebarIndex, scrollHint: old.scrollHint
+        )
+        changed = true
+      }
+    }
+
+    var newPinned: [GeminiSessionItem] = []
+    var newRegular: [GeminiSessionItem] = []
+    let hint = scrollValue ?? 0.0
+
+    for v in visible {
+      let title = SessionManager.cleanDisplayTitle(from: v.rawLabel)
+      let status = SessionManager.classifyStatus(rawLabel: v.rawLabel, isPinned: v.isPinned)
+      let roleRaw = roles[v.id]
+      let isGsb = roleRaw != nil
+      let gsbRole = (roleRaw?.isEmpty == false) ? roleRaw : nil
+      if let idx = indexById[v.id] {
+        let old = items[idx]
+        let updated = GeminiSessionItem(
+          id: old.id,
+          title: title,
+          rawLabel: v.rawLabel,
+          status: status,
+          isPinned: v.isPinned,
+          isSelected: v.isSelected,
+          isGsbSubagent: isGsb,
+          gsbRole: gsbRole,
+          sidebarIndex: old.sidebarIndex,
+          scrollHint: scrollValue ?? old.scrollHint
+        )
+        if updated != old {
+          items[idx] = updated
+          changed = true
+        }
+      } else {
+        let created = GeminiSessionItem(
+          id: v.id,
+          title: title,
+          rawLabel: v.rawLabel,
+          status: status,
+          isPinned: v.isPinned,
+          isSelected: v.isSelected,
+          isGsbSubagent: isGsb,
+          gsbRole: gsbRole,
+          sidebarIndex: 0,
+          scrollHint: hint
+        )
+        if v.isPinned {
+          newPinned.append(created)
+        } else {
+          newRegular.append(created)
+        }
+        changed = true
+      }
+    }
+
+    if !newPinned.isEmpty || !newRegular.isEmpty {
+      if !newPinned.isEmpty {
+        items.insert(contentsOf: newPinned, at: 0)
+      }
+      if !newRegular.isEmpty {
+        let insertAt = items.firstIndex(where: { !$0.isPinned }) ?? items.count
+        items.insert(contentsOf: newRegular, at: insertAt)
+      }
+      normalizeIndicesLocked()
+    }
+
+    if changed {
+      lastUpdatedAt = now
+      if now.timeIntervalSince(lastDiskWriteAt) >= 10.0 {
+        lastDiskWriteAt = now
+        snapToPersist = SessionCacheSnapshot(
+          items: items,
+          reachedEnd: reachedEnd,
+          lastScrollValue: lastScrollValue,
+          lastFullScanAt: lastFullScanAt,
+          lastUpdatedAt: lastUpdatedAt
+        )
+      }
+    }
+    lock.unlock()
+
+    if let snap = snapToPersist {
+      persistToDisk(snap)
+    }
+    if changed {
+      notifyDidUpdate()
+    }
+  }
+
+  func removeSessions(ids: Set<String>) {
+    guard !ids.isEmpty else { return }
+    let now = Date()
+    var snapToPersist: SessionCacheSnapshot? = nil
+    lock.lock()
+    let before = items.count
+    items.removeAll { ids.contains($0.id) }
+    let removed = items.count != before
+    if removed {
+      normalizeIndicesLocked()
+      lastUpdatedAt = now
+      lastDiskWriteAt = now
+      snapToPersist = SessionCacheSnapshot(
+        items: items,
+        reachedEnd: reachedEnd,
+        lastScrollValue: lastScrollValue,
+        lastFullScanAt: lastFullScanAt,
+        lastUpdatedAt: lastUpdatedAt
+      )
+    }
+    lock.unlock()
+    if let snap = snapToPersist {
+      persistToDisk(snap)
+      notifyDidUpdate()
+    }
+  }
+
+  private func normalizeIndicesLocked() {
+    for i in items.indices where items[i].sidebarIndex != i {
+      let old = items[i]
+      items[i] = GeminiSessionItem(
+        id: old.id, title: old.title, rawLabel: old.rawLabel,
+        status: old.status, isPinned: old.isPinned, isSelected: old.isSelected,
+        isGsbSubagent: old.isGsbSubagent, gsbRole: old.gsbRole,
+        sidebarIndex: i, scrollHint: old.scrollHint
+      )
+    }
+  }
+
+  private func loadFromDiskLocked() {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath)) else { return }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+    guard let snap = try? decoder.decode(SessionCacheSnapshot.self, from: data) else { return }
+    items = snap.items
+    reachedEnd = snap.reachedEnd
+    lastScrollValue = snap.lastScrollValue
+    lastFullScanAt = snap.lastFullScanAt
+    lastUpdatedAt = snap.lastUpdatedAt
+  }
+
+  private func persistToDisk(_ snap: SessionCacheSnapshot) {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .secondsSince1970
+    guard let data = try? encoder.encode(snap) else { return }
+    let url = URL(fileURLWithPath: cachePath)
+    let dir = url.deletingLastPathComponent().path
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cachePath)
+  }
+
+  private func notifyDidUpdate() {
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(name: SessionStore.didUpdateNotification, object: nil)
+    }
+  }
 }
 
 struct SessionScanResult {
@@ -60,7 +331,7 @@ enum SessionManager {
 
   // MARK: - GSB Task Ledger Lookup (Read-Only)
 
-  private static func loadGsbTaskRolesByConvId() -> [String: String] {
+  static func loadGsbTaskRolesByConvId() -> [String: String] {
     let dataDir: String
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
       dataDir = custom
@@ -232,7 +503,7 @@ enum SessionManager {
     return text.isEmpty ? "未命名对话" : text
   }
 
-  private static func classifyStatus(rawLabel: String, isPinned: Bool) -> GeminiSessionStatus {
+  static func classifyStatus(rawLabel: String, isPinned: Bool) -> GeminiSessionStatus {
     let lower = rawLabel.lowercased()
     if isNeedsAttentionSidebarLabel(rawLabel) {
       return .needsAttention
@@ -444,7 +715,7 @@ enum SessionManager {
 
     let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000)
     fputs("[\(ts())] [session-scan] scanned=\(items.count) totalHint=\(totalRowsHint ?? -1) reachedEnd=\(reachedEnd) elapsed=\(elapsedMs)ms\n", stderr)
-    return SessionScanResult(
+    let result = SessionScanResult(
       ok: true,
       items: items,
       totalRowsHint: totalRowsHint,
@@ -453,6 +724,8 @@ enum SessionManager {
       elapsedMs: elapsedMs,
       message: "已扫描 \(items.count) 个会话"
     )
+    SessionStore.shared.replaceFromFullScan(result)
+    return result
   }
 
   // MARK: - Batch Delete (Single Lock, Bottom-Up Scroll Efficiency, Live Notch Progress)
@@ -617,9 +890,12 @@ enum SessionManager {
       }
     }
 
-    // Sync GSB subagent ledger AFTER releasing UiAutomationLock (strict lock ordering).
+    // Sync GSB subagent ledger & global session cache AFTER releasing UiAutomationLock (strict lock ordering).
     if !deletedIds.isEmpty {
       AgentDispatcher.markTasksCleanedByConvIds(deletedIds)
+      if refreshedScan?.ok != true {
+        SessionStore.shared.removeSessions(ids: deletedIds)
+      }
     }
 
     let summary: String
@@ -662,11 +938,12 @@ enum SessionManager {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
     }
+    let effectiveScrollHint = scrollHint ?? SessionStore.shared.scrollHint(for: convId)
     guard let btn = AgentDispatcher.findConversationButton(
       convId: convId,
       in: window,
-      allowScrollTopRetry: scrollHint == nil,
-      scrollHint: scrollHint,
+      allowScrollTopRetry: effectiveScrollHint == nil,
+      scrollHint: effectiveScrollHint,
       allowScrollSearch: true
     ) else {
       return false

@@ -1292,6 +1292,12 @@ final class ApproverEngine {
     }
 
     var sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    if !sidebarSnap.visibleItems.isEmpty {
+      SessionStore.shared.mergeVisibleConversations(
+        sidebarSnap.visibleItems,
+        scrollValue: AXSupport.sidebarVerticalScrollValue(in: window)
+      )
+    }
 
     // Edge-triggered unpark: ONLY when a tracked conv_id is currently VISIBLE in the sidebar
     // AND no longer carries a "needs attention" badge (never unpark merely because it scrolled offscreen).
@@ -1325,6 +1331,12 @@ final class ApproverEngine {
     if !didTempExpandSidebar && eligible.isEmpty {
       if maintainOptimalSidebarRestingPosition(window: window, sidebarSnap: sidebarSnap, now: now, geminiInForeground: geminiInForeground) {
         sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        if !sidebarSnap.visibleItems.isEmpty {
+          SessionStore.shared.mergeVisibleConversations(
+            sidebarSnap.visibleItems,
+            scrollValue: AXSupport.sidebarVerticalScrollValue(in: window)
+          )
+        }
         eligible = filterEligibleAttentionCandidates(
           sidebarSnap.attentionItems,
           now: now,

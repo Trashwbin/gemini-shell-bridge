@@ -1261,14 +1261,16 @@ enum AgentDispatcher {
       }
     }
 
+    let effectiveScrollHint = scrollHint ?? SessionStore.shared.scrollHint(for: convId)
     guard let convBtn = findConversationButton(
       convId: convId,
       in: window,
       allowScrollTopRetry: !allowScrollSearch,
-      scrollHint: scrollHint,
+      scrollHint: effectiveScrollHint,
       allowScrollSearch: allowScrollSearch
     ) else {
       if isSidebarFullyVisible(in: window) || allowScrollSearch {
+        SessionStore.shared.removeSessions(ids: [convId])
         return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
       }
       return AgentActionResult(
@@ -1300,10 +1302,11 @@ enum AgentDispatcher {
       convId: convId,
       in: window,
       allowScrollTopRetry: false,
-      scrollHint: scrollHint,
+      scrollHint: effectiveScrollHint,
       allowScrollSearch: allowScrollSearch
     ) else {
       if isSidebarFullyVisible(in: window) {
+        SessionStore.shared.removeSessions(ids: [convId])
         return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
       }
       return AgentActionResult(
@@ -1483,6 +1486,9 @@ enum AgentDispatcher {
       AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
     }
 
+    if gone {
+      SessionStore.shared.removeSessions(ids: [convId])
+    }
     return AgentActionResult(
       ok: gone,
       conv_id: convId,
