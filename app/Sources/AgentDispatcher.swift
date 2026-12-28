@@ -96,35 +96,56 @@ enum AgentDispatcher {
     if let hit = scanVisible() { return hit }
 
     if allowScrollSearch {
+      let currentScroll = AXSupport.sidebarVerticalScrollValue(in: window)
+      var triedPositions: [Double] = []
+      if let cur = currentScroll {
+        triedPositions.append(cur)
+      }
+      func shouldTry(_ p: Double) -> Bool {
+        !triedPositions.contains(where: { abs($0 - p) < 0.006 })
+      }
       if let hint = scrollHint {
-        let probes = [hint, max(0.0, hint - 0.04), min(1.0, hint + 0.04), max(0.0, hint - 0.10), min(1.0, hint + 0.10)]
-        for pos in probes {
+        let offsets: [Double] = [0.0, -0.05, 0.05, -0.12, 0.12, -0.22, 0.22]
+        for delta in offsets {
+          let pos = min(1.0, max(0.0, hint + delta))
+          guard shouldTry(pos) else { continue }
+          triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
-            usleep(75_000)
+            usleep(45_000)
             if let hit = scanVisible() { return hit }
           }
         }
       }
       // Fallback sweep across the sidebar vertical scrollbar in overlapping steps.
+      // When hint was in the lower half, sweep bottom-up (1.0 -> 0.0) so shifted bottom rows are found immediately.
       guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
       let visCount = max(1, AXSupport.axVisibleRows(outline).count)
       let totalRows = AXSupport.sidebarOutlineRowCount(in: window) ?? (visCount * 4)
       let step: Double
       if totalRows > visCount {
-        step = max(0.03, min(0.16, Double(max(1, visCount - 2)) / Double(max(1, totalRows - visCount))))
+        step = max(0.04, min(0.18, Double(max(1, visCount - 2)) / Double(max(1, totalRows - visCount))))
       } else {
         step = 0.25
       }
-      var pos = 0.0
+      let sweepBottomUp = (scrollHint ?? currentScroll ?? 0.0) >= 0.5
+      var pos = sweepBottomUp ? 1.0 : 0.0
       var iterations = 0
       while iterations < 48 {
         iterations += 1
-        if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
-          usleep(65_000)
-          if let hit = scanVisible() { return hit }
+        if shouldTry(pos) {
+          triedPositions.append(pos)
+          if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
+            usleep(45_000)
+            if let hit = scanVisible() { return hit }
+          }
         }
-        if pos >= 1.0 { break }
-        pos = min(1.0, pos + step)
+        if sweepBottomUp {
+          if pos <= 0.0 { break }
+          pos = max(0.0, pos - step)
+        } else {
+          if pos >= 1.0 { break }
+          pos = min(1.0, pos + step)
+        }
       }
       return nil
     }
@@ -1179,7 +1200,9 @@ enum AgentDispatcher {
     restoreViewAfterDelete: Bool = true,
     restoreFrontAppAfterDelete: Bool = true,
     scrollHint: Double? = nil,
-    allowScrollSearch: Bool = false
+    allowScrollSearch: Bool = false,
+    preResolvedWindow: (pid: pid_t, window: AXUIElement)? = nil,
+    syncStore: Bool = true
   ) -> AgentActionResult {
     guard AXIsProcessTrusted() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Accessibility not trusted")
@@ -1195,7 +1218,15 @@ enum AgentDispatcher {
         message: "Conversation adopted by user; refused background delete"
       )
     }
-    guard let (pid, _, window) = findGeminiMainWindow() else {
+    let pid: pid_t
+    let window: AXUIElement
+    if let pre = preResolvedWindow {
+      pid = pre.pid
+      window = pre.window
+    } else if let found = findGeminiMainWindow() {
+      pid = found.pid
+      window = found.window
+    } else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Gemini window not found")
     }
     if respectIdle && !allowForeground {
@@ -1246,8 +1277,11 @@ enum AgentDispatcher {
       }
     }
 
-    AXUIElementSetMessagingTimeout(window, 1.5)
-    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    AXUIElementSetMessagingTimeout(window, 1.2)
+    // Only capture active view when the caller actually needs restoreViewAfterDelete (avoids 160-node chat walk per item).
+    let savedView: SavedGeminiView = restoreViewAfterDelete
+      ? AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+      : .unknown
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
@@ -1270,7 +1304,7 @@ enum AgentDispatcher {
       allowScrollSearch: allowScrollSearch
     ) else {
       if isSidebarFullyVisible(in: window) || allowScrollSearch {
-        SessionStore.shared.removeSessions(ids: [convId])
+        if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
         return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
       }
       return AgentActionResult(
@@ -1281,6 +1315,7 @@ enum AgentDispatcher {
       )
     }
 
+    var targetBtn = convBtn
     if AXSupport.isConversationRowSelected(convBtn) {
       if !allowSelected {
         return AgentActionResult(
@@ -1293,42 +1328,41 @@ enum AgentDispatcher {
       // Switch to New Chat first so we never delete an actively focused conversation underneath the user.
       if let newBtn = AXSupport.findNewChatButton(in: window) {
         _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
-        usleep(250_000)
+        usleep(200_000)
       }
-    }
-
-    // Re-fetch button handle after any view adjustment.
-    guard let targetBtn = findConversationButton(
-      convId: convId,
-      in: window,
-      allowScrollTopRetry: false,
-      scrollHint: effectiveScrollHint,
-      allowScrollSearch: allowScrollSearch
-    ) else {
-      if isSidebarFullyVisible(in: window) {
-        SessionStore.shared.removeSessions(ids: [convId])
-        return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
+      // Re-fetch button handle ONLY after a view adjustment actually occurred.
+      guard let refreshedBtn = findConversationButton(
+        convId: convId,
+        in: window,
+        allowScrollTopRetry: false,
+        scrollHint: effectiveScrollHint,
+        allowScrollSearch: allowScrollSearch
+      ) else {
+        if isSidebarFullyVisible(in: window) {
+          if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
+          return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation disappeared")
+        }
+        return AgentActionResult(
+          ok: false,
+          conv_id: convId,
+          status: "not_visible",
+          message: "Conversation no longer in top visible sidebar rows after view adjustment"
+        )
       }
-      return AgentActionResult(
-        ok: false,
-        conv_id: convId,
-        status: "not_visible",
-        message: "Conversation no longer in top visible sidebar rows after view adjustment"
-      )
+      targetBtn = refreshedBtn
     }
 
     let axApp = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(axApp, 1.5)
+    AXUIElementSetMessagingTimeout(axApp, 1.2)
     let targetFrame = AXSupport.axFrame(targetBtn)
 
-    // Dismiss any stale *delete confirmation* sheet/dialog across Gemini windows before starting
-    // (never dismiss unrelated user dialogs).
+    // Fast O(1) stale-sheet check across Gemini windows before starting (never walks chat tree).
     let initialWins = AXSupport.axWindows(pid: pid)
     for root in (initialWins.isEmpty ? [window] : initialWins) {
-      if let staleCancel = findDeleteSheetCancelButton(in: root) {
+      if let staleCancel = findDeleteSheetCancelButton(in: root, allowDeepFallback: false) {
         AXUIElementSetMessagingTimeout(staleCancel, 0.25)
         _ = AXUIElementPerformAction(staleCancel, kAXPressAction as CFString)
-        usleep(120_000)
+        usleep(100_000)
         break
       }
     }
@@ -1349,16 +1383,16 @@ enum AgentDispatcher {
     let preExistingMenuWinNumbers = currentPopupWindowNumbers(pid: pid)
 
     // Trigger native context menu on the exact sidebar conversation button.
-    // Use a short 180ms messaging timeout on targetBtn because AppKit's AXShowMenu enters a
-    // synchronous modal NSMenu tracking loop and otherwise blocks for the full default 6s AX timeout
-    // even though the popup menu is already visible on screen within ~30ms.
-    AXUIElementSetMessagingTimeout(targetBtn, 0.18)
+    // Use a short 120ms messaging timeout on targetBtn because AppKit's AXShowMenu enters a
+    // synchronous modal NSMenu tracking loop and returns -25204 on timeout even though the
+    // popup menu is already visible on screen within ~25ms.
+    AXUIElementSetMessagingTimeout(targetBtn, 0.12)
     var menuOpened = false
     var lastMenuErr: AXError = .success
     var openedMenu: AXUIElement? = nil
     for attempt in 0..<2 {
       lastMenuErr = AXUIElementPerformAction(targetBtn, "AXShowMenu" as CFString)
-      if lastMenuErr == .success || lastMenuErr.rawValue == -25200 || lastMenuErr.rawValue == -25205 {
+      if lastMenuErr == .success || lastMenuErr.rawValue == -25200 || lastMenuErr.rawValue == -25205 || lastMenuErr.rawValue == -25204 {
         menuOpened = true
         break
       }
@@ -1375,7 +1409,7 @@ enum AgentDispatcher {
         break
       }
       if attempt == 0 {
-        usleep(120_000)
+        usleep(100_000)
       }
     }
     guard menuOpened else {
@@ -1404,7 +1438,7 @@ enum AgentDispatcher {
 
     var deleteMenuItem: AXUIElement? = openedMenu.flatMap { extractDeleteItem(from: $0) }
     if deleteMenuItem == nil {
-      deleteMenuItem = AXSupport.waitFor(timeout: 1.5, pollMs: 25) { () -> AXUIElement? in
+      deleteMenuItem = AXSupport.waitFor(timeout: 1.2, pollMs: 25) { () -> AXUIElement? in
         guard let menu = findOpenContextMenu(
           pid: pid,
           axApp: axApp,
@@ -1436,28 +1470,42 @@ enum AgentDispatcher {
     }
 
     // Handle confirmation AXSheet (e.g. AXSheet -> action-button-1 "删除" / "Delete").
-    let confirmDeadline = Date().addingTimeInterval(2.5)
+    // Keep polling lightweight (O(1) direct-child sheet check, 45-70ms cadence) so we don't choke
+    // Gemini's main thread with hundreds of deep AX IPC walks during sheet animation / backend RPC.
+    let confirmStart = Date()
+    let confirmDeadline = confirmStart.addingTimeInterval(2.5)
     var confirmedSheet = false
+    var preConfirmTick = 0
     while Date() < confirmDeadline {
-      usleep(25_000)
-      if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
-        break
-      }
       if !confirmedSheet {
+        usleep(45_000)
+        preConfirmTick += 1
+        let elapsed = Date().timeIntervalSince(confirmStart)
         let appWins = AXSupport.axWindows(pid: pid)
         let roots = appWins.isEmpty ? [window] : appWins
         for root in roots {
-          if let confirmBtn = findDeleteConfirmButton(in: root) {
+          if let confirmBtn = findDeleteConfirmButton(in: root, allowDeepFallback: elapsed > 0.45) {
             AXUIElementSetMessagingTimeout(confirmBtn, 0.25)
             _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
             confirmedSheet = true
             break
           }
         }
+        // Periodically verify if the row already vanished without needing a confirmation sheet.
+        if !confirmedSheet && (preConfirmTick % 4 == 0) {
+          if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
+            break
+          }
+        }
+      } else {
+        usleep(70_000)
+        if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
+          break
+        }
       }
     }
 
-    let gone = AXSupport.waitFor(timeout: 2.5, pollMs: 50) { () -> Bool? in
+    let gone = AXSupport.waitFor(timeout: 2.5, pollMs: 70) { () -> Bool? in
       findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil ? true : nil
     } ?? false
 
@@ -1465,9 +1513,9 @@ enum AgentDispatcher {
       // Clean up any lingering delete confirmation sheet/dialog or context menu across all Gemini windows.
       var dismissedSheet = false
       for root in AXSupport.axWindows(pid: pid) + [window] {
-        if let cancelBtn = findDeleteSheetCancelButton(in: root) {
+        if let cancelBtn = findDeleteSheetCancelButton(in: root, allowDeepFallback: true) {
           _ = AXUIElementPerformAction(cancelBtn, kAXPressAction as CFString)
-          usleep(120_000)
+          usleep(100_000)
           dismissedSheet = true
           break
         }
@@ -1486,7 +1534,7 @@ enum AgentDispatcher {
       AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
     }
 
-    if gone {
+    if gone && syncStore {
       SessionStore.shared.removeSessions(ids: [convId])
     }
     return AgentActionResult(
@@ -1573,7 +1621,7 @@ enum AgentDispatcher {
     return nil
   }
 
-  private static func findDeleteDialogContainer(in root: AXUIElement) -> AXUIElement? {
+  private static func findDeleteDialogContainer(in root: AXUIElement, allowDeepFallback: Bool = false) -> AXUIElement? {
     // Fast path 1: root itself is a modal dialog window (e.g. AXDialog / AXSystemDialog subrole).
     let rootRole = AXSupport.axRole(root)
     let rootSubrole = attr(root, kAXSubroleAttribute)
@@ -1590,6 +1638,7 @@ enum AgentDispatcher {
       let subrole = attr(child, kAXSubroleAttribute)
       if subrole == (kAXDialogSubrole as String) || subrole == "AXSystemDialog" { return child }
     }
+    guard allowDeepFallback else { return nil }
     // Shallow fallback without descending into chat messages or sidebar outline.
     return AXSupport.findFirst(in: root, maxNodes: 60, pruneOutline: true, pruneToolbar: true) { el in
       let role = AXSupport.axRole(el)
@@ -1601,9 +1650,9 @@ enum AgentDispatcher {
 
   /// Only returns a Cancel button if the sheet/dialog is actually a delete confirmation dialog
   /// (verified by presence of a Delete confirm button inside the same dialog container).
-  private static func findDeleteSheetCancelButton(in root: AXUIElement) -> AXUIElement? {
-    guard let dialog = findDeleteDialogContainer(in: root),
-          findDeleteConfirmButton(in: dialog) != nil else {
+  private static func findDeleteSheetCancelButton(in root: AXUIElement, allowDeepFallback: Bool = false) -> AXUIElement? {
+    guard let dialog = findDeleteDialogContainer(in: root, allowDeepFallback: allowDeepFallback),
+          findDeleteConfirmButton(in: dialog, allowDeepFallback: false) != nil else {
       return nil
     }
     return AXSupport.findFirst(in: dialog, maxNodes: 120) { el in
@@ -1613,9 +1662,9 @@ enum AgentDispatcher {
     }
   }
 
-  private static func findDeleteConfirmButton(in root: AXUIElement) -> AXUIElement? {
+  private static func findDeleteConfirmButton(in root: AXUIElement, allowDeepFallback: Bool = false) -> AXUIElement? {
     // Only search inside sheets, dialogs, or modal alert containers so we never click unrelated buttons.
-    guard let dialog = findDeleteDialogContainer(in: root) else { return nil }
+    guard let dialog = findDeleteDialogContainer(in: root, allowDeepFallback: allowDeepFallback) else { return nil }
 
     if let primary = AXSupport.findFirst(in: dialog, maxNodes: 120, matching: { el in
       guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }

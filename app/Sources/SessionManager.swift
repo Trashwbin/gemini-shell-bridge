@@ -823,6 +823,7 @@ enum SessionManager {
         TakeoverOverlayController.shared.updateStatusText("正在清理会话 (\(idx + 1)/\(total))…")
         onProgress(idx, total, item.title, nil)
 
+        let itemStart = Date()
         let res = autoreleasepool {
           AgentDispatcher.deleteConversation(
             convId: item.id,
@@ -833,17 +834,20 @@ enum SessionManager {
             restoreViewAfterDelete: false,
             restoreFrontAppAfterDelete: false,
             scrollHint: item.scrollHint,
-            allowScrollSearch: true
+            allowScrollSearch: true,
+            preResolvedWindow: (geminiPid, window),
+            syncStore: false
           )
         }
+        let itemMs = Int(Date().timeIntervalSince(itemStart) * 1000)
         if res.ok && (res.status == "deleted" || res.status == "already_gone") {
           deletedIds.insert(item.id)
           onProgress(idx + 1, total, item.title, item.id)
-          fputs("[\(ts())] [session-delete] deleted \(idx + 1)/\(total) conv=\(item.id) status=\(res.status)\n", stderr)
+          fputs("[\(ts())] [session-delete] deleted \(idx + 1)/\(total) conv=\(item.id) status=\(res.status) elapsed=\(itemMs)ms\n", stderr)
         } else {
           failedIds.append(item.id)
           onProgress(idx + 1, total, item.title, nil)
-          fputs("[\(ts())] [session-delete] failed \(idx + 1)/\(total) conv=\(item.id) status=\(res.status) msg=\(res.message)\n", stderr)
+          fputs("[\(ts())] [session-delete] failed \(idx + 1)/\(total) conv=\(item.id) status=\(res.status) elapsed=\(itemMs)ms msg=\(res.message)\n", stderr)
         }
 
         // Cooperative yield: if an Agent / CLI task queued up during this deletion, release the lock
@@ -868,14 +872,14 @@ enum SessionManager {
             _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
             _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
           }
-        } else {
-          usleep(80_000)
+        } else if idx + 1 < ordered.count {
+          usleep(30_000)
         }
       }
 
-      // Run the post-delete full rescan under the SAME UiAutomationLock hold so the takeover
-      // glow & notch transition smoothly ("正在清理会话…" -> "正在同步会话列表…") without blinking out.
-      if rescanAfterDelete && holdsLock && (!deletedIds.isEmpty || !failedIds.isEmpty) {
+      // Only run a post-delete full rescan when some deletions failed (self-heal stale UI state).
+      // When every deletion succeeded cleanly, SessionStore deducts deletedIds directly in O(1).
+      if rescanAfterDelete && holdsLock && !failedIds.isEmpty {
         TakeoverOverlayController.shared.updateStatusText("正在同步会话列表…")
         onRescanStart?()
         refreshedScan = scanSessions(
