@@ -52,6 +52,8 @@ final class ApproverEngine {
   private var lastTapRetry = Date.distantPast
   private var lastBgCloudReload = Date.distantPast
   private var lastRemotePeekScroll = Date.distantPast
+  private var lastPeekHintMtime: Double = 0
+  private var peekCountForHint: Int = 0
   private var lastHiddenSidebarPeek = Date.distantPast
   private var lastHiddenPeekHintMtime: Double = 0
   private var hiddenPeekCountForHint: Int = 0
@@ -1346,31 +1348,41 @@ final class ApproverEngine {
     }
 
     var savedScrollToRestore: Double? = nil
-    let peekInterval: TimeInterval = hasRemoteHint ? 6.0 : (geminiInForeground ? 20.0 : 12.0)
+    // Never scroll/snap the sidebar while Gemini is in the foreground (prevents visible flicker).
+    // In the background, only peek when either:
+    //   (a) pinned chats fill the entire visible viewport (allVisiblePinned == true), OR
+    //   (b) a fresh remote-approval-hint arrived while the sidebar is scrolled deep into history (>0.25).
+    // Never blindly scroll past already-visible non-pinned chats, and cap remote-hint peeks to <=2 per hint.
+    let peekInterval: TimeInterval = 15.0
     stateLock.lock()
     let sinceLastPeek = now.timeIntervalSince(lastRemotePeekScroll)
     let sinceManualForPeek = now.timeIntervalSince(lastManualSidebarScrollAt)
+    let hintPeeksUsed = (curHintMtime == lastPeekHintMtime) ? peekCountForHint : 0
     stateLock.unlock()
-    let fgIdleCooldown: TimeInterval = geminiInForeground ? 25.0 : 8.0
-    var cursorOverSidebar = false
-    if geminiInForeground,
-       let sf = AXSupport.sidebarScrollAreaFrame(in: window),
-       let cursorPt = CGEvent(source: nil)?.location,
-       sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
-      cursorOverSidebar = true
-    }
-    let userNotInteractingWithSidebar = (!geminiInForeground && hasRemoteHint)
-      || (!cursorOverSidebar && sinceManualForPeek >= fgIdleCooldown)
-    let shouldPeekPastPinned = eligible.isEmpty
+    let origScrollForPeek = (!geminiInForeground && eligible.isEmpty && !ApproverEngine.externalUiBusy)
+      ? AXSupport.sidebarVerticalScrollValue(in: window)
+      : nil
+    let needsDeepHistoryTopPeek = hasRemoteHint && hintPeeksUsed < 2 && (origScrollForPeek ?? 0.0) > 0.25
+    let needsPinnedBypassPeek = sidebarSnap.allVisiblePinned && (!hasRemoteHint || hintPeeksUsed < 2)
+    let shouldPeekPastPinned = !geminiInForeground
+      && eligible.isEmpty
       && !ApproverEngine.externalUiBusy
-      && userNotInteractingWithSidebar
-      && (hasRemoteHint || sidebarSnap.allVisiblePinned)
+      && sinceManualForPeek >= 8.0
       && sinceLastPeek >= peekInterval
+      && (needsPinnedBypassPeek || needsDeepHistoryTopPeek)
     if shouldPeekPastPinned {
       stateLock.lock()
       lastRemotePeekScroll = now
+      if hasRemoteHint {
+        if curHintMtime != lastPeekHintMtime {
+          lastPeekHintMtime = curHintMtime
+          peekCountForHint = 1
+        } else {
+          peekCountForHint += 1
+        }
+      }
       stateLock.unlock()
-      let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
+      let origScroll = origScrollForPeek
       let visCount = AXSupport.findOutlineShallow(in: window).map { max(1, AXSupport.axVisibleRows($0).count) } ?? 10
       let totalHint = AXSupport.sidebarOutlineRowCount(in: window)
       let total = max(totalHint ?? (visCount * 4), visCount + 1)
@@ -1378,7 +1390,7 @@ final class ApproverEngine {
 
       var didScroll = false
       var curPos: Double = origScroll ?? 0.0
-      if hasRemoteHint, let orig = origScroll, orig > 0.25 {
+      if needsDeepHistoryTopPeek {
         AXSupport.scrollSidebarOutlineToTopSilently(window: window)
         curPos = 0.0
         didScroll = true
@@ -1391,15 +1403,10 @@ final class ApproverEngine {
         )
       }
 
-      // Step down 1 screen at a time using exact dynamic step until we cross past the pinned
-      // section (first non-pinned screen) or find an eligible attention item (max 4 steps).
+      // Only step downward when pinned rows still occupy the entire visible viewport.
       var stepsTaken = 0
-      while eligible.isEmpty && stepsTaken < 4 {
+      while eligible.isEmpty && sidebarSnap.allVisiblePinned && stepsTaken < 4 {
         if ApproverEngine.externalUiBusy { break }
-        // Stop once we've already seen non-pinned rows (so we don't scan deep history).
-        if stepsTaken > 0 && !sidebarSnap.allVisiblePinned {
-          break
-        }
         let nextPos = min(1.0, curPos + step)
         if nextPos <= curPos + 0.001 { break }
         guard AXSupport.setSidebarVerticalScrollValue(nextPos, in: window) else { break }
