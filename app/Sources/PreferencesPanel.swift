@@ -8,6 +8,7 @@ struct PreferencesRemoteSnapshot {
   let busy: Bool
   let busyLabel: String
   let errorText: String?
+  let isGeminiStateError: Bool
   let mode: String?
   let mcpUrl: String?
 
@@ -196,11 +197,11 @@ private final class GeneralTabView: NSView {
   private var axActionBtn: NSButton!
 
   private let fdaDot = makeStatusDot()
-  private let fdaStatusLabel = NSTextField(labelWithString: "检测中…")
+  private let fdaStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var fdaActionBtn: NSButton!
 
   private let helperDot = makeStatusDot()
-  private let helperStatusLabel = NSTextField(labelWithString: "检测中…")
+  private let helperStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var helperActionBtn: NSButton!
 
   private let geminiDot = makeStatusDot()
@@ -209,10 +210,11 @@ private final class GeneralTabView: NSView {
 
   private var autoApproveSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
-  private let preventSleepSubtitleLabel = NSTextField(labelWithString: "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）")
+  private let preventSleepSubtitleLabel = NSTextField(labelWithString: L10n.t("general.prevent_sleep.idle"))
   private var takeoverOverlaySwitch: NSSwitch!
+  private var languagePopup: NSPopUpButton!
 
-  private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
+  private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var cliActionBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
@@ -231,30 +233,30 @@ private final class GeneralTabView: NSView {
   }
 
   private func buildUI() {
-    axActionBtn = NSButton(title: "去授权", target: self, action: #selector(onRequestAx))
+    axActionBtn = NSButton(title: L10n.t("general.authorize"), target: self, action: #selector(onRequestAx))
     axActionBtn.bezelStyle = .rounded
     axActionBtn.controlSize = .small
 
-    fdaActionBtn = NSButton(title: "去授权", target: self, action: #selector(onRequestFda))
+    fdaActionBtn = NSButton(title: L10n.t("general.authorize"), target: self, action: #selector(onRequestFda))
     fdaActionBtn.bezelStyle = .rounded
     fdaActionBtn.controlSize = .small
 
-    helperActionBtn = NSButton(title: "启动", target: self, action: #selector(onStartHelper))
+    helperActionBtn = NSButton(title: L10n.t("common.start"), target: self, action: #selector(onStartHelper))
     helperActionBtn.bezelStyle = .rounded
     helperActionBtn.controlSize = .small
 
-    geminiActionBtn = NSButton(title: "打开 Gemini", target: self, action: #selector(onLaunchGemini))
+    geminiActionBtn = NSButton(title: L10n.t("ax.action.open_gemini"), target: self, action: #selector(onLaunchGemini))
     geminiActionBtn.bezelStyle = .rounded
     geminiActionBtn.controlSize = .small
 
     let permStack = NSStackView(views: [
-      makeServiceRow(title: "辅助功能", dot: axDot, status: axStatusLabel, button: axActionBtn),
+      makeServiceRow(title: L10n.t("general.ax"), dot: axDot, status: axStatusLabel, button: axActionBtn),
       makeRowSeparator(),
-      makeServiceRow(title: "完全磁盘访问", dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
+      makeServiceRow(title: L10n.t("general.fda"), dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
       makeRowSeparator(),
-      makeServiceRow(title: "本地终端服务", dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
+      makeServiceRow(title: L10n.t("general.helper"), dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
       makeRowSeparator(),
-      makeServiceRow(title: "Gemini 桌面端", dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
+      makeServiceRow(title: L10n.t("general.gemini"), dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
     ])
     permStack.orientation = .vertical
     permStack.alignment = .leading
@@ -265,7 +267,7 @@ private final class GeneralTabView: NSView {
     let permCard = makeGlassCard(content: permStack)
 
     // Behavior card
-    let approveTitle = NSTextField(labelWithString: "自动审批确认卡片")
+    let approveTitle = NSTextField(labelWithString: L10n.t("general.auto_approve"))
     approveTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     autoApproveSwitch = NSSwitch()
     autoApproveSwitch.controlSize = .small
@@ -276,7 +278,7 @@ private final class GeneralTabView: NSView {
     approveRow.orientation = .horizontal
     approveRow.alignment = .centerY
 
-    let preventSleepTitle = NSTextField(labelWithString: "运行时保持 Mac 唤醒")
+    let preventSleepTitle = NSTextField(labelWithString: L10n.t("general.prevent_sleep"))
     preventSleepTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     preventSleepSubtitleLabel.font = NSFont.systemFont(ofSize: 11)
     preventSleepSubtitleLabel.textColor = .secondaryLabelColor
@@ -296,9 +298,9 @@ private final class GeneralTabView: NSView {
     preventSleepRow.orientation = .horizontal
     preventSleepRow.alignment = .centerY
 
-    let takeoverOverlayTitle = NSTextField(labelWithString: "接管边框动效")
+    let takeoverOverlayTitle = NSTextField(labelWithString: L10n.t("general.takeover_overlay"))
     takeoverOverlayTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-    let takeoverOverlaySubtitle = NSTextField(labelWithString: "GSB 接管操作 Gemini 时显示流光边框提示")
+    let takeoverOverlaySubtitle = NSTextField(labelWithString: L10n.t("general.takeover_overlay.subtitle"))
     takeoverOverlaySubtitle.font = NSFont.systemFont(ofSize: 11)
     takeoverOverlaySubtitle.textColor = .secondaryLabelColor
     takeoverOverlaySubtitle.lineBreakMode = .byTruncatingTail
@@ -317,7 +319,30 @@ private final class GeneralTabView: NSView {
     takeoverOverlayRow.orientation = .horizontal
     takeoverOverlayRow.alignment = .centerY
 
-    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow, makeRowSeparator(), takeoverOverlayRow])
+    let languageTitle = NSTextField(labelWithString: L10n.t("lang.label"))
+    languageTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    languagePopup.controlSize = .small
+    for lang in AppLanguage.allCases {
+      languagePopup.addItem(withTitle: lang.displayName)
+      languagePopup.lastItem?.representedObject = lang.rawValue
+    }
+    languagePopup.target = self
+    languagePopup.action = #selector(onLanguageChanged)
+
+    let languageRow = NSStackView(views: [languageTitle, makeFlexSpacer(), languagePopup])
+    languageRow.orientation = .horizontal
+    languageRow.alignment = .centerY
+
+    let behaviorStack = NSStackView(views: [
+      approveRow,
+      makeRowSeparator(),
+      preventSleepRow,
+      makeRowSeparator(),
+      takeoverOverlayRow,
+      makeRowSeparator(),
+      languageRow,
+    ])
     behaviorStack.orientation = .vertical
     behaviorStack.alignment = .leading
     behaviorStack.spacing = 10
@@ -327,7 +352,7 @@ private final class GeneralTabView: NSView {
     let behaviorCard = makeGlassCard(content: behaviorStack)
 
     // CLI card
-    let cliTitle = NSTextField(labelWithString: "gsb 命令行")
+    let cliTitle = NSTextField(labelWithString: L10n.t("general.cli_title"))
     cliTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     cliStatusLabel.font = NSFont.systemFont(ofSize: 11)
     cliStatusLabel.textColor = .secondaryLabelColor
@@ -338,7 +363,7 @@ private final class GeneralTabView: NSView {
     cliTextStack.alignment = .leading
     cliTextStack.spacing = 2
 
-    cliActionBtn = NSButton(title: "安装", target: self, action: #selector(onToggleCli))
+    cliActionBtn = NSButton(title: L10n.t("common.install"), target: self, action: #selector(onToggleCli))
     cliActionBtn.bezelStyle = .rounded
     cliActionBtn.controlSize = .small
 
@@ -348,11 +373,11 @@ private final class GeneralTabView: NSView {
     let cliCard = makeGlassCard(content: cliRow)
 
     // Footer
-    let logBtn = NSButton(title: "日志", target: self, action: #selector(onOpenLogMenu(_:)))
+    let logBtn = NSButton(title: L10n.t("general.logs"), target: self, action: #selector(onOpenLogMenu(_:)))
     logBtn.bezelStyle = .rounded
     logBtn.controlSize = .small
 
-    let quitBtn = NSButton(title: "停止助手", target: self, action: #selector(onStopAssistant))
+    let quitBtn = NSButton(title: L10n.t("general.stop_assistant"), target: self, action: #selector(onStopAssistant))
     quitBtn.bezelStyle = .rounded
     quitBtn.controlSize = .small
 
@@ -414,7 +439,7 @@ private final class GeneralTabView: NSView {
 
     let axOk = bridge.axTrusted
     axDot.layer?.backgroundColor = (axOk ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-    axStatusLabel.stringValue = axOk ? "已授权" : "未授权"
+    axStatusLabel.stringValue = axOk ? L10n.t("general.authorized") : L10n.t("general.not_authorized")
     axActionBtn.isHidden = axOk
 
     let gState = bridge.geminiAppState
@@ -434,39 +459,44 @@ private final class GeneralTabView: NSView {
     preventSleepSwitch.isEnabled = true
     preventSleepSwitch.state = sleepOn ? .on : .off
     if !sleepOn {
-      preventSleepSubtitleLabel.stringValue = "已关闭 · 后台任务运行时系统可能自动休眠"
+      preventSleepSubtitleLabel.stringValue = L10n.t("general.prevent_sleep.off")
     } else if bridge.isSleepAssertionActive {
-      preventSleepSubtitleLabel.stringValue = "唤醒中 · 检测到活跃任务，正在防止系统休眠（允许息屏）"
+      preventSleepSubtitleLabel.stringValue = L10n.t("general.prevent_sleep.active")
     } else {
-      preventSleepSubtitleLabel.stringValue = "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）"
+      preventSleepSubtitleLabel.stringValue = L10n.t("general.prevent_sleep.idle")
     }
 
     takeoverOverlaySwitch.isEnabled = true
     takeoverOverlaySwitch.state = bridge.takeoverOverlayEnabled ? .on : .off
 
+    let currentLangRaw = AppLanguage.current.rawValue
+    if let idx = AppLanguage.allCases.firstIndex(where: { $0.rawValue == currentLangRaw }) {
+      languagePopup.selectItem(at: idx)
+    }
+
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
         fdaDot.layer?.backgroundColor = (fda ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-        fdaStatusLabel.stringValue = fda ? "已授权" : "未授权"
+        fdaStatusLabel.stringValue = fda ? L10n.t("general.authorized") : L10n.t("general.not_authorized")
         fdaActionBtn.isHidden = fda
       } else {
         fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-        fdaStatusLabel.stringValue = "未检测"
+        fdaStatusLabel.stringValue = L10n.t("general.not_checked")
         fdaActionBtn.isHidden = false
       }
 
       helperDot.layer?.backgroundColor = (st.helperRunning ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-      helperStatusLabel.stringValue = st.helperRunning ? "运行中" : "未运行"
+      helperStatusLabel.stringValue = st.helperRunning ? L10n.t("ax.state.running") : L10n.t("ax.state.not_running")
       helperActionBtn.isHidden = st.helperRunning
       helperActionBtn.isEnabled = !isWorking
 
       if st.cliInstalled {
         let shortPath = st.cliPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        cliStatusLabel.stringValue = "已安装 · \(shortPath)"
-        cliActionBtn.title = "移除"
+        cliStatusLabel.stringValue = L10n.f("general.cli_installed", shortPath)
+        cliActionBtn.title = L10n.t("common.remove")
       } else {
-        cliStatusLabel.stringValue = "安装到 ~/.local/bin/gsb，供终端和 AI 直接调用"
-        cliActionBtn.title = "安装"
+        cliStatusLabel.stringValue = L10n.t("general.cli_not_installed")
+        cliActionBtn.title = L10n.t("common.install")
       }
       cliActionBtn.isEnabled = !isWorking
     } else {
@@ -501,13 +531,13 @@ private final class GeneralTabView: NSView {
   @objc private func onStartHelper() {
     guard !isWorking else { return }
     isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: "正在启动本地终端服务…"))
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
     reloadUI(refreshAsync: false)
     bridge?.startHelperFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "本地终端服务已就绪", autoDismissSeconds: 3.5))
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -530,17 +560,23 @@ private final class GeneralTabView: NSView {
     reloadUI(refreshAsync: false)
   }
 
+  @objc private func onLanguageChanged() {
+    guard let raw = languagePopup.selectedItem?.representedObject as? String,
+          let lang = AppLanguage(rawValue: raw) else { return }
+    AppLanguage.setCurrent(lang)
+  }
+
   @objc private func onToggleCli() {
     guard !isWorking else { return }
     let shouldInstall = !(asyncStatus?.cliInstalled ?? false)
     isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: shouldInstall ? "正在安装 gsb…" : "正在移除 gsb…"))
+    onBanner(PanelBannerMessage(level: .info, text: shouldInstall ? L10n.t("general.installing_cli") : L10n.t("general.removing_cli")))
     reloadUI(refreshAsync: false)
     bridge?.setCliInstalledFromPanel(shouldInstall) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: shouldInstall ? "已安装 gsb" : "已移除 gsb", autoDismissSeconds: 3.5))
+        self.onBanner(PanelBannerMessage(level: .success, text: shouldInstall ? L10n.t("general.cli_installed_ok") : L10n.t("general.cli_removed_ok"), autoDismissSeconds: 3.5))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -549,12 +585,12 @@ private final class GeneralTabView: NSView {
   }
 
   @objc private func onOpenLogMenu(_ sender: NSButton) {
-    let menu = NSMenu(title: "日志")
+    let menu = NSMenu(title: L10n.t("general.logs"))
     let items: [(String, Selector)] = [
-      ("审计日志 (audit.jsonl)", #selector(onOpenAuditLog)),
-      ("助手日志 (approver.log)", #selector(onOpenApproverLog)),
-      ("终端服务日志 (helper.log)", #selector(onOpenHelperLog)),
-      ("远程终端日志 (remote.log)", #selector(onOpenRemoteLog)),
+      (L10n.t("general.log.audit"), #selector(onOpenAuditLog)),
+      (L10n.t("general.log.approver"), #selector(onOpenApproverLog)),
+      (L10n.t("general.log.helper"), #selector(onOpenHelperLog)),
+      (L10n.t("general.log.remote"), #selector(onOpenRemoteLog)),
     ]
     for (title, sel) in items {
       let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
@@ -562,10 +598,10 @@ private final class GeneralTabView: NSView {
       menu.addItem(item)
     }
     menu.addItem(.separator())
-    let dirItem = NSMenuItem(title: "打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
+    let dirItem = NSMenuItem(title: L10n.t("general.log.open_dir"), action: #selector(onOpenLogsDir), keyEquivalent: "")
     dirItem.target = self
     menu.addItem(dirItem)
-    let tasksItem = NSMenuItem(title: "打开子代理任务目录", action: #selector(onOpenSubagentTasksDir), keyEquivalent: "")
+    let tasksItem = NSMenuItem(title: L10n.t("general.log.open_tasks_dir"), action: #selector(onOpenSubagentTasksDir), keyEquivalent: "")
     tasksItem.target = self
     menu.addItem(tasksItem)
     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
@@ -613,7 +649,7 @@ private final class RemoteMcpTabView: NSView {
   private var isInstallingCf = false
 
   private let statusDot = makeStatusDot()
-  private let statusTitleLabel = NSTextField(labelWithString: "未开启")
+  private let statusTitleLabel = NSTextField(labelWithString: L10n.t("remote.status.off"))
   private var toggleBtn: NSButton!
 
   private let urlContainer = NSStackView()
@@ -649,18 +685,18 @@ private final class RemoteMcpTabView: NSView {
     // Optional cloudflared missing banner (hidden completely when cloudflared is installed)
     let cfDot = makeStatusDot()
     cfDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-    let cfLabel = NSTextField(labelWithString: "需安装 cloudflared 才能开启远程终端")
+    let cfLabel = NSTextField(labelWithString: L10n.t("remote.cf_required"))
     cfLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
 
-    cfInstallBtn = NSButton(title: "一键安装", target: self, action: #selector(onInstallCloudflared))
+    cfInstallBtn = NSButton(title: L10n.t("remote.cf_install"), target: self, action: #selector(onInstallCloudflared))
     cfInstallBtn.bezelStyle = .rounded
     cfInstallBtn.controlSize = .small
 
-    cfCopyCmdBtn = NSButton(title: "复制命令", target: self, action: #selector(onCopyCfInstallCmd))
+    cfCopyCmdBtn = NSButton(title: L10n.t("remote.cf_copy_cmd"), target: self, action: #selector(onCopyCfInstallCmd))
     cfCopyCmdBtn.bezelStyle = .rounded
     cfCopyCmdBtn.controlSize = .small
 
-    cfDownloadBtn = NSButton(title: "前往下载", target: self, action: #selector(onOpenCfDownload))
+    cfDownloadBtn = NSButton(title: L10n.t("remote.cf_download"), target: self, action: #selector(onOpenCfDownload))
     cfDownloadBtn.bezelStyle = .rounded
     cfDownloadBtn.controlSize = .small
 
@@ -675,7 +711,7 @@ private final class RemoteMcpTabView: NSView {
     cfMissingCard.isHidden = true
 
     statusTitleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-    toggleBtn = NSButton(title: "开启", target: self, action: #selector(onToggleRemote))
+    toggleBtn = NSButton(title: L10n.t("remote.enable"), target: self, action: #selector(onToggleRemote))
     toggleBtn.bezelStyle = .rounded
     toggleBtn.controlSize = .small
 
@@ -694,15 +730,15 @@ private final class RemoteMcpTabView: NSView {
     urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
     urlField.translatesAutoresizingMaskIntoConstraints = false
 
-    copyBtn = NSButton(title: "复制链接", target: self, action: #selector(onCopyUrl))
+    copyBtn = NSButton(title: L10n.t("remote.copy_url"), target: self, action: #selector(onCopyUrl))
     copyBtn.bezelStyle = .rounded
     copyBtn.controlSize = .small
 
-    rotateBtn = NSButton(title: "轮换链接", target: self, action: #selector(onRotateUrl))
+    rotateBtn = NSButton(title: L10n.t("remote.rotate_url"), target: self, action: #selector(onRotateUrl))
     rotateBtn.bezelStyle = .rounded
     rotateBtn.controlSize = .small
 
-    syncBtn = NSButton(title: "同步到 Gemini", target: self, action: #selector(onSyncGemini))
+    syncBtn = NSButton(title: L10n.t("remote.sync_gemini"), target: self, action: #selector(onSyncGemini))
     syncBtn.bezelStyle = .rounded
     syncBtn.controlSize = .small
 
@@ -728,10 +764,10 @@ private final class RemoteMcpTabView: NSView {
     let statusCard = makeGlassCard(content: statusStack)
 
     // Mode & Config card
-    let modeLabel = NSTextField(labelWithString: "隧道模式")
+    let modeLabel = NSTextField(labelWithString: L10n.t("remote.tunnel_mode"))
     modeLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     modeSegment = NSSegmentedControl(
-      labels: ["临时隧道", "固定域名"],
+      labels: [L10n.t("remote.mode.quick"), L10n.t("remote.mode.fixed")],
       trackingMode: .selectOne,
       target: self,
       action: #selector(onModeChanged)
@@ -744,11 +780,11 @@ private final class RemoteMcpTabView: NSView {
     modeRow.alignment = .centerY
 
     domainField.placeholderString = "https://mcp.example.com"
-    tokenField.placeholderString = "Cloudflare Tunnel Token（或留空填隧道名）"
-    tunnelField.placeholderString = "本地 cloudflared 隧道名称（可选）"
+    tokenField.placeholderString = L10n.t("remote.placeholder.token")
+    tunnelField.placeholderString = L10n.t("remote.placeholder.tunnel")
     portField.placeholderString = "18765"
 
-    saveBtn = NSButton(title: "保存配置", target: self, action: #selector(onSaveConfig))
+    saveBtn = NSButton(title: L10n.t("remote.save_config"), target: self, action: #selector(onSaveConfig))
     saveBtn.bezelStyle = .rounded
     saveBtn.controlSize = .small
 
@@ -760,10 +796,10 @@ private final class RemoteMcpTabView: NSView {
     fixedFormStack.alignment = .leading
     fixedFormStack.spacing = 8
     fixedFormStack.addArrangedSubview(makeRowSeparator())
-    fixedFormStack.addArrangedSubview(makeFormRow("公网域名", field: domainField))
-    fixedFormStack.addArrangedSubview(makeFormRow("Token", field: tokenField))
-    fixedFormStack.addArrangedSubview(makeFormRow("隧道名称", field: tunnelField))
-    fixedFormStack.addArrangedSubview(makeFormRow("本地端口", field: portField))
+    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.domain"), field: domainField))
+    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.token"), field: tokenField))
+    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.tunnel"), field: tunnelField))
+    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.port"), field: portField))
     fixedFormStack.addArrangedSubview(saveRow)
     for v in fixedFormStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: fixedFormStack.widthAnchor).isActive = true
@@ -811,7 +847,7 @@ private final class RemoteMcpTabView: NSView {
     lbl.textColor = .secondaryLabelColor
     lbl.alignment = .right
     lbl.translatesAutoresizingMaskIntoConstraints = false
-    lbl.widthAnchor.constraint(equalToConstant: 62).isActive = true
+    lbl.widthAnchor.constraint(equalToConstant: 86).isActive = true
 
     field.controlSize = .small
     field.translatesAutoresizingMaskIntoConstraints = false
@@ -863,7 +899,7 @@ private final class RemoteMcpTabView: NSView {
     var portVal = 18765
     if !rawPort.isEmpty {
       guard let parsedPort = Int(rawPort), (1...65535).contains(parsedPort) else {
-        onBanner(PanelBannerMessage(level: .error, text: "本地端口须为 1–65535 之间的整数"))
+        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.port_range")))
         return false
       }
       portVal = parsedPort
@@ -871,11 +907,11 @@ private final class RemoteMcpTabView: NSView {
 
     if isFixed {
       guard domain.lowercased().hasPrefix("https://") else {
-        onBanner(PanelBannerMessage(level: .error, text: "公网域名必须以 https:// 开头"))
+        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.domain_https")))
         return false
       }
       guard !token.isEmpty || !tunnel.isEmpty else {
-        onBanner(PanelBannerMessage(level: .error, text: "固定域名模式需填写 Token 或隧道名称"))
+        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_auth")))
         return false
       }
     }
@@ -925,7 +961,7 @@ private final class RemoteMcpTabView: NSView {
       writeOk = true
       return true
     } catch {
-      onBanner(PanelBannerMessage(level: .error, text: "保存配置失败：\(error.localizedDescription)"))
+      onBanner(PanelBannerMessage(level: .error, text: L10n.f("remote.err.save_failed", error.localizedDescription)))
       return false
     }
   }
@@ -945,7 +981,7 @@ private final class RemoteMcpTabView: NSView {
     if !hasCf {
       cfInstallBtn.isHidden = !hasBrew
       cfInstallBtn.isEnabled = !isInstallingCf
-      cfInstallBtn.title = isInstallingCf ? "安装中…" : "一键安装"
+      cfInstallBtn.title = isInstallingCf ? L10n.t("remote.cf_installing") : L10n.t("remote.cf_install")
       cfCopyCmdBtn.isHidden = hasBrew
       cfDownloadBtn.isHidden = hasBrew
     }
@@ -953,17 +989,17 @@ private final class RemoteMcpTabView: NSView {
     let snap = bridge.remoteSnapshot()
     if snap.busy {
       statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-      statusTitleLabel.stringValue = snap.busyLabel.isEmpty ? "处理中…" : snap.busyLabel
-      toggleBtn.title = "处理中…"
+      statusTitleLabel.stringValue = snap.busyLabel.isEmpty ? L10n.t("common.processing") : snap.busyLabel
+      toggleBtn.title = L10n.t("common.processing")
       toggleBtn.isEnabled = false
       copyBtn.isEnabled = false
       rotateBtn.isEnabled = false
       syncBtn.isEnabled = false
     } else if snap.isRunning, let mcpUrl = snap.mcpUrl {
-      let modeText = snap.mode == "fixed" ? "固定域名" : (snap.mode == "no-tunnel" ? "本地 HTTP" : "临时隧道")
+      let modeText = snap.mode == "fixed" ? L10n.t("remote.mode.fixed") : (snap.mode == "no-tunnel" ? L10n.t("remote.mode.local_http") : L10n.t("remote.mode.quick"))
       statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-      statusTitleLabel.stringValue = "运行中 · \(modeText)"
-      toggleBtn.title = "停止"
+      statusTitleLabel.stringValue = L10n.f("remote.status.running", modeText)
+      toggleBtn.title = L10n.t("common.stop")
       toggleBtn.isEnabled = true
       urlContainer.isHidden = false
       urlField.stringValue = mcpUrl
@@ -972,8 +1008,8 @@ private final class RemoteMcpTabView: NSView {
       syncBtn.isEnabled = mcpUrl.lowercased().hasPrefix("https://")
     } else {
       statusDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      statusTitleLabel.stringValue = "未开启"
-      toggleBtn.title = "开启"
+      statusTitleLabel.stringValue = L10n.t("remote.status.off")
+      toggleBtn.title = L10n.t("remote.enable")
       toggleBtn.isEnabled = hasCf && !isInstallingCf
       urlContainer.isHidden = true
       urlField.stringValue = ""
@@ -991,7 +1027,7 @@ private final class RemoteMcpTabView: NSView {
 
   @objc private func onSaveConfig() {
     if saveRemoteConfigToDisk() {
-      onBanner(PanelBannerMessage(level: .success, text: "已保存远程配置", autoDismissSeconds: 3.5))
+      onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.saved_ok"), autoDismissSeconds: 3.5))
     }
     reloadUI()
   }
@@ -1026,13 +1062,13 @@ private final class RemoteMcpTabView: NSView {
   @objc private func onInstallCloudflared() {
     guard !isInstallingCf else { return }
     isInstallingCf = true
-    onBanner(PanelBannerMessage(level: .info, text: "正在通过 Homebrew 安装 cloudflared…"))
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("remote.cf_installing_banner")))
     reloadUI()
     bridge?.installCloudflaredFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isInstallingCf = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "cloudflared 安装完成，可开启远程终端", autoDismissSeconds: 4.0))
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.cf_installed_banner"), autoDismissSeconds: 4.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -1044,7 +1080,7 @@ private final class RemoteMcpTabView: NSView {
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.setString("brew install cloudflared", forType: .string)
-    onBanner(PanelBannerMessage(level: .success, text: "已复制安装命令：brew install cloudflared", autoDismissSeconds: 3.5))
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.cf_cmd_copied"), autoDismissSeconds: 3.5))
     reloadUI()
   }
 
@@ -1056,7 +1092,7 @@ private final class RemoteMcpTabView: NSView {
 
   @objc private func onCopyUrl() {
     bridge?.copyRemoteUrlFromPanel()
-    onBanner(PanelBannerMessage(level: .success, text: "已复制远程终端链接", autoDismissSeconds: 3.0))
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.url_copied"), autoDismissSeconds: 3.0))
     reloadUI()
   }
 
@@ -1067,14 +1103,14 @@ private final class RemoteMcpTabView: NSView {
   @objc private func onSyncGemini() {
     guard let bridge = bridge else { return }
     guard bridge.axTrusted else {
-      onBanner(PanelBannerMessage(level: .warning, text: "需要辅助功能权限才能同步到 Gemini", action: .requestAccessibility))
+      onBanner(PanelBannerMessage(level: .warning, text: L10n.t("remote.need_ax_sync"), action: .requestAccessibility))
       return
     }
     let gState = bridge.geminiAppState
     if !gState.isReady {
       onBanner(PanelBannerMessage(
         level: .warning,
-        text: gState.blockingMessage ?? "Gemini 桌面端未运行",
+        text: gState.blockingMessage ?? L10n.t("ax.block.not_running"),
         action: gState.actionTitle != nil ? .openGemini : nil
       ))
       return
@@ -1283,7 +1319,7 @@ private final class PanelAlertBanner: NSView {
     dismissBtn = NSButton(title: "×", target: self, action: #selector(onDismissClicked))
     dismissBtn.bezelStyle = .rounded
     dismissBtn.controlSize = .small
-    dismissBtn.toolTip = "关闭提示"
+    dismissBtn.toolTip = L10n.t("banner.close_tooltip")
     dismissBtn.setContentHuggingPriority(.required, for: .horizontal)
     dismissBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -1368,11 +1404,11 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
     var title: String {
       switch self {
-      case .general: return "通用"
-      case .preregister: return "MCP 预注册"
-      case .sessions: return "会话管理"
-      case .remote: return "远程终端"
-      case .subagents: return "子代理"
+      case .general: return L10n.t("tab.general")
+      case .preregister: return L10n.t("tab.preregister")
+      case .sessions: return L10n.t("tab.sessions")
+      case .remote: return L10n.t("tab.remote")
+      case .subagents: return L10n.t("tab.subagents")
       }
     }
   }
@@ -1472,6 +1508,24 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     updateSharedBanner()
   }
 
+  func rebuildForLanguageChange() {
+    guard let oldWin = window else { return }
+    let wasVisible = oldWin.isVisible
+    let savedFrame = oldWin.frame
+    let savedTab = currentTab
+    oldWin.delegate = nil
+    oldWin.orderOut(nil)
+    window = nil
+    buildWindow()
+    if let newWin = window {
+      newWin.setFrame(savedFrame, display: false)
+      selectTab(savedTab, animated: false, refreshAsync: true)
+      if wasVisible {
+        newWin.makeKeyAndOrderFront(nil)
+      }
+    }
+  }
+
   func windowDidBecomeKey(_ notification: Notification) {
     // Automatically refresh FDA / Helper status when user returns from System Settings.
     refreshAll(refreshAsync: true)
@@ -1481,9 +1535,9 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     guard let action = action else { return nil }
     switch action {
     case .openGemini:
-      return bridge.geminiAppState.actionTitle ?? "打开 Gemini"
+      return bridge.geminiAppState.actionTitle ?? L10n.t("ax.action.open_gemini")
     case .requestAccessibility:
-      return "去授权"
+      return L10n.t("general.authorize")
     }
   }
 
@@ -1527,12 +1581,12 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       return
     }
 
-    if let remoteErr = bridge.remoteSnapshot().errorText, !remoteErr.isEmpty {
+    let remoteSnap = bridge.remoteSnapshot()
+    if let remoteErr = remoteSnap.errorText, !remoteErr.isEmpty {
       let action: PanelBannerAction?
       if !bridge.axTrusted {
         action = .requestAccessibility
-      } else if !bridge.geminiAppState.isReady
-          && (remoteErr.contains("Gemini") || remoteErr.contains("窗口") || remoteErr.contains("未运行")) {
+      } else if !bridge.geminiAppState.isReady && remoteSnap.isGeminiStateError {
         action = bridge.geminiAppState.actionTitle != nil ? .openGemini : nil
       } else {
         action = nil
@@ -1555,8 +1609,8 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     if !bridge.axTrusted {
       banner.configure(
         level: .warning,
-        text: "未授权辅助功能，自动审批与远端同步暂不可用",
-        actionTitle: "去授权",
+        text: L10n.t("banner.ax_missing"),
+        actionTitle: L10n.t("general.authorize"),
         dismissible: false,
         onAction: { [weak self] in self?.bridge?.requestAccessibilityPermissionFromPanel() },
         onDismiss: {}
@@ -1566,7 +1620,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     }
 
     if !bridge.geminiAppState.isReady {
-      let msg = bridge.geminiAppState.blockingMessage ?? "Gemini 桌面端未运行"
+      let msg = bridge.geminiAppState.blockingMessage ?? L10n.t("ax.block.not_running")
       banner.configure(
         level: .warning,
         text: msg,
@@ -1585,7 +1639,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 536, height: 604),
+      contentRect: NSRect(x: 0, y: 0, width: 544, height: 636),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1595,7 +1649,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 504, height: 556)
+    win.minSize = NSSize(width: 516, height: 590)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]

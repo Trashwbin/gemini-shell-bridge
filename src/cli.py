@@ -160,6 +160,42 @@ def installed_app_launcher_sha() -> str | None:
         return None
 
 
+def installed_app_resources_sha() -> str | None:
+    if not config.APP_INFO_PLIST.is_file():
+        return None
+    try:
+        with open(config.APP_INFO_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+        val = pl.get("GSBResourcesSHA256")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
+def compute_resources_sha(root: Path | None = None) -> str | None:
+    """Deterministic SHA-256 over app/Resources/*.lproj localization files."""
+    base = (root or config.REPO_DIR) / "app" / "Resources"
+    if not base.is_dir():
+        return None
+    rel_paths: list[str] = []
+    for lproj in sorted(base.glob("*.lproj")):
+        if not lproj.is_dir():
+            continue
+        for p in sorted(lproj.rglob("*")):
+            if not p.is_file() or p.name == ".DS_Store":
+                continue
+            rel_paths.append(p.relative_to(base).as_posix())
+    if not rel_paths:
+        return None
+    h = hashlib.sha256()
+    for rel in sorted(set(rel_paths)):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((base / rel).read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def compute_runtime_sha(root: Path | None = None) -> str | None:
     """Deterministic SHA-256 over the runtime files bundled into GeminiShellBridge.app."""
     base = root or config.REPO_DIR
@@ -220,6 +256,11 @@ def app_update_reason() -> str | None:
     inst_rt_sha = installed_app_runtime_sha()
     if repo_rt_sha and inst_rt_sha != repo_rt_sha:
         return "bundled runtime updated"
+    repo_res_sha = compute_resources_sha()
+    if repo_res_sha:
+        inst_res_sha = installed_app_resources_sha()
+        if inst_res_sha != repo_res_sha:
+            return "localized resources updated"
     return None
 
 
@@ -381,7 +422,7 @@ def require_full_disk_access(
         print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
     else:
         print("full disk : not granted (recommended for Desktop/Documents/Mail)")
-    dismiss_hint = "close card or click 取消 to cancel" if required else "close card or click 跳过 to skip"
+    dismiss_hint = "close card or click Cancel to cancel" if required else "close card or click Skip to skip"
     print(
         f"  drag GeminiShellBridge.app from the floating card into 'Full Disk Access' "
         f"(auto-detecting every 2s; {dismiss_hint})...",
@@ -1278,7 +1319,7 @@ def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace)
             print("sync      : skipped (Gemini Mac App not running; open Gemini and run 'gsb remote sync')")
             return
         try:
-            ans = input("是否自动同步到 Gemini（删旧并填入新链接，同步至网页版，约需 10-15 秒）? [y/N]: ")
+            ans = input("Auto-sync to Gemini (replaces stale entry and syncs to Web, ~10-15s)? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
             print("")
             print("sync      : skipped (run 'gsb remote sync' anytime)")

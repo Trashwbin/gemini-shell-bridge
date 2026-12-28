@@ -13,11 +13,11 @@ enum GeminiSessionStatus: String, CaseIterable, Codable {
 
   var label: String {
     switch self {
-    case .pinned: return "置顶"
-    case .running: return "进行中"
-    case .needsAttention: return "需要注意"
-    case .ready: return "准备就绪"
-    case .idle: return "普通历史"
+    case .pinned: return L10n.t("sessions.filter.pinned")
+    case .running: return L10n.t("sessions.filter.running")
+    case .needsAttention: return L10n.t("sessions.filter.attention")
+    case .ready: return L10n.t("sessions.filter.ready")
+    case .idle: return L10n.t("sessions.filter.idle")
     }
   }
 }
@@ -478,7 +478,7 @@ enum SessionManager {
       .components(separatedBy: .whitespacesAndNewlines)
       .filter { !$0.isEmpty }
       .joined(separator: " ")
-    guard !text.isEmpty else { return "未命名对话" }
+    guard !text.isEmpty else { return L10n.t("sessions.untitled") }
 
     // Strip common trailing status annotations Gemini appends to AX sidebar accessibility labels.
     let suffixes = [
@@ -543,7 +543,7 @@ enum SessionManager {
     if text.isEmpty {
       text = beforeMentionStrip
     }
-    return text.isEmpty ? "未命名对话" : text
+    return text.isEmpty ? L10n.t("sessions.untitled") : text
   }
 
   static func classifyStatus(rawLabel: String, isPinned: Bool) -> GeminiSessionStatus {
@@ -586,14 +586,14 @@ enum SessionManager {
       return SessionScanResult(
         ok: false, items: existingItems, totalRowsHint: nil, reachedEnd: false,
         lastScrollValue: continueFromScroll ?? 0.0, elapsedMs: 0,
-        message: "需要辅助功能权限才能扫描 Gemini 会话"
+        message: L10n.t("sessions.mgr.need_ax_scan")
       )
     }
     guard let (_, _, window) = AgentDispatcher.findGeminiMainWindow() else {
       return SessionScanResult(
         ok: false, items: existingItems, totalRowsHint: nil, reachedEnd: false,
         lastScrollValue: continueFromScroll ?? 0.0, elapsedMs: 0,
-        message: "未找到运行中的 Gemini 桌面端窗口"
+        message: L10n.t("sessions.mgr.no_window")
       )
     }
     if acquireLock {
@@ -601,7 +601,7 @@ enum SessionManager {
         return SessionScanResult(
           ok: false, items: existingItems, totalRowsHint: nil, reachedEnd: false,
           lastScrollValue: continueFromScroll ?? 0.0, elapsedMs: 0,
-          message: "Gemini 正忙于其他自动化任务，请稍后重试"
+          message: L10n.t("sessions.mgr.busy")
         )
       }
     }
@@ -637,7 +637,7 @@ enum SessionManager {
         ok: false, items: existingItems, totalRowsHint: nil, reachedEnd: false,
         lastScrollValue: continueFromScroll ?? 0.0,
         elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000),
-        message: "未能定位 Gemini 侧边栏会话列表"
+        message: L10n.t("sessions.mgr.no_sidebar")
       )
     }
 
@@ -765,7 +765,7 @@ enum SessionManager {
       reachedEnd: reachedEnd,
       lastScrollValue: curScroll,
       elapsedMs: elapsedMs,
-      message: "已扫描 \(items.count) 个会话"
+      message: L10n.f("sessions.mgr.scanned", items.count)
     )
     SessionStore.shared.replaceFromFullScan(result)
     return result
@@ -782,13 +782,13 @@ enum SessionManager {
   ) -> SessionBatchDeleteResult {
     let total = items.count
     guard total > 0 else {
-      return SessionBatchDeleteResult(total: 0, deletedIds: [], failedIds: [], cancelled: false, message: "未选择任何会话", refreshedScan: nil)
+      return SessionBatchDeleteResult(total: 0, deletedIds: [], failedIds: [], cancelled: false, message: L10n.t("sessions.mgr.none_selected"), refreshedScan: nil)
     }
     guard AXIsProcessTrusted() else {
-      return SessionBatchDeleteResult(total: total, deletedIds: [], failedIds: items.map(\.id), cancelled: false, message: "需要辅助功能权限", refreshedScan: nil)
+      return SessionBatchDeleteResult(total: total, deletedIds: [], failedIds: items.map(\.id), cancelled: false, message: L10n.t("sessions.mgr.need_ax"), refreshedScan: nil)
     }
     guard let (geminiPid, _, window) = AgentDispatcher.findGeminiMainWindow() else {
-      return SessionBatchDeleteResult(total: total, deletedIds: [], failedIds: items.map(\.id), cancelled: false, message: "未找到运行中的 Gemini 窗口", refreshedScan: nil)
+      return SessionBatchDeleteResult(total: total, deletedIds: [], failedIds: items.map(\.id), cancelled: false, message: L10n.t("sessions.mgr.no_window"), refreshedScan: nil)
     }
 
     let prevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
@@ -809,7 +809,7 @@ enum SessionManager {
     guard holdsLock else {
       return SessionBatchDeleteResult(
         total: total, deletedIds: [], failedIds: items.map(\.id), cancelled: false,
-        message: "Gemini 正忙于其他任务，请稍后重试",
+        message: L10n.t("sessions.mgr.busy"),
         refreshedScan: nil
       )
     }
@@ -863,7 +863,7 @@ enum SessionManager {
           wasCancelled = true
           break
         }
-        TakeoverOverlayController.shared.updateStatusText("正在清理会话 (\(idx + 1)/\(total))…")
+        TakeoverOverlayController.shared.updateStatusText(L10n.f("sessions.mgr.deleting_progress", idx + 1, total))
         onProgress(idx, total, item.title, nil)
 
         let itemStart = Date()
@@ -923,7 +923,7 @@ enum SessionManager {
       // Only run a post-delete full rescan when some deletions failed (self-heal stale UI state).
       // When every deletion succeeded cleanly, SessionStore deducts deletedIds directly in O(1).
       if rescanAfterDelete && holdsLock && !failedIds.isEmpty {
-        TakeoverOverlayController.shared.updateStatusText("正在同步会话列表…")
+        TakeoverOverlayController.shared.updateStatusText(L10n.t("sessions.mgr.syncing_list"))
         onRescanStart?()
         refreshedScan = scanSessions(
           maxItems: defaultMaxItems,
@@ -947,11 +947,11 @@ enum SessionManager {
 
     let summary: String
     if wasCancelled {
-      summary = "已停止：成功删除 \(deletedIds.count) 个会话"
+      summary = L10n.f("sessions.mgr.stopped_summary", deletedIds.count)
     } else if failedIds.isEmpty {
-      summary = "已删除 \(deletedIds.count) 个会话"
+      summary = L10n.f("sessions.mgr.deleted_summary", deletedIds.count)
     } else {
-      summary = "已删除 \(deletedIds.count) 个，\(failedIds.count) 个未删成功"
+      summary = L10n.f("sessions.mgr.partial_summary", deletedIds.count, failedIds.count)
     }
     return SessionBatchDeleteResult(
       total: total,
@@ -975,6 +975,8 @@ enum SessionManager {
           let (pid, app, window) = AgentDispatcher.findGeminiMainWindow() else {
       return false
     }
+    // Activate Gemini immediately so the user sees instant feedback rather than waiting on lock/scroll.
+    AXSupport.runOnMainSync { _ = app.activate() }
     guard UiAutomationLock.shared.acquire(timeout: 15.0, reason: "session_open") else {
       return false
     }
@@ -996,7 +998,10 @@ enum SessionManager {
       return false
     }
     _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-    AXSupport.bringAppToFront(pid: pid, window: window, app: app, requireKeyboardFocus: true)
+    let frontPid = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    if frontPid != pid {
+      AXSupport.bringAppToFront(pid: pid, window: window, app: app, requireKeyboardFocus: true)
+    }
     return true
   }
 }

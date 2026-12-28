@@ -464,28 +464,28 @@ def compose_task_prompt(
     result_path: Path,
     role: str = "",
 ) -> str:
-    role_line = f"角色：{role}\n" if role.strip() else ""
+    role_line = f"Role: {role}\n" if role.strip() else ""
     return (
         f"{role_line}"
-        f"工作目录：{workspace_dir}\n"
-        f"交付文件：{result_path}\n\n"
-        "执行要求：\n"
-        "1. 使用 Gemini Shell Bridge（`shell.exec`）在工作目录内完成任务，不要局限于受限沙盒。\n"
-        f"2. 完成后必须通过 `shell.exec` 将完整 Markdown 报告写入 `{result_path}`（零空格路径，不要改动目标仓库无关文件）。\n"
-        "3. 交付文件格式硬性要求：\n"
-        "   - 第一行写 `status: ok`（或 `status: partial` / `status: blocked`）\n"
-        "   - 正文清晰列出结论、改动（或发现）、验证结果与遗留风险\n"
-        "   - 最后一行独占一行写 `DONE`（不要放在代码块里，必须是文件最后一行非空行）\n\n"
-        "--- 任务说明 ---\n"
+        f"Workspace: {workspace_dir}\n"
+        f"Deliverable: {result_path}\n\n"
+        "Instructions:\n"
+        "1. Use Gemini Shell Bridge (`shell.exec`) to complete the task in the workspace directory instead of staying inside the restricted sandbox.\n"
+        f"2. When finished, write the full Markdown report to `{result_path}` via `shell.exec` (space-free path; do not modify unrelated files in the target repository).\n"
+        "3. Required deliverable format:\n"
+        "   - First line: `status: ok` (or `status: partial` / `status: blocked`)\n"
+        "   - Body: clear summary of conclusions, changes (or findings), verification results, and remaining risks\n"
+        "   - Last line: `DONE` alone on its own line (not inside a code block; must be the final non-empty line)\n\n"
+        "--- Task ---\n"
         f"{prompt.strip()}\n"
     )
 
 
 def compose_followup_prompt(*, message: str, result_path: Path) -> str:
     return (
-        f"追问指令：\n{message.strip()}\n\n"
-        f"完成后请将更新后的完整 Markdown 结论覆盖写入 `{result_path}`"
-        "（第一行 `status: ok|partial|blocked`，最后一行独占一行 `DONE`）。\n"
+        f"Follow-up instructions:\n{message.strip()}\n\n"
+        f"When finished, overwrite `{result_path}` with the updated full Markdown report "
+        "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line).\n"
     )
 
 
@@ -1462,8 +1462,9 @@ def run_monitor(task_id: str) -> int:
                         if nudge_count < 1:
                             nudge_file = tdir / "nudge.md"
                             nudge_file.write_text(
-                                f"请务必把你的最终结论写入 `{result_path}`"
-                                "（第一行 `status: ok|partial|blocked`，最后一行独占一行 `DONE`），然后结束本轮。\n",
+                                f"Please write your final conclusion to `{result_path}` "
+                                "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line), "
+                                "then conclude this turn.\n",
                                 encoding="utf-8",
                             )
                             os.chmod(nudge_file, 0o600)

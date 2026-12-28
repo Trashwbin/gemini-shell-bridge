@@ -6,9 +6,14 @@ import Foundation
 struct HumanAttentionItem: Equatable {
   let convId: String
   let title: String
-  let reasonLabel: String   // e.g. "提问" / "需确认"
+  let reasonKey: String     // L10n key e.g. "attention.reason.question" / "attention.reason.confirm"
   let detail: String        // short snippet for tooltip
   let detectedAt: Date
+  let scrollHint: Double?
+
+  var reasonLabel: String {
+    L10n.t(reasonKey)
+  }
 }
 
 private final class HumanAttentionRowView: NSView {
@@ -82,12 +87,12 @@ private final class HumanAttentionRowView: NSView {
     dismissBtn.isBordered = false
     dismissBtn.bezelStyle = .regularSquare
     dismissBtn.title = ""
-    if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: "忽略") {
+    if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.t("attention.dismiss")) {
       let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
       dismissBtn.image = sym.withSymbolConfiguration(cfg)
     }
     dismissBtn.contentTintColor = NSColor.white.withAlphaComponent(0.45)
-    dismissBtn.toolTip = "忽略此提醒"
+    dismissBtn.toolTip = L10n.t("attention.dismiss_tooltip")
     dismissBtn.target = self
     dismissBtn.action = #selector(handleDismiss)
     dismissBtn.translatesAutoresizingMaskIntoConstraints = false

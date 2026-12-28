@@ -18,7 +18,7 @@
 
 ## 前置条件
 
-- **macOS 14+**（Apple Silicon / Intel 通用）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（需在**任务模式**下使用，且至少打开过一次以初始化本地配置库）
+- **macOS 14+**（Apple Silicon）+ **Python 3.9+**（Homebrew Python、python.org 或 Xcode Command Line Tools 均可）+ **Gemini Mac App**（需在**任务模式**下使用，且至少打开过一次以初始化本地配置库）
 - **完全访问模式 / 桌面控制需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`（`helper` 与 `approver` 共用此 App 身份，启用后桌面控制工具如 `cua-driver` 与自动审批均可使用）
 - **远程 MCP 模式需要（可选）**：安装 `cloudflared`（`brew install cloudflared`），或配合 `--no-tunnel` 使用自备反向代理
 

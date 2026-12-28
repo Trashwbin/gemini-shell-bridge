@@ -39,8 +39,9 @@ final class SubagentTabView: NSView {
   private let onBanner: (PanelBannerMessage) -> Void
 
   // Card 1: External AI Harnesses (shows top 3 registered/common + bottom arrow to expand/collapse)
-  private let harnessSummaryLabel = NSTextField(labelWithString: "检测中…")
+  private let harnessSummaryLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var installAllBtn: NSButton!
+  private var skillMenuBtn: NSButton!
   private var copySnippetBtn: NSButton!
   private let harnessScroll = NSScrollView()
   private let harnessClip = FlippedClipView()
@@ -63,18 +64,18 @@ final class SubagentTabView: NSView {
   private var isSyncingControls = false
 
   private let cleanupOptions: [(title: String, value: String)] = [
-    ("完成后立即清理", "after_done"),
-    ("保留 30 分钟", "ttl:30m"),
-    ("保留 2 小时", "ttl:2h"),
-    ("永久保留", "keep"),
+    (L10n.t("subagent.cleanup.after_done"), "after_done"),
+    (L10n.t("subagent.cleanup.30m"), "ttl:30m"),
+    (L10n.t("subagent.cleanup.2h"), "ttl:2h"),
+    (L10n.t("subagent.cleanup.keep"), "keep"),
   ]
 
   private let idleOptions: [(title: String, value: Int)] = [
-    ("0 秒（不等待空闲）", 0),
-    ("60 秒（1 分钟）", 60),
-    ("180 秒（3 分钟）", 180),
-    ("300 秒（5 分钟）", 300),
-    ("600 秒（10 分钟）", 600),
+    (L10n.t("subagent.idle.0"), 0),
+    (L10n.t("subagent.idle.60"), 60),
+    (L10n.t("subagent.idle.180"), 180),
+    (L10n.t("subagent.idle.300"), 300),
+    (L10n.t("subagent.idle.600"), 600),
   ]
 
   init(
@@ -150,7 +151,7 @@ final class SubagentTabView: NSView {
 
   private func buildUI() {
     // --- Card 1: External AI Harnesses ---
-    let harnessTitle = NSTextField(labelWithString: "外部 AI 工具接入")
+    let harnessTitle = NSTextField(labelWithString: L10n.t("subagent.harnesses.title"))
     harnessTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
     harnessTitle.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -158,21 +159,27 @@ final class SubagentTabView: NSView {
     harnessSummaryLabel.textColor = .secondaryLabelColor
     harnessSummaryLabel.lineBreakMode = .byTruncatingTail
 
-    installAllBtn = NSButton(title: "一键接入", target: self, action: #selector(onInstallAll))
+    installAllBtn = NSButton(title: L10n.t("subagent.harnesses.install_all"), target: self, action: #selector(onInstallAll))
     installAllBtn.bezelStyle = .rounded
     installAllBtn.controlSize = .small
     installAllBtn.isHidden = true
 
-    copySnippetBtn = NSButton(title: "复制通用配置", target: self, action: #selector(onCopySnippet))
+    skillMenuBtn = NSButton(title: L10n.t("subagent.harnesses.skill"), target: self, action: #selector(onShowSkillMenu(_:)))
+    skillMenuBtn.bezelStyle = .rounded
+    skillMenuBtn.controlSize = .small
+    skillMenuBtn.toolTip = L10n.t("subagent.harnesses.skill_tooltip")
+
+    copySnippetBtn = NSButton(title: L10n.t("subagent.harnesses.copy_snippet"), target: self, action: #selector(onCopySnippet))
     copySnippetBtn.bezelStyle = .rounded
     copySnippetBtn.controlSize = .small
-    copySnippetBtn.toolTip = "复制标准 stdio MCP JSON 配置，可粘贴到任意支持 MCP 的客户端"
+    copySnippetBtn.toolTip = L10n.t("subagent.harnesses.copy_tooltip")
 
     let harnessHeader = NSStackView(views: [
       harnessTitle,
       harnessSummaryLabel,
       makeSpacer(),
       installAllBtn,
+      skillMenuBtn,
       copySnippetBtn,
     ])
     harnessHeader.orientation = .horizontal
@@ -215,10 +222,10 @@ final class SubagentTabView: NSView {
     )
 
     // --- Card 2: Cleanup & Anti-Disturbance ---
-    let cfgTitle = NSTextField(labelWithString: "后台回收与防打扰")
+    let cfgTitle = NSTextField(labelWithString: L10n.t("subagent.cfg.title"))
     cfgTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
-    let cleanupLbl = NSTextField(labelWithString: "默认清理策略")
+    let cleanupLbl = NSTextField(labelWithString: L10n.t("subagent.cfg.default_cleanup"))
     cleanupLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     cleanupPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     cleanupPopup.controlSize = .small
@@ -231,9 +238,9 @@ final class SubagentTabView: NSView {
     cleanupRow.orientation = .horizontal
     cleanupRow.alignment = .centerY
 
-    let gcTitle = NSTextField(labelWithString: "后台自动回收过期会话")
+    let gcTitle = NSTextField(labelWithString: L10n.t("subagent.cfg.auto_gc"))
     gcTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-    let gcSub = NSTextField(labelWithString: "仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点")
+    let gcSub = NSTextField(labelWithString: L10n.t("subagent.cfg.auto_gc_sub"))
     gcSub.font = NSFont.systemFont(ofSize: 11)
     gcSub.textColor = .secondaryLabelColor
     let gcText = NSStackView(views: [gcTitle, gcSub])
@@ -249,7 +256,7 @@ final class SubagentTabView: NSView {
     gcRow.orientation = .horizontal
     gcRow.alignment = .centerY
 
-    idleLabel = NSTextField(labelWithString: "防打扰空闲阈值")
+    idleLabel = NSTextField(labelWithString: L10n.t("subagent.cfg.idle_threshold"))
     idleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     idlePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     idlePopup.controlSize = .small
@@ -302,15 +309,15 @@ final class SubagentTabView: NSView {
   private func updateExpandArrowIcon(hiddenCount: Int) {
     let symbolName = isHarnessesExpanded ? "chevron.up" : "chevron.down"
     let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-    expandArrowBtn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isHarnessesExpanded ? "收起" : "展开")?
+    expandArrowBtn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isHarnessesExpanded ? L10n.t("common.collapse") : L10n.t("common.expand"))?
       .withSymbolConfiguration(cfg)
-    expandArrowBtn.toolTip = isHarnessesExpanded ? "收起" : "展开其余 \(hiddenCount) 项"
+    expandArrowBtn.toolTip = isHarnessesExpanded ? L10n.t("common.collapse") : L10n.f("subagent.expand_more", hiddenCount)
   }
 
   private func renderPlaceholder() {
     clearStack(harnessListStack)
-    harnessSummaryLabel.stringValue = "检测中…"
-    let loading = NSTextField(labelWithString: "正在检测本机 AI 工具…")
+    harnessSummaryLabel.stringValue = L10n.t("common.checking")
+    let loading = NSTextField(labelWithString: L10n.t("subagent.detecting"))
     loading.font = NSFont.systemFont(ofSize: 12)
     loading.textColor = .secondaryLabelColor
     harnessListStack.addArrangedSubview(loading)
@@ -385,8 +392,8 @@ final class SubagentTabView: NSView {
     let registeredCount = detected.filter(\.registered).count
 
     if ordered.isEmpty {
-      harnessSummaryLabel.stringValue = "未检测到"
-      let empty = NSTextField(labelWithString: "本机未检测到常见 AI 编程工具，可点右上角「复制通用配置」手动接入。")
+      harnessSummaryLabel.stringValue = L10n.t("subagent.not_detected")
+      let empty = NSTextField(labelWithString: L10n.t("subagent.empty_detected"))
       empty.font = NSFont.systemFont(ofSize: 12)
       empty.textColor = .secondaryLabelColor
       harnessListStack.addArrangedSubview(empty)
@@ -394,7 +401,7 @@ final class SubagentTabView: NSView {
       expandArrowSep.isHidden = true
       expandArrowBtn.isHidden = true
     } else {
-      harnessSummaryLabel.stringValue = "已接入 \(registeredCount)/\(ordered.count)"
+      harnessSummaryLabel.stringValue = L10n.f("subagent.connected_ratio", registeredCount, ordered.count)
       let canCollapse = ordered.count > collapsedVisibleCount
       let visibleItems = (isHarnessesExpanded || !canCollapse)
         ? ordered
@@ -446,13 +453,13 @@ final class SubagentTabView: NSView {
     let statusText: String
     if h.registered {
       dotColor = .systemGreen
-      statusText = "已接入"
+      statusText = L10n.t("subagent.status.connected")
     } else if h.mcpRegistered || h.skillInstalled {
       dotColor = .systemOrange
-      statusText = h.mcpRegistered ? "仅 MCP" : "仅 Skill"
+      statusText = h.mcpRegistered ? L10n.t("subagent.status.mcp_only") : L10n.t("subagent.status.skill_only")
     } else {
       dotColor = .tertiaryLabelColor
-      statusText = "未接入"
+      statusText = L10n.t("subagent.status.not_connected")
     }
 
     let dot = makeDot(dotColor)
@@ -464,7 +471,7 @@ final class SubagentTabView: NSView {
     statusLbl.textColor = .secondaryLabelColor
 
     let btn = NSButton(
-      title: h.registered ? "移除" : "接入",
+      title: h.registered ? L10n.t("common.remove") : L10n.t("subagent.action.connect"),
       target: self,
       action: #selector(onToggleHarness(_:))
     )
@@ -493,24 +500,88 @@ final class SubagentTabView: NSView {
     }
   }
 
+  private func resolveSkillFileURL() -> URL? {
+    let fm = FileManager.default
+    var candidates: [URL] = []
+    if let res = Bundle.main.resourceURL {
+      candidates.append(res.appendingPathComponent("runtime/skills/gsb-agent/SKILL.md"))
+    }
+    candidates.append(
+      Bundle.main.bundleURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("skills/gsb-agent/SKILL.md")
+    )
+    candidates.append(
+      fm.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills/gsb-agent/SKILL.md")
+    )
+    return candidates.first { fm.fileExists(atPath: $0.path) }
+  }
+
+  @objc private func onShowSkillMenu(_ sender: NSButton) {
+    let menu = NSMenu()
+    let copyItem = NSMenuItem(title: L10n.t("subagent.skill.copy"), action: #selector(onCopySkillContent), keyEquivalent: "")
+    copyItem.target = self
+    menu.addItem(copyItem)
+
+    let openItem = NSMenuItem(title: L10n.t("subagent.skill.open"), action: #selector(onOpenSkillFile), keyEquivalent: "")
+    openItem.target = self
+    menu.addItem(openItem)
+
+    let revealItem = NSMenuItem(title: L10n.t("subagent.skill.reveal"), action: #selector(onRevealSkillFolder), keyEquivalent: "")
+    revealItem.target = self
+    menu.addItem(revealItem)
+
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+  }
+
+  @objc private func onCopySkillContent() {
+    guard let url = resolveSkillFileURL(),
+          let text = try? String(contentsOf: url, encoding: .utf8),
+          !text.isEmpty else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("subagent.banner.skill_copied"), autoDismissSeconds: 4.0))
+  }
+
+  @objc private func onOpenSkillFile() {
+    guard let url = resolveSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.open(url)
+  }
+
+  @objc private func onRevealSkillFolder() {
+    guard let url = resolveSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+  }
+
   @objc private func onCopySnippet() {
     guard let snippet = snapshot?.universalSnippet, !snippet.isEmpty else { return }
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.setString(snippet, forType: .string)
-    onBanner(PanelBannerMessage(level: .success, text: "已复制通用 MCP JSON 配置，可粘贴到任意工具的 MCP 配置中", autoDismissSeconds: 4.0))
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("subagent.banner.snippet_copied"), autoDismissSeconds: 4.0))
   }
 
   @objc private func onInstallAll() {
     guard !isWorking, let bridge = bridge else { return }
     isWorking = true
     updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: "正在为已检测到的 AI 工具接入 gsb-agent…"))
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("subagent.banner.connecting_all")))
     bridge.setupSubagentHarnessFromPanel(client: "", remove: false) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "已为所有检测到的 AI 工具接入 gsb-agent（重启对应工具生效）", autoDismissSeconds: 4.5))
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("subagent.banner.connected_all"), autoDismissSeconds: 4.5))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -527,14 +598,14 @@ final class SubagentTabView: NSView {
 
     isWorking = true
     updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: remove ? "正在移除 \(clientId) 接入…" : "正在接入 \(clientId)…"))
+    onBanner(PanelBannerMessage(level: .info, text: remove ? L10n.f("subagent.banner.removing", clientId) : L10n.f("subagent.banner.connecting", clientId)))
     bridge.setupSubagentHarnessFromPanel(client: clientId, remove: remove) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
         self.onBanner(PanelBannerMessage(
           level: .success,
-          text: remove ? "已移除 \(clientId) 的 gsb-agent 接入" : "已接入 \(clientId)（重启该工具生效）",
+          text: remove ? L10n.f("subagent.banner.removed", clientId) : L10n.f("subagent.banner.connected", clientId),
           autoDismissSeconds: 4.0
         ))
       } else {
@@ -555,7 +626,7 @@ final class SubagentTabView: NSView {
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "已更新默认清理策略：\(opt.title)", autoDismissSeconds: 3.0))
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("subagent.banner.cleanup_updated", opt.title), autoDismissSeconds: 3.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -572,7 +643,7 @@ final class SubagentTabView: NSView {
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: enabled ? "已开启后台自动回收" : "已关闭后台自动回收", autoDismissSeconds: 3.0))
+        self.onBanner(PanelBannerMessage(level: .success, text: enabled ? L10n.t("subagent.banner.gc_on") : L10n.t("subagent.banner.gc_off"), autoDismissSeconds: 3.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
@@ -591,7 +662,7 @@ final class SubagentTabView: NSView {
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "已更新防打扰空闲阈值：\(secs) 秒", autoDismissSeconds: 3.0))
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("subagent.banner.idle_updated", secs), autoDismissSeconds: 3.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble GeminiShellBridge.app from prebuilt universal binary (default, no Xcode CLT needed)
+# Assemble GeminiShellBridge.app from prebuilt Apple Silicon (arm64) binary (default, no Xcode CLT needed)
 # or compile from app/Sources/*.swift when --compile is passed or host arch is missing from prebuilt.
 # Pass --update-prebuilt to also atomically update app/prebuilt/GeminiShellBridge (maintainer flow).
 set -euo pipefail
@@ -55,18 +55,11 @@ if [ "$COMPILE" = "1" ]; then
     echo "error: Xcode Command Line Tools (swiftc) not found; run 'xcode-select --install' to compile for $HOST_ARCH." >&2
     exit 1
   fi
-  tmp_arm64="$TMP_DIR/arm64"
-  tmp_x86_64="$TMP_DIR/x86_64"
   tmp_out="$TMP_DIR/GeminiShellBridge"
   SWIFT_SRCS=("$DIR"/Sources/*.swift)
   if [ "$UPDATE_PREBUILT" = "1" ]; then
-    # Maintainer prebuilt updates MUST produce a universal (arm64 + x86_64) binary; never silently downgrade.
-    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64"
-    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64"
-    lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
-  elif swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_arm64" 2>/dev/null \
-     && swiftc -O -lsqlite3 -module-name GeminiShellBridge -target x86_64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_x86_64" 2>/dev/null; then
-    lipo -create "$tmp_arm64" "$tmp_x86_64" -output "$tmp_out"
+    # Gemini Mac App is strictly Apple Silicon (arm64); build native arm64 binary only.
+    swiftc -O -lsqlite3 -module-name GeminiShellBridge -target arm64-apple-macosx14.0 "${SWIFT_SRCS[@]}" -o "$tmp_out"
   else
     swiftc -O -lsqlite3 -module-name GeminiShellBridge -target "${HOST_ARCH}-apple-macosx14.0" "${SWIFT_SRCS[@]}" -o "$tmp_out"
   fi
@@ -90,9 +83,7 @@ if [ "$LAUNCHER_COMPILE" = "1" ]; then
   fi
   tmp_launcher="$TMP_DIR/gsb-pty-launcher"
   if [ "$UPDATE_PREBUILT" = "1" ]; then
-    clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher"
-  elif clang -O2 -Wall -Wextra -arch arm64 -arch x86_64 "$LAUNCHER_SRC" -o "$tmp_launcher" 2>/dev/null; then
-    :
+    clang -O2 -Wall -Wextra -arch arm64 "$LAUNCHER_SRC" -o "$tmp_launcher"
   else
     clang -O2 -Wall -Wextra "$LAUNCHER_SRC" -o "$tmp_launcher"
   fi
@@ -192,6 +183,41 @@ if [ -f "$DIR/AppIcon.icns" ]; then
 fi
 if [ -f "$DIR/CapsuleIcon.png" ]; then
   cp "$DIR/CapsuleIcon.png" "$RESOURCES/CapsuleIcon.png"
+fi
+if [ -d "$DIR/Resources" ]; then
+  for lproj in "$DIR"/Resources/*.lproj; do
+    [ -d "$lproj" ] || continue
+    cp -R "$lproj" "$RESOURCES/"
+  done
+  find "$RESOURCES" -maxdepth 2 -name ".DS_Store" -delete 2>/dev/null || true
+fi
+
+RESOURCES_SHA="$(python3 - "$DIR/Resources" <<'PY'
+import hashlib, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rels = []
+if base.is_dir():
+    for lproj in sorted(base.glob("*.lproj")):
+        if not lproj.is_dir():
+            continue
+        for p in sorted(lproj.rglob("*")):
+            if not p.is_file() or p.name == ".DS_Store":
+                continue
+            rels.append(p.relative_to(base).as_posix())
+if rels:
+    h = hashlib.sha256()
+    for rel in sorted(set(rels)):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((base / rel).read_bytes())
+        h.update(b"\0")
+    print(h.hexdigest())
+PY
+)"
+/usr/libexec/PlistBuddy -c "Delete :GSBResourcesSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+if [ -n "$RESOURCES_SHA" ]; then
+  /usr/libexec/PlistBuddy -c "Add :GSBResourcesSHA256 string $RESOURCES_SHA" "$STAGE_APP/Contents/Info.plist"
 fi
 
 resolve_codesign_identity() {

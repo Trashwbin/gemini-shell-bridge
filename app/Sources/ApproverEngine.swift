@@ -151,6 +151,39 @@ final class ApproverEngine {
     return Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
   }
 
+  /// Seconds since the most recent physical keyboard, mouse, or scroll HID event.
+  private static func secondsSinceLastUserInput() -> TimeInterval {
+    let types: [CGEventType] = [
+      .keyDown,
+      .keyUp,
+      .flagsChanged,
+      .mouseMoved,
+      .leftMouseDown,
+      .leftMouseUp,
+      .leftMouseDragged,
+      .rightMouseDown,
+      .rightMouseUp,
+      .otherMouseDown,
+      .scrollWheel,
+    ]
+    var minIdle = TimeInterval.greatestFiniteMagnitude
+    for t in types {
+      let s = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t)
+      if s.isFinite && s >= 0 && s < minIdle {
+        minIdle = s
+      }
+    }
+    return minIdle == .greatestFiniteMagnitude ? 0 : minIdle
+  }
+
+  private static var foregroundSweepIdleThreshold: TimeInterval {
+    if let raw = ProcessInfo.processInfo.environment["GSB_FG_SWEEP_IDLE_SEC"],
+       let parsed = Double(raw), parsed >= 0 {
+      return parsed
+    }
+    return 8.0
+  }
+
   func refreshTapState() {
     sendInterceptor.refreshConfigAndTapState()
   }
@@ -456,9 +489,10 @@ final class ApproverEngine {
     }
   }
 
-  /// Remote approval hint wakeup: immediately clear `.hydrating` and `.renderedBackoff` cooldowns,
-  /// but never blindly wake `.parkedHumanInput` (only allow at most one silent re-probe if Gemini
-  /// is in the background and >= 60s have elapsed since parking).
+  /// Remote approval hint wakeup: immediately clear `.hydrating` cooldowns,
+  /// but never blindly wake `.renderedBackoff` (already confirmed non-consent) or `.parkedHumanInput`
+  /// (only allow at most one silent re-probe for `.parkedHumanInput` if Gemini is in the background
+  /// and >= 60s have elapsed since parking).
   private func wakeBackoffStatesForRemoteHint(now: Date, geminiInForeground: Bool) {
     stateLock.lock()
     defer { stateLock.unlock() }
@@ -466,16 +500,11 @@ final class ApproverEngine {
       switch phase {
       case .hydrating:
         bgAttentionState.removeValue(forKey: cid)
-      case .renderedBackoff(let streak, _):
-        // Preserve streak so repeated remote hints never reset a confirmed non-consent chat back to streak=1.
-        if !geminiInForeground && streak < 2 {
-          bgAttentionState[cid] = .renderedBackoff(streak: streak, nextRetryAt: now)
-        }
       case .parkedHumanInput(let sig, let parkedAt, _):
         if !geminiInForeground && now.timeIntervalSince(parkedAt) >= 60.0 {
           bgAttentionState[cid] = .parkedHumanInput(signature: sig, parkedAt: now, nextProbeAt: now)
         }
-      case .approvedCooldown:
+      case .renderedBackoff, .approvedCooldown:
         break
       }
     }
@@ -1230,12 +1259,16 @@ final class ApproverEngine {
     activeComposer: AXUIElement?,
     geminiInForeground: Bool
   ) {
+    var foregroundAllowsSwitch = !geminiInForeground
     if geminiInForeground {
-      guard let composer = activeComposer else { return }
-      let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-      let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
-      if !draft.isEmpty && draft != defaultPrefix {
-        return
+      if let composer = activeComposer {
+        let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !draft.isEmpty && draft != defaultPrefix
+        let idleSec = Self.secondsSinceLastUserInput()
+        foregroundAllowsSwitch = !hasDraft && idleSec >= Self.foregroundSweepIdleThreshold
+      } else {
+        foregroundAllowsSwitch = false
       }
     }
 
@@ -1318,6 +1351,12 @@ final class ApproverEngine {
     }
     if let selectedCid = sidebarSnap.selectedId {
       unparkConversationOnUserInteraction(selectedCid, reason: "user_viewed")
+    }
+
+    // In foreground mode, still run lightweight session merge + edge-triggered unpark above,
+    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<8s).
+    guard foregroundAllowsSwitch else {
+      return
     }
 
     // If a fresh remote approval hint is active and Gemini is in the background, silently peek
@@ -1514,10 +1553,11 @@ final class ApproverEngine {
         }
 
         var switchedAny = false
+        var preemptedAny = false
         var phaseUpdates: [String: BgAttentionPhase] = [:]
 
         defer {
-          if switchedAny {
+          if switchedAny && !preemptedAny {
             self.heartbeat.beat()
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
@@ -1538,7 +1578,8 @@ final class ApproverEngine {
 
         for item in batch {
           self.heartbeat.beat()
-          if !self.autoApproveEnabled { break }
+          if !self.autoApproveEnabled || UiAutomationLock.shared.hasOtherWaiters() { break }
+          if geminiInForeground && Self.secondsSinceLastUserInput() < Self.foregroundSweepIdleThreshold { break }
 
           let t0 = Date()
           let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
@@ -1550,6 +1591,7 @@ final class ApproverEngine {
           switchedAny = true
 
           var approved = false
+          var preempted = false
           var lastClassification: AttentionPageClassification = .hydratingOrEmpty
           var renderedNoConsentStreak = 0
           var humanInputStreak = 0
@@ -1562,6 +1604,10 @@ final class ApproverEngine {
             usleep(Date() < fastPhaseEnd ? 70_000 : 110_000)
             self.heartbeat.beat()
             if !self.autoApproveEnabled { break }
+            if UiAutomationLock.shared.hasOtherWaiters() {
+              preempted = true
+              break
+            }
 
             let res: WindowScanOutcome = autoreleasepool {
               self.scanAndApproveWindow(
@@ -1611,12 +1657,19 @@ final class ApproverEngine {
             break
           }
 
+          if preempted {
+            preemptedAny = true
+            fputs("[\(ts())] [bg-yield] conv=\(item.id) yielding to higher-priority UI waiter\n", stderr)
+            break
+          }
+
           let doneItemAt = Date()
           let elapsedMs = Int(doneItemAt.timeIntervalSince(t0) * 1000)
           if approved {
             phaseUpdates[item.id] = .approvedCooldown(until: doneItemAt.addingTimeInterval(4.0))
             TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.id, clearDismissed: true)
           } else {
+            let currentScrollHint = AXSupport.sidebarVerticalScrollValue(in: window)
             switch lastClassification {
             case .humanInputRequired(let sig) where humanInputStreak >= 2 && doneItemAt.timeIntervalSince(t0) >= minHumanInputWindow:
               let parkSec: TimeInterval = 1800.0
@@ -1628,8 +1681,9 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: "提问",
-                detail: sig
+                reasonKey: "attention.reason.question",
+                detail: sig,
+                scrollHint: currentScrollHint
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_parked sig=[\(sig)] ms=\(elapsedMs) cooldown=\(Int(parkSec))s\n",
@@ -1660,7 +1714,7 @@ final class ApproverEngine {
                 prevStreak = 0
               }
               let nextStreak = prevStreak + 1
-              let backoffSec: TimeInterval = nextStreak == 1 ? 8.0 : (nextStreak == 2 ? 300.0 : (nextStreak == 3 ? 900.0 : 1800.0))
+              let backoffSec: TimeInterval = nextStreak == 1 ? 300.0 : (nextStreak == 2 ? 900.0 : 1800.0)
               phaseUpdates[item.id] = .renderedBackoff(
                 streak: nextStreak,
                 nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
@@ -1668,8 +1722,9 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: "需确认",
-                detail: ""
+                reasonKey: "attention.reason.confirm",
+                detail: "",
+                scrollHint: currentScrollHint
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=rendered_no_consent ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",

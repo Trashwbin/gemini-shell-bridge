@@ -18,7 +18,7 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 
 ## Prerequisites
 
-- **macOS 14+** (Universal binary for Apple Silicon & Intel) + **Python 3.9+** (Homebrew Python, python.org, or Xcode Command Line Tools) + **Gemini Mac App** (requires **Task Mode**, opened at least once to initialize its local store)
+- **macOS 14+** (Apple Silicon) + **Python 3.9+** (Homebrew Python, python.org, or Xcode Command Line Tools) + **Gemini Mac App** (requires **Task Mode**, opened at least once to initialize its local store)
 - **Required for Full-Access Mode / Desktop Automation**: enable the auto-registered `GeminiShellBridge.app` in **System Settings → Privacy & Security → Accessibility** (`helper` and `approver` share this bundle identity, enabling both auto-approval and desktop tools like `cua-driver`)
 - **Optional for Remote MCP**: install `cloudflared` (`brew install cloudflared`), or pass `--no-tunnel` behind your own reverse proxy
 
