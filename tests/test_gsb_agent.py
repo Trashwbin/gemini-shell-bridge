@@ -238,7 +238,8 @@ class TestSubagentLifecycleAndCleanup(_IsolatedAgentEnvMixin, unittest.TestCase)
 
         self.assertEqual(out["checked"], 2)  # t_keep excluded
         self.assertEqual(out["cleaned_count"], 1)
-        self.assertEqual(out["skipped_count"], 1)
+        self.assertEqual(out["scheduled_count"], 1)
+        self.assertEqual(out["skipped_count"], 0)
         ledger = agent_runner.load_ledger()["tasks"]
         self.assertEqual(ledger["t_expired"]["status"], "cleaned")
         self.assertEqual(ledger["t_keep"]["status"], "completed")
@@ -469,7 +470,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             return {"ok": True, "conv_id": "sidebar.conversation.c_mon1", "status": "deleted", "message": "deleted"}
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc = agent_runner.run_monitor("t_mon_ok")
         self.assertEqual(rc, 0)
         self.assertEqual(calls, ["agent-delete"])
@@ -502,7 +503,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         )
         calls.clear()
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc2 = agent_runner.run_monitor("t_mon_to")
         self.assertEqual(rc2, 0)
         self.assertEqual(calls, ["agent-stop", "agent-delete"])
@@ -714,7 +715,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
 
             t_before = time.time()
             with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
-                 mock.patch("os.path.isfile", return_value=False):
+                 mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
                 rc = agent_runner.run_monitor(tid)
             t_after = time.time()
             self.assertEqual(rc, 0)
@@ -738,7 +739,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             return {"ok": True, "status": "deleted", "message": "deleted"}
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax_off), \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc_off = agent_runner.run_monitor("t_idle_off")
         self.assertEqual(rc_off, 0)
         self.assertEqual(len(seen_off), 1)
@@ -798,7 +799,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
 
         # 1. _monitor must skip after_done deletion for adopted conversation.
         with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax, \
-             mock.patch("os.path.isfile", return_value=False):
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
             rc = agent_runner.run_monitor("t_ad_mon")
         self.assertEqual(rc, 0)
         mock_ax.assert_not_called()
@@ -848,7 +849,8 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             refused = agent_runner.close_task(task_id="t_ad_done", force=False)
         self.assertFalse(refused["ok"])
         self.assertEqual(refused["delete_status"], "skipped_adopted")
-        self.assertIn("force=True (--force)", refused["message"])
+        self.assertNotIn("--force", refused["message"])
+        self.assertIn("kept open", refused["message"])
         mock_ax2.assert_not_called()
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_del):
@@ -1050,8 +1052,8 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_busy):
             res = agent_runner.close_task(task_id="t_cls_gate")
         t_after = time.time()
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["delete_status"], "skipped_user_active")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["delete_status"], "scheduled")
         self.assertEqual(len(seen_gate), 1)
         self.assertIn("--respect-idle", seen_gate[0])
         self.assertNotIn("--allow-foreground", seen_gate[0])
@@ -1103,8 +1105,318 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         assert reply is not None
         self.assertFalse(reply["result"]["isError"])
         payload = json.loads(reply["result"]["content"][0]["text"])
-        self.assertEqual(payload["delete_status"], "skipped_user_active")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["delete_status"], "scheduled")
         self.assertNotIn("t_cls_gate", server._watched_tasks)
+
+    def test_opencode_jsonc_v1_v2_and_gemini_cli_setup_and_inspect(self) -> None:
+        fake_home = self.root / "home_multi"
+        # OpenCode v1 with JSONC comments & trailing comma
+        oc_dir = fake_home / ".config" / "opencode"
+        oc_dir.mkdir(parents=True)
+        oc_file = oc_dir / "opencode.jsonc"
+        oc_file.write_text(
+            "// user comment\n{\n  \"mcp\": {\n    // keep this\n    \"existing\": { \"type\": \"local\", \"command\": [\"echo\", \"hi\"], \"enabled\": true, },\n  },\n}\n",
+            encoding="utf-8",
+        )
+        # Gemini CLI
+        (fake_home / ".gemini").mkdir(parents=True)
+        gem_file = fake_home / ".gemini" / "settings.json"
+        gem_file.write_text('{"theme": "Default"}', encoding="utf-8")
+
+        before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id = {h["id"]: h for h in before["harnesses"]}
+        self.assertTrue(by_id["opencode"]["detected"])
+        self.assertFalse(by_id["opencode"]["registered"])
+        self.assertTrue(by_id["gemini_cli"]["detected"])
+        self.assertFalse(by_id["gemini_cli"]["registered"])
+        self.assertFalse(by_id["cursor"]["detected"])
+
+        res = agent_runner.setup_harnesses(
+            clients=["opencode", "gemini_cli"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"])
+        oc_text = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// user comment", oc_text)
+        self.assertIn("// keep this", oc_text)
+        oc_parsed = agent_runner._parse_jsonc(oc_text)
+        self.assertEqual(oc_parsed["mcp"]["gsb-agent"]["type"], "local")
+        self.assertEqual(oc_parsed["mcp"]["gsb-agent"]["command"], ["/usr/local/bin/gsb", "agent", "mcp"])
+        self.assertTrue(oc_parsed["mcp"]["gsb-agent"]["enabled"])
+        self.assertIn("existing", oc_parsed["mcp"])
+
+        gem_parsed = json.loads(gem_file.read_text(encoding="utf-8"))
+        self.assertEqual(gem_parsed["theme"], "Default")
+        self.assertEqual(gem_parsed["mcpServers"]["gsb-agent"]["args"], ["agent", "mcp"])
+
+        after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id2 = {h["id"]: h for h in after["harnesses"]}
+        self.assertTrue(by_id2["opencode"]["registered"])
+        self.assertTrue(by_id2["gemini_cli"]["registered"])
+
+        # Remove cleanly
+        rem = agent_runner.setup_harnesses(
+            clients=["opencode", "gemini_cli"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(rem["ok"])
+        oc_after_text = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// user comment", oc_after_text)
+        oc_after = agent_runner._parse_jsonc(oc_after_text)
+        self.assertNotIn("gsb-agent", oc_after["mcp"])
+        self.assertIn("existing", oc_after["mcp"])
+        self.assertNotIn("gsb-agent", json.loads(gem_file.read_text(encoding="utf-8")).get("mcpServers", {}))
+
+        # OpenCode v2 schema (mcp.servers.<name>)
+        oc_v2 = fake_home / ".config" / "opencode" / "opencode.jsonc"
+        oc_v2.write_text('{"mcp": {"servers": {"other": {"type": "local", "command": ["x"]}}}}', encoding="utf-8")
+        res_v2 = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res_v2["ok"])
+        v2_parsed = agent_runner._parse_jsonc(oc_v2.read_text(encoding="utf-8"))
+        self.assertIn("gsb-agent", v2_parsed["mcp"]["servers"])
+        self.assertNotIn("enabled", v2_parsed["mcp"]["servers"]["gsb-agent"])
+
+    def test_cli_force_blocked_for_non_tty_and_allowed_with_human_override(self) -> None:
+        now = time.time()
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_force_cli",
+                {
+                    "task_id": "t_force_cli",
+                    "conv_id": "sidebar.conversation.c_fcli",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:30m",
+                    "human_adopted": False,
+                    "created_at": now - 20,
+                    "finished_at": now - 5,
+                    "last_active_at": now - 5,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(config.AGENT_TASKS_ROOT / "t_force_cli" / "result.md"),
+                },
+            )
+        )
+        from contextlib import redirect_stdout
+
+        # Non-TTY without GSB_HUMAN_OVERRIDE must refuse --force.
+        buf_err = io.StringIO()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        with mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.dict(os.environ, {}, clear=False), \
+             redirect_stdout(buf_err):
+            os.environ.pop("GSB_HUMAN_OVERRIDE", None)
+            rc = cli.main(["agent", "close", "t_force_cli", "--force", "--json"])
+        self.assertEqual(rc, 1)
+        err_payload = json.loads(buf_err.getvalue())
+        self.assertFalse(err_payload["ok"])
+
+        # With GSB_HUMAN_OVERRIDE=1 (used by native App UI), --force is permitted.
+        buf_ok = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.dict(os.environ, {"GSB_HUMAN_OVERRIDE": "1"}, clear=False), \
+             mock.patch.object(
+                 agent_runner,
+                 "invoke_app_subcommand",
+                 return_value={"ok": True, "status": "deleted", "message": "deleted"},
+             ), \
+             redirect_stdout(buf_ok):
+            rc_ok = cli.main(["agent", "close", "t_force_cli", "--force", "--json"])
+        self.assertEqual(rc_ok, 0)
+        ok_payload = json.loads(buf_ok.getvalue())
+        self.assertTrue(ok_payload["ok"])
+        self.assertEqual(ok_payload["delete_status"], "deleted")
+
+
+    def test_chinese_harnesses_zcode_dsh_codebuddy_qwen_kimi_trae(self) -> None:
+        fake_home = self.root / "home_cn"
+        # ZCode with existing plugins & mcp.servers
+        zcode_cfg = fake_home / ".zcode" / "cli" / "config.json"
+        zcode_cfg.parent.mkdir(parents=True)
+        zcode_cfg.write_text(
+            json.dumps({"plugins": {"a": True}, "mcp": {"servers": {"other": {"command": "x"}}}}),
+            encoding="utf-8",
+        )
+        # DSH with existing cordis.patch.yml containing !!js
+        dsh_dir = fake_home / ".dsh"
+        dsh_dir.mkdir(parents=True)
+        dsh_patch = dsh_dir / "cordis.patch.yml"
+        dsh_patch.write_text(
+            "# user header\n- id: custom\n  config:\n    token: !!js process.env.MY_TOKEN\n",
+            encoding="utf-8",
+        )
+        # CodeBuddy, Qwen Code, Kimi Code, Trae CN
+        (fake_home / ".codebuddy").mkdir(parents=True)
+        (fake_home / ".qwen").mkdir(parents=True)
+        (fake_home / ".kimi-code").mkdir(parents=True)
+        (fake_home / "Library" / "Application Support" / "Trae CN").mkdir(parents=True)
+
+        before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id = {h["id"]: h for h in before["harnesses"]}
+        for hid in ("zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"):
+            self.assertTrue(by_id[hid]["detected"], msg=f"{hid} should be detected")
+            self.assertFalse(by_id[hid]["registered"], msg=f"{hid} should not be registered yet")
+
+        res = agent_runner.setup_harnesses(
+            clients=["zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"])
+
+        # ZCode preserves existing plugins & mcp.servers.other
+        zc = json.loads(zcode_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(zc["plugins"], {"a": True})
+        self.assertIn("other", zc["mcp"]["servers"])
+        self.assertEqual(zc["mcp"]["servers"]["gsb-agent"]["args"], ["agent", "mcp"])
+        self.assertTrue((fake_home / ".zcode" / "skills" / "gsb-agent" / "SKILL.md").is_file())
+
+        # DSH preserves existing !!js patch and appends sentinel block
+        dsh_text = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn("!!js process.env.MY_TOKEN", dsh_text)
+        self.assertIn("# >>> gsb-agent >>>", dsh_text)
+        self.assertIn("id: mcp-gsb-agent", dsh_text)
+        self.assertIn("@deepseek-ai/dsh-mcp-client", dsh_text)
+
+        # CodeBuddy / Qwen / Kimi / Trae CN
+        self.assertIn("gsb-agent", json.loads((fake_home / ".codebuddy" / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+        self.assertIn("gsb-agent", json.loads((fake_home / ".qwen" / "settings.json").read_text(encoding="utf-8"))["mcpServers"])
+        self.assertIn("gsb-agent", json.loads((fake_home / ".kimi-code" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+        trae_mcp = fake_home / "Library" / "Application Support" / "Trae CN" / "User" / "mcp.json"
+        self.assertIn("gsb-agent", json.loads(trae_mcp.read_text(encoding="utf-8"))["mcpServers"])
+
+        after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id2 = {h["id"]: h for h in after["harnesses"]}
+        for hid in ("zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"):
+            self.assertTrue(by_id2[hid]["registered"], msg=f"{hid} should be registered")
+
+        # Clean remove restores ZCode & DSH without losing user config
+        rem = agent_runner.setup_harnesses(
+            clients=["zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(rem["ok"])
+        zc_after = json.loads(zcode_cfg.read_text(encoding="utf-8"))
+        self.assertIn("other", zc_after["mcp"]["servers"])
+        self.assertNotIn("gsb-agent", zc_after["mcp"]["servers"])
+        dsh_after = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn("!!js process.env.MY_TOKEN", dsh_after)
+        self.assertNotIn("mcp-gsb-agent", dsh_after)
+
+
+    def test_cli_agent_spawn_alias_matches_run(self) -> None:
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        fake_res = {
+            "ok": True,
+            "status": "running",
+            "task_id": "20261228-190000-abcd",
+            "conv_id": "sidebar.conversation.c_alias",
+            "cleanup_policy": "after_done",
+            "result_path": "/tmp/result.md",
+        }
+        with mock.patch.object(agent_runner, "spawn_task", return_value=fake_res) as m_spawn, \
+             redirect_stdout(buf):
+            rc = cli.main(["agent", "spawn", "--dir", str(self.ws), "--role", "tester", "--json", "say hi"])
+        self.assertEqual(rc, 0)
+        m_spawn.assert_called_once()
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["task_id"], "20261228-190000-abcd")
+
+
+    def test_opencode_jsonc_braces_in_comments_and_trailing_line_comment(self) -> None:
+        fake_home = self.root / "home_jsonc_edge"
+        oc_dir = fake_home / ".config" / "opencode"
+        oc_dir.mkdir(parents=True)
+        oc_file = oc_dir / "opencode.jsonc"
+        # Leading/trailing comments with braces + trailing // comment on last entry without comma.
+        oc_file.write_text(
+            "// leading comment with { fake } braces\n"
+            "{\n"
+            '  "mcp": {\n'
+            '    "existing": { "type": "local", "command": ["echo", "hi"] } // trailing comment\n'
+            "  }\n"
+            "}\n"
+            "// trailing comment with } brace\n",
+            encoding="utf-8",
+        )
+        res = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"], msg=res)
+        updated = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// leading comment with { fake } braces", updated)
+        self.assertIn("// trailing comment", updated)
+        self.assertIn("// trailing comment with } brace", updated)
+        parsed = agent_runner._parse_jsonc(updated)
+        self.assertIn("existing", parsed["mcp"])
+        self.assertIn("gsb-agent", parsed["mcp"])
+
+        # Also test root-level insertion (no `mcp` block yet) with trailing // comment on last root property.
+        oc_file.write_text(
+            "/* { header } */\n"
+            "{\n"
+            '  "theme": "dark" // root comment\n'
+            "}\n"
+            "/* } footer */\n",
+            encoding="utf-8",
+        )
+        res2 = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res2["ok"], msg=res2)
+        parsed2 = agent_runner._parse_jsonc(oc_file.read_text(encoding="utf-8"))
+        self.assertEqual(parsed2["theme"], "dark")
+        self.assertIn("gsb-agent", parsed2["mcp"])
+
+    def test_dsh_cordis_patch_backslash_backref_and_trae_cn_preference(self) -> None:
+        fake_home = self.root / "home_dsh_edge"
+        (fake_home / ".dsh").mkdir(parents=True)
+        dsh_patch = fake_home / ".dsh" / "cordis.patch.yml"
+        cmd_with_backrefs = r'/tmp/a\1\g<0>"b/gsb'
+        res1 = agent_runner.setup_harnesses(
+            clients=["dsh"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command=cmd_with_backrefs,
+        )
+        self.assertTrue(res1["ok"])
+        # Re-update existing sentinel block (exercises re.sub replacement path with backrefs).
+        res2 = agent_runner.setup_harnesses(
+            clients=["dsh"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command=cmd_with_backrefs,
+        )
+        self.assertTrue(res2["ok"])
+        text = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn(f"command: {json.dumps(cmd_with_backrefs, ensure_ascii=False)}", text)
+
+        # When both Trae and Trae CN directories exist, prefer the one with existing User/mcp.json.
+        (fake_home / "Library" / "Application Support" / "Trae").mkdir(parents=True)
+        cn_cfg = fake_home / "Library" / "Application Support" / "Trae CN" / "User" / "mcp.json"
+        cn_cfg.parent.mkdir(parents=True)
+        cn_cfg.write_text('{"mcpServers": {}}', encoding="utf-8")
+        self.assertEqual(agent_runner._resolve_trae_config_path(fake_home), cn_cfg)
 
 
 if __name__ == "__main__":
