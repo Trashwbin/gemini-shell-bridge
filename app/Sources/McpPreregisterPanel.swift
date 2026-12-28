@@ -221,7 +221,6 @@ final class McpPreregisterTabView: NSView {
   private var scanRemoteButton: NSButton!
   private var listStack: NSStackView!
   private var customNameField: NSTextField!
-  private var footerStatusLabel: NSTextField!
 
   private var isScanningRemote = false
   private var cachedLocalItems: [DiscoveredMcpItem] = []
@@ -261,12 +260,13 @@ final class McpPreregisterTabView: NSView {
     enabledSwitch.action = #selector(toggleGlobalEnabled)
 
     modeSegment = NSSegmentedControl(
-      labels: ["每次发送", "仅首次", "空框预填"],
+      labels: ["每次附带", "仅首次", "空框预填"],
       trackingMode: .selectOne,
       target: self,
       action: #selector(onChangePreregisterMode)
     )
     modeSegment.controlSize = .small
+    modeSegment.toolTip = "每次附带：每条消息末尾自动挂载（防上下文压缩丢失）；仅首次：每个会话仅首条消息挂载；空框预填：切换会话时在空输入框预填"
 
     let topSpacer = NSView()
     topSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -282,8 +282,7 @@ final class McpPreregisterTabView: NSView {
 
     // Middle glass card: section header + single scan button + transparent scroll list
     let listTitle = NSTextField(labelWithString: "Gemini 自定义 MCP")
-    listTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    listTitle.textColor = .secondaryLabelColor
+    listTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
     scanRemoteButton = NSButton(title: "扫描远端", target: self, action: #selector(scanRemoteMcps))
     scanRemoteButton.bezelStyle = .rounded
@@ -317,11 +316,34 @@ final class McpPreregisterTabView: NSView {
     scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
     scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
+    let addSep = makeSeparator()
+    addSep.setContentHuggingPriority(.required, for: .vertical)
+
+    customNameField = NSTextField(string: "")
+    customNameField.placeholderString = "手动添加 MCP 名称"
+    customNameField.controlSize = .small
+    customNameField.translatesAutoresizingMaskIntoConstraints = false
+
+    let addBtn = NSButton(title: "添加", target: self, action: #selector(addManualMcp))
+    addBtn.bezelStyle = .rounded
+    addBtn.controlSize = .small
+
+    let addRow = NSStackView(views: [customNameField, addBtn])
+    addRow.orientation = .horizontal
+    addRow.alignment = .centerY
+    addRow.spacing = 8
+    addRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
+    addRow.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    addRow.setContentCompressionResistancePriority(.required, for: .vertical)
+    addRow.translatesAutoresizingMaskIntoConstraints = false
+
     let listCardContent = NSView()
     listCardContent.translatesAutoresizingMaskIntoConstraints = false
     listCardContent.addSubview(listHeaderRow)
     listCardContent.addSubview(listSep)
     listCardContent.addSubview(scroll)
+    listCardContent.addSubview(addSep)
+    listCardContent.addSubview(addRow)
     NSLayoutConstraint.activate([
       listHeaderRow.topAnchor.constraint(equalTo: listCardContent.topAnchor),
       listHeaderRow.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
@@ -334,36 +356,17 @@ final class McpPreregisterTabView: NSView {
       scroll.topAnchor.constraint(equalTo: listSep.bottomAnchor, constant: 8),
       scroll.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
       scroll.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
-      scroll.bottomAnchor.constraint(equalTo: listCardContent.bottomAnchor),
+
+      addSep.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
+      addSep.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
+      addSep.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
+
+      addRow.topAnchor.constraint(equalTo: addSep.bottomAnchor, constant: 8),
+      addRow.leadingAnchor.constraint(equalTo: listCardContent.leadingAnchor),
+      addRow.trailingAnchor.constraint(equalTo: listCardContent.trailingAnchor),
+      addRow.bottomAnchor.constraint(equalTo: listCardContent.bottomAnchor),
     ])
     let listCard = makeGlassCard(content: listCardContent)
-
-    // Manual add row
-    customNameField = NSTextField(string: "")
-    customNameField.placeholderString = "手动添加 MCP 名称"
-    customNameField.controlSize = .regular
-    customNameField.translatesAutoresizingMaskIntoConstraints = false
-
-    let addBtn = NSButton(title: "添加", target: self, action: #selector(addManualMcp))
-    addBtn.bezelStyle = .rounded
-
-    let addRow = NSStackView(views: [customNameField, addBtn])
-    addRow.orientation = .horizontal
-    addRow.alignment = .centerY
-    addRow.spacing = 8
-    addRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
-    addRow.setContentHuggingPriority(.defaultHigh, for: .vertical)
-    addRow.setContentCompressionResistancePriority(.required, for: .vertical)
-    addRow.translatesAutoresizingMaskIntoConstraints = false
-
-    // Compact footer: status only
-    footerStatusLabel = NSTextField(labelWithString: "")
-    footerStatusLabel.font = NSFont.systemFont(ofSize: 11)
-    footerStatusLabel.textColor = .secondaryLabelColor
-    footerStatusLabel.lineBreakMode = .byTruncatingTail
-    footerStatusLabel.setContentHuggingPriority(.defaultHigh, for: .vertical)
-    footerStatusLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-    footerStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
     topCard.setContentHuggingPriority(.defaultHigh, for: .vertical)
     topCard.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -372,8 +375,6 @@ final class McpPreregisterTabView: NSView {
 
     addSubview(topCard)
     addSubview(listCard)
-    addSubview(addRow)
-    addSubview(footerStatusLabel)
     NSLayoutConstraint.activate([
       topCard.topAnchor.constraint(equalTo: topAnchor),
       topCard.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -382,15 +383,7 @@ final class McpPreregisterTabView: NSView {
       listCard.topAnchor.constraint(equalTo: topCard.bottomAnchor, constant: 12),
       listCard.leadingAnchor.constraint(equalTo: leadingAnchor),
       listCard.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-      addRow.topAnchor.constraint(equalTo: listCard.bottomAnchor, constant: 12),
-      addRow.leadingAnchor.constraint(equalTo: leadingAnchor),
-      addRow.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-      footerStatusLabel.topAnchor.constraint(equalTo: addRow.bottomAnchor, constant: 10),
-      footerStatusLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
-      footerStatusLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
-      footerStatusLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
+      listCard.bottomAnchor.constraint(equalTo: bottomAnchor),
     ])
   }
 
@@ -441,16 +434,6 @@ final class McpPreregisterTabView: NSView {
 
     scanRemoteButton.isEnabled = !isScanningRemote
     scanRemoteButton.title = isScanningRemote ? "扫描中…" : "扫描远端"
-
-    if !snap.enabled {
-      footerStatusLabel.stringValue = "已暂停"
-    } else if snap.mode.usesSendInterceptor && !isTapActiveProvider() {
-      footerStatusLabel.stringValue = "空框预填回退 · \(snap.conversations.count) 个会话"
-    } else if snap.mode == .everySend {
-      footerStatusLabel.stringValue = "每次发送末尾自动附带（防压缩掉挂载）"
-    } else {
-      footerStatusLabel.stringValue = "已记录 \(snap.conversations.count) 个会话"
-    }
 
     // Render immediately from cached discovery to keep main thread lock-free, then refresh async.
     rebuildUnifiedList(snap: snap, local: cachedLocalItems, remote: cachedRemoteItems)

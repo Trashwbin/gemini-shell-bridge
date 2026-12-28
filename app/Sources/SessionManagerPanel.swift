@@ -324,11 +324,11 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
       topCard.leadingAnchor.constraint(equalTo: leadingAnchor),
       topCard.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-      listCard.topAnchor.constraint(equalTo: topCard.bottomAnchor, constant: 10),
+      listCard.topAnchor.constraint(equalTo: topCard.bottomAnchor, constant: 12),
       listCard.leadingAnchor.constraint(equalTo: leadingAnchor),
       listCard.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-      footerRow.topAnchor.constraint(equalTo: listCard.bottomAnchor, constant: 10),
+      footerRow.topAnchor.constraint(equalTo: listCard.bottomAnchor, constant: 12),
       footerRow.leadingAnchor.constraint(equalTo: leadingAnchor),
       footerRow.trailingAnchor.constraint(equalTo: trailingAnchor),
       footerRow.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -820,7 +820,7 @@ private final class SessionRowCellView: NSTableCellView {
     checkbox.setContentCompressionResistancePriority(.required, for: .horizontal)
     checkbox.translatesAutoresizingMaskIntoConstraints = false
 
-    titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
     titleLabel.textColor = .labelColor
     titleLabel.usesSingleLineMode = true
     titleLabel.maximumNumberOfLines = 1
@@ -902,7 +902,7 @@ private final class SessionRowCellView: NSTableCellView {
 
     let tip = item.rawLabel.isEmpty ? item.title : item.rawLabel
     titleLabel.stringValue = item.title
-    titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: checked ? .medium : .regular)
+    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: checked ? .medium : .regular)
     titleLabel.toolTip = tip
     rowHitButton.toolTip = tip
 
@@ -955,7 +955,7 @@ private final class SessionRowCellView: NSTableCellView {
 
   @objc private func onCheckChanged() {
     let isOn = checkbox.state == .on
-    titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: isOn ? .medium : .regular)
+    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: isOn ? .medium : .regular)
     onToggle?(isOn)
   }
 
@@ -963,7 +963,7 @@ private final class SessionRowCellView: NSTableCellView {
     let newState: NSControl.StateValue = (checkbox.state == .on) ? .off : .on
     checkbox.state = newState
     let isOn = newState == .on
-    titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: isOn ? .medium : .regular)
+    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: isOn ? .medium : .regular)
     onToggle?(isOn)
   }
 

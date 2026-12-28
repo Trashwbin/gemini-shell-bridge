@@ -562,9 +562,12 @@ private final class GeneralTabView: NSView {
       menu.addItem(item)
     }
     menu.addItem(.separator())
-    let dirItem = NSMenuItem(title: "在访达中打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
+    let dirItem = NSMenuItem(title: "打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
     dirItem.target = self
     menu.addItem(dirItem)
+    let tasksItem = NSMenuItem(title: "打开子代理任务目录", action: #selector(onOpenSubagentTasksDir), keyEquivalent: "")
+    tasksItem.target = self
+    menu.addItem(tasksItem)
     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
   }
 
@@ -586,6 +589,10 @@ private final class GeneralTabView: NSView {
 
   @objc private func onOpenLogsDir() {
     bridge?.openLogsDirectoryFromPanel()
+  }
+
+  @objc private func onOpenSubagentTasksDir() {
+    bridge?.openSubagentTasksDirectoryFromPanel()
   }
 
   @objc private func onStopAssistant() {
@@ -624,7 +631,6 @@ private final class RemoteMcpTabView: NSView {
   private let portField = NSTextField(string: "18765")
   private var saveBtn: NSButton!
 
-  private let footerLabel = NSTextField(labelWithString: "")
   private var loadedConfigOnce = false
 
   init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
@@ -772,28 +778,14 @@ private final class RemoteMcpTabView: NSView {
     }
     let cfgCard = makeGlassCard(content: cfgStack)
 
-    // Footer
-    footerLabel.font = NSFont.systemFont(ofSize: 11)
-    footerLabel.textColor = .secondaryLabelColor
-    footerLabel.lineBreakMode = .byTruncatingTail
-
-    let logBtn = NSButton(title: "远端日志", target: self, action: #selector(onOpenLog))
-    logBtn.bezelStyle = .rounded
-    logBtn.controlSize = .small
-
-    let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn])
-    footerRow.orientation = .horizontal
-    footerRow.alignment = .centerY
-    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
-
     let vSpacer = NSView()
     vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
     vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-    for fixed in [cfMissingCard!, statusCard, cfgCard, footerRow] {
+    for fixed in [cfMissingCard!, statusCard, cfgCard] {
       fixed.setContentHuggingPriority(.required, for: .vertical)
     }
 
-    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, vSpacer, footerRow])
+    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, vSpacer])
     mainStack.orientation = .vertical
     mainStack.distribution = .fill
     mainStack.alignment = .leading
@@ -810,7 +802,6 @@ private final class RemoteMcpTabView: NSView {
       cfMissingCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       statusCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
     ])
   }
 
@@ -991,8 +982,6 @@ private final class RemoteMcpTabView: NSView {
       syncBtn.isEnabled = false
     }
 
-    footerLabel.stringValue = snap.isRunning ? "可同步到 Gemini 桌面端与网页版" : "通过 Cloudflare Tunnel 暴露当前本地终端"
-    footerLabel.textColor = .secondaryLabelColor
   }
 
   @objc private func onModeChanged() {
@@ -1093,9 +1082,6 @@ private final class RemoteMcpTabView: NSView {
     bridge.syncRemoteFromPanel()
   }
 
-  @objc private func onOpenLog() {
-    bridge?.openRemoteLogFromPanel()
-  }
 }
 
 // MARK: - Custom 3-Equal-Segment Liquid Glass Tab Bar (No Icons, Smooth Sliding Pill)

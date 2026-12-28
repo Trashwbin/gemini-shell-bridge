@@ -55,6 +55,7 @@ final class SubagentTabView: NSView {
   // Card 2: Cleanup & Anti-Disturbance Config
   private var cleanupPopup: NSPopUpButton!
   private var autoGcSwitch: NSSwitch!
+  private var idleLabel: NSTextField!
   private var idlePopup: NSPopUpButton!
 
   private var snapshot: SubagentSnapshot?
@@ -63,10 +64,10 @@ final class SubagentTabView: NSView {
   private var isSyncingControls = false
 
   private let cleanupOptions: [(title: String, value: String)] = [
-    ("完成后立即清理 (after_done)", "after_done"),
-    ("保留 30 分钟 (ttl:30m)", "ttl:30m"),
-    ("保留 2 小时 (ttl:2h)", "ttl:2h"),
-    ("永久保留 (keep)", "keep"),
+    ("完成后立即清理", "after_done"),
+    ("保留 30 分钟", "ttl:30m"),
+    ("保留 2 小时", "ttl:2h"),
+    ("永久保留", "keep"),
   ]
 
   private let idleOptions: [(title: String, value: Int)] = [
@@ -207,13 +208,13 @@ final class SubagentTabView: NSView {
     ])
     harnessStack.orientation = .vertical
     harnessStack.alignment = .leading
-    harnessStack.spacing = 7
+    harnessStack.spacing = 8
     for v in harnessStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: harnessStack.widthAnchor).isActive = true
     }
     let harnessCard = makeGlassCard(
       content: harnessStack,
-      padding: NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
+      padding: NSEdgeInsets(top: 12, left: 14, bottom: 8, right: 14)
     )
 
     // --- Card 2: Cleanup & Anti-Disturbance ---
@@ -221,7 +222,7 @@ final class SubagentTabView: NSView {
     cfgTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
     let cleanupLbl = NSTextField(labelWithString: "默认清理策略")
-    cleanupLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    cleanupLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     cleanupPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     cleanupPopup.controlSize = .small
     for opt in cleanupOptions {
@@ -234,7 +235,7 @@ final class SubagentTabView: NSView {
     cleanupRow.alignment = .centerY
 
     let gcTitle = NSTextField(labelWithString: "后台自动回收过期会话")
-    gcTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    gcTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     let gcSub = NSTextField(labelWithString: "仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点")
     gcSub.font = NSFont.systemFont(ofSize: 11)
     gcSub.textColor = .secondaryLabelColor
@@ -251,8 +252,8 @@ final class SubagentTabView: NSView {
     gcRow.orientation = .horizontal
     gcRow.alignment = .centerY
 
-    let idleLbl = NSTextField(labelWithString: "防打扰空闲阈值")
-    idleLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    idleLabel = NSTextField(labelWithString: "防打扰空闲阈值")
+    idleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     idlePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     idlePopup.controlSize = .small
     for opt in idleOptions {
@@ -260,26 +261,20 @@ final class SubagentTabView: NSView {
     }
     idlePopup.target = self
     idlePopup.action = #selector(onIdleThresholdChanged)
-    let idleRow = NSStackView(views: [idleLbl, makeSpacer(), idlePopup])
+    let idleRow = NSStackView(views: [idleLabel, makeSpacer(), idlePopup])
     idleRow.orientation = .horizontal
     idleRow.alignment = .centerY
 
     let cfgStack = NSStackView(views: [cfgTitle, makeSeparator(), cleanupRow, makeSeparator(), gcRow, makeSeparator(), idleRow])
     cfgStack.orientation = .vertical
     cfgStack.alignment = .leading
-    cfgStack.spacing = 8
+    cfgStack.spacing = 10
     for v in cfgStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: cfgStack.widthAnchor).isActive = true
     }
     let cfgCard = makeGlassCard(content: cfgStack)
 
-    // --- Footer Row (Matches GeneralTabView & RemoteMcpTabView) ---
-    let footerLabel = NSTextField(labelWithString: "子代理会话可在「会话管理」中筛选查看与清理")
-    footerLabel.font = NSFont.systemFont(ofSize: 11)
-    footerLabel.textColor = .secondaryLabelColor
-    footerLabel.lineBreakMode = .byTruncatingTail
-    footerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
+    // --- Footer Row (Matches GeneralTabView: right-aligned quick actions, no redundant hint text) ---
     let tasksDirBtn = NSButton(title: "任务日志", target: self, action: #selector(onOpenTasksDirectory))
     tasksDirBtn.bezelStyle = .rounded
     tasksDirBtn.controlSize = .small
@@ -290,7 +285,7 @@ final class SubagentTabView: NSView {
     openSessionsBtn.controlSize = .small
     openSessionsBtn.toolTip = "跳转到「会话管理」并自动筛选 GSB 子任务"
 
-    let footerRow = NSStackView(views: [footerLabel, makeSpacer(), tasksDirBtn, openSessionsBtn])
+    let footerRow = NSStackView(views: [makeSpacer(), tasksDirBtn, openSessionsBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
@@ -387,9 +382,11 @@ final class SubagentTabView: NSView {
     } else {
       installAllBtn.isHidden = true
     }
+    let gcOn = snapshot?.config.autoGcEnabled ?? true
     cleanupPopup.isEnabled = !isWorking && hasSnap
     autoGcSwitch.isEnabled = !isWorking && hasSnap
-    idlePopup.isEnabled = !isWorking && hasSnap
+    idlePopup.isEnabled = !isWorking && hasSnap && gcOn
+    idleLabel.textColor = gcOn ? .labelColor : .tertiaryLabelColor
   }
 
   private func renderSnapshot(_ snap: SubagentSnapshot) {
@@ -472,7 +469,7 @@ final class SubagentTabView: NSView {
 
     let dot = makeDot(dotColor)
     let nameLbl = NSTextField(labelWithString: h.name)
-    nameLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    nameLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
     let statusLbl = NSTextField(labelWithString: statusText)
     statusLbl.font = NSFont.systemFont(ofSize: 11.5)
@@ -563,14 +560,14 @@ final class SubagentTabView: NSView {
     guard !isSyncingControls, !isWorking, let bridge = bridge else { return }
     let idx = cleanupPopup.indexOfSelectedItem
     guard idx >= 0 && idx < cleanupOptions.count else { return }
-    let val = cleanupOptions[idx].value
+    let opt = cleanupOptions[idx]
     isWorking = true
     updateButtonsEnabled()
-    bridge.updateSubagentConfigFromPanel(defaultCleanup: val, autoGcEnabled: nil, cleanupIdleSeconds: nil) { [weak self] ok, msg in
+    bridge.updateSubagentConfigFromPanel(defaultCleanup: opt.value, autoGcEnabled: nil, cleanupIdleSeconds: nil) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "已更新默认清理策略：\(val)", autoDismissSeconds: 3.0))
+        self.onBanner(PanelBannerMessage(level: .success, text: "已更新默认清理策略：\(opt.title)", autoDismissSeconds: 3.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }
