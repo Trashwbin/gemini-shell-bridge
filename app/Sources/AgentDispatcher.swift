@@ -1470,46 +1470,78 @@ enum AgentDispatcher {
     }
 
     // Handle confirmation AXSheet (e.g. AXSheet -> action-button-1 "删除" / "Delete").
-    // Keep polling lightweight (O(1) direct-child sheet check, 45-70ms cadence) so we don't choke
-    // Gemini's main thread with hundreds of deep AX IPC walks during sheet animation / backend RPC.
+    // Keep polling lightweight (O(1) direct-child sheet check, 45-60ms cadence) so we don't choke
+    // Gemini's main thread during sheet animation / backend RPC, and retry AXPress if the sheet
+    // stayed open because the first press landed mid-slide-in animation.
     let confirmStart = Date()
-    let confirmDeadline = confirmStart.addingTimeInterval(2.5)
-    var confirmedSheet = false
-    var preConfirmTick = 0
-    while Date() < confirmDeadline {
-      if !confirmedSheet {
-        usleep(45_000)
-        preConfirmTick += 1
-        let elapsed = Date().timeIntervalSince(confirmStart)
-        let appWins = AXSupport.axWindows(pid: pid)
-        let roots = appWins.isEmpty ? [window] : appWins
-        for root in roots {
-          if let confirmBtn = findDeleteConfirmButton(in: root, allowDeepFallback: elapsed > 0.45) {
-            AXUIElementSetMessagingTimeout(confirmBtn, 0.25)
-            _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
-            confirmedSheet = true
-            break
-          }
-        }
-        // Periodically verify if the row already vanished without needing a confirmation sheet.
-        if !confirmedSheet && (preConfirmTick % 4 == 0) {
-          if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
-            break
-          }
-        }
-      } else {
-        usleep(70_000)
+    var loopDeadline = confirmStart.addingTimeInterval(2.5)
+    var confirmPressAttempts = 0
+    var lastConfirmPressAt = Date.distantPast
+    var loopTick = 0
+    var gone = false
+
+    while Date() < loopDeadline {
+      usleep(confirmPressAttempts == 0 ? 45_000 : 60_000)
+      loopTick += 1
+      let now = Date()
+      let elapsed = now.timeIntervalSince(confirmStart)
+
+      // Check if the row has already disappeared from the sidebar outline.
+      if confirmPressAttempts > 0 || (loopTick % 4 == 0) {
         if findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
+          gone = true
           break
         }
       }
+
+      // Press confirm button on first appearance, and retry up to 3 times (320ms apart) if the
+      // confirmation sheet is still present (e.g. first press dropped during sheet slide-in).
+      let canTryConfirm = confirmPressAttempts == 0
+        || (confirmPressAttempts < 3 && now.timeIntervalSince(lastConfirmPressAt) >= 0.32)
+      if canTryConfirm {
+        let appWins = AXSupport.axWindows(pid: pid)
+        let roots = appWins.isEmpty ? [window] : appWins
+        for root in roots {
+          if let confirmBtn = findDeleteConfirmButton(in: root, allowDeepFallback: elapsed > 0.45),
+             AXSupport.axEnabled(confirmBtn) {
+            AXUIElementSetMessagingTimeout(confirmBtn, 0.25)
+            _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
+            confirmPressAttempts += 1
+            lastConfirmPressAt = Date()
+            let postPressDeadline = lastConfirmPressAt.addingTimeInterval(2.2)
+            if postPressDeadline > loopDeadline {
+              loopDeadline = postPressDeadline
+            }
+            break
+          }
+        }
+      }
+
+      // If no confirmation sheet appeared within 1.2s of pressing Delete in the context menu,
+      // stop waiting early instead of burning a full double timeout.
+      if confirmPressAttempts == 0 && elapsed >= 1.2 {
+        break
+      }
     }
 
-    let gone = AXSupport.waitFor(timeout: 2.5, pollMs: 70) { () -> Bool? in
-      findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil ? true : nil
-    } ?? false
+    if !gone && findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) == nil {
+      gone = true
+    }
 
-    if !gone {
+    if gone {
+      // Wait briefly for the outgoing AXSheet dismiss animation to complete before returning,
+      // so the next item in a batch delete never collides with a still-closing sheet.
+      let dismissDeadline = Date().addingTimeInterval(0.40)
+      while Date() < dismissDeadline {
+        let appWins = AXSupport.axWindows(pid: pid)
+        let roots = appWins.isEmpty ? [window] : appWins
+        let stillHasDialog = roots.contains {
+          findDeleteDialogContainer(in: $0, allowDeepFallback: false) != nil
+        }
+        if !stillHasDialog { break }
+        usleep(35_000)
+      }
+    } else {
       // Clean up any lingering delete confirmation sheet/dialog or context menu across all Gemini windows.
       var dismissedSheet = false
       for root in AXSupport.axWindows(pid: pid) + [window] {
@@ -1541,7 +1573,7 @@ enum AgentDispatcher {
       ok: gone,
       conv_id: convId,
       status: gone ? "deleted" : "error",
-      message: gone ? "deleted" : "conversation still present after delete attempt"
+      message: gone ? "deleted" : "conversation still present after delete attempt (confirmPresses=\(confirmPressAttempts))"
     )
   }
 
