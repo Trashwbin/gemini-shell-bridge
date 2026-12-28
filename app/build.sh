@@ -193,6 +193,13 @@ fi
 if [ -f "$DIR/CapsuleIcon.png" ]; then
   cp "$DIR/CapsuleIcon.png" "$RESOURCES/CapsuleIcon.png"
 fi
+if [ -d "$DIR/Resources" ]; then
+  for lproj in "$DIR"/Resources/*.lproj; do
+    [ -d "$lproj" ] || continue
+    cp -R "$lproj" "$RESOURCES/"
+  done
+  find "$RESOURCES" -maxdepth 2 -name ".DS_Store" -delete 2>/dev/null || true
+fi
 
 resolve_codesign_identity() {
   # 1. Explicit env override (set GSB_CODESIGN_IDENTITY=- to force ad-hoc)

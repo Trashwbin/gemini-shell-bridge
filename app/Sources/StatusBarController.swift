@@ -84,11 +84,22 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     action: #selector(openRemoteLog),
     keyEquivalent: ""
   )
+  private let logItem = NSMenuItem(
+    title: "查看日志",
+    action: #selector(openLog),
+    keyEquivalent: ""
+  )
+  private let quitItem = NSMenuItem(
+    title: "停止助手",
+    action: #selector(stopAssistant),
+    keyEquivalent: ""
+  )
 
   private var remoteBusy = false
   private var remoteBusyLabel = ""
   private var remoteLastError: String?
   private var remoteSyncError: String?
+  private var remoteSyncErrorIsGeminiState = false
   private let remoteStateQueue = DispatchQueue(label: "com.gemini-shell-bridge.remote-state", qos: .utility)
   private var isReloadingRemoteState = false
   private var remoteState: RemoteState?
@@ -96,6 +107,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var verifiedRemotePidStart: String?
   private var refreshTimer: Timer?
   private var openPanelObserver: NSObjectProtocol?
+  private var languageObserver: NSObjectProtocol?
   private var workspaceObservers: [NSObjectProtocol] = []
   private var sleepController: SleepAssertionController!
   private var sleepEvalTickCounter: Int = 0
@@ -166,6 +178,16 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     workspaceObservers = [launchObs, termObs]
 
+    languageObserver = NotificationCenter.default.addObserver(
+      forName: AppLanguage.didChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.refreshStaticMenuTitles()
+      self?.refreshUI()
+      self?.preferencesPanel?.rebuildForLanguageChange()
+    }
+
     refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       let nowTrusted = AXIsProcessTrusted()
@@ -189,8 +211,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let nextGemini = AXSupport.checkGeminiAppState()
       if nextGemini != self.geminiAppState {
         self.geminiAppState = nextGemini
-        if nextGemini.isReady, let err = self.remoteSyncError, err.contains("Gemini") {
+        if nextGemini.isReady, self.remoteSyncErrorIsGeminiState {
           self.remoteSyncError = nil
+          self.remoteSyncErrorIsGeminiState = false
         }
         uiDirty = true
       }
@@ -231,6 +254,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if let obs = openPanelObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    if let obs = languageObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
     let wsCenter = NSWorkspace.shared.notificationCenter
     for obs in workspaceObservers {
       wsCenter.removeObserver(obs)
@@ -244,8 +270,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let next = AXSupport.checkGeminiAppState()
     if next != geminiAppState {
       geminiAppState = next
-      if next.isReady, let err = remoteSyncError, err.contains("Gemini") {
+      if next.isReady, remoteSyncErrorIsGeminiState {
         remoteSyncError = nil
+        remoteSyncErrorIsGeminiState = false
       }
       fputs("[\(ts())] [gemini-state] \(next.statusLabel)\n", stderr)
     }
@@ -390,13 +417,24 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     contextMenu.addItem(remoteMenuItem)
     contextMenu.addItem(.separator())
 
-    let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "")
     logItem.target = self
     contextMenu.addItem(logItem)
 
-    let quitItem = NSMenuItem(title: "停止助手", action: #selector(stopAssistant), keyEquivalent: "")
     quitItem.target = self
     contextMenu.addItem(quitItem)
+    refreshStaticMenuTitles()
+  }
+
+  private func refreshStaticMenuTitles() {
+    openPanelItem.title = L10n.t("menu.open_panel")
+    approveItem.title = L10n.t("menu.auto_approve")
+    remoteSubmenu.title = L10n.t("menu.remote")
+    remoteCopyItem.title = L10n.t("remote.copy_url")
+    remoteRotateItem.title = L10n.t("remote.rotate_url")
+    remoteSyncItem.title = L10n.t("remote.sync_gemini")
+    remoteLogItem.title = L10n.t("menu.view_log")
+    logItem.title = L10n.t("menu.view_log")
+    quitItem.title = L10n.t("general.stop_assistant")
   }
 
   @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -882,10 +920,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.reloadRemoteState()
         if result.ok {
           self.remoteSyncError = nil
-          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: "已同步到 Gemini 桌面端与网页版", autoDismissSeconds: 4.0))
+          self.remoteSyncErrorIsGeminiState = false
+          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.sync_ok"), autoDismissSeconds: 4.0))
           fputs("[\(ts())] [menu] remote auto-sync \(result.status): \(result.message)\n", stderr)
         } else {
-          self.remoteSyncError = "同步失败：\(result.message)"
+          self.remoteSyncError = L10n.f("remote.sync_failed", result.message)
+          self.remoteSyncErrorIsGeminiState = !self.geminiAppState.isReady
           fputs("[\(ts())] [menu] remote auto-sync failed: \(result.message)\n", stderr)
         }
         self.refreshUI()
@@ -1113,7 +1153,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     geminiAppState = AXSupport.checkGeminiAppState()
     guard geminiAppState.isReady else {
-      remoteSyncError = geminiAppState.blockingMessage ?? "Gemini 桌面端未运行"
+      remoteSyncError = geminiAppState.blockingMessage ?? L10n.t("ax.block.not_running")
+      remoteSyncErrorIsGeminiState = true
       refreshUI()
       return
     }
@@ -1123,8 +1164,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       return
     }
     remoteBusy = true
-    remoteBusyLabel = "正在同步到 Gemini…"
+    remoteBusyLabel = L10n.t("remote.busy.syncing")
     remoteSyncError = nil
+    remoteSyncErrorIsGeminiState = false
     refreshUI()
     runInProcessRemoteSync(mcpUrl: st.mcpUrl)
   }
@@ -1191,6 +1233,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       busy: remoteBusy,
       busyLabel: remoteBusyLabel,
       errorText: remoteSyncError ?? remoteLastError,
+      isGeminiStateError: remoteSyncError != nil && remoteSyncErrorIsGeminiState,
       mode: remoteState?.mode,
       mcpUrl: remoteState?.mcpUrl
     )
@@ -1198,6 +1241,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   func clearRemoteErrorFromPanel() {
     remoteSyncError = nil
+    remoteSyncErrorIsGeminiState = false
     remoteLastError = nil
     refreshUI()
   }

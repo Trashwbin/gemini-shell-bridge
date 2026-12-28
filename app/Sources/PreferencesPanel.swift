@@ -8,6 +8,7 @@ struct PreferencesRemoteSnapshot {
   let busy: Bool
   let busyLabel: String
   let errorText: String?
+  let isGeminiStateError: Bool
   let mode: String?
   let mcpUrl: String?
 
@@ -209,10 +210,11 @@ private final class GeneralTabView: NSView {
 
   private var autoApproveSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
-  private let preventSleepSubtitleLabel = NSTextField(labelWithString: "远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）")
+  private let preventSleepSubtitleLabel = NSTextField(labelWithString: L10n.t("general.prevent_sleep.idle"))
   private var takeoverOverlaySwitch: NSSwitch!
+  private var languagePopup: NSPopUpButton!
 
-  private let cliStatusLabel = NSTextField(labelWithString: "检测中…")
+  private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var cliActionBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
@@ -317,7 +319,30 @@ private final class GeneralTabView: NSView {
     takeoverOverlayRow.orientation = .horizontal
     takeoverOverlayRow.alignment = .centerY
 
-    let behaviorStack = NSStackView(views: [approveRow, makeRowSeparator(), preventSleepRow, makeRowSeparator(), takeoverOverlayRow])
+    let languageTitle = NSTextField(labelWithString: L10n.t("lang.label"))
+    languageTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    languagePopup.controlSize = .small
+    for lang in AppLanguage.allCases {
+      languagePopup.addItem(withTitle: lang.displayName)
+      languagePopup.lastItem?.representedObject = lang.rawValue
+    }
+    languagePopup.target = self
+    languagePopup.action = #selector(onLanguageChanged)
+
+    let languageRow = NSStackView(views: [languageTitle, makeFlexSpacer(), languagePopup])
+    languageRow.orientation = .horizontal
+    languageRow.alignment = .centerY
+
+    let behaviorStack = NSStackView(views: [
+      approveRow,
+      makeRowSeparator(),
+      preventSleepRow,
+      makeRowSeparator(),
+      takeoverOverlayRow,
+      makeRowSeparator(),
+      languageRow,
+    ])
     behaviorStack.orientation = .vertical
     behaviorStack.alignment = .leading
     behaviorStack.spacing = 10
@@ -444,6 +469,11 @@ private final class GeneralTabView: NSView {
     takeoverOverlaySwitch.isEnabled = true
     takeoverOverlaySwitch.state = bridge.takeoverOverlayEnabled ? .on : .off
 
+    let currentLangRaw = AppLanguage.current.rawValue
+    if let idx = AppLanguage.allCases.firstIndex(where: { $0.rawValue == currentLangRaw }) {
+      languagePopup.selectItem(at: idx)
+    }
+
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
         fdaDot.layer?.backgroundColor = (fda ? NSColor.systemGreen : NSColor.systemOrange).cgColor
@@ -528,6 +558,12 @@ private final class GeneralTabView: NSView {
   @objc private func onToggleTakeoverOverlay() {
     bridge?.setTakeoverOverlayFromPanel(takeoverOverlaySwitch.state == .on)
     reloadUI(refreshAsync: false)
+  }
+
+  @objc private func onLanguageChanged() {
+    guard let raw = languagePopup.selectedItem?.representedObject as? String,
+          let lang = AppLanguage(rawValue: raw) else { return }
+    AppLanguage.setCurrent(lang)
   }
 
   @objc private func onToggleCli() {
@@ -1472,6 +1508,24 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     updateSharedBanner()
   }
 
+  func rebuildForLanguageChange() {
+    guard let oldWin = window else { return }
+    let wasVisible = oldWin.isVisible
+    let savedFrame = oldWin.frame
+    let savedTab = currentTab
+    oldWin.delegate = nil
+    oldWin.orderOut(nil)
+    window = nil
+    buildWindow()
+    if let newWin = window {
+      newWin.setFrame(savedFrame, display: false)
+      selectTab(savedTab, animated: false, refreshAsync: true)
+      if wasVisible {
+        newWin.makeKeyAndOrderFront(nil)
+      }
+    }
+  }
+
   func windowDidBecomeKey(_ notification: Notification) {
     // Automatically refresh FDA / Helper status when user returns from System Settings.
     refreshAll(refreshAsync: true)
@@ -1527,12 +1581,12 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       return
     }
 
-    if let remoteErr = bridge.remoteSnapshot().errorText, !remoteErr.isEmpty {
+    let remoteSnap = bridge.remoteSnapshot()
+    if let remoteErr = remoteSnap.errorText, !remoteErr.isEmpty {
       let action: PanelBannerAction?
       if !bridge.axTrusted {
         action = .requestAccessibility
-      } else if !bridge.geminiAppState.isReady
-          && (remoteErr.contains("Gemini") || remoteErr.contains("窗口") || remoteErr.contains("未运行")) {
+      } else if !bridge.geminiAppState.isReady && remoteSnap.isGeminiStateError {
         action = bridge.geminiAppState.actionTitle != nil ? .openGemini : nil
       } else {
         action = nil
