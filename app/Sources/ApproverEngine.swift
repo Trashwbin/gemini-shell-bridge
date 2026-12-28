@@ -1628,7 +1628,7 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: "提问",
+                reasonLabel: L10n.t("attention.reason.question"),
                 detail: sig
               )
               fputs(
@@ -1668,7 +1668,7 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: "需确认",
+                reasonLabel: L10n.t("attention.reason.confirm"),
                 detail: ""
               )
               fputs(

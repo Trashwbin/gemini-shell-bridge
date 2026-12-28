@@ -16,13 +16,13 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
 
     var title: String {
       switch self {
-      case .all: return "全部"
-      case .idle: return "普通历史"
-      case .ready: return "准备就绪"
-      case .running: return "进行中"
-      case .needsAttention: return "需要注意"
-      case .pinned: return "置顶"
-      case .gsbSubagent: return "GSB 子任务"
+      case .all: return L10n.t("sessions.filter.all")
+      case .idle: return L10n.t("sessions.filter.idle")
+      case .ready: return L10n.t("sessions.filter.ready")
+      case .running: return L10n.t("sessions.filter.running")
+      case .needsAttention: return L10n.t("sessions.filter.attention")
+      case .pinned: return L10n.t("sessions.filter.pinned")
+      case .gsbSubagent: return L10n.t("sessions.filter.subagent")
       }
     }
 
@@ -143,7 +143,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
   private func buildUI() {
     // Top control card: Row 1 (search + sort + scan) & Row 2 (filter + summary + optional load more)
     searchField = NSSearchField()
-    searchField.placeholderString = "搜索会话标题…"
+    searchField.placeholderString = L10n.t("sessions.search_placeholder")
     searchField.controlSize = .small
     searchField.delegate = self
     searchField.sendsSearchStringImmediately = true
@@ -151,14 +151,14 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     searchField.translatesAutoresizingMaskIntoConstraints = false
 
-    sortButton = NSButton(title: "最旧在前 ↓", target: self, action: #selector(onToggleSort))
+    sortButton = NSButton(title: L10n.t("sessions.sort.oldest"), target: self, action: #selector(onToggleSort))
     sortButton.bezelStyle = .rounded
     sortButton.controlSize = .small
-    sortButton.toolTip = "切换列表排序（默认倒序，最久未更新的会话排在最上面）"
+    sortButton.toolTip = L10n.t("sessions.sort.tooltip")
     sortButton.setContentHuggingPriority(.required, for: .horizontal)
     sortButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-    scanButton = NSButton(title: "扫描会话", target: self, action: #selector(onScanSessions))
+    scanButton = NSButton(title: L10n.t("sessions.scan"), target: self, action: #selector(onScanSessions))
     scanButton.bezelStyle = .rounded
     scanButton.controlSize = .small
     scanButton.keyEquivalent = "r"
@@ -180,14 +180,14 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     filterPopup.setContentHuggingPriority(.required, for: .horizontal)
     filterPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-    summaryLabel = NSTextField(labelWithString: "未扫描")
+    summaryLabel = NSTextField(labelWithString: L10n.t("sessions.not_scanned"))
     summaryLabel.font = NSFont.systemFont(ofSize: 11)
     summaryLabel.textColor = .secondaryLabelColor
     summaryLabel.lineBreakMode = .byTruncatingTail
     summaryLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
     summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    loadMoreButton = NSButton(title: "继续加载", target: self, action: #selector(onLoadMoreSessions))
+    loadMoreButton = NSButton(title: L10n.t("sessions.load_more"), target: self, action: #selector(onLoadMoreSessions))
     loadMoreButton.bezelStyle = .rounded
     loadMoreButton.controlSize = .small
     loadMoreButton.isHidden = true
@@ -239,7 +239,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     scrollView.documentView = tableView
     scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-    emptyLabel = NSTextField(wrappingLabelWithString: "点击右上角「扫描会话」后台读取 Gemini 侧边栏列表")
+    emptyLabel = NSTextField(wrappingLabelWithString: L10n.t("sessions.empty.initial"))
     emptyLabel.font = NSFont.systemFont(ofSize: 12)
     emptyLabel.textColor = .secondaryLabelColor
     emptyLabel.alignment = .center
@@ -269,12 +269,12 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     )
 
     // Bottom action bar
-    selectAllButton = NSButton(title: "全选当前", target: self, action: #selector(onSelectAllVisible))
+    selectAllButton = NSButton(title: L10n.t("sessions.select_all"), target: self, action: #selector(onSelectAllVisible))
     selectAllButton.bezelStyle = .rounded
     selectAllButton.controlSize = .small
-    selectAllButton.toolTip = "勾选当前筛选出的会话（默认跳过置顶与进行中，防误删）"
+    selectAllButton.toolTip = L10n.t("sessions.select_all.tooltip")
 
-    clearSelectionButton = NSButton(title: "取消选择", target: self, action: #selector(onClearSelection))
+    clearSelectionButton = NSButton(title: L10n.t("sessions.clear_selection"), target: self, action: #selector(onClearSelection))
     clearSelectionButton.bezelStyle = .rounded
     clearSelectionButton.controlSize = .small
 
@@ -283,12 +283,12 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     deleteProgressLabel.textColor = .secondaryLabelColor
     deleteProgressLabel.isHidden = true
 
-    stopDeleteButton = NSButton(title: "停止", target: self, action: #selector(onStopDelete))
+    stopDeleteButton = NSButton(title: L10n.t("common.stop"), target: self, action: #selector(onStopDelete))
     stopDeleteButton.bezelStyle = .rounded
     stopDeleteButton.controlSize = .small
     stopDeleteButton.isHidden = true
 
-    deleteButton = NSButton(title: "删除所选", target: self, action: #selector(onDeleteSelected))
+    deleteButton = NSButton(title: L10n.t("sessions.delete_selected"), target: self, action: #selector(onDeleteSelected))
     deleteButton.bezelStyle = .rounded
     deleteButton.controlSize = .small
     deleteButton.contentTintColor = .systemRed
@@ -395,13 +395,13 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     emptyLabel.isHidden = !filteredItems.isEmpty
     if filteredItems.isEmpty {
       if isScanning {
-        emptyLabel.stringValue = "正在后台扫描 Gemini 侧边栏会话…"
+        emptyLabel.stringValue = L10n.t("sessions.empty.scanning")
       } else if !hasScannedOnce {
-        emptyLabel.stringValue = "点击右上角「扫描会话」后台读取 Gemini 侧边栏列表"
+        emptyLabel.stringValue = L10n.t("sessions.empty.initial")
       } else if allItems.isEmpty {
-        emptyLabel.stringValue = "未在 Gemini 侧边栏中发现会话"
+        emptyLabel.stringValue = L10n.t("sessions.empty.none_found")
       } else {
-        emptyLabel.stringValue = "当前筛选条件下没有匹配的会话"
+        emptyLabel.stringValue = L10n.t("sessions.empty.no_match")
       }
     }
   }
@@ -409,8 +409,8 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
   private func updateControlsState() {
     let busy = isScanning || isDeleting
     scanButton.isEnabled = !busy
-    scanButton.title = isScanning ? "扫描中…" : "扫描会话"
-    sortButton.title = oldestFirst ? "最旧在前 ↓" : "最新在前 ↑"
+    scanButton.title = isScanning ? L10n.t("sessions.scanning") : L10n.t("sessions.scan")
+    sortButton.title = oldestFirst ? L10n.t("sessions.sort.oldest") : L10n.t("sessions.sort.newest")
     sortButton.isEnabled = !isDeleting
     filterPopup.isEnabled = !isDeleting
     searchField.isEnabled = !isDeleting
@@ -418,16 +418,16 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     loadMoreButton.isHidden = reachedEnd || allItems.isEmpty || busy
 
     if isScanning {
-      summaryLabel.stringValue = allItems.isEmpty ? "正在扫描…" : "已扫 \(allItems.count) 条…"
+      summaryLabel.stringValue = allItems.isEmpty ? L10n.t("sessions.summary.scanning") : L10n.f("sessions.summary.scanned_partial", allItems.count)
     } else if !hasScannedOnce {
-      summaryLabel.stringValue = "尚未扫描"
+      summaryLabel.stringValue = L10n.t("sessions.not_scanned_yet")
     } else {
-      let suffix = reachedEnd ? "" : "（还有更早）"
+      let suffix = reachedEnd ? "" : L10n.t("sessions.summary.more_suffix")
       let freshNote = formatCacheAgeNote()
       if selectedIds.isEmpty {
-        summaryLabel.stringValue = "共 \(allItems.count) 条 · 显示 \(filteredItems.count) 条\(suffix)\(freshNote)"
+        summaryLabel.stringValue = L10n.f("sessions.summary.total_shown", allItems.count, filteredItems.count, suffix, freshNote)
       } else {
-        summaryLabel.stringValue = "共 \(allItems.count) 条 · 已选 \(selectedIds.count) 条\(suffix)\(freshNote)"
+        summaryLabel.stringValue = L10n.f("sessions.summary.total_selected", allItems.count, selectedIds.count, suffix, freshNote)
       }
     }
 
@@ -437,7 +437,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
 
     deleteButton.isHidden = isDeleting
     deleteButton.isEnabled = !busy && !selectedIds.isEmpty
-    deleteButton.title = selectedIds.isEmpty ? "删除所选" : "删除所选 (\(selectedIds.count))"
+    deleteButton.title = selectedIds.isEmpty ? L10n.t("sessions.delete_selected") : L10n.f("sessions.delete_selected_count", selectedIds.count)
 
     deleteProgressLabel.isHidden = !isDeleting
     stopDeleteButton.isHidden = !isDeleting
@@ -448,15 +448,15 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     let ref = lastFullScanAt ?? (lastUpdatedAt > .distantPast ? lastUpdatedAt : nil)
     guard let date = ref else { return "" }
     let sec = max(0, Int(Date().timeIntervalSince(date)))
-    let prefix = lastFullScanAt != nil ? " · 同步于 " : " · 实时缓存 "
+    let prefix = lastFullScanAt != nil ? L10n.t("sessions.fresh.synced_prefix") : L10n.t("sessions.fresh.cache_prefix")
     if sec < 60 {
-      return "\(prefix)刚刚"
+      return prefix + L10n.t("sessions.fresh.just_now")
     } else if sec < 3600 {
-      return "\(prefix)\(sec / 60) 分钟前"
+      return prefix + L10n.f("sessions.fresh.mins_ago", sec / 60)
     } else if sec < 86400 {
-      return "\(prefix)\(sec / 3600) 小时前"
+      return prefix + L10n.f("sessions.fresh.hours_ago", sec / 3600)
     }
-    return "\(prefix)\(sec / 86400) 天前"
+    return prefix + L10n.f("sessions.fresh.days_ago", sec / 86400)
   }
 
   // MARK: - NSTableViewDataSource & NSTableViewDelegate
@@ -543,7 +543,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     if added == 0 && skippedProtected > 0 {
       onBanner(PanelBannerMessage(
         level: .info,
-        text: "已跳过 \(skippedProtected) 个置顶或进行中会话，如需删除请手动勾选",
+        text: L10n.f("sessions.skipped_protected", skippedProtected),
         autoDismissSeconds: 3.5
       ))
     }
@@ -561,7 +561,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     guard AXIsProcessTrusted() else {
       onBanner(PanelBannerMessage(
         level: .warning,
-        text: "需要辅助功能权限才能\(actionName)",
+        text: L10n.f("sessions.need_ax_action", actionName),
         action: .requestAccessibility
       ))
       return false
@@ -570,7 +570,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     if !state.isReady {
       onBanner(PanelBannerMessage(
         level: .warning,
-        text: state.blockingMessage ?? "Gemini 桌面端未运行",
+        text: state.blockingMessage ?? L10n.t("ax.block.not_running"),
         action: state.actionTitle != nil ? .openGemini : nil
       ))
       return false
@@ -592,7 +592,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     keepExistingWhileScanning: Bool = false
   ) {
     guard !isScanning && !isDeleting else { return }
-    guard checkPrerequisites(actionName: "扫描会话") else { return }
+    guard checkPrerequisites(actionName: L10n.t("sessions.action.scan")) else { return }
 
     isScanning = true
     let startScroll: Double? = continueFromPrevious ? lastScrollValue : nil
@@ -625,7 +625,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
               self.updateControlsState()
               self.tableView.reloadData()
             } else {
-              self.summaryLabel.stringValue = "正在同步列表（\(partialItems.count) 条）…"
+              self.summaryLabel.stringValue = L10n.f("sessions.syncing_list_count", partialItems.count)
             }
           }
         }
@@ -644,8 +644,8 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
           if !silentSuccessBanner {
             let sec = String(format: "%.1f", Double(result.elapsedMs) / 1000.0)
             let msg = result.reachedEnd
-              ? "已扫描 \(result.items.count) 个会话（\(sec)s）"
-              : "已扫描 \(result.items.count) 个会话（\(sec)s），可点「继续加载」查看更早历史"
+              ? L10n.f("sessions.scanned_done", result.items.count, sec)
+              : L10n.f("sessions.scanned_more", result.items.count, sec)
             self.onBanner(PanelBannerMessage(level: .success, text: msg, autoDismissSeconds: 3.5))
           }
         } else {
@@ -659,7 +659,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
 
   @objc private func onDeleteSelected() {
     guard !isScanning && !isDeleting else { return }
-    guard checkPrerequisites(actionName: "删除会话") else { return }
+    guard checkPrerequisites(actionName: L10n.t("sessions.action.delete")) else { return }
 
     let targets = allItems.filter { selectedIds.contains($0.id) }
     guard !targets.isEmpty else { return }
@@ -668,24 +668,24 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     let runningCount = targets.filter { $0.status == .running }.count
     let selectedOpenCount = targets.filter(\.isSelected).count
 
-    var notes: [String] = ["删除操作将直接作用于 Gemini 桌面端，且无法撤销。"]
+    var notes: [String] = [L10n.t("sessions.delete.note_irreversible")]
     if pinnedCount > 0 {
-      notes.append("• 包含 \(pinnedCount) 个置顶会话")
+      notes.append(L10n.f("sessions.delete.note_pinned", pinnedCount))
     }
     if runningCount > 0 {
-      notes.append("• 包含 \(runningCount) 个进行中的会话")
+      notes.append(L10n.f("sessions.delete.note_running", runningCount))
     }
     if selectedOpenCount > 0 {
-      notes.append("• 包含当前正在查看的会话（删除前会自动切回新对话）")
+      notes.append(L10n.t("sessions.delete.note_active"))
     }
 
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "确认删除 \(targets.count) 个会话？"
+    alert.messageText = L10n.f("sessions.delete.confirm_title", targets.count)
     alert.informativeText = notes.joined(separator: "\n")
-    let delBtn = alert.addButton(withTitle: "确认删除")
+    let delBtn = alert.addButton(withTitle: L10n.t("sessions.delete.confirm_btn"))
     delBtn.hasDestructiveAction = true
-    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: L10n.t("common.cancel"))
 
     let beginDeletion: () -> Void = { [weak self] in
       self?.startBatchDeletion(targets: targets)
@@ -705,7 +705,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
   private func startBatchDeletion(targets: [GeminiSessionItem]) {
     isDeleting = true
     cancelDeleteRequested = false
-    deleteProgressLabel.stringValue = "准备清理 0/\(targets.count)…"
+    deleteProgressLabel.stringValue = L10n.f("sessions.delete.preparing", targets.count)
     updateControlsState()
     tableView.reloadData()
 
@@ -719,7 +719,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
         onProgress: { completed, total, _, deletedId in
           DispatchQueue.main.async {
             guard let self = self else { return }
-            self.deleteProgressLabel.stringValue = "清理中 \(completed)/\(total)…"
+            self.deleteProgressLabel.stringValue = L10n.f("sessions.delete.progress", completed, total)
             if let removedId = deletedId {
               self.selectedIds.remove(removedId)
               self.allItems.removeAll { $0.id == removedId }
@@ -733,7 +733,7 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
         onRescanStart: {
           DispatchQueue.main.async {
             guard let self = self else { return }
-            self.deleteProgressLabel.stringValue = "正在同步列表…"
+            self.deleteProgressLabel.stringValue = L10n.t("sessions.delete.syncing")
             self.stopDeleteButton.isEnabled = false
           }
         }
@@ -765,20 +765,20 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
 
   @objc private func onStopDelete() {
     cancelDeleteRequested = true
-    deleteProgressLabel.stringValue = "正在停止…"
+    deleteProgressLabel.stringValue = L10n.t("sessions.delete.stopping")
     updateControlsState()
   }
 
   private func openSessionInGemini(_ item: GeminiSessionItem) {
     guard !isScanning && !isDeleting else { return }
-    guard checkPrerequisites(actionName: "打开会话") else { return }
+    guard checkPrerequisites(actionName: L10n.t("sessions.action.open")) else { return }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let ok = SessionManager.openSession(item)
       if !ok {
         DispatchQueue.main.async {
           self?.onBanner(PanelBannerMessage(
             level: .warning,
-            text: "未能定位该会话，建议重新扫描列表",
+            text: L10n.t("sessions.open_not_found"),
             autoDismissSeconds: 3.5
           ))
         }
@@ -844,7 +844,7 @@ private final class SessionRowCellView: NSTableCellView {
     openButton.isBordered = false
     openButton.font = NSFont.systemFont(ofSize: 12, weight: .medium)
     openButton.contentTintColor = .secondaryLabelColor
-    openButton.toolTip = "在 Gemini 中打开"
+    openButton.toolTip = L10n.t("sessions.open_tooltip")
     openButton.target = self
     openButton.action = #selector(onOpenClicked)
     openButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -907,15 +907,15 @@ private final class SessionRowCellView: NSTableCellView {
     }
 
     if item.isPinned {
-      badgesStack.addArrangedSubview(makeBadge("置顶", color: .systemYellow))
+      badgesStack.addArrangedSubview(makeBadge(L10n.t("sessions.filter.pinned"), color: .systemYellow))
     }
     switch item.status {
     case .running:
-      badgesStack.addArrangedSubview(makeBadge("进行中", color: .systemBlue))
+      badgesStack.addArrangedSubview(makeBadge(L10n.t("sessions.filter.running"), color: .systemBlue))
     case .needsAttention:
-      badgesStack.addArrangedSubview(makeBadge("需要注意", color: .systemOrange))
+      badgesStack.addArrangedSubview(makeBadge(L10n.t("sessions.filter.attention"), color: .systemOrange))
     case .ready:
-      badgesStack.addArrangedSubview(makeBadge("准备就绪", color: .systemGreen))
+      badgesStack.addArrangedSubview(makeBadge(L10n.t("sessions.filter.ready"), color: .systemGreen))
     case .pinned, .idle:
       break
     }
@@ -923,7 +923,7 @@ private final class SessionRowCellView: NSTableCellView {
       badgesStack.addArrangedSubview(makeBadge("GSB", color: .systemPurple))
     }
     if item.isSelected {
-      badgesStack.addArrangedSubview(makeBadge("当前", color: .secondaryLabelColor))
+      badgesStack.addArrangedSubview(makeBadge(L10n.t("sessions.badge.current"), color: .secondaryLabelColor))
     }
   }
 

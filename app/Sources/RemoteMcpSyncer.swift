@@ -559,14 +559,14 @@ enum RemoteMcpSyncer {
     return autoreleasepool {
     let targetUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard targetUrl.lowercased().hasPrefix("https://") else {
-      return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: "远程 MCP 链接必须以 https:// 开头")
+      return RemoteMcpSyncResult(ok: false, status: "error", removed: 0, message: L10n.t("sync.err.https_required"))
     }
     guard AXIsProcessTrusted() else {
       return RemoteMcpSyncResult(
         ok: false,
         status: "error",
         removed: 0,
-        message: "需要辅助功能权限才能同步到 Gemini"
+        message: L10n.t("sync.err.need_ax")
       )
     }
     let geminiState = AXSupport.checkGeminiAppState()
@@ -576,7 +576,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: geminiState.blockingMessage ?? "Gemini 桌面端未运行"
+        message: geminiState.blockingMessage ?? L10n.t("ax.block.not_running")
       )
     }
     guard UiAutomationLock.shared.acquire(timeout: 5.0, reason: "sync_remote") else {
@@ -584,7 +584,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "另一项 UI 同步任务正在运行，请稍后重试"
+        message: L10n.t("sync.err.busy")
       )
     }
     defer { UiAutomationLock.shared.release() }
@@ -613,7 +613,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "Gemini 桌面端已运行但没有打开的窗口"
+        message: L10n.t("ax.block.no_window")
       )
     }
 
@@ -636,7 +636,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "无法打开 Gemini 的「自定义 → 关联应用」页面"
+        message: L10n.t("sync.err.open_customize")
       )
     }
 
@@ -647,7 +647,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "未找到「自定义」添加 MCP 按钮"
+        message: L10n.t("sync.err.no_add_btn")
       )
     }
     _ = AXSupport.press(addBtn)
@@ -657,7 +657,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "未能打开「连接到 MCP 服务器」弹窗"
+        message: L10n.t("sync.err.no_connect_modal")
       )
     }
 
@@ -667,7 +667,7 @@ enum RemoteMcpSyncer {
           ok: false,
           status: "error",
           removed: 0,
-          message: "弹窗中未找到远端链接标签页"
+          message: L10n.t("sync.err.no_remote_tab")
         )
       }
       _ = AXSupport.press(cloudTab)
@@ -680,7 +680,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "弹窗中未出现服务器 URL 输入框"
+        message: L10n.t("sync.err.no_url_input")
       )
     }
 
@@ -715,7 +715,7 @@ enum RemoteMcpSyncer {
         deadline: deadline,
         didExpandMore: &didExpandMore
       )
-      let note = removedCount > 0 ? "已是最新（已清理 \(removedCount) 个旧条目）" : "已是最新"
+      let note = removedCount > 0 ? L10n.f("sync.up_to_date_cleaned", removedCount) : L10n.t("sync.up_to_date")
       return RemoteMcpSyncResult(ok: true, status: "up_to_date", removed: removedCount, message: note)
     }
 
@@ -724,7 +724,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "填入链接后「继续」按钮仍不可用，请检查远程链接是否有效"
+        message: L10n.t("sync.err.continue_disabled")
       )
     }
     _ = AXSupport.press(nextBtn)
@@ -736,7 +736,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "等待 Gemini 连接远程 MCP 超时（现有配置未受影响）"
+        message: L10n.t("sync.err.connect_timeout")
       )
     }
     _ = AXSupport.press(checkbox)
@@ -752,7 +752,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "勾选同意后「连接」按钮未启用"
+        message: L10n.t("sync.err.connect_disabled")
       )
     }
     _ = AXSupport.press(allowBtn)
@@ -768,7 +768,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "等待 MCP 工具发现超时（现有配置未受影响）"
+        message: L10n.t("sync.err.discover_timeout")
       )
     }
     _ = AXSupport.press(saveBtn)
@@ -781,7 +781,7 @@ enum RemoteMcpSyncer {
         ok: false,
         status: "error",
         removed: 0,
-        message: "已点击保存，但 MCP 弹窗未按时关闭"
+        message: L10n.t("sync.err.modal_not_closed")
       )
     }
 
@@ -800,12 +800,12 @@ enum RemoteMcpSyncer {
     // conversations lazily re-register the new connector ID on their next message.
     _ = McpPreregisterStore.shared.bumpEpochIfConfigured(name: serverName)
 
-    let suffix = removedCount > 0 ? "（已清理 \(removedCount) 个旧条目）" : ""
+    let msg = removedCount > 0 ? L10n.f("sync.synced_cleaned", serverName, removedCount) : L10n.f("sync.synced", serverName)
     return RemoteMcpSyncResult(
       ok: true,
       status: "synced",
       removed: removedCount,
-      message: "已同步 \(serverName) 到 Gemini 桌面端与网页版\(suffix)"
+      message: msg
     )
     }
   }
@@ -817,15 +817,15 @@ enum RemoteMcpSyncer {
     return autoreleasepool {
     let t0 = CFAbsoluteTimeGetCurrent()
     guard AXIsProcessTrusted() else {
-      return (false, [], "需要辅助功能权限才能扫描远端 MCP")
+      return (false, [], L10n.t("prereg.need_ax_scan"))
     }
     let geminiState = AXSupport.checkGeminiAppState()
     guard case .running(let geminiPid) = geminiState,
           let geminiApp = NSRunningApplication(processIdentifier: geminiPid) else {
-      return (false, [], geminiState.blockingMessage ?? "Gemini 桌面端未运行")
+      return (false, [], geminiState.blockingMessage ?? L10n.t("ax.block.not_running"))
     }
     guard UiAutomationLock.shared.acquire(timeout: 5.0, reason: "discover_remote") else {
-      return (false, [], "另一项 UI 同步任务正在运行，请稍后重试")
+      return (false, [], L10n.t("sync.err.busy"))
     }
     defer { UiAutomationLock.shared.release() }
 
@@ -835,7 +835,7 @@ enum RemoteMcpSyncer {
       ? AXSupport.captureUnderlyingNormalApp(excluding: [selfPid, geminiPid])
       : nil
     guard let mainWin = findMainWindow(pid: geminiPid) else {
-      return (false, [], "Gemini 桌面端已运行但没有打开的窗口")
+      return (false, [], L10n.t("ax.block.no_window"))
     }
 
     let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -861,7 +861,7 @@ enum RemoteMcpSyncer {
     let knownNotOnConnectors: Bool
     if case .connectors = savedState.view { knownNotOnConnectors = false } else if case .unknown = savedState.view { knownNotOnConnectors = false } else { knownNotOnConnectors = true }
     guard ensureOnConnectorsPage(window: mainWin, pid: geminiPid, geminiApp: geminiApp, didExpandMore: &didExpandMore, knownNotOnConnectors: knownNotOnConnectors) else {
-      return (false, [], "无法打开 Gemini 的「自定义 → 关联应用」页面")
+      return (false, [], L10n.t("sync.err.open_customize"))
     }
 
     let axApp = AXUIElementCreateApplication(geminiPid)
@@ -944,7 +944,7 @@ enum RemoteMcpSyncer {
     foundNames.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     McpPreregisterStore.shared.setDiscoveredRemoteMcps(foundNames)
     McpPreregisterStore.shared.syncFingerprints(remoteFingerprints)
-    return (true, foundNames, "发现 \(foundNames.count) 个远端 MCP")
+    return (true, foundNames, L10n.f("sync.discovered", foundNames.count))
     }
   }
 }

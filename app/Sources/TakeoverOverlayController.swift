@@ -352,7 +352,7 @@ private final class TakeoverCapsuleView: NSView {
   private let brandLabel = NSTextField(labelWithString: "GSB")
   private let countPillBg = NSView()
   private let countLabel = NSTextField(labelWithString: "1")
-  private let statusLabel = NSTextField(labelWithString: "正在操作你的 Gemini")
+  private let statusLabel = NSTextField(labelWithString: L10n.t("takeover.default"))
   private let chevronView = NSImageView()
   private var trackingArea: NSTrackingArea?
   private var isInteractive = false
@@ -488,7 +488,7 @@ private final class TakeoverCapsuleView: NSView {
 
   private func updateChevronSymbol(expanded: Bool) {
     let name = expanded ? "chevron.up" : "chevron.down"
-    if let sym = NSImage(systemSymbolName: name, accessibilityDescription: expanded ? "收起" : "展开") {
+    if let sym = NSImage(systemSymbolName: name, accessibilityDescription: expanded ? L10n.t("common.collapse") : L10n.t("common.expand")) {
       let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
       chevronView.image = sym.withSymbolConfiguration(cfg)
     }
@@ -688,7 +688,7 @@ private final class TakeoverCapsuleView: NSView {
       invalidateIntrinsicContentSize()
       needsLayout = true
     }
-    toolTip = items.count == 1 ? "\(first.reasonLabel)：\(first.title)" : "有 \(items.count) 个会话待你处理，点击展开"
+    toolTip = items.count == 1 ? L10n.f("attention.tooltip_single", first.reasonLabel, first.title) : L10n.f("attention.tooltip_multi", items.count)
     if modeChanged {
       updateChevronSymbol(expanded: expanded)
       updateVisualColors()
@@ -754,22 +754,22 @@ final class TakeoverOverlayController {
   private var lastLockPollTime: CFTimeInterval = 0
   private var currentTargetFrame: NSRect = .zero
   private var currentTargetWindowNumber: Int = 0
-  private var currentStatusText: String = "正在操作你的 Gemini"
+  private var currentStatusText: String = L10n.t("takeover.default")
 
   private static func displayLabel(for reason: String) -> String {
     switch reason {
-    case "discover_remote": return "正在扫描远端 MCP…"
-    case "sync_remote": return "正在同步远端配置…"
-    case "auto_approve": return "已自动审批"
-    case "bg_reload": return "正在后台同步会话…"
-    case "bg_sweep": return "正在巡检待审批会话…"
-    case "agent_dispatch": return "正在派发后台任务…"
-    case "agent_gc": return "正在清理历史子任务…"
-    case "session_scan": return "正在扫描会话列表…"
-    case "session_delete": return "正在清理会话…"
-    case "session_open": return "正在打开会话…"
-    case "preregister": return "已挂载 MCP"
-    default: return "正在操作你的 Gemini"
+    case "discover_remote": return L10n.t("takeover.discover_remote")
+    case "sync_remote": return L10n.t("takeover.sync_remote")
+    case "auto_approve": return L10n.t("takeover.auto_approve")
+    case "bg_reload": return L10n.t("takeover.bg_reload")
+    case "bg_sweep": return L10n.t("takeover.bg_sweep")
+    case "agent_dispatch": return L10n.t("takeover.agent_dispatch")
+    case "agent_gc": return L10n.t("takeover.agent_gc")
+    case "session_scan": return L10n.t("takeover.session_scan")
+    case "session_delete": return L10n.t("takeover.session_delete")
+    case "session_open": return L10n.t("takeover.session_open")
+    case "preregister": return L10n.t("takeover.preregister")
+    default: return L10n.t("takeover.default")
     }
   }
 
@@ -891,7 +891,7 @@ final class TakeoverOverlayController {
       guard let self = self else { return }
       if self.dismissedAttentionIds.contains(convId) { return }
       let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-      let displayTitle = cleanTitle.isEmpty ? "待处理会话" : cleanTitle
+      let displayTitle = cleanTitle.isEmpty ? L10n.t("attention.untitled_chat") : cleanTitle
       let newItem = HumanAttentionItem(
         convId: convId,
         title: displayTitle,

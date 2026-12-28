@@ -251,7 +251,7 @@ final class McpPreregisterTabView: NSView {
 
   private func buildUI() {
     // Top card: enable switch + mode segment
-    let enableLabel = NSTextField(labelWithString: "自动预注册")
+    let enableLabel = NSTextField(labelWithString: L10n.t("prereg.auto_enable"))
     enableLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
     enabledSwitch = NSSwitch()
@@ -260,13 +260,13 @@ final class McpPreregisterTabView: NSView {
     enabledSwitch.action = #selector(toggleGlobalEnabled)
 
     modeSegment = NSSegmentedControl(
-      labels: ["每次附带", "仅首次", "空框预填"],
+      labels: [L10n.t("prereg.mode.always"), L10n.t("prereg.mode.first"), L10n.t("prereg.mode.prefill")],
       trackingMode: .selectOne,
       target: self,
       action: #selector(onChangePreregisterMode)
     )
     modeSegment.controlSize = .small
-    modeSegment.toolTip = "每次附带：每条消息末尾自动挂载（防上下文压缩丢失）；仅首次：每个会话仅首条消息挂载；空框预填：切换会话时在空输入框预填"
+    modeSegment.toolTip = L10n.t("prereg.mode.tooltip")
 
     let topSpacer = NSView()
     topSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -281,13 +281,13 @@ final class McpPreregisterTabView: NSView {
     let topCard = makeGlassCard(content: topRow)
 
     // Middle glass card: section header + single scan button + transparent scroll list
-    let listTitle = NSTextField(labelWithString: "Gemini 自定义 MCP")
+    let listTitle = NSTextField(labelWithString: L10n.t("prereg.list_title"))
     listTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
-    scanRemoteButton = NSButton(title: "扫描远端", target: self, action: #selector(scanRemoteMcps))
+    scanRemoteButton = NSButton(title: L10n.t("prereg.scan_remote"), target: self, action: #selector(scanRemoteMcps))
     scanRemoteButton.bezelStyle = .rounded
     scanRemoteButton.controlSize = .small
-    scanRemoteButton.toolTip = "从 Gemini「自定义 → 关联应用」拉取远端 MCP 列表"
+    scanRemoteButton.toolTip = L10n.t("prereg.scan_remote_tooltip")
 
     let hdrSpacer = NSView()
     hdrSpacer.translatesAutoresizingMaskIntoConstraints = false
@@ -320,11 +320,11 @@ final class McpPreregisterTabView: NSView {
     addSep.setContentHuggingPriority(.required, for: .vertical)
 
     customNameField = NSTextField(string: "")
-    customNameField.placeholderString = "手动添加 MCP 名称"
+    customNameField.placeholderString = L10n.t("prereg.manual_placeholder")
     customNameField.controlSize = .small
     customNameField.translatesAutoresizingMaskIntoConstraints = false
 
-    let addBtn = NSButton(title: "添加", target: self, action: #selector(addManualMcp))
+    let addBtn = NSButton(title: L10n.t("common.add"), target: self, action: #selector(addManualMcp))
     addBtn.bezelStyle = .rounded
     addBtn.controlSize = .small
 
@@ -433,7 +433,7 @@ final class McpPreregisterTabView: NSView {
     modeSegment.isEnabled = snap.enabled
 
     scanRemoteButton.isEnabled = !isScanningRemote
-    scanRemoteButton.title = isScanningRemote ? "扫描中…" : "扫描远端"
+    scanRemoteButton.title = isScanningRemote ? L10n.t("prereg.scanning") : L10n.t("prereg.scan_remote")
 
     // Render immediately from cached discovery to keep main thread lock-free, then refresh async.
     rebuildUnifiedList(snap: snap, local: cachedLocalItems, remote: cachedRemoteItems)
@@ -501,7 +501,7 @@ final class McpPreregisterTabView: NSView {
         delBtn.bezelStyle = .rounded
         delBtn.controlSize = .small
         delBtn.identifier = NSUserInterfaceItemIdentifier(name)
-        delBtn.toolTip = "移除"
+        delBtn.toolTip = L10n.t("common.remove")
         delBtn.setContentHuggingPriority(.required, for: .horizontal)
         delBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         rowViews.append(delBtn)
@@ -517,9 +517,9 @@ final class McpPreregisterTabView: NSView {
       row.widthAnchor.constraint(equalTo: listStack.widthAnchor, constant: -8).isActive = true
     }
 
-    addSectionHeader("本地")
+    addSectionHeader(L10n.t("prereg.section.local"))
     if local.isEmpty {
-      let empty = NSTextField(labelWithString: "未检测到 Gemini 本地自定义 MCP")
+      let empty = NSTextField(labelWithString: L10n.t("prereg.empty.local"))
       empty.font = NSFont.systemFont(ofSize: 12)
       empty.textColor = .secondaryLabelColor
       listStack.addArrangedSubview(empty)
@@ -529,9 +529,9 @@ final class McpPreregisterTabView: NSView {
       }
     }
 
-    addSectionHeader("远端")
+    addSectionHeader(L10n.t("prereg.section.remote"))
     if remote.isEmpty {
-      let empty = NSTextField(labelWithString: "点击右上角「扫描远端」获取列表")
+      let empty = NSTextField(labelWithString: L10n.t("prereg.empty.remote"))
       empty.font = NSFont.systemFont(ofSize: 12)
       empty.textColor = .secondaryLabelColor
       listStack.addArrangedSubview(empty)
@@ -542,7 +542,7 @@ final class McpPreregisterTabView: NSView {
     }
 
     if !customOnly.isEmpty {
-      addSectionHeader("其他")
+      addSectionHeader(L10n.t("prereg.section.other"))
       for entry in customOnly {
         addRow(name: entry.name, entry: entry, allowDelete: true)
       }
@@ -579,7 +579,7 @@ final class McpPreregisterTabView: NSView {
   @objc private func deleteCustomRow(_ sender: NSButton) {
     guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
     store.removeMcp(name: name)
-    onBanner(PanelBannerMessage(level: .success, text: "已删除 \(name)", action: nil, autoDismissSeconds: 3.5))
+    onBanner(PanelBannerMessage(level: .success, text: L10n.f("prereg.removed_item", name), action: nil, autoDismissSeconds: 3.5))
     onChange()
     reloadUI()
   }
@@ -589,7 +589,7 @@ final class McpPreregisterTabView: NSView {
     guard !cleaned.isEmpty else { return }
     store.addOrEnableMcp(name: cleaned)
     customNameField.stringValue = ""
-    onBanner(PanelBannerMessage(level: .success, text: "已添加 \(cleaned)", action: nil, autoDismissSeconds: 3.5))
+    onBanner(PanelBannerMessage(level: .success, text: L10n.f("prereg.added_item", cleaned), action: nil, autoDismissSeconds: 3.5))
     onChange()
     reloadUI()
   }
@@ -597,20 +597,20 @@ final class McpPreregisterTabView: NSView {
   @objc private func scanRemoteMcps() {
     guard !isScanningRemote else { return }
     guard AXIsProcessTrusted() else {
-      onBanner(PanelBannerMessage(level: .warning, text: "需要辅助功能权限才能扫描远端 MCP", action: .requestAccessibility))
+      onBanner(PanelBannerMessage(level: .warning, text: L10n.t("prereg.need_ax_scan"), action: .requestAccessibility))
       return
     }
     let geminiState = geminiStateProvider()
     if !geminiState.isReady {
       onBanner(PanelBannerMessage(
         level: .warning,
-        text: geminiState.blockingMessage ?? "Gemini 桌面端未运行",
+        text: geminiState.blockingMessage ?? L10n.t("ax.block.not_running"),
         action: geminiState.actionTitle != nil ? .openGemini : nil
       ))
       return
     }
     isScanningRemote = true
-    onBanner(PanelBannerMessage(level: .info, text: "正在扫描远端 MCP…", action: nil))
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("prereg.scanning_banner"), action: nil))
     reloadUI()
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -622,7 +622,7 @@ final class McpPreregisterTabView: NSView {
           self.onBanner(PanelBannerMessage(level: .success, text: result.message, action: nil, autoDismissSeconds: 4.0))
         } else {
           let action: PanelBannerAction? = !self.geminiStateProvider().isReady ? .openGemini : nil
-          self.onBanner(PanelBannerMessage(level: .error, text: "扫描失败：\(result.message)", action: action))
+          self.onBanner(PanelBannerMessage(level: .error, text: L10n.f("prereg.scan_failed", result.message), action: action))
         }
         self.onChange()
         self.reloadUI()

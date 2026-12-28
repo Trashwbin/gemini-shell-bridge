@@ -29,68 +29,68 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private let contextMenu = NSMenu()
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
   private let openPanelItem = NSMenuItem(
-    title: "打开设置面板…",
+    title: L10n.t("menu.open_panel"),
     action: #selector(openPreferencesPanel),
     keyEquivalent: ","
   )
   private let openGeminiItem = NSMenuItem(
-    title: "打开 Gemini",
+    title: L10n.t("ax.action.open_gemini"),
     action: #selector(launchGeminiFromMenu),
     keyEquivalent: ""
   )
   private let grantAxItem = NSMenuItem(
-    title: "授权辅助功能权限…",
+    title: L10n.t("menu.grant_ax"),
     action: #selector(requestAccessibilityPermission),
     keyEquivalent: ""
   )
   private let prefillItem = NSMenuItem(
-    title: "MCP 自动预注册",
+    title: L10n.t("menu.prereg"),
     action: #selector(togglePrefill),
     keyEquivalent: ""
   )
   private let approveItem = NSMenuItem(
-    title: "自动审批确认卡片",
+    title: L10n.t("menu.auto_approve"),
     action: #selector(toggleApprove),
     keyEquivalent: ""
   )
   private let remoteMenuItem = NSMenuItem(
-    title: "远程终端",
+    title: L10n.t("menu.remote"),
     action: nil,
     keyEquivalent: ""
   )
-  private let remoteSubmenu = NSMenu(title: "远程终端")
+  private let remoteSubmenu = NSMenu(title: L10n.t("menu.remote"))
   private let remoteToggleItem = NSMenuItem(
-    title: "开启远程终端",
+    title: L10n.t("menu.remote_start"),
     action: #selector(toggleRemoteMcp),
     keyEquivalent: ""
   )
   private let remoteCopyItem = NSMenuItem(
-    title: "复制链接",
+    title: L10n.t("remote.copy_url"),
     action: #selector(copyRemoteUrl),
     keyEquivalent: ""
   )
   private let remoteRotateItem = NSMenuItem(
-    title: "轮换链接",
+    title: L10n.t("remote.rotate_url"),
     action: #selector(rotateRemoteUrl),
     keyEquivalent: ""
   )
   private let remoteSyncItem = NSMenuItem(
-    title: "同步到 Gemini",
+    title: L10n.t("remote.sync_gemini"),
     action: #selector(syncRemoteToGemini),
     keyEquivalent: ""
   )
   private let remoteLogItem = NSMenuItem(
-    title: "查看日志",
+    title: L10n.t("menu.view_log"),
     action: #selector(openRemoteLog),
     keyEquivalent: ""
   )
   private let logItem = NSMenuItem(
-    title: "查看日志",
+    title: L10n.t("menu.view_log"),
     action: #selector(openLog),
     keyEquivalent: ""
   )
   private let quitItem = NSMenuItem(
-    title: "停止助手",
+    title: L10n.t("general.stop_assistant"),
     action: #selector(stopAssistant),
     keyEquivalent: ""
   )
@@ -573,7 +573,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     timeoutSeconds: TimeInterval = 20.0
   ) -> (exitCode: Int32, output: String) {
     guard let resolved = resolveCliExecutable() else {
-      return (-1, "未找到 gsb 命令行入口")
+      return (-1, L10n.t("menu.err.no_cli"))
     }
     let proc = Process()
     proc.executableURL = resolved.cli
@@ -621,7 +621,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       try? readHandle.close()
       let code: Int32 = timedOut ? -2 : proc.terminationStatus
       outputLock.lock()
-      let text = timedOut ? "操作超时（\(Int(timeoutSeconds))s）" : (String(data: capturedData, encoding: .utf8) ?? "")
+      let text = timedOut ? L10n.f("menu.err.timeout", Int(timeoutSeconds)) : (String(data: capturedData, encoding: .utf8) ?? "")
       outputLock.unlock()
       return (code, text)
     } catch {
@@ -784,63 +784,60 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       approveItem.isEnabled = true
       prefillItem.state = preregSnap.enabled ? .on : .off
       approveItem.state = autoApproveEnabled ? .on : .off
-      prefillItem.title = activeCount > 0 ? "MCP 自动预注册 · \(activeCount) 项" : "MCP 自动预注册"
+      prefillItem.title = activeCount > 0 ? L10n.f("menu.prereg_count", activeCount) : L10n.t("menu.prereg")
     } else {
       prefillItem.isEnabled = false
       approveItem.isEnabled = false
       prefillItem.state = .off
       approveItem.state = .off
-      prefillItem.title = "MCP 自动预注册"
+      prefillItem.title = L10n.t("menu.prereg")
       grantAxItem.title = axWatchDeadline != nil
-        ? "等待辅助功能授权中…"
-        : "授权辅助功能权限…"
+        ? L10n.t("menu.grant_ax_waiting")
+        : L10n.t("menu.grant_ax")
     }
 
     if remoteBusy {
-      remoteMenuItem.title = remoteBusyLabel.isEmpty ? "远程终端 · 处理中…" : remoteBusyLabel
+      remoteMenuItem.title = remoteBusyLabel.isEmpty ? L10n.t("menu.remote_busy") : remoteBusyLabel
       remoteToggleItem.state = .mixed
       remoteToggleItem.isEnabled = false
-      remoteToggleItem.title = remoteBusyLabel.isEmpty ? "处理中…" : remoteBusyLabel
+      remoteToggleItem.title = remoteBusyLabel.isEmpty ? L10n.t("common.processing") : remoteBusyLabel
       remoteCopyItem.isEnabled = false
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
     } else if let st = remoteState {
-      let modeText = st.mode == "fixed" ? "固定域名" : (st.mode == "no-tunnel" ? "本地 HTTP" : "临时隧道")
-      remoteMenuItem.title = "远程终端 · 运行中"
+      let modeText = st.mode == "fixed" ? L10n.t("remote.mode.fixed") : (st.mode == "no-tunnel" ? L10n.t("remote.mode.local_http") : L10n.t("remote.mode.quick"))
+      remoteMenuItem.title = L10n.t("menu.remote_running")
       remoteToggleItem.state = .on
       remoteToggleItem.isEnabled = true
       if let err = remoteSyncError ?? remoteLastError {
-        remoteToggleItem.title = "停止 · \(modeText) · \(err)"
+        remoteToggleItem.title = L10n.f("menu.remote_stop_err", modeText, err)
       } else {
-        remoteToggleItem.title = "停止 · \(modeText)"
+        remoteToggleItem.title = L10n.f("menu.remote_stop_mode", modeText)
       }
       remoteCopyItem.isEnabled = true
       remoteRotateItem.isEnabled = true
       let isHttpsRemote = st.mcpUrl.lowercased().hasPrefix("https://")
       remoteSyncItem.isEnabled = isHttpsRemote && axTrusted
     } else {
-      let modeHint = hasSavedFixedRemoteConfig() ? "固定域名" : "临时隧道"
-      remoteMenuItem.title = "远程终端"
+      let modeHint = hasSavedFixedRemoteConfig() ? L10n.t("remote.mode.fixed") : L10n.t("remote.mode.quick")
+      remoteMenuItem.title = L10n.t("menu.remote")
       remoteToggleItem.state = .off
       remoteToggleItem.isEnabled = true
       if let err = remoteLastError {
-        remoteToggleItem.title = "开启 · \(modeHint) · 上次失败：\(err)"
+        remoteToggleItem.title = L10n.f("menu.remote_start_err", modeHint, err)
       } else {
-        remoteToggleItem.title = "开启 · \(modeHint)"
+        remoteToggleItem.title = L10n.f("menu.remote_start_mode", modeHint)
       }
       remoteCopyItem.isEnabled = false
       remoteRotateItem.isEnabled = false
       remoteSyncItem.isEnabled = false
     }
 
-    var modes: [String] = []
-    if axTrusted && autoPrefillEnabled { modes.append("MCP 预注册") }
-    if axTrusted && autoApproveEnabled { modes.append("自动审批") }
-    if remoteState != nil { modes.append("远程终端") }
+    let isActive = (axTrusted && (autoPrefillEnabled || autoApproveEnabled)) || (remoteState != nil)
     headerItem.title = "Gemini Shell Bridge"
     statusItem.button?.toolTip = "Gemini Shell Bridge"
     if let btn = statusItem.button {
-      btn.image = makeMenuBarTemplateIcon(active: !modes.isEmpty)
+      btn.image = makeMenuBarTemplateIcon(active: isActive)
     }
 
     preferencesPanel?.refreshAll(refreshAsync: false)
@@ -851,7 +848,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private func runRemoteCli(args: [String], busyLabel: String, autoSyncAfterSuccess: Bool = false) {
     guard !remoteBusy else { return }
     guard resolveCliExecutable() != nil else {
-      remoteLastError = "未找到 gsb 入口"
+      remoteLastError = L10n.t("menu.err.no_cli")
       fputs("[\(ts())] [menu] remote CLI failed: CLI executable not found\n", stderr)
       refreshUI()
       return
@@ -887,7 +884,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
            st.mcpUrl.lowercased().hasPrefix("https://"),
            self.axTrusted,
            !findGeminiPIDs().isEmpty {
-          self.remoteBusyLabel = "正在同步到 Gemini…"
+          self.remoteBusyLabel = L10n.t("remote.busy.syncing")
           self.refreshUI()
           self.runInProcessRemoteSync(mcpUrl: st.mcpUrl)
         } else {
@@ -1105,17 +1102,17 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   @objc private func toggleRemoteMcp() {
     reloadRemoteState()
     if remoteState != nil {
-      runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程终端…")
+      runRemoteCli(args: ["remote", "stop"], busyLabel: L10n.t("remote.busy.stopping"))
     } else if hasSavedFixedRemoteConfig() {
       runRemoteCli(
         args: ["remote", "--fixed", "--no-sync"],
-        busyLabel: "正在启动固定域名…",
+        busyLabel: L10n.t("remote.busy.starting_fixed"),
         autoSyncAfterSuccess: true
       )
     } else {
       runRemoteCli(
         args: ["remote", "--no-sync"],
-        busyLabel: "正在启动临时隧道…",
+        busyLabel: L10n.t("remote.busy.starting_quick"),
         autoSyncAfterSuccess: true
       )
     }
@@ -1136,7 +1133,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   @objc private func rotateRemoteUrl() {
     runRemoteCli(
       args: ["remote", "rotate", "--no-sync"],
-      busyLabel: "正在轮换链接…",
+      busyLabel: L10n.t("remote.busy.rotating"),
       autoSyncAfterSuccess: true
     )
   }
@@ -1250,7 +1247,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     AXSupport.launchOrOpenGeminiApp { [weak self] ok in
       guard let self = self else { return }
       if !ok {
-        self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: "未能打开 Gemini 桌面端，请确认已安装"))
+        self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: L10n.t("banner.open_gemini_failed")))
       }
       self.syncGeminiAppStateAndRefresh()
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -1334,7 +1331,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         if result.fullDiskAccess == true {
           self?.fdaWatchDeadline = nil
           if fdaBecameGranted {
-            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: "完全磁盘访问权限已生效", autoDismissSeconds: 3.5))
+            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("banner.fda_active"), autoDismissSeconds: 3.5))
           }
         }
         completion(result)
@@ -1373,7 +1370,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let (code, output) = self.runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 30.0)
       let tail = output.split(separator: "\n").last.map(String.init) ?? ""
       DispatchQueue.main.async {
-        completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? "启动失败 (rc=\(code))" : tail))
+        completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? L10n.f("menu.err.start_failed", code) : tail))
       }
     }
   }
@@ -1410,7 +1407,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if fixed {
       args.append("--fixed")
     }
-    let label = fixed ? "正在启动固定域名…" : "正在启动临时隧道…"
+    let label = fixed ? L10n.t("remote.busy.starting_fixed") : L10n.t("remote.busy.starting_quick")
     runRemoteCli(args: args, busyLabel: label, autoSyncAfterSuccess: true)
   }
 
@@ -1456,7 +1453,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       names: ["brew"],
       extraPaths: ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
     ) else {
-      completion(false, "未检测到 Homebrew，请点击「前往下载」手动安装")
+      completion(false, L10n.t("remote.err.no_brew"))
       return
     }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1503,7 +1500,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
               _ = sem.wait(timeout: .now() + 1.0)
             }
           }
-          msg = "安装超时，请在终端执行 brew install cloudflared"
+          msg = L10n.t("remote.err.install_timeout")
         } else {
           ok = (proc.terminationStatus == 0) && self.isCloudflaredInstalled()
           if !ok {
@@ -1511,11 +1508,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
             let text = String(data: captured, encoding: .utf8) ?? ""
             outputLock.unlock()
             let tail = text.split(separator: "\n").last.map(String.init) ?? "rc=\(proc.terminationStatus)"
-            msg = "安装失败：\(String(tail.prefix(44)))"
+            msg = L10n.f("remote.err.install_failed", String(tail.prefix(44)))
           }
         }
       } catch {
-        msg = "启动 brew 失败：\(error.localizedDescription)"
+        msg = L10n.f("remote.err.brew_launch", error.localizedDescription)
       }
       handle.readabilityHandler = nil
       try? handle.close()
@@ -1527,7 +1524,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func stopRemoteFromPanel() {
-    runRemoteCli(args: ["remote", "stop"], busyLabel: "正在停止远程终端…")
+    runRemoteCli(args: ["remote", "stop"], busyLabel: L10n.t("remote.busy.stopping"))
   }
 
   func rotateRemoteFromPanel() {
@@ -1666,7 +1663,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           } else if let clients = obj["clients"] as? [String: [String: Any]] {
             let errs = clients.compactMap { (k, v) -> String? in
               if (v["ok"] as? Bool) == false {
-                return "\(k): \(v["mcp"] as? String ?? v["skill"] as? String ?? "失败")"
+                return "\(k): \(v["mcp"] as? String ?? v["skill"] as? String ?? L10n.t("menu.err.failed_short"))"
               }
               return nil
             }
@@ -1675,7 +1672,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
       if !ok && msg.isEmpty {
-        msg = output.split(separator: "\n").last.map(String.init) ?? "操作失败 (rc=\(code))"
+        msg = output.split(separator: "\n").last.map(String.init) ?? L10n.f("menu.err.op_failed", code)
       }
       DispatchQueue.main.async {
         completion(ok, msg)
@@ -1708,7 +1705,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let obj = self.parseJsonObject(output), let err = obj["error"] as? String {
           msg = err
         } else {
-          msg = output.split(separator: "\n").last.map(String.init) ?? "更新配置失败 (rc=\(code))"
+          msg = output.split(separator: "\n").last.map(String.init) ?? L10n.f("menu.err.config_failed", code)
         }
       }
       DispatchQueue.main.async {

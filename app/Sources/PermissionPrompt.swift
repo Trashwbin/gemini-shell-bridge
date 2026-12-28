@@ -14,7 +14,7 @@ final class DraggableAppWell: NSView, NSDraggingSource {
   init(
     frame: NSRect,
     bundleURL: URL,
-    subtitle: String = "按住图标，直接拖进右侧「完全磁盘访问权限」列表"
+    subtitle: String = L10n.t("perm.subtitle.fda")
   ) {
     self.bundleURL = bundleURL
     self.subtitle = subtitle
@@ -111,15 +111,15 @@ enum PermissionPromptKind {
 
   var windowTitle: String {
     switch self {
-    case .fullDiskAccess: return "Gemini Shell Bridge — 完全磁盘访问"
-    case .accessibility: return "Gemini Shell Bridge — 辅助功能权限"
+    case .fullDiskAccess: return L10n.t("perm.title.fda")
+    case .accessibility: return L10n.t("perm.title.ax")
     }
   }
 
   var subtitle: String {
     switch self {
-    case .fullDiskAccess: return "按住图标，直接拖进右侧「完全磁盘访问权限」列表"
-    case .accessibility: return "按住图标，直接拖进右侧「辅助功能」列表（会自动开启）"
+    case .fullDiskAccess: return L10n.t("perm.subtitle.fda")
+    case .accessibility: return L10n.t("perm.subtitle.ax")
     }
   }
 
@@ -179,8 +179,8 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
   let controller = PermissionPromptController(settingsURL: kind.settingsURL)
   controller.openSettings()
 
-  let width: CGFloat = 396
-  let height: CGFloat = 232
+  let width: CGFloat = 460
+  let height: CGFloat = 236
   let window = NSWindow(
     contentRect: NSRect(x: 0, y: 0, width: width, height: height),
     styleMask: [.titled, .closable],
@@ -205,32 +205,47 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
   let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
 
   let well = DraggableAppWell(
-    frame: NSRect(x: 18, y: 66, width: width - 36, height: 146),
+    frame: NSRect(x: 18, y: 68, width: width - 36, height: 148),
     bundleURL: Bundle.main.bundleURL,
     subtitle: kind.subtitle
   )
   content.addSubview(well)
 
   let hintText = (kind == .accessibility)
-    ? "授权生效后本窗口会自动关闭"
-    : "授权后关闭本窗口或切回面板即可生效"
-  let hint = NSTextField(labelWithString: hintText)
+    ? L10n.t("perm.hint.ax")
+    : L10n.t("perm.hint.fda")
+  let hint = NSTextField(wrappingLabelWithString: hintText)
   hint.font = NSFont.systemFont(ofSize: 11)
   hint.textColor = .tertiaryLabelColor
-  hint.frame = NSRect(x: 20, y: 24, width: 196, height: 16)
-  content.addSubview(hint)
+  hint.maximumNumberOfLines = 2
+  hint.lineBreakMode = .byWordWrapping
+  hint.translatesAutoresizingMaskIntoConstraints = false
 
-  let openBtn = NSButton(title: "打开设置", target: controller, action: #selector(PermissionPromptController.openSettings))
+  let openBtn = NSButton(title: L10n.t("perm.open_settings"), target: controller, action: #selector(PermissionPromptController.openSettings))
   openBtn.bezelStyle = .rounded
-  openBtn.frame = NSRect(x: width - 178, y: 16, width: 84, height: 30)
-  content.addSubview(openBtn)
+  openBtn.setContentHuggingPriority(.required, for: .horizontal)
+  openBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+  openBtn.translatesAutoresizingMaskIntoConstraints = false
 
-  let dismissTitle = required ? "取消" : "跳过"
+  let dismissTitle = required ? L10n.t("common.cancel") : L10n.t("common.skip")
   let skipBtn = NSButton(title: dismissTitle, target: controller, action: #selector(PermissionPromptController.skipClicked))
   skipBtn.bezelStyle = .rounded
   skipBtn.keyEquivalent = "\u{1b}"
-  skipBtn.frame = NSRect(x: width - 88, y: 16, width: 70, height: 30)
-  content.addSubview(skipBtn)
+  skipBtn.setContentHuggingPriority(.required, for: .horizontal)
+  skipBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+  skipBtn.translatesAutoresizingMaskIntoConstraints = false
+
+  let footer = NSStackView(views: [hint, openBtn, skipBtn])
+  footer.orientation = .horizontal
+  footer.alignment = .centerY
+  footer.spacing = 8
+  footer.translatesAutoresizingMaskIntoConstraints = false
+  content.addSubview(footer)
+  NSLayoutConstraint.activate([
+    footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+    footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+    footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+  ])
 
   var axTimer: Timer?
   if kind == .accessibility {

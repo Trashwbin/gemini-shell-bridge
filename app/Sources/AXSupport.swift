@@ -97,27 +97,27 @@ enum GeminiAppState: Equatable {
 
   var statusLabel: String {
     switch self {
-    case .running: return "运行中"
-    case .noWindow: return "无打开窗口"
-    case .notRunning: return "未运行"
-    case .notInstalled: return "未安装"
+    case .running: return L10n.t("ax.state.running")
+    case .noWindow: return L10n.t("ax.state.no_window")
+    case .notRunning: return L10n.t("ax.state.not_running")
+    case .notInstalled: return L10n.t("ax.state.not_installed")
     }
   }
 
   var actionTitle: String? {
     switch self {
     case .running, .notInstalled: return nil
-    case .noWindow: return "打开窗口"
-    case .notRunning: return "打开 Gemini"
+    case .noWindow: return L10n.t("ax.action.open_window")
+    case .notRunning: return L10n.t("ax.action.open_gemini")
     }
   }
 
   var blockingMessage: String? {
     switch self {
     case .running: return nil
-    case .noWindow: return "Gemini 桌面端已运行但没有打开的窗口"
-    case .notRunning: return "Gemini 桌面端未运行"
-    case .notInstalled: return "未检测到 Gemini 桌面端应用"
+    case .noWindow: return L10n.t("ax.block.no_window")
+    case .notRunning: return L10n.t("ax.block.not_running")
+    case .notInstalled: return L10n.t("ax.block.not_installed")
     }
   }
 }

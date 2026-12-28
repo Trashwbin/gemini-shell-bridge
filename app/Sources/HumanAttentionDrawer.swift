@@ -82,12 +82,12 @@ private final class HumanAttentionRowView: NSView {
     dismissBtn.isBordered = false
     dismissBtn.bezelStyle = .regularSquare
     dismissBtn.title = ""
-    if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: "忽略") {
+    if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.t("attention.dismiss")) {
       let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
       dismissBtn.image = sym.withSymbolConfiguration(cfg)
     }
     dismissBtn.contentTintColor = NSColor.white.withAlphaComponent(0.45)
-    dismissBtn.toolTip = "忽略此提醒"
+    dismissBtn.toolTip = L10n.t("attention.dismiss_tooltip")
     dismissBtn.target = self
     dismissBtn.action = #selector(handleDismiss)
     dismissBtn.translatesAutoresizingMaskIntoConstraints = false
