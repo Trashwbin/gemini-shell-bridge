@@ -1238,5 +1238,84 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(ok_payload["delete_status"], "deleted")
 
 
+    def test_chinese_harnesses_zcode_dsh_codebuddy_qwen_kimi_trae(self) -> None:
+        fake_home = self.root / "home_cn"
+        # ZCode with existing plugins & mcp.servers
+        zcode_cfg = fake_home / ".zcode" / "cli" / "config.json"
+        zcode_cfg.parent.mkdir(parents=True)
+        zcode_cfg.write_text(
+            json.dumps({"plugins": {"a": True}, "mcp": {"servers": {"other": {"command": "x"}}}}),
+            encoding="utf-8",
+        )
+        # DSH with existing cordis.patch.yml containing !!js
+        dsh_dir = fake_home / ".dsh"
+        dsh_dir.mkdir(parents=True)
+        dsh_patch = dsh_dir / "cordis.patch.yml"
+        dsh_patch.write_text(
+            "# user header\n- id: custom\n  config:\n    token: !!js process.env.MY_TOKEN\n",
+            encoding="utf-8",
+        )
+        # CodeBuddy, Qwen Code, Kimi Code, Trae CN
+        (fake_home / ".codebuddy").mkdir(parents=True)
+        (fake_home / ".qwen").mkdir(parents=True)
+        (fake_home / ".kimi-code").mkdir(parents=True)
+        (fake_home / "Library" / "Application Support" / "Trae CN").mkdir(parents=True)
+
+        before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id = {h["id"]: h for h in before["harnesses"]}
+        for hid in ("zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"):
+            self.assertTrue(by_id[hid]["detected"], msg=f"{hid} should be detected")
+            self.assertFalse(by_id[hid]["registered"], msg=f"{hid} should not be registered yet")
+
+        res = agent_runner.setup_harnesses(
+            clients=["zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"])
+
+        # ZCode preserves existing plugins & mcp.servers.other
+        zc = json.loads(zcode_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(zc["plugins"], {"a": True})
+        self.assertIn("other", zc["mcp"]["servers"])
+        self.assertEqual(zc["mcp"]["servers"]["gsb-agent"]["args"], ["agent", "mcp"])
+        self.assertTrue((fake_home / ".zcode" / "skills" / "gsb-agent" / "SKILL.md").is_file())
+
+        # DSH preserves existing !!js patch and appends sentinel block
+        dsh_text = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn("!!js process.env.MY_TOKEN", dsh_text)
+        self.assertIn("# >>> gsb-agent >>>", dsh_text)
+        self.assertIn("id: mcp-gsb-agent", dsh_text)
+        self.assertIn("@deepseek-ai/dsh-mcp-client", dsh_text)
+
+        # CodeBuddy / Qwen / Kimi / Trae CN
+        self.assertIn("gsb-agent", json.loads((fake_home / ".codebuddy" / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+        self.assertIn("gsb-agent", json.loads((fake_home / ".qwen" / "settings.json").read_text(encoding="utf-8"))["mcpServers"])
+        self.assertIn("gsb-agent", json.loads((fake_home / ".kimi-code" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+        trae_mcp = fake_home / "Library" / "Application Support" / "Trae CN" / "User" / "mcp.json"
+        self.assertIn("gsb-agent", json.loads(trae_mcp.read_text(encoding="utf-8"))["mcpServers"])
+
+        after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id2 = {h["id"]: h for h in after["harnesses"]}
+        for hid in ("zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"):
+            self.assertTrue(by_id2[hid]["registered"], msg=f"{hid} should be registered")
+
+        # Clean remove restores ZCode & DSH without losing user config
+        rem = agent_runner.setup_harnesses(
+            clients=["zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(rem["ok"])
+        zc_after = json.loads(zcode_cfg.read_text(encoding="utf-8"))
+        self.assertIn("other", zc_after["mcp"]["servers"])
+        self.assertNotIn("gsb-agent", zc_after["mcp"]["servers"])
+        dsh_after = dsh_patch.read_text(encoding="utf-8")
+        self.assertIn("!!js process.env.MY_TOKEN", dsh_after)
+        self.assertNotIn("mcp-gsb-agent", dsh_after)
+
+
 if __name__ == "__main__":
     unittest.main()

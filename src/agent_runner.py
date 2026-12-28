@@ -2017,6 +2017,117 @@ def _update_opencode_jsonc_config(
     return True, f"registered gsb-agent in {path}"
 
 
+def _update_zcode_json_config(
+    path: Path,
+    *,
+    server_key: str,
+    server_entry: dict[str, Any],
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove `mcp.servers[server_key]` in ZCode's `config.json`."""
+    data: dict[str, Any]
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            data = {}
+        else:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return False, f"refused to modify invalid JSON at {path}: {exc}"
+            if not isinstance(parsed, dict):
+                return False, f"refused to modify non-object JSON at {path}"
+            data = parsed
+    else:
+        if remove:
+            return True, f"already absent ({path})"
+        data = {}
+
+    mcp_obj = data.get("mcp")
+    if mcp_obj is None:
+        mcp_obj = {}
+    elif not isinstance(mcp_obj, dict):
+        return False, f"mcp in {path} is not a JSON object"
+
+    servers = mcp_obj.get("servers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        return False, f"mcp.servers in {path} is not a JSON object"
+
+    if remove:
+        if server_key not in servers:
+            return True, f"not registered ({path})"
+        servers.pop(server_key, None)
+        mcp_obj["servers"] = servers
+        data["mcp"] = mcp_obj
+        _write_private_json_atomic(path, data)
+        return True, f"removed {server_key} from {path}"
+
+    servers[server_key] = server_entry
+    mcp_obj["servers"] = servers
+    data["mcp"] = mcp_obj
+    _write_private_json_atomic(path, data)
+    return True, f"registered {server_key} in {path}"
+
+
+_DSH_SENTINEL_RE = re.compile(
+    r"(?ms)^# >>> gsb-agent >>>\n.*?^# <<< gsb-agent <<<\n?"
+)
+_DSH_EXISTING_MCP_RE = re.compile(
+    r"(?m)^\s*(?:-\s*)?(?:id:\s*[\"']?mcp-gsb-agent[\"']?|serverName:\s*[\"']?gsb-agent[\"']?)\s*$"
+)
+
+
+def _update_dsh_cordis_patch(
+    path: Path,
+    *,
+    command: str,
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove a sentinel-delimited `@deepseek-ai/dsh-mcp-client` block
+    in DeepSeek Harness's global `~/.dsh/cordis.patch.yml` (preserves user patches & `!!js` tags).
+    """
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+
+    if remove:
+        if not path.exists() or not _DSH_SENTINEL_RE.search(existing):
+            return True, f"not registered ({path})"
+        cleaned = _DSH_SENTINEL_RE.sub("", existing).rstrip()
+        cleaned = (cleaned + "\n") if cleaned else "[]\n"
+        _write_private_text_atomic(path, cleaned)
+        return True, f"removed mcp-gsb-agent from {path}"
+
+    escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
+    block = (
+        "# >>> gsb-agent >>>\n"
+        "- insert:\n"
+        "    - id: mcp-gsb-agent\n"
+        '      name: "@deepseek-ai/dsh-mcp-client"\n'
+        "      config:\n"
+        "        serverName: gsb-agent\n"
+        "        transport: stdio\n"
+        f'        command: "{escaped_cmd}"\n'
+        '        args: ["agent", "mcp"]\n'
+        "# <<< gsb-agent <<<\n"
+    )
+    if _DSH_SENTINEL_RE.search(existing):
+        updated = _DSH_SENTINEL_RE.sub(block, existing, count=1)
+    else:
+        non_comment_lines = [
+            ln.strip() for ln in existing.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not non_comment_lines or non_comment_lines == ["[]"]:
+            comment_header = "\n".join(
+                ln for ln in existing.splitlines() if ln.strip().startswith("#")
+            ).rstrip()
+            updated = (comment_header + "\n" + block) if comment_header else block
+        else:
+            updated = existing.rstrip() + "\n" + block
+    _write_private_text_atomic(path, updated)
+    return True, f"registered mcp-gsb-agent in {path}"
+
+
 def _resolve_opencode_config_path(home: Path) -> Path:
     cfg_dir = home / ".config" / "opencode"
     jsonc = cfg_dir / "opencode.jsonc"
@@ -2028,67 +2139,156 @@ def _resolve_opencode_config_path(home: Path) -> Path:
     return jsonc
 
 
+def _resolve_trae_config_path(home: Path) -> Path:
+    app_support = home / "Library" / "Application Support"
+    trae_intl = app_support / "Trae"
+    trae_cn = app_support / "Trae CN"
+    if trae_intl.exists():
+        return trae_intl / "User" / "mcp.json"
+    if trae_cn.exists():
+        return trae_cn / "User" / "mcp.json"
+    return trae_intl / "User" / "mcp.json"
+
+
+def _spec_detected(spec: dict[str, Any]) -> bool:
+    detect_raw = spec["detect"]
+    detect_paths = detect_raw if isinstance(detect_raw, (list, tuple)) else [detect_raw]
+    if any(p.exists() for p in detect_paths):
+        return True
+    return spec["mcp_path"].exists()
+
+
 def _harness_specs(home: Path) -> dict[str, dict[str, Any]]:
-    """Finite, stable Tier-1 registry of the 6 mainstream macOS AI coding harnesses."""
+    """Finite, stable Tier-1 registry of mainstream international & Chinese macOS AI coding harnesses."""
+    app_support = home / "Library" / "Application Support"
     return {
         "claude": {
             "name": "Claude Code",
-            "detect": home / ".claude",
+            "detect": [home / ".claude", home / ".claude.json"],
             "mcp_kind": "json",
             "mcp_path": home / ".claude.json",
             "skill_path": home / ".claude" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "codex": {
             "name": "Codex",
-            "detect": home / ".codex",
+            "detect": [home / ".codex"],
             "mcp_kind": "toml",
             "mcp_path": home / ".codex" / "config.toml",
             "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "antigravity": {
             "name": "Antigravity",
-            "detect": home / ".gemini" / "antigravity",
+            "detect": [home / ".gemini" / "antigravity"],
             "mcp_kind": "json",
             "mcp_path": home / ".gemini" / "antigravity" / "mcp_config.json",
             "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "opencode": {
             "name": "OpenCode",
-            "detect": home / ".config" / "opencode",
+            "detect": [home / ".config" / "opencode"],
             "mcp_kind": "opencode_jsonc",
             "mcp_path": _resolve_opencode_config_path(home),
             "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "gemini_cli": {
             "name": "Gemini CLI",
-            "detect": home / ".gemini" / "settings.json",
+            "detect": [home / ".gemini" / "settings.json"],
             "mcp_kind": "json",
             "mcp_path": home / ".gemini" / "settings.json",
             "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "cursor": {
             "name": "Cursor",
-            "detect": home / ".cursor",
+            "detect": [home / ".cursor"],
             "mcp_kind": "json",
             "mcp_path": home / ".cursor" / "mcp.json",
             "skill_path": home / ".cursor" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "zcode": {
+            "name": "ZCode",
+            "detect": [home / ".zcode", app_support / "ZCode"],
+            "mcp_kind": "zcode_json",
+            "mcp_path": home / ".zcode" / "cli" / "config.json",
+            "skill_path": home / ".zcode" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "dsh": {
+            "name": "DeepSeek Harness",
+            "detect": [home / ".dsh"],
+            "mcp_kind": "dsh_yaml",
+            "mcp_path": home / ".dsh" / "cordis.patch.yml",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "codebuddy": {
+            "name": "CodeBuddy",
+            "detect": [home / ".codebuddy", app_support / "CodeBuddyExtension"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".codebuddy" / ".mcp.json",
+            "skill_path": home / ".codebuddy" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "qwen_code": {
+            "name": "Qwen Code",
+            "detect": [home / ".qwen"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".qwen" / "settings.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "kimi_code": {
+            "name": "Kimi Code",
+            "detect": [home / ".kimi-code"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".kimi-code" / "mcp.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "trae": {
+            "name": "Trae",
+            "detect": [app_support / "Trae", app_support / "Trae CN", home / ".trae"],
+            "mcp_kind": "json",
+            "mcp_path": _resolve_trae_config_path(home),
+            "skill_path": home / ".trae" / "skills" / "gsb-agent" / "SKILL.md",
         },
     }
 
 
 def _client_has_gsb_agent_mcp(spec: dict[str, Any]) -> bool:
     mcp_path: Path = spec["mcp_path"]
+    kind = spec["mcp_kind"]
+    if kind == "dsh_yaml":
+        candidates = [mcp_path]
+        profiles_dir = mcp_path.parent / "profiles"
+        if profiles_dir.is_dir():
+            for child in profiles_dir.iterdir():
+                p = child / "cordis.patch.yml"
+                if p.is_file():
+                    candidates.append(p)
+        for p in candidates:
+            if not p.is_file():
+                continue
+            try:
+                raw = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if _DSH_SENTINEL_RE.search(raw) or _DSH_EXISTING_MCP_RE.search(raw):
+                return True
+        return False
+
     if not mcp_path.is_file():
         return False
     try:
         raw = mcp_path.read_text(encoding="utf-8")
     except OSError:
         return False
-    kind = spec["mcp_kind"]
     if kind == "json":
         try:
             data = json.loads(raw) if raw.strip() else {}
             servers = data.get("mcpServers") if isinstance(data, dict) else None
+            return isinstance(servers, dict) and "gsb-agent" in servers
+        except Exception:
+            return False
+    if kind == "zcode_json":
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+            mcp = data.get("mcp") if isinstance(data, dict) else None
+            servers = mcp.get("servers") if isinstance(mcp, dict) else None
             return isinstance(servers, dict) and "gsb-agent" in servers
         except Exception:
             return False
@@ -2128,7 +2328,7 @@ def inspect_harnesses(
     specs = _harness_specs(home)
     items: list[dict[str, Any]] = []
     for hid, spec in specs.items():
-        detected = spec["detect"].exists() or spec["mcp_path"].exists()
+        detected = _spec_detected(spec)
         mcp_reg = _client_has_gsb_agent_mcp(spec)
         skill_ok = spec["skill_path"].is_file()
         items.append(
@@ -2185,7 +2385,7 @@ def setup_harnesses(
         selected = [
             name
             for name, spec in all_targets.items()
-            if spec["detect"].exists() or spec["mcp_path"].exists()
+            if _spec_detected(spec)
         ]
         if not selected:
             # Default to Antigravity/shared skills directory if nothing detected yet.
@@ -2208,8 +2408,21 @@ def setup_harnesses(
                 server_entry=server_entry,
                 remove=remove,
             )
+        elif kind == "zcode_json":
+            mcp_outcomes[name] = _update_zcode_json_config(
+                spec["mcp_path"],
+                server_key="gsb-agent",
+                server_entry=server_entry,
+                remove=remove,
+            )
         elif kind == "opencode_jsonc":
             mcp_outcomes[name] = _update_opencode_jsonc_config(
+                spec["mcp_path"],
+                command=cmd_path,
+                remove=remove,
+            )
+        elif kind == "dsh_yaml":
+            mcp_outcomes[name] = _update_dsh_cordis_patch(
                 spec["mcp_path"],
                 command=cmd_path,
                 remove=remove,

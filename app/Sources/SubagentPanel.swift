@@ -38,7 +38,11 @@ struct SubagentSnapshot {
   let tasks: [SubagentTaskItem]
 }
 
-// MARK: - Flipped Scroll Document View
+// MARK: - Flipped Clip & Document Views (Matches McpPreregisterTabView)
+
+private final class FlippedClipView: NSClipView {
+  override var isFlipped: Bool { true }
+}
 
 private final class FlippedStackHostView: NSView {
   override var isFlipped: Bool { true }
@@ -51,15 +55,18 @@ final class SubagentTabView: NSView {
   private let onBanner: (PanelBannerMessage) -> Void
 
   private let scrollView = NSScrollView()
+  private let clipView = FlippedClipView()
   private let docView = FlippedStackHostView()
   private let mainStack = NSStackView()
 
-  // Card 1: Harnesses
-  private var refreshBtn: NSButton!
+  // Card 1: External AI Harnesses (collapsible, collapsed by default)
+  private let harnessSummaryLabel = NSTextField(labelWithString: "检测中…")
+  private var toggleHarnessesBtn: NSButton!
   private var installAllBtn: NSButton!
   private var copySnippetBtn: NSButton!
+  private let harnessBodyStack = NSStackView()
   private let harnessListStack = NSStackView()
-  private let undetectedLabel = NSTextField(labelWithString: "")
+  private var isHarnessesExpanded = false
 
   // Card 2: Cleanup & Anti-Disturbance Config
   private var cleanupPopup: NSPopUpButton!
@@ -132,50 +139,73 @@ final class SubagentTabView: NSView {
   }
 
   private func buildUI() {
+    // Transparent overlay scroll view so no legacy grey gutter clashes with Liquid Glass backdrop.
     scrollView.drawsBackground = false
+    scrollView.backgroundColor = .clear
     scrollView.hasVerticalScroller = true
     scrollView.hasHorizontalScroller = false
     scrollView.autohidesScrollers = true
+    scrollView.scrollerStyle = .overlay
     scrollView.borderType = .noBorder
     scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+    clipView.drawsBackground = false
+    clipView.backgroundColor = .clear
+    scrollView.contentView = clipView
 
     docView.translatesAutoresizingMaskIntoConstraints = false
     scrollView.documentView = docView
 
-    // --- Card 1: External AI Harnesses ---
+    // --- Card 1: External AI Harnesses (Collapsible, default collapsed) ---
     let harnessTitle = NSTextField(labelWithString: "外部 AI 工具接入")
     harnessTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    harnessTitle.setContentHuggingPriority(.required, for: .horizontal)
 
-    refreshBtn = NSButton(title: "刷新", target: self, action: #selector(onRefresh))
-    refreshBtn.bezelStyle = .rounded
-    refreshBtn.controlSize = .small
+    harnessSummaryLabel.font = NSFont.systemFont(ofSize: 11.5)
+    harnessSummaryLabel.textColor = .secondaryLabelColor
+    harnessSummaryLabel.lineBreakMode = .byTruncatingTail
 
-    installAllBtn = NSButton(title: "一键接入全部", target: self, action: #selector(onInstallAll))
+    installAllBtn = NSButton(title: "一键接入", target: self, action: #selector(onInstallAll))
     installAllBtn.bezelStyle = .rounded
     installAllBtn.controlSize = .small
+    installAllBtn.isHidden = true
 
     copySnippetBtn = NSButton(title: "复制通用配置", target: self, action: #selector(onCopySnippet))
     copySnippetBtn.bezelStyle = .rounded
     copySnippetBtn.controlSize = .small
+    copySnippetBtn.toolTip = "复制标准 stdio MCP JSON 配置，可粘贴到任意支持 MCP 的客户端"
 
-    let harnessHeader = NSStackView(views: [harnessTitle, makeSpacer(), refreshBtn, installAllBtn, copySnippetBtn])
+    toggleHarnessesBtn = NSButton(title: "展开", target: self, action: #selector(onToggleHarnessesExpanded))
+    toggleHarnessesBtn.bezelStyle = .rounded
+    toggleHarnessesBtn.controlSize = .small
+
+    let harnessHeader = NSStackView(views: [
+      harnessTitle,
+      harnessSummaryLabel,
+      makeSpacer(),
+      installAllBtn,
+      copySnippetBtn,
+      toggleHarnessesBtn,
+    ])
     harnessHeader.orientation = .horizontal
     harnessHeader.alignment = .centerY
     harnessHeader.spacing = 6
-
-    let harnessHint = NSTextField(wrappingLabelWithString: "自动识别本机主流 AI 编程工具；其它工具请点击「复制通用配置」粘贴到对应 MCP 配置。")
-    harnessHint.font = NSFont.systemFont(ofSize: 11)
-    harnessHint.textColor = .secondaryLabelColor
 
     harnessListStack.orientation = .vertical
     harnessListStack.alignment = .leading
     harnessListStack.spacing = 8
 
-    undetectedLabel.font = NSFont.systemFont(ofSize: 11)
-    undetectedLabel.textColor = .tertiaryLabelColor
-    undetectedLabel.lineBreakMode = .byTruncatingTail
+    let bodySep = makeSeparator()
+    harnessBodyStack.orientation = .vertical
+    harnessBodyStack.alignment = .leading
+    harnessBodyStack.spacing = 8
+    harnessBodyStack.addArrangedSubview(bodySep)
+    harnessBodyStack.addArrangedSubview(harnessListStack)
+    bodySep.widthAnchor.constraint(equalTo: harnessBodyStack.widthAnchor).isActive = true
+    harnessListStack.widthAnchor.constraint(equalTo: harnessBodyStack.widthAnchor).isActive = true
+    harnessBodyStack.isHidden = !isHarnessesExpanded
 
-    let harnessStack = NSStackView(views: [harnessHeader, harnessHint, makeSeparator(), harnessListStack, undetectedLabel])
+    let harnessStack = NSStackView(views: [harnessHeader, harnessBodyStack])
     harnessStack.orientation = .vertical
     harnessStack.alignment = .leading
     harnessStack.spacing = 8
@@ -247,9 +277,11 @@ final class SubagentTabView: NSView {
     taskCountLabel.font = NSFont.systemFont(ofSize: 11.5)
     taskCountLabel.textColor = .secondaryLabelColor
 
-    cleanupDoneBtn = NSButton(title: "清理已完成", target: self, action: #selector(onCleanupDone))
+    cleanupDoneBtn = NSButton(title: "清空已结束", target: self, action: #selector(onCleanupDone))
     cleanupDoneBtn.bezelStyle = .rounded
     cleanupDoneBtn.controlSize = .small
+    cleanupDoneBtn.toolTip = "批量删除台账中已结束的子代理 Gemini 会话（保留本地 result.md，跳过运行中与人工接管任务）"
+    cleanupDoneBtn.isHidden = true
 
     let ledgerHeader = NSStackView(views: [ledgerTitle, taskCountLabel, makeSpacer(), cleanupDoneBtn])
     ledgerHeader.orientation = .horizontal
@@ -286,10 +318,10 @@ final class SubagentTabView: NSView {
       scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
       scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-      docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-      docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-      docView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
-      docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+      docView.topAnchor.constraint(equalTo: clipView.topAnchor),
+      docView.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+      docView.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+      docView.widthAnchor.constraint(equalTo: clipView.widthAnchor),
 
       mainStack.topAnchor.constraint(equalTo: docView.topAnchor),
       mainStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
@@ -306,11 +338,11 @@ final class SubagentTabView: NSView {
 
   private func renderPlaceholder() {
     clearStack(harnessListStack)
+    harnessSummaryLabel.stringValue = "检测中…"
     let loading = NSTextField(labelWithString: "正在检测本机 AI 工具…")
     loading.font = NSFont.systemFont(ofSize: 12)
     loading.textColor = .secondaryLabelColor
     harnessListStack.addArrangedSubview(loading)
-    undetectedLabel.isHidden = true
 
     clearStack(taskListStack)
     let tLoading = NSTextField(labelWithString: "正在加载任务台账…")
@@ -352,34 +384,62 @@ final class SubagentTabView: NSView {
 
   private func updateButtonsEnabled() {
     let hasSnap = snapshot != nil
-    refreshBtn.isEnabled = !isWorking
     copySnippetBtn.isEnabled = !isWorking && hasSnap
+    toggleHarnessesBtn.isEnabled = hasSnap
     if let snap = snapshot {
-      let detectedUnregistered = snap.harnesses.contains { $0.detected && !$0.registered }
+      let detected = snap.harnesses.filter(\.detected)
+      let detectedUnregistered = detected.contains { !$0.registered }
+      installAllBtn.isHidden = !detectedUnregistered
       installAllBtn.isEnabled = !isWorking && detectedUnregistered
+
       let hasCleanable = snap.tasks.contains { $0.status != "running" && $0.status != "dispatching" && !$0.humanAdopted }
+      cleanupDoneBtn.isHidden = !hasCleanable
       cleanupDoneBtn.isEnabled = !isWorking && hasCleanable
     } else {
-      installAllBtn.isEnabled = false
-      cleanupDoneBtn.isEnabled = false
+      installAllBtn.isHidden = true
+      cleanupDoneBtn.isHidden = true
     }
     cleanupPopup.isEnabled = !isWorking && hasSnap
     autoGcSwitch.isEnabled = !isWorking && hasSnap
     idlePopup.isEnabled = !isWorking && hasSnap
   }
 
+  private func localizedStatus(_ status: String) -> String {
+    switch status {
+    case "running": return "运行中"
+    case "dispatching": return "派发中"
+    case "completed": return "已完成"
+    case "failed": return "失败"
+    case "timed_out": return "已超时"
+    case "cancelled": return "已取消"
+    case "cleaned": return "已清理"
+    default: return status
+    }
+  }
+
+  private func localizedCleanupPolicy(_ policy: String) -> String {
+    if policy == "after_done" { return "完成后清理" }
+    if policy == "keep" { return "永久保留" }
+    if policy.hasPrefix("ttl:") {
+      return "保留 \(policy.dropFirst(4))"
+    }
+    return policy
+  }
+
   private func renderSnapshot(_ snap: SubagentSnapshot) {
-    // 1. Harnesses
+    // 1. Harnesses (only show detected tools; hide undetected ones)
     clearStack(harnessListStack)
     let detected = snap.harnesses.filter(\.detected)
-    let undetected = snap.harnesses.filter { !$0.detected }
+    let registeredCount = detected.filter(\.registered).count
 
     if detected.isEmpty {
-      let empty = NSTextField(labelWithString: "未检测到主流 AI 工具，可使用右上角「复制通用配置」手动接入。")
+      harnessSummaryLabel.stringValue = "未检测到"
+      let empty = NSTextField(labelWithString: "本机未检测到常见 AI 编程工具，可点右上角「复制通用配置」手动接入。")
       empty.font = NSFont.systemFont(ofSize: 12)
       empty.textColor = .secondaryLabelColor
       harnessListStack.addArrangedSubview(empty)
     } else {
+      harnessSummaryLabel.stringValue = "已接入 \(registeredCount)/\(detected.count)"
       for (idx, h) in detected.enumerated() {
         if idx > 0 {
           let sep = makeSeparator()
@@ -392,12 +452,8 @@ final class SubagentTabView: NSView {
       }
     }
 
-    if undetected.isEmpty {
-      undetectedLabel.isHidden = true
-    } else {
-      undetectedLabel.stringValue = "未检测到：" + undetected.map(\.name).joined(separator: "、")
-      undetectedLabel.isHidden = false
-    }
+    harnessBodyStack.isHidden = !isHarnessesExpanded
+    toggleHarnessesBtn.title = isHarnessesExpanded ? "收起" : "展开"
 
     // 2. Config controls
     isSyncingControls = true
@@ -410,7 +466,6 @@ final class SubagentTabView: NSView {
     if let idx = idleOptions.firstIndex(where: { $0.value == snap.config.cleanupIdleSeconds }) {
       idlePopup.selectItem(at: idx)
     } else {
-      // Pick closest option if user set a custom CLI value.
       let closestIdx = idleOptions.enumerated().min(by: {
         abs($0.element.value - snap.config.cleanupIdleSeconds) < abs($1.element.value - snap.config.cleanupIdleSeconds)
       })?.offset ?? 2
@@ -503,10 +558,13 @@ final class SubagentTabView: NSView {
     let elapsedStr = task.elapsedSeconds >= 60
       ? "\(Int(task.elapsedSeconds / 60))m\(Int(task.elapsedSeconds.truncatingRemainder(dividingBy: 60)))s"
       : "\(Int(task.elapsedSeconds))s"
-    let subLbl = NSTextField(labelWithString: "\(task.taskId) · \(task.status) · \(elapsedStr) · \(task.cleanupPolicy)")
+    let subLbl = NSTextField(
+      labelWithString: "\(localizedStatus(task.status)) · \(elapsedStr) · \(localizedCleanupPolicy(task.cleanupPolicy))"
+    )
     subLbl.font = NSFont.systemFont(ofSize: 11)
     subLbl.textColor = .secondaryLabelColor
-    subLbl.lineBreakMode = .byTruncatingMiddle
+    subLbl.lineBreakMode = .byTruncatingTail
+    subLbl.toolTip = task.taskId
 
     let textStack = NSStackView(views: [titleLbl, subLbl])
     textStack.orientation = .vertical
@@ -521,6 +579,7 @@ final class SubagentTabView: NSView {
     )
     cleanBtn.bezelStyle = .rounded
     cleanBtn.controlSize = .small
+    cleanBtn.toolTip = "立即从 Gemini 侧边栏删除该子代理会话（保留本地 result.md）"
     cleanBtn.identifier = NSUserInterfaceItemIdentifier(task.taskId)
     cleanBtn.isEnabled = !isWorking
 
@@ -534,8 +593,13 @@ final class SubagentTabView: NSView {
 
   // MARK: - Actions
 
-  @objc private func onRefresh() {
-    fetchSnapshot()
+  @objc private func onToggleHarnessesExpanded() {
+    isHarnessesExpanded.toggle()
+    harnessBodyStack.isHidden = !isHarnessesExpanded
+    toggleHarnessesBtn.title = isHarnessesExpanded ? "收起" : "展开"
+    if isHarnessesExpanded {
+      fetchSnapshot()
+    }
   }
 
   @objc private func onCopySnippet() {
@@ -665,7 +729,7 @@ final class SubagentTabView: NSView {
     guard !isWorking, let bridge = bridge else { return }
     isWorking = true
     updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: "正在批量清理已完成的子代理会话…"))
+    onBanner(PanelBannerMessage(level: .info, text: "正在批量清理已结束的子代理会话…"))
     bridge.cleanupDoneSubagentsFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false

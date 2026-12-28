@@ -2501,7 +2501,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--client",
         dest="clients",
         action="append",
-        choices=["claude", "codex", "antigravity", "opencode", "gemini_cli", "cursor", "all"],
+        choices=[
+            "claude", "codex", "antigravity", "opencode", "gemini_cli", "cursor",
+            "zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae", "all",
+        ],
         help="Target harness client(s); omit to auto-detect installed harnesses.",
     )
     p_asetup.add_argument("--remove", action="store_true", help="Remove gsb-agent MCP & Skill from target clients.")
