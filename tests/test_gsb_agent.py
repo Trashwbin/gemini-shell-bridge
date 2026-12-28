@@ -238,7 +238,8 @@ class TestSubagentLifecycleAndCleanup(_IsolatedAgentEnvMixin, unittest.TestCase)
 
         self.assertEqual(out["checked"], 2)  # t_keep excluded
         self.assertEqual(out["cleaned_count"], 1)
-        self.assertEqual(out["skipped_count"], 1)
+        self.assertEqual(out["scheduled_count"], 1)
+        self.assertEqual(out["skipped_count"], 0)
         ledger = agent_runner.load_ledger()["tasks"]
         self.assertEqual(ledger["t_expired"]["status"], "cleaned")
         self.assertEqual(ledger["t_keep"]["status"], "completed")
@@ -848,7 +849,8 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             refused = agent_runner.close_task(task_id="t_ad_done", force=False)
         self.assertFalse(refused["ok"])
         self.assertEqual(refused["delete_status"], "skipped_adopted")
-        self.assertIn("force=True (--force)", refused["message"])
+        self.assertNotIn("--force", refused["message"])
+        self.assertIn("kept open", refused["message"])
         mock_ax2.assert_not_called()
 
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_del):
@@ -1050,8 +1052,8 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_busy):
             res = agent_runner.close_task(task_id="t_cls_gate")
         t_after = time.time()
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["delete_status"], "skipped_user_active")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["delete_status"], "scheduled")
         self.assertEqual(len(seen_gate), 1)
         self.assertIn("--respect-idle", seen_gate[0])
         self.assertNotIn("--allow-foreground", seen_gate[0])
@@ -1103,8 +1105,137 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         assert reply is not None
         self.assertFalse(reply["result"]["isError"])
         payload = json.loads(reply["result"]["content"][0]["text"])
-        self.assertEqual(payload["delete_status"], "skipped_user_active")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["delete_status"], "scheduled")
         self.assertNotIn("t_cls_gate", server._watched_tasks)
+
+    def test_opencode_jsonc_v1_v2_and_gemini_cli_setup_and_inspect(self) -> None:
+        fake_home = self.root / "home_multi"
+        # OpenCode v1 with JSONC comments & trailing comma
+        oc_dir = fake_home / ".config" / "opencode"
+        oc_dir.mkdir(parents=True)
+        oc_file = oc_dir / "opencode.jsonc"
+        oc_file.write_text(
+            "// user comment\n{\n  \"mcp\": {\n    // keep this\n    \"existing\": { \"type\": \"local\", \"command\": [\"echo\", \"hi\"], \"enabled\": true, },\n  },\n}\n",
+            encoding="utf-8",
+        )
+        # Gemini CLI
+        (fake_home / ".gemini").mkdir(parents=True)
+        gem_file = fake_home / ".gemini" / "settings.json"
+        gem_file.write_text('{"theme": "Default"}', encoding="utf-8")
+
+        before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id = {h["id"]: h for h in before["harnesses"]}
+        self.assertTrue(by_id["opencode"]["detected"])
+        self.assertFalse(by_id["opencode"]["registered"])
+        self.assertTrue(by_id["gemini_cli"]["detected"])
+        self.assertFalse(by_id["gemini_cli"]["registered"])
+        self.assertFalse(by_id["cursor"]["detected"])
+
+        res = agent_runner.setup_harnesses(
+            clients=["opencode", "gemini_cli"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res["ok"])
+        oc_text = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// user comment", oc_text)
+        self.assertIn("// keep this", oc_text)
+        oc_parsed = agent_runner._parse_jsonc(oc_text)
+        self.assertEqual(oc_parsed["mcp"]["gsb-agent"]["type"], "local")
+        self.assertEqual(oc_parsed["mcp"]["gsb-agent"]["command"], ["/usr/local/bin/gsb", "agent", "mcp"])
+        self.assertTrue(oc_parsed["mcp"]["gsb-agent"]["enabled"])
+        self.assertIn("existing", oc_parsed["mcp"])
+
+        gem_parsed = json.loads(gem_file.read_text(encoding="utf-8"))
+        self.assertEqual(gem_parsed["theme"], "Default")
+        self.assertEqual(gem_parsed["mcpServers"]["gsb-agent"]["args"], ["agent", "mcp"])
+
+        after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id2 = {h["id"]: h for h in after["harnesses"]}
+        self.assertTrue(by_id2["opencode"]["registered"])
+        self.assertTrue(by_id2["gemini_cli"]["registered"])
+
+        # Remove cleanly
+        rem = agent_runner.setup_harnesses(
+            clients=["opencode", "gemini_cli"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(rem["ok"])
+        oc_after_text = oc_file.read_text(encoding="utf-8")
+        self.assertIn("// user comment", oc_after_text)
+        oc_after = agent_runner._parse_jsonc(oc_after_text)
+        self.assertNotIn("gsb-agent", oc_after["mcp"])
+        self.assertIn("existing", oc_after["mcp"])
+        self.assertNotIn("gsb-agent", json.loads(gem_file.read_text(encoding="utf-8")).get("mcpServers", {}))
+
+        # OpenCode v2 schema (mcp.servers.<name>)
+        oc_v2 = fake_home / ".config" / "opencode" / "opencode.jsonc"
+        oc_v2.write_text('{"mcp": {"servers": {"other": {"type": "local", "command": ["x"]}}}}', encoding="utf-8")
+        res_v2 = agent_runner.setup_harnesses(
+            clients=["opencode"],
+            remove=False,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(res_v2["ok"])
+        v2_parsed = agent_runner._parse_jsonc(oc_v2.read_text(encoding="utf-8"))
+        self.assertIn("gsb-agent", v2_parsed["mcp"]["servers"])
+        self.assertNotIn("enabled", v2_parsed["mcp"]["servers"]["gsb-agent"])
+
+    def test_cli_force_blocked_for_non_tty_and_allowed_with_human_override(self) -> None:
+        now = time.time()
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                "t_force_cli",
+                {
+                    "task_id": "t_force_cli",
+                    "conv_id": "sidebar.conversation.c_fcli",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:30m",
+                    "human_adopted": False,
+                    "created_at": now - 20,
+                    "finished_at": now - 5,
+                    "last_active_at": now - 5,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(config.AGENT_TASKS_ROOT / "t_force_cli" / "result.md"),
+                },
+            )
+        )
+        from contextlib import redirect_stdout
+
+        # Non-TTY without GSB_HUMAN_OVERRIDE must refuse --force.
+        buf_err = io.StringIO()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        with mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.dict(os.environ, {}, clear=False), \
+             redirect_stdout(buf_err):
+            os.environ.pop("GSB_HUMAN_OVERRIDE", None)
+            rc = cli.main(["agent", "close", "t_force_cli", "--force", "--json"])
+        self.assertEqual(rc, 1)
+        err_payload = json.loads(buf_err.getvalue())
+        self.assertFalse(err_payload["ok"])
+
+        # With GSB_HUMAN_OVERRIDE=1 (used by native App UI), --force is permitted.
+        buf_ok = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.dict(os.environ, {"GSB_HUMAN_OVERRIDE": "1"}, clear=False), \
+             mock.patch.object(
+                 agent_runner,
+                 "invoke_app_subcommand",
+                 return_value={"ok": True, "status": "deleted", "message": "deleted"},
+             ), \
+             redirect_stdout(buf_ok):
+            rc_ok = cli.main(["agent", "close", "t_force_cli", "--force", "--json"])
+        self.assertEqual(rc_ok, 0)
+        ok_payload = json.loads(buf_ok.getvalue())
+        self.assertTrue(ok_payload["ok"])
+        self.assertEqual(ok_payload["delete_status"], "deleted")
 
 
 if __name__ == "__main__":

@@ -2173,6 +2173,18 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("error: usage: gsb agent close <task_id>", file=sys.stderr)
             return 2
         force_close = bool(getattr(args, "force", False))
+        if force_close and not (sys.stdin.isatty() or os.environ.get("GSB_HUMAN_OVERRIDE") == "1"):
+            err_res = {
+                "ok": False,
+                "status": "refused",
+                "task_id": tid,
+                "error": "--force is restricted to interactive human sessions or the Gemini Shell Bridge app",
+            }
+            if as_json:
+                print(json.dumps(err_res, ensure_ascii=False, indent=2))
+            else:
+                print(f"error: {err_res['error']}", file=sys.stderr)
+            return 1
         res = agent_runner.close_task(
             task_id=tid,
             purge_files=bool(getattr(args, "purge_files", False)),
@@ -2189,16 +2201,30 @@ def cmd_agent(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if action == "cleanup":
+        force_clean = bool(getattr(args, "force", False))
+        if force_clean and not (sys.stdin.isatty() or os.environ.get("GSB_HUMAN_OVERRIDE") == "1"):
+            err_res = {
+                "ok": False,
+                "status": "refused",
+                "error": "--force is restricted to interactive human sessions or the Gemini Shell Bridge app",
+            }
+            if as_json:
+                print(json.dumps(err_res, ensure_ascii=False, indent=2))
+            else:
+                print(f"error: {err_res['error']}", file=sys.stderr)
+            return 1
         res = agent_runner.cleanup_tasks(
             all_done=bool(getattr(args, "all_done", False)),
             older_than=getattr(args, "older_than", None),
             purge_files=bool(getattr(args, "purge_files", False)),
+            force=force_clean,
         )
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
             print(
                 f"cleanup: checked={res['checked']} cleaned={res['cleaned_count']} "
+                f"scheduled={res.get('scheduled_count', 0)} "
                 f"skipped={res['skipped_count']} errors={res['error_count']} "
                 f"pruned_disk_dirs={res['pruned_disk_dirs']}"
             )
@@ -2232,6 +2258,20 @@ def cmd_agent(args: argparse.Namespace) -> int:
         return 0
 
     if action == "setup":
+        if bool(getattr(args, "snippet", False)):
+            print(agent_runner.universal_mcp_snippet())
+            return 0
+        if bool(getattr(args, "status", False)):
+            info = agent_runner.inspect_harnesses()
+            if as_json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                print(f"gsb-agent command : {info['command']}")
+                for h in info["harnesses"]:
+                    det = "detected" if h["detected"] else "absent  "
+                    reg = "ON " if h["registered"] else ("MCP" if h["mcp_registered"] else "OFF")
+                    print(f"  [{reg}] {h['name']:<12} ({det})  {h['mcp_path']}")
+            return 0
         # Ensure ~/.local/bin/gsb exists when installing from standalone .app or repo if absent.
         if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.is_file():
             try:
@@ -2432,16 +2472,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_astatus.add_argument("--all", action="store_true", help="Include already-cleaned tasks when listing.")
     p_astatus.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
-    p_aclose = agent_sub.add_parser("close", help="Stop (if running) and delete a subagent conversation from sidebar.")
+    p_aclose = agent_sub.add_parser("close", help="Stop (if running) and schedule/delete a subagent conversation.")
     p_aclose.add_argument("task_id", help="Task ID to close.")
     p_aclose.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove ~/.gsb/tasks/<task_id>/.")
-    p_aclose.add_argument("--force", action="store_true", help="Allow deleting even if currently selected or user-adopted.")
+    p_aclose.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     p_aclose.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     p_aclean = agent_sub.add_parser("cleanup", help="Batch delete finished/expired temporary subagent conversations.")
     p_aclean.add_argument("--all-done", dest="all_done", action="store_true", help="Delete all finished tasks regardless of TTL.")
     p_aclean.add_argument("--older-than", dest="older_than", default=None, help="Delete finished tasks older than duration (e.g. 30m).")
     p_aclean.add_argument("--purge-files", dest="purge_files", action="store_true", help="Also remove on-disk task directories.")
+    p_aclean.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     p_aclean.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     p_acfg = agent_sub.add_parser("config", help="View or update default gsb agent settings.")
@@ -2460,10 +2501,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--client",
         dest="clients",
         action="append",
-        choices=["antigravity", "claude", "codex", "cursor", "all"],
+        choices=["claude", "codex", "antigravity", "opencode", "gemini_cli", "cursor", "all"],
         help="Target harness client(s); omit to auto-detect installed harnesses.",
     )
     p_asetup.add_argument("--remove", action="store_true", help="Remove gsb-agent MCP & Skill from target clients.")
+    p_asetup.add_argument("--status", action="store_true", help="Inspect detected harnesses and registration status without modifying files.")
+    p_asetup.add_argument("--snippet", action="store_true", help="Print universal stdio MCP JSON snippet for any unlisted harness.")
     p_asetup.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     p_amon = agent_sub.add_parser("_monitor", help=argparse.SUPPRESS)

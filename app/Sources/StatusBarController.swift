@@ -522,7 +522,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     return env
   }
 
-  private func runCliCapture(args: [String], timeoutSeconds: TimeInterval = 20.0) -> (exitCode: Int32, output: String) {
+  private func runCliCapture(
+    args: [String],
+    timeoutSeconds: TimeInterval = 20.0,
+    extraEnv: [String: String] = [:]
+  ) -> (exitCode: Int32, output: String) {
     guard let resolved = resolveCliExecutable() else {
       return (-1, "未找到 gsb 命令行入口")
     }
@@ -530,7 +534,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     proc.executableURL = resolved.cli
     proc.arguments = args
     proc.currentDirectoryURL = resolved.cwd
-    proc.environment = buildCliEnvironment()
+    var env = buildCliEnvironment()
+    for (k, v) in extraEnv {
+      env[k] = v
+    }
+    proc.environment = env
 
     let pipe = Pipe()
     proc.standardOutput = pipe
@@ -1366,6 +1374,224 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     refreshUI()
     if preregisterStore.isEnabled {
       engine?.scanAllNow()
+    }
+  }
+
+  // MARK: - Subagent Panel Bridge
+
+  private func parseJsonObject(_ text: String) -> [String: Any]? {
+    guard let data = text.data(using: .utf8), !data.isEmpty else { return nil }
+    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      return obj
+    }
+    if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start <= end {
+      let slice = String(text[start...end])
+      if let sData = slice.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+        return obj
+      }
+    }
+    return nil
+  }
+
+  func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      let (setupRc, setupOut) = self.runCliCapture(args: ["agent", "setup", "--status", "--json"], timeoutSeconds: 10.0)
+      let (cfgRc, cfgOut) = self.runCliCapture(args: ["agent", "config", "--json"], timeoutSeconds: 10.0)
+      let (stRc, stOut) = self.runCliCapture(args: ["agent", "status", "--json"], timeoutSeconds: 10.0)
+
+      var harnesses: [SubagentHarnessInfo] = []
+      var universalSnippet = ""
+      if setupRc == 0, let obj = self.parseJsonObject(setupOut) {
+        universalSnippet = (obj["universal_snippet"] as? String) ?? ""
+        if let arr = obj["harnesses"] as? [[String: Any]] {
+          for item in arr {
+            harnesses.append(
+              SubagentHarnessInfo(
+                id: (item["id"] as? String) ?? "",
+                name: (item["name"] as? String) ?? "",
+                detected: (item["detected"] as? Bool) ?? false,
+                mcpRegistered: (item["mcp_registered"] as? Bool) ?? false,
+                skillInstalled: (item["skill_installed"] as? Bool) ?? false,
+                registered: (item["registered"] as? Bool) ?? false,
+                mcpPath: (item["mcp_path"] as? String) ?? ""
+              )
+            )
+          }
+        }
+      }
+
+      var cfg = SubagentConfigInfo(
+        defaultCleanup: "ttl:30m",
+        autoGcEnabled: true,
+        cleanupIdleSeconds: 180,
+        defaultTimeoutMin: 15
+      )
+      if cfgRc == 0, let obj = self.parseJsonObject(cfgOut) {
+        cfg = SubagentConfigInfo(
+          defaultCleanup: (obj["default_cleanup"] as? String) ?? "ttl:30m",
+          autoGcEnabled: (obj["auto_gc_enabled"] as? Bool) ?? true,
+          cleanupIdleSeconds: (obj["cleanup_idle_seconds"] as? Int) ?? 180,
+          defaultTimeoutMin: (obj["default_timeout_min"] as? Int) ?? 15
+        )
+      }
+
+      var tasks: [SubagentTaskItem] = []
+      if stRc == 0, let obj = self.parseJsonObject(stOut), let arr = obj["tasks"] as? [[String: Any]] {
+        for item in arr {
+          let elapsed = (item["elapsed_seconds"] as? Double)
+            ?? Double((item["elapsed_seconds"] as? Int) ?? 0)
+          tasks.append(
+            SubagentTaskItem(
+              taskId: (item["task_id"] as? String) ?? "",
+              role: (item["role"] as? String) ?? "",
+              title: (item["title"] as? String) ?? "",
+              status: (item["status"] as? String) ?? "",
+              outcome: (item["outcome"] as? String) ?? "",
+              cleanupPolicy: (item["cleanup_policy"] as? String) ?? "",
+              humanAdopted: (item["human_adopted"] as? Bool) ?? false,
+              elapsedSeconds: elapsed
+            )
+          )
+        }
+      }
+
+      let snap = SubagentSnapshot(
+        harnesses: harnesses,
+        universalSnippet: universalSnippet,
+        config: cfg,
+        tasks: tasks
+      )
+      DispatchQueue.main.async {
+        completion(snap)
+      }
+    }
+  }
+
+  func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      var args = ["agent", "setup", "--json"]
+      if !client.isEmpty {
+        args.append(contentsOf: ["--client", client])
+      }
+      if remove {
+        args.append("--remove")
+      }
+      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 20.0)
+      var ok = (code == 0)
+      var msg = ""
+      if let obj = self.parseJsonObject(output) {
+        ok = ok && ((obj["ok"] as? Bool) ?? true)
+        if !ok {
+          if let err = obj["error"] as? String, !err.isEmpty {
+            msg = err
+          } else if let clients = obj["clients"] as? [String: [String: Any]] {
+            let errs = clients.compactMap { (k, v) -> String? in
+              if (v["ok"] as? Bool) == false {
+                return "\(k): \(v["mcp"] as? String ?? v["skill"] as? String ?? "失败")"
+              }
+              return nil
+            }
+            msg = errs.joined(separator: "；")
+          }
+        }
+      }
+      if !ok && msg.isEmpty {
+        msg = output.split(separator: "\n").last.map(String.init) ?? "操作失败 (rc=\(code))"
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
+  }
+
+  func updateSubagentConfigFromPanel(
+    defaultCleanup: String?,
+    autoGcEnabled: Bool?,
+    cleanupIdleSeconds: Int?,
+    completion: @escaping (Bool, String) -> Void
+  ) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      var args = ["agent", "config", "--json"]
+      if let c = defaultCleanup {
+        args.append(contentsOf: ["--default-cleanup", c])
+      }
+      if let gc = autoGcEnabled {
+        args.append(contentsOf: ["--auto-gc", gc ? "on" : "off"])
+      }
+      if let idle = cleanupIdleSeconds {
+        args.append(contentsOf: ["--idle-seconds", String(idle)])
+      }
+      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 10.0)
+      let ok = (code == 0)
+      var msg = ""
+      if !ok {
+        if let obj = self.parseJsonObject(output), let err = obj["error"] as? String {
+          msg = err
+        } else {
+          msg = output.split(separator: "\n").last.map(String.init) ?? "更新配置失败 (rc=\(code))"
+        }
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
+  }
+
+  func forceCloseSubagentFromPanel(taskId: String, completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let (code, output) = self.runCliCapture(
+        args: ["agent", "close", taskId, "--force", "--json"],
+        timeoutSeconds: 35.0,
+        extraEnv: ["GSB_HUMAN_OVERRIDE": "1"]
+      )
+      var ok = (code == 0)
+      var msg = ""
+      if let obj = self.parseJsonObject(output) {
+        ok = ok && ((obj["ok"] as? Bool) ?? false)
+        msg = (obj["message"] as? String) ?? (obj["error"] as? String) ?? ""
+      }
+      if !ok && msg.isEmpty {
+        msg = output.split(separator: "\n").last.map(String.init) ?? "清理失败 (rc=\(code))"
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
+  }
+
+  func cleanupDoneSubagentsFromPanel(completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let (code, output) = self.runCliCapture(
+        args: ["agent", "cleanup", "--all-done", "--force", "--json"],
+        timeoutSeconds: 60.0,
+        extraEnv: ["GSB_HUMAN_OVERRIDE": "1"]
+      )
+      var ok = (code == 0)
+      var msg = ""
+      if let obj = self.parseJsonObject(output) {
+        ok = ok && ((obj["ok"] as? Bool) ?? false)
+        let cleaned = (obj["cleaned_count"] as? Int) ?? 0
+        let skipped = (obj["skipped_count"] as? Int) ?? 0
+        if ok {
+          msg = skipped > 0
+            ? "已清理 \(cleaned) 项，保留 \(skipped) 项人工接管会话"
+            : "已清理 \(cleaned) 项已完成会话"
+        } else {
+          msg = (obj["error"] as? String) ?? "批量清理存在失败项"
+        }
+      }
+      if !ok && msg.isEmpty {
+        msg = output.split(separator: "\n").last.map(String.init) ?? "批量清理失败 (rc=\(code))"
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
     }
   }
 }

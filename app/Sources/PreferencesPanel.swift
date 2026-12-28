@@ -95,6 +95,11 @@ protocol PreferencesPanelBridge: AnyObject {
   func openLogsDirectoryFromPanel()
   func stopAssistantFromPanel()
   func preregisterChangedFromPanel()
+  func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void)
+  func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void)
+  func updateSubagentConfigFromPanel(defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func forceCloseSubagentFromPanel(taskId: String, completion: @escaping (Bool, String) -> Void)
+  func cleanupDoneSubagentsFromPanel(completion: @escaping (Bool, String) -> Void)
 }
 
 // MARK: - Shared Apple Liquid Glass UI Helpers (macOS 26 NSGlassEffectView + 14/15 translucent fallback)
@@ -1374,6 +1379,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     case preregister = 1
     case sessions = 2
     case remote = 3
+    case subagents = 4
 
     var title: String {
       switch self {
@@ -1381,6 +1387,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       case .preregister: return "MCP 预注册"
       case .sessions: return "会话管理"
       case .remote: return "远程终端"
+      case .subagents: return "子代理"
       }
     }
   }
@@ -1395,6 +1402,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private var preregisterTab: McpPreregisterTabView!
   private var sessionTab: SessionManagerTabView!
   private var remoteTab: RemoteMcpTabView!
+  private var subagentTab: SubagentTabView!
   private var currentTab: Tab = .general
 
   private var transientBanner: PanelBannerMessage?
@@ -1475,6 +1483,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     preregisterTab.reloadUI()
     sessionTab.reloadUI()
     remoteTab.reloadUI()
+    subagentTab.reloadUI(refreshAsync: refreshAsync && currentTab == .subagents)
     updateSharedBanner()
   }
 
@@ -1591,7 +1600,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 476, height: 576),
+      contentRect: NSRect(x: 0, y: 0, width: 536, height: 604),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1601,7 +1610,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 448, height: 540)
+    win.minSize = NSSize(width: 504, height: 556)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -1664,8 +1673,9 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       }
     )
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
+    subagentTab = SubagentTabView(bridge: bridge, onBanner: bannerCallback)
 
-    for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!] {
+    for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!, subagentTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
       contentHost.addSubview(v)
       NSLayoutConstraint.activate([
@@ -1709,6 +1719,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     preregisterTab.isHidden = (tab != .preregister)
     sessionTab.isHidden = (tab != .sessions)
     remoteTab.isHidden = (tab != .remote)
+    subagentTab.isHidden = (tab != .subagents)
     refreshAll(refreshAsync: refreshAsync)
   }
 }
