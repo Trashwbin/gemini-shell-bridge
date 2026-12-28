@@ -11,6 +11,8 @@
 | **沙盒外桥接**（stdio MCP → Unix Socket → LaunchAgent） | 官方本地 MCP 缺少 `mach-lookup`，无法连 LaunchServices / Mach 服务 | 无沙盒本机 Shell，可直接驱动桌面控制（`cua-driver`）、浏览器（`ego-browser`）、读写 `Desktop`/`Documents`/`Downloads` |
 | **SwiftData 注入**（`registrar.py`） | 免手工改 UI 配置 | 自动注册 `Gemini Shell Bridge` 并开启文件与网络 Full Access |
 | **按需自动审批与菜单栏助手**（Accessibility API + `NSStatusBar`） | 工具调用每次都需人工点允许、缺少快捷开关 | 顶部菜单栏随时切换自动预填、自动审批与远程 MCP；未授辅助功能权限时菜单栏仍可常驻使用远程 MCP，并在菜单内一键触发系统授权 |
+| **灵动岛人工提示 & Metal 接管光效**（`HumanAttentionDrawer` + Metal） | 后台会话提问或需确认容易漏看、自动化操作缺乏视觉反馈 | 后台需人工介入时在 Gemini 顶边弹出零 GPU 琥珀色灵动岛胶囊，点击展开抽屉一键直达；自动接管时以 60fps Metal 流动光效提示，二者自动让位互不干扰 |
+| **智能侧边栏 & 4-Tab 会话管理**（Strategy B 归位 + `gsb panel`） | 置顶多时遮挡新会话、隐藏侧边栏漏收手机任务、清理旧会话繁琐 | 人工滚动冷却后自动静默停靠「全部」贴顶；后台静默刷新不闪光效；隐藏侧边栏收到手机远程信号可后台临时展开审批再收回；4-Tab 面板内置全量会话扫描、搜索跳转与安全批量删除 |
 | **远程 HTTP MCP**（`bridge_http.py` + Cloudflare Tunnel） | Gemini Web 等云端客户端无法直接连接本地 stdio MCP | 通过 `/<256-bit-secret>/mcp` 与本机 `cloudflared` 暴露 `Gemini Shell Bridge Remote`，与本地共用同一个 `TerminalManager` 与会话池 |
 | **`/tmp` 双写兜底**（`stdin` + `returnFiles`） | 宿主会丢弃 MCP 返回的 `image` block、大输出截断 | 图片/PDF/二进制输出自动落盘 `/tmp/gemini-shell-bridge-<uid>/media/`，配合 `view_file` 直接看图操作 |
 
@@ -31,7 +33,7 @@ gsb                                           # 安全模式启动（无沙盒 S
 gsb --dangerously-skip-permissions            # 完全访问模式启动（自动批准所有工具调用）
 gsb --full-disk-access                        # 强制校验完全磁盘访问权限后再启动（用于 Desktop/Documents/Mail 等目录）
 gsb new [--dangerously-skip-permissions]      # 多开一个新窗口（不重启现有窗口）
-gsb panel                                     # 打开原生 3-Tab 偏好面板（通用 / MCP 预注册 / 远程终端）
+gsb panel                                     # 打开原生 4-Tab 偏好面板（通用 / MCP 预注册 / 远程终端 / 会话管理）
 gsb preregister [status|add|remove|toggle|mode|bump|clear]  # 管理对话自动 MCP 预注册
 gsb remote                                    # 后台启动远程 HTTP MCP（Quick Tunnel，自动复制链接）
 gsb status                                    # 查看本地服务、连接器与远程 MCP 状态
@@ -95,6 +97,9 @@ gsb remote --fixed
 
 - **远程 MCP 控制**：可直接一键开关远程 MCP（已保存固定域名时自动按 `--fixed` 启动，否则启动 Quick Tunnel）、复制链接、轮换链接、手动触发「同步到 Gemini（Mac/网页）」或打开远程日志，状态与 CLI 实时同步。已授辅助功能权限且 Gemini 运行中时，开启或轮换远程 MCP 会顺便自动同步到 Gemini。
 - **自动预填与自动审批**：未授辅助功能权限时，菜单顶部会显示「授权辅助功能权限…」，点击后会自动清除旧签名残留条目并弹出悬浮拖拽卡片，将图标直接拖入「辅助功能」列表即可生效并自动关闭卡片；已授权后可随时开关「新任务自动预填 `@Gemini Shell Bridge`」与「自动审批确认卡片」。
+- **灵动岛人工介入提示与抽屉**：后台会话向你提问（`提问`）或出现非自动放行的确认卡片（`需确认`）时，会在 Gemini 窗口顶边居中亮起琥珀色灵动岛胶囊；点击可展开抽屉查看全部待处理会话并一键跳转或忽略，GSB 主动接管窗口时自动让位给 60fps Metal 流动边框。
+- **智能侧边栏与后台静默审批**：后台云端同步静默运行不闪烁光效；当置顶会话较多时，在人工滚动与悬停冷却后（前台 25s / 后台 8s）自动将「全部」贴顶以多露约一倍会话；若你隐藏了侧边栏，收到手机端远程信号且 Gemini 在后台时会静默临时展开审批并立刻收回。
+- **会话管理（4-Tab 偏好面板）**：在 `gsb panel` 的「会话管理」标签页中，支持全量扫描侧边栏会话、关键词搜索、置顶与 GSB Subagent 标签识别、一键跳转指定会话，以及带置顶/当前会话保护的安全批量删除。
 
 ## `gsb agent` 原生 Subagent 引擎
 
@@ -110,7 +115,7 @@ gsb agent close <task_id>                        # 停止并从侧边栏删除�
 gsb agent cleanup --all-done                     # 批量清理已结束的临时 Subagent 对话
 ```
 
-- **零复用槽 & 自动清理**：每次派单自动创建干净新对话并联动 `McpPreregisterStore` 预注册 `@` 列表，任务包落盘在 `~/.gsb/tasks/<task_id>/`（零空格短路径、不污染目标仓库）；支持任务级（`after_done` / 默认 `ttl:30m` / `keep`）、调用方显式 `close`/`cleanup` 与常驻助手 5 分钟后台 GC 三层自动清理（仅删除账本白名单内非当前选中的精确 `conv_id`）。
+- **零复用槽 & 自动清理**：每次派单自动创建干净新对话并联动 `McpPreregisterStore` 预注册 `@` 列表（自动追加在提示词末尾，不污染侧边栏标题，并在会话管理与灵动岛展示时清洗历史 `@` 前缀），任务包落盘在 `~/.gsb/tasks/<task_id>/`（零空格短路径、不污染目标仓库）；支持任务级（`after_done` / 默认 `ttl:30m` / `keep`）、调用方显式 `close`/`cleanup` 与常驻助手 5 分钟后台 GC 三层自动清理（仅删除账本白名单内非当前选中的精确 `conv_id`）。
 
 ## 社区
 

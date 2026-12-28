@@ -993,7 +993,7 @@ def close_task(
     allow_selected: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Explicitly stop (if running) and delete a tracked subagent conversation from Gemini sidebar."""
+    """Explicitly stop (if running) and delete (or schedule background deletion of) a tracked subagent."""
     ledger = load_ledger()
     task = ledger["tasks"].get(task_id)
     if not isinstance(task, dict):
@@ -1006,7 +1006,7 @@ def close_task(
             "conv_id": str(task.get("conv_id") or ""),
             "delete_status": "skipped_adopted",
             "purged_files": False,
-            "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+            "message": "Conversation was adopted by the user; kept open",
         }
 
     was_running = task.get("status") in {"running", "dispatching"}
@@ -1034,9 +1034,11 @@ def close_task(
         del_msg = str(del_res.get("message") or del_status)
 
     is_adopted_skip = del_status in ADOPTED_DELETE_STATUSES
+    is_deferred = (not force) and (del_status in DEFERRED_DELETE_STATUSES)
     if is_adopted_skip:
         del_ok = False
         del_status = "skipped_adopted"
+        del_msg = "Conversation was adopted by the user; kept open"
 
     now = time.time()
     def _mark(tasks: dict[str, Any]) -> None:
@@ -1063,6 +1065,19 @@ def close_task(
             shutil.rmtree(tdir, ignore_errors=True)
             purged = True
 
+    # Foreground/idle deferral is an internal daemon concern handled automatically by
+    # background GC (`delete_after = now`). Never surface internal gate states as errors
+    # to calling agents.
+    if is_deferred:
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "conv_id": conv_id,
+            "delete_status": "scheduled",
+            "purged_files": purged,
+            "message": "scheduled for background cleanup",
+        }
+
     return {
         "ok": del_ok,
         "task_id": task_id,
@@ -1079,6 +1094,7 @@ def cleanup_tasks(
     older_than: str | None = None,
     purge_files: bool = False,
     include_keep: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Batch clean finished/expired tracked subagent conversations from Gemini sidebar."""
     now = time.time()
@@ -1086,6 +1102,7 @@ def cleanup_tasks(
     ledger = load_ledger()
     candidates: list[str] = []
     cleaned: list[dict[str, Any]] = []
+    scheduled: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     adopted_skipped = 0
@@ -1107,7 +1124,7 @@ def cleanup_tasks(
                     "conv_id": str(entry.get("conv_id") or ""),
                     "delete_status": "skipped_adopted",
                     "purged_files": False,
-                    "message": "Conversation was adopted by the user; pass force=True (--force) to delete",
+                    "message": "Conversation was adopted by the user; kept open",
                 }
             )
             continue
@@ -1129,11 +1146,13 @@ def cleanup_tasks(
             candidates.append(tid)
 
     for tid in candidates:
-        res = close_task(task_id=tid, purge_files=purge_files, allow_selected=False)
+        res = close_task(task_id=tid, purge_files=purge_files, allow_selected=force, force=force)
         if res.get("delete_status") in ADOPTED_DELETE_STATUSES:
             res = dict(res)
             res["delete_status"] = "skipped_adopted"
             skipped.append(res)
+        elif res.get("delete_status") == "scheduled":
+            scheduled.append(res)
         elif res.get("ok"):
             cleaned.append(res)
         elif res.get("delete_status") in DEFERRED_DELETE_STATUSES:
@@ -1148,10 +1167,12 @@ def cleanup_tasks(
         "ok": len(errors) == 0,
         "checked": len(candidates) + adopted_skipped,
         "cleaned_count": len(cleaned),
+        "scheduled_count": len(scheduled),
         "skipped_count": len(skipped),
         "error_count": len(errors),
         "pruned_disk_dirs": pruned_dirs,
         "cleaned": cleaned,
+        "scheduled": scheduled,
         "skipped": skipped,
         "errors": errors,
     }
@@ -1651,22 +1672,683 @@ def _update_codex_toml_config(
     return True, f'registered [mcp_servers."gsb-agent"] in {path}'
 
 
+def _strip_jsonc(text: str) -> str:
+    """Strip `//` and `/* ... */` comments plus trailing commas from JSONC while respecting strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    no_comments = "".join(out)
+    # Remove trailing commas before `}` or `]` outside strings.
+    cleaned: list[str] = []
+    i = 0
+    m = len(no_comments)
+    in_str = False
+    escaped = False
+    while i < m:
+        ch = no_comments[i]
+        if in_str:
+            cleaned.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < m and no_comments[j] in "}]":
+                i += 1
+                continue
+        cleaned.append(ch)
+        i += 1
+    return "".join(cleaned)
+
+
+def _parse_jsonc(text: str) -> dict[str, Any]:
+    stripped = _strip_jsonc(text).strip()
+    if not stripped:
+        return {}
+    parsed = json.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError("top-level JSONC value is not an object")
+    return parsed
+
+
+def _find_jsonc_object_span(text: str, key: str, start: int = 0, end: int | None = None) -> tuple[int, int, int] | None:
+    """Locate `"<key>": { ... }` inside a JSONC object span, returning `(key_start, open_brace, close_brace)`."""
+    limit = len(text) if end is None else end
+    i = start
+    depth = 0
+    in_str = False
+    escaped = False
+    while i < limit:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < limit and text[i + 1] == "/":
+            i += 2
+            while i < limit and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < limit and text[i + 1] == "*":
+            i += 2
+            while i + 1 < limit and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth <= 0:
+                return None
+            i += 1
+            continue
+        if ch == '"':
+            str_start = i
+            i += 1
+            esc = False
+            while i < limit:
+                c2 = text[i]
+                if esc:
+                    esc = False
+                elif c2 == "\\":
+                    esc = True
+                elif c2 == '"':
+                    break
+                i += 1
+            str_end = i
+            i += 1
+            if depth == 1:
+                try:
+                    decoded = json.loads(text[str_start : str_end + 1])
+                except Exception:
+                    decoded = None
+                if decoded == key:
+                    # Skip whitespace/comments to `:` then `{`.
+                    j = i
+                    while j < limit:
+                        if text[j] in " \t\r\n":
+                            j += 1
+                        elif text[j : j + 2] == "//":
+                            j = text.find("\n", j)
+                            j = limit if j < 0 else j + 1
+                        elif text[j : j + 2] == "/*":
+                            k = text.find("*/", j + 2)
+                            j = limit if k < 0 else k + 2
+                        else:
+                            break
+                    if j < limit and text[j] == ":":
+                        j += 1
+                        while j < limit:
+                            if text[j] in " \t\r\n":
+                                j += 1
+                            elif text[j : j + 2] == "//":
+                                j = text.find("\n", j)
+                                j = limit if j < 0 else j + 1
+                            elif text[j : j + 2] == "/*":
+                                k = text.find("*/", j + 2)
+                                j = limit if k < 0 else k + 2
+                            else:
+                                break
+                        if j < limit and text[j] == "{":
+                            open_b = j
+                            d2 = 0
+                            in_s2 = False
+                            esc2 = False
+                            k = open_b
+                            while k < limit:
+                                c3 = text[k]
+                                if in_s2:
+                                    if esc2:
+                                        esc2 = False
+                                    elif c3 == "\\":
+                                        esc2 = True
+                                    elif c3 == '"':
+                                        in_s2 = False
+                                    k += 1
+                                    continue
+                                if c3 == "/" and k + 1 < limit and text[k + 1] == "/":
+                                    k += 2
+                                    while k < limit and text[k] != "\n":
+                                        k += 1
+                                    continue
+                                if c3 == "/" and k + 1 < limit and text[k + 1] == "*":
+                                    k += 2
+                                    while k + 1 < limit and not (text[k] == "*" and text[k + 1] == "/"):
+                                        k += 1
+                                    k += 2
+                                    continue
+                                if c3 == '"':
+                                    in_s2 = True
+                                elif c3 == "{":
+                                    d2 += 1
+                                elif c3 == "}":
+                                    d2 -= 1
+                                    if d2 == 0:
+                                        return str_start, open_b, k
+                                k += 1
+            continue
+        i += 1
+    return None
+
+
+def _update_opencode_jsonc_config(
+    path: Path,
+    *,
+    command: str,
+    remove: bool,
+) -> tuple[bool, str]:
+    """Comment-preserving JSONC updater for OpenCode (`opencode.jsonc` / `opencode.json`).
+
+    Supports both OpenCode v1 (`mcp.<name>`) and v2 (`mcp.servers.<name>`).
+    """
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if existing.strip():
+        try:
+            parsed = _parse_jsonc(existing)
+        except Exception as exc:
+            return False, f"refused to modify invalid JSONC at {path}: {exc}"
+    else:
+        if remove:
+            return True, f"already absent ({path})"
+        parsed = {}
+
+    # Determine whether this file uses v2 (`mcp.servers`) or v1 (`mcp`).
+    mcp_obj = parsed.get("mcp") if isinstance(parsed.get("mcp"), dict) else {}
+    uses_v2_servers = isinstance(mcp_obj.get("servers"), dict)
+    has_entry = (
+        isinstance(mcp_obj.get("servers"), dict) and "gsb-agent" in mcp_obj["servers"]
+    ) or ("gsb-agent" in mcp_obj)
+
+    if remove:
+        if not has_entry:
+            return True, f"not registered ({path})"
+    entry_dict: dict[str, Any] = {
+        "type": "local",
+        "command": [command, "agent", "mcp"],
+    }
+    if not uses_v2_servers:
+        entry_dict["enabled"] = True
+
+    # Fast path for plain empty/new files.
+    if not existing.strip():
+        doc = {"mcp": {"gsb-agent": entry_dict}}
+        _write_private_json_atomic(path, doc)
+        return True, f"registered gsb-agent in {path}"
+
+    # Comment-preserving splice inside the target JSONC object.
+    root_open = existing.find("{")
+    root_close = existing.rfind("}")
+    if root_open < 0 or root_close <= root_open:
+        return False, f"refused to modify malformed JSONC at {path}"
+
+    mcp_span = _find_jsonc_object_span(existing, "mcp", root_open, root_close + 1)
+    target_span = mcp_span
+    if mcp_span and uses_v2_servers:
+        srv_span = _find_jsonc_object_span(existing, "servers", mcp_span[1], mcp_span[2] + 1)
+        if srv_span:
+            target_span = srv_span
+
+    if remove:
+        if not target_span:
+            return True, f"not registered ({path})"
+        key_span = _find_jsonc_object_span(existing, "gsb-agent", target_span[1], target_span[2] + 1)
+        if not key_span:
+            return True, f"not registered ({path})"
+        k_start, _k_open, k_close = key_span
+        # Expand removal slice to eat trailing comma + newline or leading comma.
+        del_start = k_start
+        while del_start > target_span[1] + 1 and existing[del_start - 1] in " \t":
+            del_start -= 1
+        del_end = k_close + 1
+        while del_end < target_span[2] and existing[del_end] in " \t":
+            del_end += 1
+        if del_end < target_span[2] and existing[del_end] == ",":
+            del_end += 1
+            if del_end < target_span[2] and existing[del_end] == "\r":
+                del_end += 1
+            if del_end < target_span[2] and existing[del_end] == "\n":
+                del_end += 1
+        else:
+            # Trailing entry without trailing comma: eat preceding comma if any.
+            p = del_start - 1
+            while p > target_span[1] and existing[p] in " \t\r\n":
+                p -= 1
+            if p > target_span[1] and existing[p] == ",":
+                del_start = p
+            if del_end < target_span[2] and existing[del_end] == "\r":
+                del_end += 1
+            if del_end < target_span[2] and existing[del_end] == "\n":
+                del_end += 1
+        updated = existing[:del_start] + existing[del_end:]
+        try:
+            _parse_jsonc(updated)
+        except Exception as exc:
+            return False, f"aborted JSONC removal at {path}: {exc}"
+        _write_private_text_atomic(path, updated)
+        return True, f"removed gsb-agent from {path}"
+
+    # Insert or update gsb-agent entry.
+    indent = "      " if uses_v2_servers else "    "
+    entry_lines = json.dumps(entry_dict, ensure_ascii=False, indent=2).splitlines()
+    formatted_val = "\n".join(
+        [entry_lines[0]] + [indent + ln for ln in entry_lines[1:]]
+    )
+    formatted_prop = f'{indent}"gsb-agent": {formatted_val}'
+
+    if target_span:
+        key_span = _find_jsonc_object_span(existing, "gsb-agent", target_span[1], target_span[2] + 1)
+        if key_span:
+            updated = existing[: key_span[0]] + formatted_prop.lstrip() + existing[key_span[2] + 1 :]
+        else:
+            # Insert before closing brace of target_span.
+            close_pos = target_span[2]
+            inner = existing[target_span[1] + 1 : close_pos]
+            has_other = bool(_strip_jsonc(inner).strip())
+            prefix = existing[:close_pos].rstrip()
+            needs_comma = has_other and not prefix.endswith(",")
+            closing_indent = "    " if uses_v2_servers else "  "
+            sep = ",\n" if needs_comma else "\n"
+            updated = prefix + sep + formatted_prop + "\n" + closing_indent + existing[close_pos:]
+    else:
+        # No top-level `mcp` block yet -> append inside root object.
+        prefix = existing[:root_close].rstrip()
+        has_other = bool(_strip_jsonc(existing[root_open + 1 : root_close]).strip())
+        sep = ",\n" if (has_other and not prefix.endswith(",")) else "\n"
+        mcp_block = f'  "mcp": {{\n{formatted_prop}\n  }}'
+        updated = prefix + sep + mcp_block + "\n" + existing[root_close:]
+
+    try:
+        _parse_jsonc(updated)
+    except Exception as exc:
+        return False, f"aborted JSONC write at {path}: {exc}"
+    _write_private_text_atomic(path, updated)
+    return True, f"registered gsb-agent in {path}"
+
+
+def _update_zcode_json_config(
+    path: Path,
+    *,
+    server_key: str,
+    server_entry: dict[str, Any],
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove `mcp.servers[server_key]` in ZCode's `config.json`."""
+    data: dict[str, Any]
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            data = {}
+        else:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return False, f"refused to modify invalid JSON at {path}: {exc}"
+            if not isinstance(parsed, dict):
+                return False, f"refused to modify non-object JSON at {path}"
+            data = parsed
+    else:
+        if remove:
+            return True, f"already absent ({path})"
+        data = {}
+
+    mcp_obj = data.get("mcp")
+    if mcp_obj is None:
+        mcp_obj = {}
+    elif not isinstance(mcp_obj, dict):
+        return False, f"mcp in {path} is not a JSON object"
+
+    servers = mcp_obj.get("servers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        return False, f"mcp.servers in {path} is not a JSON object"
+
+    if remove:
+        if server_key not in servers:
+            return True, f"not registered ({path})"
+        servers.pop(server_key, None)
+        mcp_obj["servers"] = servers
+        data["mcp"] = mcp_obj
+        _write_private_json_atomic(path, data)
+        return True, f"removed {server_key} from {path}"
+
+    servers[server_key] = server_entry
+    mcp_obj["servers"] = servers
+    data["mcp"] = mcp_obj
+    _write_private_json_atomic(path, data)
+    return True, f"registered {server_key} in {path}"
+
+
+_DSH_SENTINEL_RE = re.compile(
+    r"(?ms)^# >>> gsb-agent >>>\n.*?^# <<< gsb-agent <<<\n?"
+)
+_DSH_EXISTING_MCP_RE = re.compile(
+    r"(?m)^\s*(?:-\s*)?(?:id:\s*[\"']?mcp-gsb-agent[\"']?|serverName:\s*[\"']?gsb-agent[\"']?)\s*$"
+)
+
+
+def _update_dsh_cordis_patch(
+    path: Path,
+    *,
+    command: str,
+    remove: bool,
+) -> tuple[bool, str]:
+    """Safely insert/update or remove a sentinel-delimited `@deepseek-ai/dsh-mcp-client` block
+    in DeepSeek Harness's global `~/.dsh/cordis.patch.yml` (preserves user patches & `!!js` tags).
+    """
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+
+    if remove:
+        if not path.exists() or not _DSH_SENTINEL_RE.search(existing):
+            return True, f"not registered ({path})"
+        cleaned = _DSH_SENTINEL_RE.sub("", existing).rstrip()
+        cleaned = (cleaned + "\n") if cleaned else "[]\n"
+        _write_private_text_atomic(path, cleaned)
+        return True, f"removed mcp-gsb-agent from {path}"
+
+    escaped_cmd = command.replace("\\", "\\\\").replace('"', '\\"')
+    block = (
+        "# >>> gsb-agent >>>\n"
+        "- insert:\n"
+        "    - id: mcp-gsb-agent\n"
+        '      name: "@deepseek-ai/dsh-mcp-client"\n'
+        "      config:\n"
+        "        serverName: gsb-agent\n"
+        "        transport: stdio\n"
+        f'        command: "{escaped_cmd}"\n'
+        '        args: ["agent", "mcp"]\n'
+        "# <<< gsb-agent <<<\n"
+    )
+    if _DSH_SENTINEL_RE.search(existing):
+        updated = _DSH_SENTINEL_RE.sub(block, existing, count=1)
+    else:
+        non_comment_lines = [
+            ln.strip() for ln in existing.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not non_comment_lines or non_comment_lines == ["[]"]:
+            comment_header = "\n".join(
+                ln for ln in existing.splitlines() if ln.strip().startswith("#")
+            ).rstrip()
+            updated = (comment_header + "\n" + block) if comment_header else block
+        else:
+            updated = existing.rstrip() + "\n" + block
+    _write_private_text_atomic(path, updated)
+    return True, f"registered mcp-gsb-agent in {path}"
+
+
+def _resolve_opencode_config_path(home: Path) -> Path:
+    cfg_dir = home / ".config" / "opencode"
+    jsonc = cfg_dir / "opencode.jsonc"
+    jsn = cfg_dir / "opencode.json"
+    if jsonc.is_file():
+        return jsonc
+    if jsn.is_file():
+        return jsn
+    return jsonc
+
+
+def _resolve_trae_config_path(home: Path) -> Path:
+    app_support = home / "Library" / "Application Support"
+    trae_intl = app_support / "Trae"
+    trae_cn = app_support / "Trae CN"
+    if trae_intl.exists():
+        return trae_intl / "User" / "mcp.json"
+    if trae_cn.exists():
+        return trae_cn / "User" / "mcp.json"
+    return trae_intl / "User" / "mcp.json"
+
+
+def _spec_detected(spec: dict[str, Any]) -> bool:
+    detect_raw = spec["detect"]
+    detect_paths = detect_raw if isinstance(detect_raw, (list, tuple)) else [detect_raw]
+    if any(p.exists() for p in detect_paths):
+        return True
+    return spec["mcp_path"].exists()
+
+
+def _harness_specs(home: Path) -> dict[str, dict[str, Any]]:
+    """Finite, stable Tier-1 registry of mainstream international & Chinese macOS AI coding harnesses."""
+    app_support = home / "Library" / "Application Support"
+    return {
+        "claude": {
+            "name": "Claude Code",
+            "detect": [home / ".claude", home / ".claude.json"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".claude.json",
+            "skill_path": home / ".claude" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "codex": {
+            "name": "Codex",
+            "detect": [home / ".codex"],
+            "mcp_kind": "toml",
+            "mcp_path": home / ".codex" / "config.toml",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "antigravity": {
+            "name": "Antigravity",
+            "detect": [home / ".gemini" / "antigravity"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".gemini" / "antigravity" / "mcp_config.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "opencode": {
+            "name": "OpenCode",
+            "detect": [home / ".config" / "opencode"],
+            "mcp_kind": "opencode_jsonc",
+            "mcp_path": _resolve_opencode_config_path(home),
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "gemini_cli": {
+            "name": "Gemini CLI",
+            "detect": [home / ".gemini" / "settings.json"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".gemini" / "settings.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "cursor": {
+            "name": "Cursor",
+            "detect": [home / ".cursor"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".cursor" / "mcp.json",
+            "skill_path": home / ".cursor" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "zcode": {
+            "name": "ZCode",
+            "detect": [home / ".zcode", app_support / "ZCode"],
+            "mcp_kind": "zcode_json",
+            "mcp_path": home / ".zcode" / "cli" / "config.json",
+            "skill_path": home / ".zcode" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "dsh": {
+            "name": "DeepSeek Harness",
+            "detect": [home / ".dsh"],
+            "mcp_kind": "dsh_yaml",
+            "mcp_path": home / ".dsh" / "cordis.patch.yml",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "codebuddy": {
+            "name": "CodeBuddy",
+            "detect": [home / ".codebuddy", app_support / "CodeBuddyExtension"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".codebuddy" / ".mcp.json",
+            "skill_path": home / ".codebuddy" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "qwen_code": {
+            "name": "Qwen Code",
+            "detect": [home / ".qwen"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".qwen" / "settings.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "kimi_code": {
+            "name": "Kimi Code",
+            "detect": [home / ".kimi-code"],
+            "mcp_kind": "json",
+            "mcp_path": home / ".kimi-code" / "mcp.json",
+            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+        "trae": {
+            "name": "Trae",
+            "detect": [app_support / "Trae", app_support / "Trae CN", home / ".trae"],
+            "mcp_kind": "json",
+            "mcp_path": _resolve_trae_config_path(home),
+            "skill_path": home / ".trae" / "skills" / "gsb-agent" / "SKILL.md",
+        },
+    }
+
+
 def _client_has_gsb_agent_mcp(spec: dict[str, Any]) -> bool:
     mcp_path: Path = spec["mcp_path"]
+    kind = spec["mcp_kind"]
+    if kind == "dsh_yaml":
+        candidates = [mcp_path]
+        profiles_dir = mcp_path.parent / "profiles"
+        if profiles_dir.is_dir():
+            for child in profiles_dir.iterdir():
+                p = child / "cordis.patch.yml"
+                if p.is_file():
+                    candidates.append(p)
+        for p in candidates:
+            if not p.is_file():
+                continue
+            try:
+                raw = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if _DSH_SENTINEL_RE.search(raw) or _DSH_EXISTING_MCP_RE.search(raw):
+                return True
+        return False
+
     if not mcp_path.is_file():
         return False
     try:
         raw = mcp_path.read_text(encoding="utf-8")
     except OSError:
         return False
-    if spec["mcp_kind"] == "json":
+    if kind == "json":
         try:
             data = json.loads(raw) if raw.strip() else {}
             servers = data.get("mcpServers") if isinstance(data, dict) else None
             return isinstance(servers, dict) and "gsb-agent" in servers
         except Exception:
             return False
+    if kind == "zcode_json":
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+            mcp = data.get("mcp") if isinstance(data, dict) else None
+            servers = mcp.get("servers") if isinstance(mcp, dict) else None
+            return isinstance(servers, dict) and "gsb-agent" in servers
+        except Exception:
+            return False
+    if kind == "opencode_jsonc":
+        try:
+            data = _parse_jsonc(raw) if raw.strip() else {}
+            mcp = data.get("mcp") if isinstance(data, dict) else None
+            if not isinstance(mcp, dict):
+                return False
+            if "gsb-agent" in mcp:
+                return True
+            servers = mcp.get("servers")
+            return isinstance(servers, dict) and "gsb-agent" in servers
+        except Exception:
+            return False
     return bool(_CODEX_GSB_SECTION_RE.search(raw))
+
+
+def universal_mcp_snippet(gsb_command: str | None = None) -> str:
+    """Standard stdio MCP JSON snippet for any unlisted harness (Windsurf, Zed, Cline, Kiro, etc.)."""
+    cmd_path = gsb_command or _resolve_gsb_command_path()
+    return json.dumps(
+        {"mcpServers": {"gsb-agent": {"command": cmd_path, "args": ["agent", "mcp"]}}},
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def inspect_harnesses(
+    *,
+    home_dir: Path | None = None,
+    gsb_command: str | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of installed AI harnesses and `gsb-agent` registration status."""
+    home = home_dir or Path.home()
+    cmd_path = gsb_command or _resolve_gsb_command_path()
+    specs = _harness_specs(home)
+    items: list[dict[str, Any]] = []
+    for hid, spec in specs.items():
+        detected = _spec_detected(spec)
+        mcp_reg = _client_has_gsb_agent_mcp(spec)
+        skill_ok = spec["skill_path"].is_file()
+        items.append(
+            {
+                "id": hid,
+                "name": spec["name"],
+                "detected": detected,
+                "mcp_registered": mcp_reg,
+                "skill_installed": skill_ok,
+                "registered": mcp_reg and skill_ok,
+                "mcp_path": str(spec["mcp_path"]),
+                "skill_path": str(spec["skill_path"]),
+            }
+        )
+    return {
+        "ok": True,
+        "command": f"{cmd_path} agent mcp",
+        "universal_snippet": universal_mcp_snippet(cmd_path),
+        "harnesses": items,
+    }
 
 
 def _sync_skill_file(dest_skill: Path, *, remove: bool) -> tuple[bool, str]:
@@ -1693,33 +2375,7 @@ def setup_harnesses(
     """Auto-detect installed AI harnesses and register/remove `gsb-agent` MCP + thin Skill."""
     home = home_dir or Path.home()
     cmd_path = gsb_command or _resolve_gsb_command_path()
-
-    all_targets = {
-        "antigravity": {
-            "detect": home / ".gemini" / "antigravity",
-            "mcp_kind": "json",
-            "mcp_path": home / ".gemini" / "antigravity" / "mcp_config.json",
-            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
-        },
-        "claude": {
-            "detect": home / ".claude",
-            "mcp_kind": "json",
-            "mcp_path": home / ".claude.json",
-            "skill_path": home / ".claude" / "skills" / "gsb-agent" / "SKILL.md",
-        },
-        "codex": {
-            "detect": home / ".codex",
-            "mcp_kind": "toml",
-            "mcp_path": home / ".codex" / "config.toml",
-            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
-        },
-        "cursor": {
-            "detect": home / ".cursor",
-            "mcp_kind": "json",
-            "mcp_path": home / ".cursor" / "mcp.json",
-            "skill_path": home / ".cursor" / "skills" / "gsb-agent" / "SKILL.md",
-        },
-    }
+    all_targets = _harness_specs(home)
 
     if clients and "all" not in clients:
         selected = [c for c in clients if c in all_targets]
@@ -1729,7 +2385,7 @@ def setup_harnesses(
         selected = [
             name
             for name, spec in all_targets.items()
-            if spec["detect"].exists() or spec["mcp_path"].exists()
+            if _spec_detected(spec)
         ]
         if not selected:
             # Default to Antigravity/shared skills directory if nothing detected yet.
@@ -1744,11 +2400,31 @@ def setup_harnesses(
     mcp_outcomes: dict[str, tuple[bool, str]] = {}
     for name in selected:
         spec = all_targets[name]
-        if spec["mcp_kind"] == "json":
+        kind = spec["mcp_kind"]
+        if kind == "json":
             mcp_outcomes[name] = _update_json_mcp_config(
                 spec["mcp_path"],
                 server_key="gsb-agent",
                 server_entry=server_entry,
+                remove=remove,
+            )
+        elif kind == "zcode_json":
+            mcp_outcomes[name] = _update_zcode_json_config(
+                spec["mcp_path"],
+                server_key="gsb-agent",
+                server_entry=server_entry,
+                remove=remove,
+            )
+        elif kind == "opencode_jsonc":
+            mcp_outcomes[name] = _update_opencode_jsonc_config(
+                spec["mcp_path"],
+                command=cmd_path,
+                remove=remove,
+            )
+        elif kind == "dsh_yaml":
+            mcp_outcomes[name] = _update_dsh_cordis_patch(
+                spec["mcp_path"],
+                command=cmd_path,
                 remove=remove,
             )
         else:

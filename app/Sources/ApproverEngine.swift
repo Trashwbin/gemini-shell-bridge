@@ -51,6 +51,17 @@ final class ApproverEngine {
   private var lastBgSweep = Date.distantPast
   private var lastTapRetry = Date.distantPast
   private var lastBgCloudReload = Date.distantPast
+  private var lastRemotePeekScroll = Date.distantPast
+  private var lastHiddenSidebarPeek = Date.distantPast
+  private var lastHiddenPeekHintMtime: Double = 0
+  private var hiddenPeekCountForHint: Int = 0
+  private var lastKnownSidebarScroll: Double? = nil
+  private var lastManualSidebarScrollAt = Date.distantPast
+  private var lastSidebarAutoRestAt = Date.distantPast
+  private var cachedSidebarNavRowsToSkip: Int = 8
+  private var cachedOptimalSidebarScroll: Double? = nil
+  private var cachedSidebarViewportHeight: CGFloat = 0
+  private var pinnedCrowdsTop: Bool = false
   private var lastAgentGc = Date.distantPast
   private var lastSeenRemoteHintMtime: Double = 0
   private var pendingHintReload = false
@@ -374,16 +385,23 @@ final class ApproverEngine {
     let now = Date()
     let frontState = sendInterceptor.cachedFrontmostState()
     let hintMtime = Self.readFileMtime(remoteHintPath)
+    var shouldWakeBackoff = false
+    stateLock.lock()
     if hintMtime > lastSeenRemoteHintMtime {
       lastSeenRemoteHintMtime = hintMtime
-      if now.timeIntervalSince1970 - hintMtime < 25.0 {
-        activeRemoteHintUntil = now.addingTimeInterval(20.0)
+      if now.timeIntervalSince1970 - hintMtime < 120.0 {
+        activeRemoteHintUntil = now.addingTimeInterval(120.0)
         pendingHintReload = true
-        wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
+        shouldWakeBackoff = true
       }
     }
     if pendingHintReload && now >= activeRemoteHintUntil {
       pendingHintReload = false
+    }
+    let needsReload = pendingHintReload
+    stateLock.unlock()
+    if shouldWakeBackoff {
+      wakeBackoffStatesForRemoteHint(now: now, geminiInForeground: frontState.geminiFrontmost)
     }
 
     if frontState.geminiFrontmost {
@@ -393,7 +411,7 @@ final class ApproverEngine {
 
     // Event-driven only: trigger background silent Reload strictly on a real `remote-approval-hint`.
     // Never run an unconditional 45s periodic reload when idle, which would jitter the sidebar list.
-    guard pendingHintReload else { return }
+    guard needsReload else { return }
 
     let minGap: TimeInterval = 4.0
     guard now.timeIntervalSince(lastBgCloudReload) >= minGap else { return }
@@ -419,9 +437,11 @@ final class ApproverEngine {
       }
     }
     if reloadedAny {
-      TakeoverOverlayController.shared.triggerPulse(duration: 1.8, reason: "bg_reload")
+      // Keep silent cloud reload completely visual-free so it never flashes the border on side monitors.
       lastBgCloudReload = now
+      stateLock.lock()
       pendingHintReload = false
+      stateLock.unlock()
       // Give Gemini ~1.8s to pull cloud sidebar items, then force an immediate background sweep on axWorkQueue.
       axWorkQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
         guard let self = self, !self.isSweepingBg, !ApproverEngine.externalUiBusy else { return }
@@ -442,8 +462,13 @@ final class ApproverEngine {
     defer { stateLock.unlock() }
     for (cid, phase) in bgAttentionState {
       switch phase {
-      case .hydrating, .renderedBackoff:
+      case .hydrating:
         bgAttentionState.removeValue(forKey: cid)
+      case .renderedBackoff(let streak, _):
+        // Preserve streak so repeated remote hints never reset a confirmed non-consent chat back to streak=1.
+        if !geminiInForeground && streak < 2 {
+          bgAttentionState[cid] = .renderedBackoff(streak: streak, nextRetryAt: now)
+        }
       case .parkedHumanInput(let sig, let parkedAt, _):
         if !geminiInForeground && now.timeIntervalSince(parkedAt) >= 60.0 {
           bgAttentionState[cid] = .parkedHumanInput(signature: sig, parkedAt: now, nextProbeAt: now)
@@ -466,6 +491,7 @@ final class ApproverEngine {
       unparked = true
     }
     stateLock.unlock()
+    TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: false)
     if unparked {
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=\(reason)\n", stderr)
     }
@@ -1024,6 +1050,177 @@ final class ApproverEngine {
     )
   }
 
+  /// Strategy B smart sidebar resting position:
+  /// - When pinned chats crowd the top viewport (`allVisiblePinned`), quietly rest at `"全部"` top
+  ///   (skipping the 8-row top nav block) so ~2x more conversations stay visible with zero scrolling.
+  /// - When pinned chats are few, keep the top nav items visible and only return to `0.0` if the
+  ///   user scrolled deep into history (`curScroll > 0.25`).
+  /// - Does NOT depend on `AXRowCount` (which SwiftUI AXOutline leaves nil); estimates via thumb
+  ///   ratio / empirical nudge calibration and caches the exact scroll value.
+  /// - Strictly yields to manual scrolling and cursor hover (25s foreground / 8s background cooldown).
+  @discardableResult
+  private func maintainOptimalSidebarRestingPosition(
+    window: AXUIElement,
+    sidebarSnap: SidebarAttentionSnapshot,
+    now: Date,
+    geminiInForeground: Bool
+  ) -> Bool {
+    guard !ApproverEngine.externalUiBusy,
+          let curScroll = AXSupport.sidebarVerticalScrollValue(in: window) else {
+      return false
+    }
+
+    let sidebarFrame = AXSupport.sidebarScrollAreaFrame(in: window)
+    if geminiInForeground,
+       let sf = sidebarFrame,
+       let cursorPt = CGEvent(source: nil)?.location,
+       sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+      stateLock.lock()
+      lastManualSidebarScrollAt = now
+      lastKnownSidebarScroll = curScroll
+      stateLock.unlock()
+      return false
+    }
+
+    stateLock.lock()
+    if let prev = lastKnownSidebarScroll {
+      if abs(curScroll - prev) > 0.015 {
+        lastManualSidebarScrollAt = now
+        lastKnownSidebarScroll = curScroll
+      }
+    } else {
+      lastKnownSidebarScroll = curScroll
+    }
+    if let sf = sidebarFrame, sf.height > 100 {
+      if cachedSidebarViewportHeight > 0 && abs(sf.height - cachedSidebarViewportHeight) > 20.0 {
+        cachedOptimalSidebarScroll = nil
+      }
+      cachedSidebarViewportHeight = sf.height
+    }
+    if curScroll <= 0.02 {
+      pinnedCrowdsTop = sidebarSnap.allVisiblePinned
+    } else if sidebarSnap.allVisiblePinned && curScroll <= 0.20 {
+      pinnedCrowdsTop = true
+    }
+    let crowdsTop = pinnedCrowdsTop
+    var navRowsToSkip = cachedSidebarNavRowsToSkip
+    var cachedTarget = cachedOptimalSidebarScroll
+    stateLock.unlock()
+
+    // Auto-calibrate how many nav rows sit above "全部" whenever the sidebar is near the top.
+    if curScroll <= 0.02 {
+      let (firstConvIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
+      if let idx = firstConvIdx, idx >= 2 {
+        let calibrated = min(12, max(0, idx - 1))
+        stateLock.lock()
+        if calibrated != cachedSidebarNavRowsToSkip {
+          cachedSidebarNavRowsToSkip = calibrated
+          cachedOptimalSidebarScroll = nil
+          cachedTarget = nil
+        }
+        stateLock.unlock()
+        navRowsToSkip = calibrated
+      }
+    }
+
+    let idleCooldown: TimeInterval = geminiInForeground ? 25.0 : 8.0
+    stateLock.lock()
+    let sinceManual = now.timeIntervalSince(lastManualSidebarScrollAt)
+    let sinceLastRest = now.timeIntervalSince(lastSidebarAutoRestAt)
+    stateLock.unlock()
+    guard sinceManual >= idleCooldown, sinceLastRest >= 4.0 else { return false }
+    guard !ApproverEngine.externalUiBusy else { return false }
+
+    // Case 1: Pinned rows do NOT crowd the top — keep top nav visible; only return from deep history.
+    if !crowdsTop {
+      guard curScroll > 0.25 else { return false }
+      if AXSupport.setSidebarVerticalScrollValue(0.0, in: window) {
+        usleep(50_000)
+        let actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? 0.0
+        stateLock.lock()
+        lastSidebarAutoRestAt = now
+        lastKnownSidebarScroll = actual
+        stateLock.unlock()
+        fputs(
+          "[\(ts())] [bg-sidebar] auto-rested from deep history to top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) fg=\(geminiInForeground))\n",
+          stderr
+        )
+        return true
+      }
+      return false
+    }
+
+    // Case 2: Pinned rows crowd the top — dock `"全部"` / first conversation at top of sidebar.
+    guard navRowsToSkip > 0,
+          let outline = AXSupport.findOutlineShallow(in: window) else {
+      return false
+    }
+    let visCount = max(1, AXSupport.axVisibleRows(outline).count)
+
+    var targetScroll: Double
+    if let cached = cachedTarget, cached > 0.015, cached <= 0.35 {
+      targetScroll = cached
+    } else {
+      let estimatedTotal: Double
+      if let exactTotal = AXSupport.sidebarOutlineRowCount(in: window), exactTotal > visCount + 1 {
+        estimatedTotal = Double(exactTotal)
+      } else if let thumbRatio = AXSupport.sidebarScrollBarThumbRatio(in: window), thumbRatio < 0.95 {
+        estimatedTotal = max(Double(visCount + 2), Double(visCount) / thumbRatio)
+      } else {
+        estimatedTotal = Double(max(visCount * 3, 45))
+      }
+      targetScroll = min(0.35, max(0.03, Double(navRowsToSkip) / max(1.0, estimatedTotal - Double(visCount))))
+    }
+
+    guard abs(curScroll - targetScroll) > 0.018 else { return false }
+
+    guard AXSupport.setSidebarVerticalScrollValue(targetScroll, in: window) else { return false }
+    usleep(55_000)
+
+    // If not yet calibrated (or if nav rows are still showing at top), nudge cleanly until firstConvIdx <= 1.
+    var actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? targetScroll
+    var calibratedCleanly = cachedTarget != nil
+    if cachedTarget == nil {
+      for _ in 0..<3 {
+        if geminiInForeground,
+           let sf = sidebarFrame,
+           let cursorPt = CGEvent(source: nil)?.location,
+           sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+          break
+        }
+        let (firstIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
+        if let idx = firstIdx, idx <= 1 {
+          calibratedCleanly = true
+          break
+        }
+        // If firstIdx == nil (all visible rows still nav) or idx >= 2, nudge down further.
+        let nudged = min(0.35, actual + 0.03)
+        guard nudged > actual + 0.002, AXSupport.setSidebarVerticalScrollValue(nudged, in: window) else { break }
+        usleep(50_000)
+        actual = AXSupport.sidebarVerticalScrollValue(in: window) ?? nudged
+      }
+      if !calibratedCleanly {
+        let (finalIdx, _) = AXSupport.firstVisibleConversationRowIndex(in: window)
+        if let idx = finalIdx, idx <= 1 {
+          calibratedCleanly = true
+        }
+      }
+    }
+
+    stateLock.lock()
+    lastSidebarAutoRestAt = now
+    lastKnownSidebarScroll = actual
+    if calibratedCleanly {
+      cachedOptimalSidebarScroll = actual
+    }
+    stateLock.unlock()
+    fputs(
+      "[\(ts())] [bg-sidebar] auto-rested to conversation top (from=\(String(format: "%.3f", curScroll)) to=\(String(format: "%.3f", actual)) skipNav=\(navRowsToSkip) fg=\(geminiInForeground))\n",
+      stderr
+    )
+    return true
+  }
+
   /// Background millisecond-level sweep with single-conversation parking & edge-triggered unpark.
   private func sweepBackgroundAttentionConversations(
     pid: pid_t,
@@ -1041,7 +1238,66 @@ final class ApproverEngine {
     }
 
     let now = Date()
+    stateLock.lock()
+    let hasRemoteHint = now < activeRemoteHintUntil
+    let curHintMtime = lastSeenRemoteHintMtime
+    let sinceHiddenPeek = now.timeIntervalSince(lastHiddenSidebarPeek)
+    let peeksForThisHint = (curHintMtime == lastHiddenPeekHintMtime) ? hiddenPeekCountForHint : 0
+    stateLock.unlock()
+
+    // If the user collapsed the sidebar, stay out of their way during normal foreground/idle ticks.
+    // Only when a fresh remote/mobile hint arrives AND Gemini is in the background, silently expand
+    // the sidebar long enough to inspect/approve (at most 2 times per hint) and immediately collapse back.
+    var didTempExpandSidebar = false
+    var handedOffToBgQueue = false
+    func collapseTempSidebarIfNeeded() {
+      guard didTempExpandSidebar else { return }
+      didTempExpandSidebar = false
+      if AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
+        _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+        fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\n", stderr)
+      }
+    }
+    defer {
+      if !handedOffToBgQueue {
+        collapseTempSidebarIfNeeded()
+      }
+    }
+
+    if !AXSupport.isSidebarVisible(in: window) {
+      guard hasRemoteHint,
+            !geminiInForeground,
+            !ApproverEngine.externalUiBusy,
+            peeksForThisHint < 2,
+            sinceHiddenPeek >= 12.0,
+            let toggle = AXSupport.findSidebarToggle(in: window) else {
+        return
+      }
+      stateLock.lock()
+      lastHiddenSidebarPeek = now
+      if curHintMtime != lastHiddenPeekHintMtime {
+        lastHiddenPeekHintMtime = curHintMtime
+        hiddenPeekCountForHint = 1
+      } else {
+        hiddenPeekCountForHint += 1
+      }
+      stateLock.unlock()
+      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+      let expanded = AXSupport.waitFor(timeout: 1.5, pollMs: 60) {
+        AXSupport.isSidebarVisible(in: window) ? true : nil
+      } ?? false
+      guard expanded else { return }
+      didTempExpandSidebar = true
+      fputs("[\(ts())] [bg-sidebar] temporarily expanded hidden sidebar for remote hint\n", stderr)
+    }
+
     var sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    if !sidebarSnap.visibleItems.isEmpty {
+      SessionStore.shared.mergeVisibleConversations(
+        sidebarSnap.visibleItems,
+        scrollValue: AXSupport.sidebarVerticalScrollValue(in: window)
+      )
+    }
 
     // Edge-triggered unpark: ONLY when a tracked conv_id is currently VISIBLE in the sidebar
     // AND no longer carries a "needs attention" badge (never unpark merely because it scrolled offscreen).
@@ -1055,29 +1311,136 @@ final class ApproverEngine {
     }
     stateLock.unlock()
     for cid in unparkedIds {
+      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=badge_cleared\n", stderr)
     }
     if let selectedCid = sidebarSnap.selectedId {
       unparkConversationOnUserInteraction(selectedCid, reason: "user_viewed")
     }
 
-    // If a fresh remote approval hint is active and Gemini is in the background, silently scroll
-    // the sidebar to top once in case the user previously scrolled down past recent cloud chats.
+    // If a fresh remote approval hint is active and Gemini is in the background, silently peek
+    // at the top of the sidebar and just past any tall pinned section (restoring scroll afterwards).
     var eligible = filterEligibleAttentionCandidates(
       sidebarSnap.attentionItems,
       now: now,
       geminiInForeground: geminiInForeground
     )
-    if eligible.isEmpty, now < activeRemoteHintUntil, !geminiInForeground {
-      AXSupport.scrollSidebarOutlineToTopSilently(window: window)
-      sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
-      eligible = filterEligibleAttentionCandidates(
-        sidebarSnap.attentionItems,
-        now: now,
-        geminiInForeground: geminiInForeground
-      )
+
+    // Quietly settle the visible sidebar to the optimal conversation-list top ("全部" docked at top)
+    // once manual scroll/hover cooldown expires, then re-inspect so newly revealed badges are caught immediately.
+    if !didTempExpandSidebar && eligible.isEmpty {
+      if maintainOptimalSidebarRestingPosition(window: window, sidebarSnap: sidebarSnap, now: now, geminiInForeground: geminiInForeground) {
+        sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        if !sidebarSnap.visibleItems.isEmpty {
+          SessionStore.shared.mergeVisibleConversations(
+            sidebarSnap.visibleItems,
+            scrollValue: AXSupport.sidebarVerticalScrollValue(in: window)
+          )
+        }
+        eligible = filterEligibleAttentionCandidates(
+          sidebarSnap.attentionItems,
+          now: now,
+          geminiInForeground: geminiInForeground
+        )
+      }
     }
-    guard !eligible.isEmpty else { return }
+
+    var savedScrollToRestore: Double? = nil
+    let peekInterval: TimeInterval = hasRemoteHint ? 6.0 : (geminiInForeground ? 20.0 : 12.0)
+    stateLock.lock()
+    let sinceLastPeek = now.timeIntervalSince(lastRemotePeekScroll)
+    let sinceManualForPeek = now.timeIntervalSince(lastManualSidebarScrollAt)
+    stateLock.unlock()
+    let fgIdleCooldown: TimeInterval = geminiInForeground ? 25.0 : 8.0
+    var cursorOverSidebar = false
+    if geminiInForeground,
+       let sf = AXSupport.sidebarScrollAreaFrame(in: window),
+       let cursorPt = CGEvent(source: nil)?.location,
+       sf.insetBy(dx: -14, dy: -14).contains(cursorPt) {
+      cursorOverSidebar = true
+    }
+    let userNotInteractingWithSidebar = (!geminiInForeground && hasRemoteHint)
+      || (!cursorOverSidebar && sinceManualForPeek >= fgIdleCooldown)
+    let shouldPeekPastPinned = eligible.isEmpty
+      && !ApproverEngine.externalUiBusy
+      && userNotInteractingWithSidebar
+      && (hasRemoteHint || sidebarSnap.allVisiblePinned)
+      && sinceLastPeek >= peekInterval
+    if shouldPeekPastPinned {
+      stateLock.lock()
+      lastRemotePeekScroll = now
+      stateLock.unlock()
+      let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
+      let visCount = AXSupport.findOutlineShallow(in: window).map { max(1, AXSupport.axVisibleRows($0).count) } ?? 10
+      let totalHint = AXSupport.sidebarOutlineRowCount(in: window)
+      let total = max(totalHint ?? (visCount * 4), visCount + 1)
+      let step = max(0.025, min(0.16, Double(max(1, visCount - 2)) / Double(max(1, total - visCount))))
+
+      var didScroll = false
+      var curPos: Double = origScroll ?? 0.0
+      if hasRemoteHint, let orig = origScroll, orig > 0.25 {
+        AXSupport.scrollSidebarOutlineToTopSilently(window: window)
+        curPos = 0.0
+        didScroll = true
+        usleep(60_000)
+        sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        eligible = filterEligibleAttentionCandidates(
+          sidebarSnap.attentionItems,
+          now: now,
+          geminiInForeground: geminiInForeground
+        )
+      }
+
+      // Step down 1 screen at a time using exact dynamic step until we cross past the pinned
+      // section (first non-pinned screen) or find an eligible attention item (max 4 steps).
+      var stepsTaken = 0
+      while eligible.isEmpty && stepsTaken < 4 {
+        if ApproverEngine.externalUiBusy { break }
+        // Stop once we've already seen non-pinned rows (so we don't scan deep history).
+        if stepsTaken > 0 && !sidebarSnap.allVisiblePinned {
+          break
+        }
+        let nextPos = min(1.0, curPos + step)
+        if nextPos <= curPos + 0.001 { break }
+        guard AXSupport.setSidebarVerticalScrollValue(nextPos, in: window) else { break }
+        didScroll = true
+        curPos = nextPos
+        stepsTaken += 1
+        usleep(65_000)
+        sidebarSnap = AXSupport.inspectVisibleSidebarConversations(in: window)
+        eligible = filterEligibleAttentionCandidates(
+          sidebarSnap.attentionItems,
+          now: now,
+          geminiInForeground: geminiInForeground
+        )
+        if !eligible.isEmpty { break }
+        if let actual = AXSupport.sidebarVerticalScrollValue(in: window), actual < nextPos - 0.02 {
+          break
+        }
+      }
+
+      if didScroll {
+        fputs(
+          "[\(ts())] [bg-peek] fg=\(geminiInForeground) remoteHint=\(hasRemoteHint) allPinned=\(sidebarSnap.allVisiblePinned) step=\(String(format: "%.3f", step)) steps=\(stepsTaken) found=\(eligible.count)\n",
+          stderr
+        )
+        if eligible.isEmpty {
+          if let orig = origScroll {
+            _ = AXSupport.setSidebarVerticalScrollValue(orig, in: window)
+            usleep(45_000)
+            let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? orig
+            stateLock.lock()
+            lastKnownSidebarScroll = restored
+            stateLock.unlock()
+          }
+        } else {
+          savedScrollToRestore = origScroll
+        }
+      }
+    }
+    guard !eligible.isEmpty else {
+      return
+    }
 
     let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     switch savedView {
@@ -1087,6 +1450,14 @@ final class ApproverEngine {
     case .newChat:
       break
     case .connectors, .unknown:
+      if let orig = savedScrollToRestore {
+        _ = AXSupport.setSidebarVerticalScrollValue(orig, in: window)
+        usleep(45_000)
+        let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? orig
+        stateLock.lock()
+        lastKnownSidebarScroll = restored
+        stateLock.unlock()
+      }
       return
     }
 
@@ -1099,12 +1470,35 @@ final class ApproverEngine {
 
     let batch = Array(eligible.prefix(geminiInForeground ? 1 : 3))
     let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
+    let shouldRecollapseSidebar = didTempExpandSidebar
+    handedOffToBgQueue = true
 
     bgSweepQueue.async { [weak self] in
-      guard let self = self else { return }
+      let restoreScrollAndSidebar = { (reasonSuffix: String) in
+        if let origScroll = savedScrollToRestore {
+          _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
+          usleep(45_000)
+          let restored = AXSupport.sidebarVerticalScrollValue(in: window) ?? origScroll
+          if let engine = self {
+            engine.stateLock.lock()
+            engine.lastKnownSidebarScroll = restored
+            engine.stateLock.unlock()
+          }
+        }
+        if shouldRecollapseSidebar, AXSupport.isSidebarVisible(in: window),
+           let toggle = AXSupport.findSidebarToggle(in: window) {
+          _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+          fputs("[\(ts())] [bg-sidebar] re-collapsed hidden sidebar\(reasonSuffix)\n", stderr)
+        }
+      }
+      guard let self = self else {
+        restoreScrollAndSidebar(" (engine released)")
+        return
+      }
       autoreleasepool {
-        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep")
+        let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
+          restoreScrollAndSidebar(" (lock busy)")
           self.stateLock.lock()
           self.lastBgSweep = Date()
           self._isSweepingBg = false
@@ -1121,6 +1515,7 @@ final class ApproverEngine {
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
           }
+          restoreScrollAndSidebar("")
           UiAutomationLock.shared.release()
           let doneAt = Date()
           self.stateLock.lock()
@@ -1213,6 +1608,7 @@ final class ApproverEngine {
           let elapsedMs = Int(doneItemAt.timeIntervalSince(t0) * 1000)
           if approved {
             phaseUpdates[item.id] = .approvedCooldown(until: doneItemAt.addingTimeInterval(4.0))
+            TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.id, clearDismissed: true)
           } else {
             switch lastClassification {
             case .humanInputRequired(let sig) where humanInputStreak >= 2 && doneItemAt.timeIntervalSince(t0) >= minHumanInputWindow:
@@ -1221,6 +1617,12 @@ final class ApproverEngine {
                 signature: sig,
                 parkedAt: doneItemAt,
                 nextProbeAt: doneItemAt.addingTimeInterval(parkSec)
+              )
+              TakeoverOverlayController.shared.upsertHumanAttentionItem(
+                convId: item.id,
+                title: SessionManager.cleanDisplayTitle(from: item.label),
+                reasonLabel: "提问",
+                detail: sig
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_parked sig=[\(sig)] ms=\(elapsedMs) cooldown=\(Int(parkSec))s\n",
@@ -1255,6 +1657,12 @@ final class ApproverEngine {
               phaseUpdates[item.id] = .renderedBackoff(
                 streak: nextStreak,
                 nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
+              )
+              TakeoverOverlayController.shared.upsertHumanAttentionItem(
+                convId: item.id,
+                title: SessionManager.cleanDisplayTitle(from: item.label),
+                reasonLabel: "需确认",
+                detail: ""
               )
               fputs(
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=rendered_no_consent ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",

@@ -135,22 +135,34 @@ struct AttentionConversationItem {
   let button: AXUIElement
 }
 
+struct VisibleSidebarConversation {
+  let id: String
+  let rawLabel: String
+  let isPinned: Bool
+  let isSelected: Bool
+}
+
 struct SidebarAttentionSnapshot {
   let visibleIds: Set<String>
+  let visibleItems: [VisibleSidebarConversation]
   let attentionItems: [AttentionConversationItem]
   let attentionIds: Set<String>
   let selectedId: String?
+  let allVisiblePinned: Bool
 }
 
-/// Cross-process + in-process UI automation lock so CLI `sync-remote-mcp`, menubar remote sync,
-/// remote discovery, ApproverEngine, and SendInterceptor never fight over Gemini's UI.
+/// Cross-process + in-process FIFO UI automation lock so CLI `gsb agent`, `sync-remote-mcp`,
+/// menubar remote sync, remote discovery, SessionManager, ApproverEngine, and SendInterceptor
+/// queue cleanly in order and never fight over Gemini's UI.
 final class UiAutomationLock {
   static let shared = UiAutomationLock()
 
   private let lock = NSLock()
   private let lockFilePath: String
+  private let queueDirPath: String
   private var localHolders = 0
   private var heldFd: Int32 = -1
+  private var ticketSeq: UInt64 = 0
   private var _onLocalLockChange: ((Bool, String) -> Void)?
 
   var onLocalLockChange: ((Bool, String) -> Void)? {
@@ -182,37 +194,131 @@ final class UiAutomationLock {
     }
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     self.lockFilePath = dir + "/ui-automation.lock"
+    self.queueDirPath = dir + "/ui-automation-queue"
+    try? FileManager.default.createDirectory(atPath: self.queueDirPath, withIntermediateDirectories: true)
   }
 
-  /// Acquire exclusive cross-process UI automation ownership (waits up to `timeout` seconds).
-  func acquire(timeout: TimeInterval = 5.0, reason: String = "") -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while true {
-      lock.lock()
-      if localHolders == 0 {
-        let fd = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
-        if fd >= 0 {
-          if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            heldFd = fd
-            localHolders = 1
-            let cb = _onLocalLockChange
-            lock.unlock()
-            cb?(true, reason)
-            let payload = reason.isEmpty ? "active" : "active:\(reason)"
-            DistributedNotificationCenter.default().postNotificationName(
-              GSBTakeoverStateNotification,
-              object: payload,
-              userInfo: nil,
-              deliverImmediately: true
-            )
-            return true
-          }
-          close(fd)
-        }
+  private func nextTicketName() -> String {
+    lock.lock()
+    ticketSeq &+= 1
+    let seq = ticketSeq
+    lock.unlock()
+    let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+    return String(format: "%013llu-%06d-%06llu.ticket", nowMs, getpid(), seq)
+  }
+
+  private func isTicketAlive(_ filename: String, nowMs: UInt64) -> Bool {
+    guard filename.hasSuffix(".ticket") else { return false }
+    let base = String(filename.dropLast(".ticket".count))
+    let parts = base.split(separator: "-")
+    guard parts.count >= 2,
+          let tsMs = UInt64(parts[0]),
+          let pidVal = Int32(parts[1]) else {
+      return false
+    }
+    // Prune stale tickets older than 180s or belonging to dead processes so crashes never deadlock the queue.
+    if nowMs > tsMs && (nowMs - tsMs) > 180_000 {
+      return false
+    }
+    if pidVal > 1 && kill(pidVal, 0) != 0 && errno == ESRCH {
+      return false
+    }
+    return true
+  }
+
+  private func liveQueueTickets() -> [String] {
+    let fm = FileManager.default
+    guard let entries = try? fm.contentsOfDirectory(atPath: queueDirPath), !entries.isEmpty else {
+      return []
+    }
+    let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+    var alive: [String] = []
+    for name in entries where name.hasSuffix(".ticket") {
+      if isTicketAlive(name, nowMs: nowMs) {
+        alive.append(name)
+      } else {
+        try? fm.removeItem(atPath: queueDirPath + "/" + name)
       }
-      lock.unlock()
+    }
+    alive.sort()
+    return alive
+  }
+
+  /// Non-blocking check for whether another foreground/agent operation is currently queued waiting for the lock.
+  func hasOtherWaiters() -> Bool {
+    !liveQueueTickets().isEmpty
+  }
+
+  /// Acquire exclusive cross-process UI automation ownership in FIFO order (waits up to `timeout` seconds).
+  /// Pass `enqueue: false` for low-priority opportunistic polls (`bg_sweep`) that should yield to queued tasks.
+  func acquire(timeout: TimeInterval = 5.0, reason: String = "", enqueue: Bool = true) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    var myTicketName: String? = nil
+    var myTicketPath: String? = nil
+
+    if enqueue {
+      let name = nextTicketName()
+      let path = queueDirPath + "/" + name
+      let payload = "\(getpid()) \(reason)\n"
+      if FileManager.default.createFile(atPath: path, contents: Data(payload.utf8), attributes: [.posixPermissions: 0o600]) {
+        myTicketName = name
+        myTicketPath = path
+      }
+    }
+
+    defer {
+      if let path = myTicketPath {
+        try? FileManager.default.removeItem(atPath: path)
+      }
+    }
+
+    var queuedLogged = false
+    while true {
+      let tickets = liveQueueTickets()
+      let myTurn: Bool
+      if let mine = myTicketName {
+        myTurn = tickets.isEmpty || tickets.first == mine
+      } else {
+        // Non-enqueued opportunistic callers only proceed when no queued waiter is ahead of them.
+        myTurn = tickets.isEmpty
+      }
+
+      if myTurn {
+        lock.lock()
+        if localHolders == 0 {
+          let fd = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+          if fd >= 0 {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+              heldFd = fd
+              localHolders = 1
+              let cb = _onLocalLockChange
+              lock.unlock()
+              if let path = myTicketPath {
+                try? FileManager.default.removeItem(atPath: path)
+                myTicketPath = nil
+              }
+              cb?(true, reason)
+              let payload = reason.isEmpty ? "active" : "active:\(reason)"
+              DistributedNotificationCenter.default().postNotificationName(
+                GSBTakeoverStateNotification,
+                object: payload,
+                userInfo: nil,
+                deliverImmediately: true
+              )
+              return true
+            }
+            close(fd)
+          }
+        }
+        lock.unlock()
+      }
+
+      if enqueue && !queuedLogged {
+        queuedLogged = true
+        fputs("[\(ts())] [ui-lock] queued reason=\(reason) waiters=\(tickets.count)\n", stderr)
+      }
       if Date() >= deadline { return false }
-      usleep(60_000)
+      usleep(25_000)
     }
   }
 
@@ -244,7 +350,7 @@ final class UiAutomationLock {
   }
 
   /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
-  /// thread or external CLI process (`sync-remote-mcp`) currently owns Gemini UI automation.
+  /// thread or external CLI process (`gsb agent`, `sync-remote-mcp`) currently owns Gemini UI automation.
   func isBusy() -> Bool {
     lock.lock()
     if localHolders > 0 {
@@ -900,10 +1006,12 @@ enum AXSupport {
   /// the selected conversation ID (if any), and non-selected attention items ready for background sweep.
   static func inspectVisibleSidebarConversations(in window: AXUIElement) -> SidebarAttentionSnapshot {
     guard let outline = findOutlineShallow(in: window) else {
-      return SidebarAttentionSnapshot(visibleIds: [], attentionItems: [], attentionIds: [], selectedId: nil)
+      return SidebarAttentionSnapshot(visibleIds: [], visibleItems: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
     }
     let visibleRows = axVisibleRows(outline)
     var visibleIds = Set<String>()
+    var visibleItems: [VisibleSidebarConversation] = []
+    var pinnedIds = Set<String>()
     var attentionIds = Set<String>()
     var attentionItems: [AttentionConversationItem] = []
     var selectedId: String? = nil
@@ -915,12 +1023,19 @@ enum AXSupport {
         continue
       }
       let id = axId(btn)
-      visibleIds.insert(id)
+      let isNewInPass = visibleIds.insert(id).inserted
       let selected = isConversationRowSelected(btn)
       if selected {
         selectedId = id
       }
       let label = axLabel(btn)
+      let isPinned = SessionManager.rowHasPinCue(row: row, button: btn, rawLabel: label)
+      if isPinned {
+        pinnedIds.insert(id)
+      }
+      if isNewInPass {
+        visibleItems.append(VisibleSidebarConversation(id: id, rawLabel: label, isPinned: isPinned, isSelected: selected))
+      }
       if isNeedsAttentionSidebarLabel(label) {
         attentionIds.insert(id)
         if !selected {
@@ -928,11 +1043,17 @@ enum AXSupport {
         }
       }
     }
+    let pinnedCount = pinnedIds.count
+    let mostlyPinned = !visibleIds.isEmpty && (
+      pinnedCount == visibleIds.count || (pinnedCount >= 4 && pinnedCount >= visibleIds.count - 2)
+    )
     return SidebarAttentionSnapshot(
       visibleIds: visibleIds,
+      visibleItems: visibleItems,
       attentionItems: attentionItems,
       attentionIds: attentionIds,
-      selectedId: selectedId
+      selectedId: selectedId,
+      allVisiblePinned: mostlyPinned
     )
   }
 
@@ -1172,6 +1293,102 @@ enum AXSupport {
       if setVerticalScrollBarValue(in: parent, value: 0.0, maxNodes: 24, excludeSidebar: false) { ok = true }
     }
     return ok
+  }
+
+  /// Locate the vertical AXScrollBar inside the sidebar's AXScrollArea.
+  static func findSidebarVerticalScrollBar(in window: AXUIElement) -> AXUIElement? {
+    guard let outline = findOutlineShallow(in: window),
+          let parent = parentOf(outline),
+          axRole(parent) == "AXScrollArea" else {
+      return nil
+    }
+    var found: AXUIElement?
+    walkWithInfo(root: parent, maxNodes: 24, pruneOutline: true, pruneToolbar: true) { el, role, _ in
+      if role == "AXScrollBar" {
+        let orientation = attr(el, kAXOrientationAttribute as String)
+        if orientation != "AXHorizontalOrientation" {
+          found = el
+          return false
+        }
+      }
+      return true
+    }
+    return found
+  }
+
+  /// Read the current vertical scroll position (0.0 = top, 1.0 = bottom) of the sidebar.
+  static func sidebarVerticalScrollValue(in window: AXUIElement) -> Double? {
+    guard let bar = findSidebarVerticalScrollBar(in: window) else { return nil }
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(bar, kAXValueAttribute as CFString, &raw) == .success,
+          let num = raw as? NSNumber else {
+      return nil
+    }
+    let val = num.doubleValue
+    return val.isFinite ? min(max(val, 0.0), 1.0) : nil
+  }
+
+  /// Pure-AX scroll of the sidebar vertical scrollbar to `value` (0.0 = top, 1.0 = bottom).
+  @discardableResult
+  static func setSidebarVerticalScrollValue(_ value: Double, in window: AXUIElement) -> Bool {
+    let clamped = min(max(value, 0.0), 1.0)
+    guard let bar = findSidebarVerticalScrollBar(in: window) else {
+      return clamped <= 0.001 ? scrollSidebarOutlineToTopSilently(window: window) : false
+    }
+    return AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: clamped)) == .success
+  }
+
+  /// Return the screen-coordinate frame (Quartz top-left) of the sidebar's scroll viewport.
+  static func sidebarScrollAreaFrame(in window: AXUIElement) -> CGRect? {
+    guard let outline = findOutlineShallow(in: window) else { return nil }
+    if let parent = parentOf(outline), axRole(parent) == "AXScrollArea", let fr = axFrame(parent) {
+      return fr
+    }
+    return axFrame(outline)
+  }
+
+  /// Inspect currently visible sidebar rows to find the 0-based index of the first conversation row.
+  /// Used to auto-calibrate how many top navigation rows ("发起新对话"..."笔记本") sit above "全部".
+  static func firstVisibleConversationRowIndex(in window: AXUIElement) -> (firstConvIdx: Int?, visibleRowCount: Int) {
+    guard let outline = findOutlineShallow(in: window) else { return (nil, 0) }
+    let rows = axVisibleRows(outline)
+    for (idx, row) in rows.enumerated() {
+      let hasConv = findFirst(in: row, maxNodes: 16, matching: { el in
+        axRole(el) == "AXButton" && axId(el).hasPrefix("sidebar.conversation.")
+      }) != nil
+      if hasConv {
+        return (idx, rows.count)
+      }
+    }
+    return (nil, rows.count)
+  }
+
+  /// Estimate visible-to-total height ratio from the sidebar vertical scrollbar's thumb (`AXValueIndicator`).
+  static func sidebarScrollBarThumbRatio(in window: AXUIElement) -> Double? {
+    guard let bar = findSidebarVerticalScrollBar(in: window),
+          let barFrame = axFrame(bar), barFrame.height > 10 else {
+      return nil
+    }
+    for child in axChildren(bar) {
+      if axRole(child) == "AXValueIndicator", let thumbFrame = axFrame(child), thumbFrame.height > 0 {
+        let ratio = Double(thumbFrame.height / barFrame.height)
+        if ratio.isFinite && ratio > 0.01 && ratio < 0.99 {
+          return ratio
+        }
+      }
+    }
+    return nil
+  }
+
+  /// Read total row count reported by the sidebar AXOutline (if available).
+  static func sidebarOutlineRowCount(in window: AXUIElement) -> Int? {
+    guard let outline = findOutlineShallow(in: window) else { return nil }
+    var countRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(outline, "AXRowCount" as CFString, &countRef) == .success,
+       let total = countRef as? Int, total >= 0 {
+      return total
+    }
+    return nil
   }
 
   /// Pure-background restore after millisecond background approval sweep (never steals focus).

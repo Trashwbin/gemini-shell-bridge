@@ -95,6 +95,10 @@ protocol PreferencesPanelBridge: AnyObject {
   func openLogsDirectoryFromPanel()
   func stopAssistantFromPanel()
   func preregisterChangedFromPanel()
+  func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void)
+  func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void)
+  func updateSubagentConfigFromPanel(defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func openSubagentTasksDirectoryFromPanel()
 }
 
 // MARK: - Shared Apple Liquid Glass UI Helpers (macOS 26 NSGlassEffectView + 14/15 translucent fallback)
@@ -174,6 +178,8 @@ private func makeRowSeparator() -> NSBox {
 
 private func makeFlexSpacer() -> NSView {
   let v = NSView()
+  v.translatesAutoresizingMaskIntoConstraints = false
+  v.heightAnchor.constraint(equalToConstant: 1).isActive = true
   v.setContentHuggingPriority(.defaultLow, for: .horizontal)
   v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
   return v
@@ -354,9 +360,18 @@ private final class GeneralTabView: NSView {
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
+    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
 
-    let mainStack = NSStackView(views: [permCard, behaviorCard, cliCard, NSView(), footerRow])
+    let vSpacer = NSView()
+    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    for fixed in [permCard, behaviorCard, cliCard, footerRow] {
+      fixed.setContentHuggingPriority(.required, for: .vertical)
+    }
+
+    let mainStack = NSStackView(views: [permCard, behaviorCard, cliCard, vSpacer, footerRow])
     mainStack.orientation = .vertical
+    mainStack.distribution = .fill
     mainStack.alignment = .leading
     mainStack.spacing = 12
     mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -547,9 +562,12 @@ private final class GeneralTabView: NSView {
       menu.addItem(item)
     }
     menu.addItem(.separator())
-    let dirItem = NSMenuItem(title: "在访达中打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
+    let dirItem = NSMenuItem(title: "打开日志目录", action: #selector(onOpenLogsDir), keyEquivalent: "")
     dirItem.target = self
     menu.addItem(dirItem)
+    let tasksItem = NSMenuItem(title: "打开子代理任务目录", action: #selector(onOpenSubagentTasksDir), keyEquivalent: "")
+    tasksItem.target = self
+    menu.addItem(tasksItem)
     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
   }
 
@@ -571,6 +589,10 @@ private final class GeneralTabView: NSView {
 
   @objc private func onOpenLogsDir() {
     bridge?.openLogsDirectoryFromPanel()
+  }
+
+  @objc private func onOpenSubagentTasksDir() {
+    bridge?.openSubagentTasksDirectoryFromPanel()
   }
 
   @objc private func onStopAssistant() {
@@ -609,7 +631,6 @@ private final class RemoteMcpTabView: NSView {
   private let portField = NSTextField(string: "18765")
   private var saveBtn: NSButton!
 
-  private let footerLabel = NSTextField(labelWithString: "")
   private var loadedConfigOnce = false
 
   init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
@@ -757,21 +778,16 @@ private final class RemoteMcpTabView: NSView {
     }
     let cfgCard = makeGlassCard(content: cfgStack)
 
-    // Footer
-    footerLabel.font = NSFont.systemFont(ofSize: 11)
-    footerLabel.textColor = .secondaryLabelColor
-    footerLabel.lineBreakMode = .byTruncatingTail
+    let vSpacer = NSView()
+    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    for fixed in [cfMissingCard!, statusCard, cfgCard] {
+      fixed.setContentHuggingPriority(.required, for: .vertical)
+    }
 
-    let logBtn = NSButton(title: "远端日志", target: self, action: #selector(onOpenLog))
-    logBtn.bezelStyle = .rounded
-    logBtn.controlSize = .small
-
-    let footerRow = NSStackView(views: [footerLabel, makeFlexSpacer(), logBtn])
-    footerRow.orientation = .horizontal
-    footerRow.alignment = .centerY
-
-    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, NSView(), footerRow])
+    let mainStack = NSStackView(views: [cfMissingCard, statusCard, cfgCard, vSpacer])
     mainStack.orientation = .vertical
+    mainStack.distribution = .fill
     mainStack.alignment = .leading
     mainStack.spacing = 12
     mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -786,7 +802,6 @@ private final class RemoteMcpTabView: NSView {
       cfMissingCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       statusCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
     ])
   }
 
@@ -967,8 +982,6 @@ private final class RemoteMcpTabView: NSView {
       syncBtn.isEnabled = false
     }
 
-    footerLabel.stringValue = snap.isRunning ? "可同步到 Gemini 桌面端与网页版" : "通过 Cloudflare Tunnel 暴露当前本地终端"
-    footerLabel.textColor = .secondaryLabelColor
   }
 
   @objc private func onModeChanged() {
@@ -1069,9 +1082,6 @@ private final class RemoteMcpTabView: NSView {
     bridge.syncRemoteFromPanel()
   }
 
-  @objc private func onOpenLog() {
-    bridge?.openRemoteLogFromPanel()
-  }
 }
 
 // MARK: - Custom 3-Equal-Segment Liquid Glass Tab Bar (No Icons, Smooth Sliding Pill)
@@ -1281,6 +1291,7 @@ private final class PanelAlertBanner: NSView {
     row.orientation = .horizontal
     row.alignment = .centerY
     row.spacing = 8
+    row.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
     row.translatesAutoresizingMaskIntoConstraints = false
 
     let card = makeGlassCard(
@@ -1351,13 +1362,17 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   enum Tab: Int, CaseIterable {
     case general = 0
     case preregister = 1
-    case remote = 2
+    case sessions = 2
+    case remote = 3
+    case subagents = 4
 
     var title: String {
       switch self {
       case .general: return "通用"
       case .preregister: return "MCP 预注册"
+      case .sessions: return "会话管理"
       case .remote: return "远程终端"
+      case .subagents: return "子代理"
       }
     }
   }
@@ -1370,7 +1385,9 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private var sharedBanner: PanelAlertBanner!
   private var generalTab: GeneralTabView!
   private var preregisterTab: McpPreregisterTabView!
+  private var sessionTab: SessionManagerTabView!
   private var remoteTab: RemoteMcpTabView!
+  private var subagentTab: SubagentTabView!
   private var currentTab: Tab = .general
 
   private var transientBanner: PanelBannerMessage?
@@ -1449,7 +1466,9 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     guard window != nil else { return }
     generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
     preregisterTab.reloadUI()
+    sessionTab.reloadUI()
     remoteTab.reloadUI()
+    subagentTab.reloadUI(refreshAsync: refreshAsync && currentTab == .subagents)
     updateSharedBanner()
   }
 
@@ -1566,7 +1585,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 476, height: 576),
+      contentRect: NSRect(x: 0, y: 0, width: 536, height: 604),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1576,7 +1595,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 448, height: 540)
+    win.minSize = NSSize(width: 504, height: 556)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -1606,6 +1625,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
     let bodyStack = NSStackView(views: [sharedBanner, contentHost])
     bodyStack.orientation = .vertical
+    bodyStack.distribution = .fill
     bodyStack.alignment = .leading
     bodyStack.spacing = 10
     bodyStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1628,9 +1648,19 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         self?.window?.orderFrontRegardless()
       }
     )
+    sessionTab = SessionManagerTabView(
+      geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
+      onBanner: bannerCallback,
+      onRequestBringToFront: { [weak self] in
+        NSApp.activate()
+        self?.window?.makeKeyAndOrderFront(nil)
+        self?.window?.orderFrontRegardless()
+      }
+    )
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
+    subagentTab = SubagentTabView(bridge: bridge, onBanner: bannerCallback)
 
-    for v in [generalTab!, preregisterTab!, remoteTab!] {
+    for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!, subagentTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
       contentHost.addSubview(v)
       NSLayoutConstraint.activate([
@@ -1652,6 +1682,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       tabBar.topAnchor.constraint(equalTo: safeTopAnchor, constant: 10),
       tabBar.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
       tabBar.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+      tabBar.heightAnchor.constraint(equalToConstant: 34),
 
       bodyStack.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 12),
       bodyStack.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
@@ -1671,7 +1702,10 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     tabBar.setSelectedIndex(tab.rawValue, animated: animated)
     generalTab.isHidden = (tab != .general)
     preregisterTab.isHidden = (tab != .preregister)
+    sessionTab.isHidden = (tab != .sessions)
     remoteTab.isHidden = (tab != .remote)
+    subagentTab.isHidden = (tab != .subagents)
     refreshAll(refreshAsync: refreshAsync)
   }
+
 }

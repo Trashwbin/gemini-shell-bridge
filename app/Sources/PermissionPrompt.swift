@@ -211,10 +211,13 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
   )
   content.addSubview(well)
 
-  let hint = NSTextField(labelWithString: "授权生效后本窗口会自动关闭")
+  let hintText = (kind == .accessibility)
+    ? "授权生效后本窗口会自动关闭"
+    : "授权后关闭本窗口或切回面板即可生效"
+  let hint = NSTextField(labelWithString: hintText)
   hint.font = NSFont.systemFont(ofSize: 11)
   hint.textColor = .tertiaryLabelColor
-  hint.frame = NSRect(x: 20, y: 24, width: 170, height: 16)
+  hint.frame = NSRect(x: 20, y: 24, width: 196, height: 16)
   content.addSubview(hint)
 
   let openBtn = NSButton(title: "打开设置", target: controller, action: #selector(PermissionPromptController.openSettings))

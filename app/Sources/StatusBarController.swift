@@ -21,6 +21,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
+  private var fdaWatchDeadline: Date?
+  private var lastFdaHelperKickstartAt: Date = .distantPast
 
   private let contextMenu = NSMenu()
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
@@ -107,6 +109,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.geminiAppState = AXSupport.checkGeminiAppState()
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     super.init()
+    rotateApproverLogIfNeeded()
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
     TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
@@ -208,6 +211,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.sleepController.evaluateAsync(remoteRunning: self.remoteState != nil) { [weak self] in
           self?.refreshUI()
         }
+      }
+      if self.sleepEvalTickCounter % 300 == 0 {
+        self.rotateApproverLogIfNeeded()
       }
     }
 
@@ -522,7 +528,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     return env
   }
 
-  private func runCliCapture(args: [String], timeoutSeconds: TimeInterval = 20.0) -> (exitCode: Int32, output: String) {
+  private func runCliCapture(
+    args: [String],
+    timeoutSeconds: TimeInterval = 20.0,
+    extraEnv: [String: String] = [:]
+  ) -> (exitCode: Int32, output: String) {
     guard let resolved = resolveCliExecutable() else {
       return (-1, "未找到 gsb 命令行入口")
     }
@@ -530,7 +540,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     proc.executableURL = resolved.cli
     proc.arguments = args
     proc.currentDirectoryURL = resolved.cwd
-    proc.environment = buildCliEnvironment()
+    var env = buildCliEnvironment()
+    for (k, v) in extraEnv {
+      env[k] = v
+    }
+    proc.environment = env
 
     let pipe = Pipe()
     proc.standardOutput = pipe
@@ -788,15 +802,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if axTrusted && autoPrefillEnabled { modes.append("MCP 预注册") }
     if axTrusted && autoApproveEnabled { modes.append("自动审批") }
     if remoteState != nil { modes.append("远程终端") }
-    let summary: String
-    if !modes.isEmpty {
-      summary = modes.joined(separator: " + ")
-    } else if !axTrusted {
-      summary = "待授权"
-    } else {
-      summary = "已暂停"
-    }
-    headerItem.title = "Gemini Shell Bridge · \(summary)"
+    headerItem.title = "Gemini Shell Bridge"
     statusItem.button?.toolTip = "Gemini Shell Bridge"
     if let btn = statusItem.button {
       btn.image = makeMenuBarTemplateIcon(active: !modes.isEmpty)
@@ -910,12 +916,86 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   private func requestFullDiskAccessPermission() {
     fputs("[\(ts())] [menu] launching Full Disk Access drag-card prompt\n", stderr)
-    DispatchQueue.global(qos: .userInitiated).async {
+    fdaWatchDeadline = Date().addingTimeInterval(180)
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let proc = Process()
       proc.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
       proc.arguments = ["fda-prompt"]
+      proc.terminationHandler = { _ in
+        DispatchQueue.main.async { [weak self] in
+          self?.preferencesPanel?.refreshAll(refreshAsync: true)
+        }
+      }
       try? proc.run()
     }
+  }
+
+  private static func currentProcessHasFullDiskAccess() -> Bool {
+    let probes = [
+      NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db",
+      "/Library/Application Support/com.apple.TCC/TCC.db",
+    ]
+    for path in probes {
+      let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+      if fd >= 0 {
+        var byte: UInt8 = 0
+        let n = Darwin.read(fd, &byte, 1)
+        Darwin.close(fd)
+        if n >= 0 { return true }
+      }
+    }
+    return false
+  }
+
+  private func kickstartHelperLaunchAgent() -> Bool {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    proc.arguments = ["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      return proc.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
+
+  private func rotateApproverLogIfNeeded(maxBytes: Int64 = 5 * 1024 * 1024, backupCount: Int = 3) {
+    let logPath = logDirURL().appendingPathComponent("approver.log").path
+    var errStat = Darwin.stat()
+    var fileStat = Darwin.stat()
+    guard Darwin.fstat(STDERR_FILENO, &errStat) == 0,
+          Darwin.lstat(logPath, &fileStat) == 0,
+          errStat.st_dev == fileStat.st_dev,
+          errStat.st_ino == fileStat.st_ino,
+          Int64(errStat.st_size) >= maxBytes else {
+      return
+    }
+    let fm = FileManager.default
+    for i in stride(from: backupCount - 1, through: 1, by: -1) {
+      let src = "\(logPath).\(i)"
+      let dst = "\(logPath).\(i + 1)"
+      if fm.fileExists(atPath: src) {
+        _ = Darwin.rename(src, dst)
+      }
+    }
+    let firstBackup = "\(logPath).1"
+    guard Darwin.rename(logPath, firstBackup) == 0 else { return }
+    let newFd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+    guard newFd >= 0 else { return }
+    var outStat = Darwin.stat()
+    let stdoutSameFile = (Darwin.fstat(STDOUT_FILENO, &outStat) == 0)
+      && outStat.st_dev == errStat.st_dev
+      && outStat.st_ino == errStat.st_ino
+    _ = Darwin.dup2(newFd, STDERR_FILENO)
+    if stdoutSameFile {
+      _ = Darwin.dup2(newFd, STDOUT_FILENO)
+    }
+    Darwin.close(newFd)
+    setbuf(stderr, nil)
+    fputs("[\(ts())] [log] rotated approver.log (prev_size=\(errStat.st_size) bytes)\n", stderr)
   }
 
   @objc private func togglePrefill() {
@@ -1109,36 +1189,85 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func parseGeneralStatusJson(_ output: String) -> PreferencesGeneralAsyncStatus {
+    var helperRunning = false
+    var fda: Bool? = nil
+    var cliInstalled = false
+    var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
+    if let data = output.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      helperRunning = (obj["helper_running"] as? Bool) ?? false
+      if let f = obj["full_disk_access"] as? Bool {
+        fda = f
+      }
+      if let cliObj = obj["cli_link"] as? [String: Any] {
+        cliInstalled = (cliObj["installed"] as? Bool) ?? false
+        if let p = cliObj["path"] as? String, !p.isEmpty {
+          cliPath = p
+        }
+      }
+    }
+    return PreferencesGeneralAsyncStatus(
+      helperRunning: helperRunning,
+      fullDiskAccess: fda,
+      cliInstalled: cliInstalled,
+      cliPath: cliPath
+    )
+  }
+
   func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void) {
+    let now = Date()
+    let watchingFda: Bool
+    if let deadline = fdaWatchDeadline {
+      if now <= deadline {
+        watchingFda = true
+      } else {
+        fdaWatchDeadline = nil
+        watchingFda = false
+      }
+    } else {
+      watchingFda = false
+    }
+    let canKickstartHelper = now.timeIntervalSince(lastFdaHelperKickstartAt) >= 12.0
+
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
-      var helperRunning = false
-      var fda: Bool? = nil
-      var cliInstalled = false
-      var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
+      var result = (code == 0)
+        ? self.parseGeneralStatusJson(output)
+        : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
+      var fdaBecameGranted = false
 
-      if code == 0,
-         let data = output.data(using: .utf8),
-         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        helperRunning = (obj["helper_running"] as? Bool) ?? false
-        if let f = obj["full_disk_access"] as? Bool {
-          fda = f
-        }
-        if let cliObj = obj["cli_link"] as? [String: Any] {
-          cliInstalled = (cliObj["installed"] as? Bool) ?? false
-          if let p = cliObj["path"] as? String, !p.isEmpty {
-            cliPath = p
+      // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
+      // If helper is still running with fda=false while either (a) user just returned from FDA prompt
+      // or (b) this app process itself already has FDA, kickstart helper once so it picks up the grant.
+      if result.helperRunning && result.fullDiskAccess == false && canKickstartHelper {
+        let shouldRefreshHelper = watchingFda || Self.currentProcessHasFullDiskAccess()
+        if shouldRefreshHelper {
+          DispatchQueue.main.async { [weak self] in
+            self?.lastFdaHelperKickstartAt = Date()
+          }
+          fputs("[\(ts())] [fda] helper reports fda=false; kickstarting helper to pick up TCC grant (watching=\(watchingFda))\n", stderr)
+          if self.kickstartHelperLaunchAgent() {
+            Thread.sleep(forTimeInterval: 0.85)
+            let (rc2, out2) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+            if rc2 == 0 {
+              result = self.parseGeneralStatusJson(out2)
+              if result.fullDiskAccess == true {
+                fdaBecameGranted = true
+              }
+            }
           }
         }
       }
-      let result = PreferencesGeneralAsyncStatus(
-        helperRunning: helperRunning,
-        fullDiskAccess: fda,
-        cliInstalled: cliInstalled,
-        cliPath: cliPath
-      )
-      DispatchQueue.main.async {
+
+      DispatchQueue.main.async { [weak self] in
+        if result.fullDiskAccess == true {
+          self?.fdaWatchDeadline = nil
+          if fdaBecameGranted {
+            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: "完全磁盘访问权限已生效", autoDismissSeconds: 3.5))
+          }
+        }
         completion(result)
       }
     }
@@ -1375,5 +1504,153 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if preregisterStore.isEnabled {
       engine?.scanAllNow()
     }
+  }
+
+  // MARK: - Subagent Panel Bridge
+
+  private func parseJsonObject(_ text: String) -> [String: Any]? {
+    guard let data = text.data(using: .utf8), !data.isEmpty else { return nil }
+    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      return obj
+    }
+    if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start <= end {
+      let slice = String(text[start...end])
+      if let sData = slice.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+        return obj
+      }
+    }
+    return nil
+  }
+
+  func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      let (setupRc, setupOut) = self.runCliCapture(args: ["agent", "setup", "--status", "--json"], timeoutSeconds: 10.0)
+      let (cfgRc, cfgOut) = self.runCliCapture(args: ["agent", "config", "--json"], timeoutSeconds: 10.0)
+
+      var harnesses: [SubagentHarnessInfo] = []
+      var universalSnippet = ""
+      if setupRc == 0, let obj = self.parseJsonObject(setupOut) {
+        universalSnippet = (obj["universal_snippet"] as? String) ?? ""
+        if let arr = obj["harnesses"] as? [[String: Any]] {
+          for item in arr {
+            harnesses.append(
+              SubagentHarnessInfo(
+                id: (item["id"] as? String) ?? "",
+                name: (item["name"] as? String) ?? "",
+                detected: (item["detected"] as? Bool) ?? false,
+                mcpRegistered: (item["mcp_registered"] as? Bool) ?? false,
+                skillInstalled: (item["skill_installed"] as? Bool) ?? false,
+                registered: (item["registered"] as? Bool) ?? false,
+                mcpPath: (item["mcp_path"] as? String) ?? ""
+              )
+            )
+          }
+        }
+      }
+
+      var cfg = SubagentConfigInfo(
+        defaultCleanup: "ttl:30m",
+        autoGcEnabled: true,
+        cleanupIdleSeconds: 180,
+        defaultTimeoutMin: 15
+      )
+      if cfgRc == 0, let obj = self.parseJsonObject(cfgOut) {
+        cfg = SubagentConfigInfo(
+          defaultCleanup: (obj["default_cleanup"] as? String) ?? "ttl:30m",
+          autoGcEnabled: (obj["auto_gc_enabled"] as? Bool) ?? true,
+          cleanupIdleSeconds: (obj["cleanup_idle_seconds"] as? Int) ?? 180,
+          defaultTimeoutMin: (obj["default_timeout_min"] as? Int) ?? 15
+        )
+      }
+
+      let snap = SubagentSnapshot(
+        harnesses: harnesses,
+        universalSnippet: universalSnippet,
+        config: cfg
+      )
+      DispatchQueue.main.async {
+        completion(snap)
+      }
+    }
+  }
+
+  func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      var args = ["agent", "setup", "--json"]
+      if !client.isEmpty {
+        args.append(contentsOf: ["--client", client])
+      }
+      if remove {
+        args.append("--remove")
+      }
+      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 20.0)
+      var ok = (code == 0)
+      var msg = ""
+      if let obj = self.parseJsonObject(output) {
+        ok = ok && ((obj["ok"] as? Bool) ?? true)
+        if !ok {
+          if let err = obj["error"] as? String, !err.isEmpty {
+            msg = err
+          } else if let clients = obj["clients"] as? [String: [String: Any]] {
+            let errs = clients.compactMap { (k, v) -> String? in
+              if (v["ok"] as? Bool) == false {
+                return "\(k): \(v["mcp"] as? String ?? v["skill"] as? String ?? "失败")"
+              }
+              return nil
+            }
+            msg = errs.joined(separator: "；")
+          }
+        }
+      }
+      if !ok && msg.isEmpty {
+        msg = output.split(separator: "\n").last.map(String.init) ?? "操作失败 (rc=\(code))"
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
+  }
+
+  func updateSubagentConfigFromPanel(
+    defaultCleanup: String?,
+    autoGcEnabled: Bool?,
+    cleanupIdleSeconds: Int?,
+    completion: @escaping (Bool, String) -> Void
+  ) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      var args = ["agent", "config", "--json"]
+      if let c = defaultCleanup {
+        args.append(contentsOf: ["--default-cleanup", c])
+      }
+      if let gc = autoGcEnabled {
+        args.append(contentsOf: ["--auto-gc", gc ? "on" : "off"])
+      }
+      if let idle = cleanupIdleSeconds {
+        args.append(contentsOf: ["--idle-seconds", String(idle)])
+      }
+      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 10.0)
+      let ok = (code == 0)
+      var msg = ""
+      if !ok {
+        if let obj = self.parseJsonObject(output), let err = obj["error"] as? String {
+          msg = err
+        } else {
+          msg = output.split(separator: "\n").last.map(String.init) ?? "更新配置失败 (rc=\(code))"
+        }
+      }
+      DispatchQueue.main.async {
+        completion(ok, msg)
+      }
+    }
+  }
+
+  func openSubagentTasksDirectoryFromPanel() {
+    let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gsb/tasks")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    NSWorkspace.shared.open(dir)
   }
 }
