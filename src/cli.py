@@ -2059,7 +2059,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             return 2
         return agent_runner.run_monitor(tid)
 
-    if action == "run":
+    if action in ("run", "spawn"):
         prompt_text = getattr(args, "prompt", "") or ""
         prompt_file = getattr(args, "prompt_file", None)
         if prompt_file:
@@ -2445,7 +2445,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     agent_sub = p_agent.add_subparsers(dest="agent_action")
 
-    p_arun = agent_sub.add_parser("run", help="Spawn a new clean Gemini subagent conversation (async by default).")
+    p_arun = agent_sub.add_parser("run", aliases=["spawn"], help="Spawn a new clean Gemini subagent conversation (async by default).")
     p_arun.add_argument("prompt", nargs="?", default="", help="Task prompt text (or use --prompt-file).")
     p_arun.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read task prompt from a file.")
     p_arun.add_argument("--dir", default=None, help="Target workspace directory (default: current directory).")

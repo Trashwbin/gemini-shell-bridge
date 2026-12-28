@@ -1317,5 +1317,25 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertNotIn("mcp-gsb-agent", dsh_after)
 
 
+    def test_cli_agent_spawn_alias_matches_run(self) -> None:
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        fake_res = {
+            "ok": True,
+            "status": "running",
+            "task_id": "20261228-190000-abcd",
+            "conv_id": "sidebar.conversation.c_alias",
+            "cleanup_policy": "after_done",
+            "result_path": "/tmp/result.md",
+        }
+        with mock.patch.object(agent_runner, "spawn_task", return_value=fake_res) as m_spawn, \
+             redirect_stdout(buf):
+            rc = cli.main(["agent", "spawn", "--dir", str(self.ws), "--role", "tester", "--json", "say hi"])
+        self.assertEqual(rc, 0)
+        m_spawn.assert_called_once()
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["task_id"], "20261228-190000-abcd")
+
+
 if __name__ == "__main__":
     unittest.main()

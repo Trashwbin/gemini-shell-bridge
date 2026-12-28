@@ -38,13 +38,9 @@ struct SubagentSnapshot {
   let tasks: [SubagentTaskItem]
 }
 
-// MARK: - Flipped Clip & Document Views (Matches McpPreregisterTabView)
+// MARK: - Flipped Clip View (Matches McpPreregisterTabView)
 
 private final class FlippedClipView: NSClipView {
-  override var isFlipped: Bool { true }
-}
-
-private final class FlippedStackHostView: NSView {
   override var isFlipped: Bool { true }
 }
 
@@ -54,28 +50,29 @@ final class SubagentTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
 
-  private let scrollView = NSScrollView()
-  private let clipView = FlippedClipView()
-  private let docView = FlippedStackHostView()
-  private let mainStack = NSStackView()
-
-  // Card 1: External AI Harnesses (collapsible, collapsed by default)
+  // Card 1: External AI Harnesses (shows top 3 registered/common + bottom arrow to expand/collapse)
   private let harnessSummaryLabel = NSTextField(labelWithString: "检测中…")
-  private var toggleHarnessesBtn: NSButton!
   private var installAllBtn: NSButton!
   private var copySnippetBtn: NSButton!
-  private let harnessBodyStack = NSStackView()
+  private let harnessScroll = NSScrollView()
+  private let harnessClip = FlippedClipView()
   private let harnessListStack = NSStackView()
+  private var harnessScrollHeightConstraint: NSLayoutConstraint!
+  private var expandArrowSep: NSBox!
+  private var expandArrowBtn: NSButton!
   private var isHarnessesExpanded = false
+  private let collapsedVisibleCount = 3
 
   // Card 2: Cleanup & Anti-Disturbance Config
   private var cleanupPopup: NSPopUpButton!
   private var autoGcSwitch: NSSwitch!
   private var idlePopup: NSPopUpButton!
 
-  // Card 3: Task Ledger
+  // Card 3: Task Ledger (internal transparent scroll view, no outer scroll wrapper)
   private let taskCountLabel = NSTextField(labelWithString: "0 项")
   private var cleanupDoneBtn: NSButton!
+  private let taskScroll = NSScrollView()
+  private let taskClip = FlippedClipView()
   private let taskListStack = NSStackView()
 
   private var snapshot: SubagentSnapshot?
@@ -138,25 +135,36 @@ final class SubagentTabView: NSView {
     return v
   }
 
+  private func configureInternalScroll(_ scroll: NSScrollView, clip: FlippedClipView, docStack: NSStackView) {
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.backgroundColor = .clear
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+
+    clip.drawsBackground = false
+    clip.backgroundColor = .clear
+    scroll.contentView = clip
+
+    docStack.orientation = .vertical
+    docStack.alignment = .leading
+    docStack.spacing = 7
+    docStack.translatesAutoresizingMaskIntoConstraints = false
+    scroll.documentView = docStack
+
+    NSLayoutConstraint.activate([
+      docStack.topAnchor.constraint(equalTo: clip.topAnchor),
+      docStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+      docStack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+      docStack.widthAnchor.constraint(equalTo: clip.widthAnchor),
+    ])
+  }
+
   private func buildUI() {
-    // Transparent overlay scroll view so no legacy grey gutter clashes with Liquid Glass backdrop.
-    scrollView.drawsBackground = false
-    scrollView.backgroundColor = .clear
-    scrollView.hasVerticalScroller = true
-    scrollView.hasHorizontalScroller = false
-    scrollView.autohidesScrollers = true
-    scrollView.scrollerStyle = .overlay
-    scrollView.borderType = .noBorder
-    scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-    clipView.drawsBackground = false
-    clipView.backgroundColor = .clear
-    scrollView.contentView = clipView
-
-    docView.translatesAutoresizingMaskIntoConstraints = false
-    scrollView.documentView = docView
-
-    // --- Card 1: External AI Harnesses (Collapsible, default collapsed) ---
+    // --- Card 1: External AI Harnesses ---
     let harnessTitle = NSTextField(labelWithString: "外部 AI 工具接入")
     harnessTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
     harnessTitle.setContentHuggingPriority(.required, for: .horizontal)
@@ -175,44 +183,53 @@ final class SubagentTabView: NSView {
     copySnippetBtn.controlSize = .small
     copySnippetBtn.toolTip = "复制标准 stdio MCP JSON 配置，可粘贴到任意支持 MCP 的客户端"
 
-    toggleHarnessesBtn = NSButton(title: "展开", target: self, action: #selector(onToggleHarnessesExpanded))
-    toggleHarnessesBtn.bezelStyle = .rounded
-    toggleHarnessesBtn.controlSize = .small
-
     let harnessHeader = NSStackView(views: [
       harnessTitle,
       harnessSummaryLabel,
       makeSpacer(),
       installAllBtn,
       copySnippetBtn,
-      toggleHarnessesBtn,
     ])
     harnessHeader.orientation = .horizontal
     harnessHeader.alignment = .centerY
     harnessHeader.spacing = 6
 
-    harnessListStack.orientation = .vertical
-    harnessListStack.alignment = .leading
-    harnessListStack.spacing = 8
+    configureInternalScroll(harnessScroll, clip: harnessClip, docStack: harnessListStack)
+    harnessScrollHeightConstraint = harnessScroll.heightAnchor.constraint(equalToConstant: 26)
+    harnessScrollHeightConstraint.isActive = true
 
-    let bodySep = makeSeparator()
-    harnessBodyStack.orientation = .vertical
-    harnessBodyStack.alignment = .leading
-    harnessBodyStack.spacing = 8
-    harnessBodyStack.addArrangedSubview(bodySep)
-    harnessBodyStack.addArrangedSubview(harnessListStack)
-    bodySep.widthAnchor.constraint(equalTo: harnessBodyStack.widthAnchor).isActive = true
-    harnessListStack.widthAnchor.constraint(equalTo: harnessBodyStack.widthAnchor).isActive = true
-    harnessBodyStack.isHidden = !isHarnessesExpanded
+    expandArrowSep = makeSeparator()
+    expandArrowSep.isHidden = true
 
-    let harnessStack = NSStackView(views: [harnessHeader, harnessBodyStack])
+    expandArrowBtn = NSButton(title: "", target: self, action: #selector(onToggleHarnessesExpanded))
+    expandArrowBtn.isBordered = false
+    expandArrowBtn.setButtonType(.momentaryChange)
+    expandArrowBtn.imagePosition = .imageOnly
+    expandArrowBtn.contentTintColor = .secondaryLabelColor
+    expandArrowBtn.translatesAutoresizingMaskIntoConstraints = false
+    expandArrowBtn.heightAnchor.constraint(equalToConstant: 18).isActive = true
+    expandArrowBtn.isHidden = true
+    updateExpandArrowIcon(hiddenCount: 0)
+
+    let harnessStack = NSStackView(views: [
+      harnessHeader,
+      makeSeparator(),
+      harnessScroll,
+      expandArrowSep,
+      expandArrowBtn,
+    ])
     harnessStack.orientation = .vertical
     harnessStack.alignment = .leading
-    harnessStack.spacing = 8
+    harnessStack.spacing = 7
     for v in harnessStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: harnessStack.widthAnchor).isActive = true
     }
-    let harnessCard = makeGlassCard(content: harnessStack)
+    let harnessCard = makeGlassCard(
+      content: harnessStack,
+      padding: NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
+    )
+    harnessCard.setContentHuggingPriority(.required, for: .vertical)
+    harnessCard.setContentCompressionResistancePriority(.required, for: .vertical)
 
     // --- Card 2: Cleanup & Anti-Disturbance ---
     let cfgTitle = NSTextField(labelWithString: "后台回收与防打扰")
@@ -270,8 +287,10 @@ final class SubagentTabView: NSView {
       v.widthAnchor.constraint(equalTo: cfgStack.widthAnchor).isActive = true
     }
     let cfgCard = makeGlassCard(content: cfgStack)
+    cfgCard.setContentHuggingPriority(.required, for: .vertical)
+    cfgCard.setContentCompressionResistancePriority(.required, for: .vertical)
 
-    // --- Card 3: Task Ledger ---
+    // --- Card 3: Task Ledger (flex height with internal transparent scroll view) ---
     let ledgerTitle = NSTextField(labelWithString: "子代理任务台账")
     ledgerTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
     taskCountLabel.font = NSFont.systemFont(ofSize: 11.5)
@@ -287,53 +306,70 @@ final class SubagentTabView: NSView {
     ledgerHeader.orientation = .horizontal
     ledgerHeader.alignment = .centerY
     ledgerHeader.spacing = 8
+    ledgerHeader.setContentHuggingPriority(.required, for: .vertical)
+    ledgerHeader.translatesAutoresizingMaskIntoConstraints = false
 
-    taskListStack.orientation = .vertical
-    taskListStack.alignment = .leading
-    taskListStack.spacing = 8
+    let ledgerSep = makeSeparator()
+    ledgerSep.setContentHuggingPriority(.required, for: .vertical)
 
-    let ledgerStack = NSStackView(views: [ledgerHeader, makeSeparator(), taskListStack])
-    ledgerStack.orientation = .vertical
-    ledgerStack.alignment = .leading
-    ledgerStack.spacing = 8
-    for v in ledgerStack.arrangedSubviews {
-      v.widthAnchor.constraint(equalTo: ledgerStack.widthAnchor).isActive = true
-    }
-    let ledgerCard = makeGlassCard(content: ledgerStack)
+    configureInternalScroll(taskScroll, clip: taskClip, docStack: taskListStack)
+    taskScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+    taskScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-    mainStack.orientation = .vertical
-    mainStack.alignment = .leading
-    mainStack.spacing = 12
-    mainStack.translatesAutoresizingMaskIntoConstraints = false
-    mainStack.addArrangedSubview(harnessCard)
-    mainStack.addArrangedSubview(cfgCard)
-    mainStack.addArrangedSubview(ledgerCard)
+    let ledgerContent = NSView()
+    ledgerContent.translatesAutoresizingMaskIntoConstraints = false
+    ledgerContent.addSubview(ledgerHeader)
+    ledgerContent.addSubview(ledgerSep)
+    ledgerContent.addSubview(taskScroll)
+    NSLayoutConstraint.activate([
+      ledgerHeader.topAnchor.constraint(equalTo: ledgerContent.topAnchor),
+      ledgerHeader.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
+      ledgerHeader.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
 
-    docView.addSubview(mainStack)
-    addSubview(scrollView)
+      ledgerSep.topAnchor.constraint(equalTo: ledgerHeader.bottomAnchor, constant: 8),
+      ledgerSep.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
+      ledgerSep.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
+
+      taskScroll.topAnchor.constraint(equalTo: ledgerSep.bottomAnchor, constant: 8),
+      taskScroll.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
+      taskScroll.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
+      taskScroll.bottomAnchor.constraint(equalTo: ledgerContent.bottomAnchor),
+      taskScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
+    ])
+
+    let ledgerCard = makeGlassCard(content: ledgerContent)
+    ledgerCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+    ledgerCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+    // Place cards directly in self (no outer NSScrollView wrapper -> zero shadow clipping or tinted scroll box).
+    addSubview(harnessCard)
+    addSubview(cfgCard)
+    addSubview(ledgerCard)
 
     NSLayoutConstraint.activate([
-      scrollView.topAnchor.constraint(equalTo: topAnchor),
-      scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-      scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-      scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+      harnessCard.topAnchor.constraint(equalTo: topAnchor),
+      harnessCard.leadingAnchor.constraint(equalTo: leadingAnchor),
+      harnessCard.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-      docView.topAnchor.constraint(equalTo: clipView.topAnchor),
-      docView.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
-      docView.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
-      docView.widthAnchor.constraint(equalTo: clipView.widthAnchor),
+      cfgCard.topAnchor.constraint(equalTo: harnessCard.bottomAnchor, constant: 12),
+      cfgCard.leadingAnchor.constraint(equalTo: leadingAnchor),
+      cfgCard.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-      mainStack.topAnchor.constraint(equalTo: docView.topAnchor),
-      mainStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-      mainStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-      mainStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -4),
-
-      harnessCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      ledgerCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      ledgerCard.topAnchor.constraint(equalTo: cfgCard.bottomAnchor, constant: 12),
+      ledgerCard.leadingAnchor.constraint(equalTo: leadingAnchor),
+      ledgerCard.trailingAnchor.constraint(equalTo: trailingAnchor),
+      ledgerCard.bottomAnchor.constraint(equalTo: bottomAnchor),
     ])
 
     renderPlaceholder()
+  }
+
+  private func updateExpandArrowIcon(hiddenCount: Int) {
+    let symbolName = isHarnessesExpanded ? "chevron.up" : "chevron.down"
+    let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+    expandArrowBtn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isHarnessesExpanded ? "收起" : "展开")?
+      .withSymbolConfiguration(cfg)
+    expandArrowBtn.toolTip = isHarnessesExpanded ? "收起" : "展开其余 \(hiddenCount) 项"
   }
 
   private func renderPlaceholder() {
@@ -343,6 +379,9 @@ final class SubagentTabView: NSView {
     loading.font = NSFont.systemFont(ofSize: 12)
     loading.textColor = .secondaryLabelColor
     harnessListStack.addArrangedSubview(loading)
+    harnessScrollHeightConstraint.constant = 22
+    expandArrowSep.isHidden = true
+    expandArrowBtn.isHidden = true
 
     clearStack(taskListStack)
     let tLoading = NSTextField(labelWithString: "正在加载任务台账…")
@@ -385,7 +424,6 @@ final class SubagentTabView: NSView {
   private func updateButtonsEnabled() {
     let hasSnap = snapshot != nil
     copySnippetBtn.isEnabled = !isWorking && hasSnap
-    toggleHarnessesBtn.isEnabled = hasSnap
     if let snap = snapshot {
       let detected = snap.harnesses.filter(\.detected)
       let detectedUnregistered = detected.contains { !$0.registered }
@@ -427,20 +465,29 @@ final class SubagentTabView: NSView {
   }
 
   private func renderSnapshot(_ snap: SubagentSnapshot) {
-    // 1. Harnesses (only show detected tools; hide undetected ones)
+    // 1. Harnesses: sort registered first, show top 3 when collapsed + clean bottom arrow to expand/collapse.
     clearStack(harnessListStack)
     let detected = snap.harnesses.filter(\.detected)
+    let ordered = detected.filter(\.registered) + detected.filter { !$0.registered }
     let registeredCount = detected.filter(\.registered).count
 
-    if detected.isEmpty {
+    if ordered.isEmpty {
       harnessSummaryLabel.stringValue = "未检测到"
       let empty = NSTextField(labelWithString: "本机未检测到常见 AI 编程工具，可点右上角「复制通用配置」手动接入。")
       empty.font = NSFont.systemFont(ofSize: 12)
       empty.textColor = .secondaryLabelColor
       harnessListStack.addArrangedSubview(empty)
+      harnessScrollHeightConstraint.constant = 22
+      expandArrowSep.isHidden = true
+      expandArrowBtn.isHidden = true
     } else {
-      harnessSummaryLabel.stringValue = "已接入 \(registeredCount)/\(detected.count)"
-      for (idx, h) in detected.enumerated() {
+      harnessSummaryLabel.stringValue = "已接入 \(registeredCount)/\(ordered.count)"
+      let canCollapse = ordered.count > collapsedVisibleCount
+      let visibleItems = (isHarnessesExpanded || !canCollapse)
+        ? ordered
+        : Array(ordered.prefix(collapsedVisibleCount))
+
+      for (idx, h) in visibleItems.enumerated() {
         if idx > 0 {
           let sep = makeSeparator()
           harnessListStack.addArrangedSubview(sep)
@@ -450,10 +497,17 @@ final class SubagentTabView: NSView {
         harnessListStack.addArrangedSubview(row)
         row.widthAnchor.constraint(equalTo: harnessListStack.widthAnchor).isActive = true
       }
-    }
 
-    harnessBodyStack.isHidden = !isHarnessesExpanded
-    toggleHarnessesBtn.title = isHarnessesExpanded ? "收起" : "展开"
+      // Compute tight row height (each row ~22pt + 15pt separator/spacing); cap expanded height at 176pt so Card 2 & 3 stay visible.
+      let naturalHeight = CGFloat(visibleItems.count) * 22.0 + CGFloat(max(0, visibleItems.count - 1)) * 15.0
+      harnessScrollHeightConstraint.constant = min(naturalHeight, isHarnessesExpanded ? 176.0 : naturalHeight)
+
+      expandArrowSep.isHidden = !canCollapse
+      expandArrowBtn.isHidden = !canCollapse
+      if canCollapse {
+        updateExpandArrowIcon(hiddenCount: ordered.count - collapsedVisibleCount)
+      }
+    }
 
     // 2. Config controls
     isSyncingControls = true
@@ -595,8 +649,9 @@ final class SubagentTabView: NSView {
 
   @objc private func onToggleHarnessesExpanded() {
     isHarnessesExpanded.toggle()
-    harnessBodyStack.isHidden = !isHarnessesExpanded
-    toggleHarnessesBtn.title = isHarnessesExpanded ? "收起" : "展开"
+    if let snap = snapshot {
+      renderSnapshot(snap)
+    }
     if isHarnessesExpanded {
       fetchSnapshot()
     }
