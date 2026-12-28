@@ -151,6 +151,39 @@ final class ApproverEngine {
     return Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
   }
 
+  /// Seconds since the most recent physical keyboard, mouse, or scroll HID event.
+  private static func secondsSinceLastUserInput() -> TimeInterval {
+    let types: [CGEventType] = [
+      .keyDown,
+      .keyUp,
+      .flagsChanged,
+      .mouseMoved,
+      .leftMouseDown,
+      .leftMouseUp,
+      .leftMouseDragged,
+      .rightMouseDown,
+      .rightMouseUp,
+      .otherMouseDown,
+      .scrollWheel,
+    ]
+    var minIdle = TimeInterval.greatestFiniteMagnitude
+    for t in types {
+      let s = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t)
+      if s.isFinite && s >= 0 && s < minIdle {
+        minIdle = s
+      }
+    }
+    return minIdle == .greatestFiniteMagnitude ? 0 : minIdle
+  }
+
+  private static var foregroundSweepIdleThreshold: TimeInterval {
+    if let raw = ProcessInfo.processInfo.environment["GSB_FG_SWEEP_IDLE_SEC"],
+       let parsed = Double(raw), parsed >= 0 {
+      return parsed
+    }
+    return 8.0
+  }
+
   func refreshTapState() {
     sendInterceptor.refreshConfigAndTapState()
   }
@@ -1226,12 +1259,16 @@ final class ApproverEngine {
     activeComposer: AXUIElement?,
     geminiInForeground: Bool
   ) {
+    var foregroundAllowsSwitch = !geminiInForeground
     if geminiInForeground {
-      guard let composer = activeComposer else { return }
-      let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-      let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
-      if !draft.isEmpty && draft != defaultPrefix {
-        return
+      if let composer = activeComposer {
+        let draft = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !draft.isEmpty && draft != defaultPrefix
+        let idleSec = Self.secondsSinceLastUserInput()
+        foregroundAllowsSwitch = !hasDraft && idleSec >= Self.foregroundSweepIdleThreshold
+      } else {
+        foregroundAllowsSwitch = false
       }
     }
 
@@ -1314,6 +1351,12 @@ final class ApproverEngine {
     }
     if let selectedCid = sidebarSnap.selectedId {
       unparkConversationOnUserInteraction(selectedCid, reason: "user_viewed")
+    }
+
+    // In foreground mode, still run lightweight session merge + edge-triggered unpark above,
+    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<8s).
+    guard foregroundAllowsSwitch else {
+      return
     }
 
     // If a fresh remote approval hint is active and Gemini is in the background, silently peek
@@ -1535,6 +1578,7 @@ final class ApproverEngine {
         for item in batch {
           self.heartbeat.beat()
           if !self.autoApproveEnabled || UiAutomationLock.shared.hasOtherWaiters() { break }
+          if geminiInForeground && Self.secondsSinceLastUserInput() < Self.foregroundSweepIdleThreshold { break }
 
           let t0 = Date()
           let pressErr = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
