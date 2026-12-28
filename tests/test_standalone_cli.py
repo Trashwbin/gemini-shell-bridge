@@ -248,7 +248,9 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                  mock.patch.object(config, "PREBUILT_LAUNCHER_BIN", launcher), \
                  mock.patch.object(cli, "installed_app_meta", return_value=(config.APP_VERSION, cli.file_sha256(app_bin))), \
                  mock.patch.object(cli, "compute_runtime_sha", return_value="rtsha"), \
-                 mock.patch.object(cli, "installed_app_runtime_sha", return_value="rtsha"):
+                 mock.patch.object(cli, "installed_app_runtime_sha", return_value="rtsha"), \
+                 mock.patch.object(cli, "compute_resources_sha", return_value="ressha"), \
+                 mock.patch.object(cli, "installed_app_resources_sha", return_value="ressha"):
                 # Missing GSBLauncherSHA256 in plist while launcher exists triggers update
                 with mock.patch.object(cli, "installed_app_launcher_sha", return_value=None):
                     self.assertEqual(cli.app_update_reason(), "prebuilt launcher updated")
@@ -257,6 +259,40 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                     self.assertEqual(cli.app_update_reason(), "prebuilt launcher updated")
                 # Matching GSBLauncherSHA256 does not trigger update
                 with mock.patch.object(cli, "installed_app_launcher_sha", return_value=cli.file_sha256(launcher)):
+                    self.assertIsNone(cli.app_update_reason())
+
+    def test_app_update_reason_checks_resources_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app_bin = root / "GeminiShellBridge"
+            app_bin.write_bytes(b"bin")
+            entry = root / "gsb"
+            entry.write_bytes(b"#!/bin/sh\n")
+            launcher = root / "gsb-pty-launcher"
+            launcher.write_bytes(b"launcher-v1")
+            res_dir = root / "app" / "Resources" / "en.lproj"
+            res_dir.mkdir(parents=True)
+            (res_dir / "Localizable.strings").write_text('"k" = "v1";\n', encoding="utf-8")
+            sha_v1 = cli.compute_resources_sha(root)
+            self.assertIsNotNone(sha_v1)
+            (res_dir / ".DS_Store").write_bytes(b"junk")
+            self.assertEqual(cli.compute_resources_sha(root), sha_v1)
+
+            with mock.patch.object(config, "IS_BUNDLED_APP", False), \
+                 mock.patch.object(config, "APP_BIN", app_bin), \
+                 mock.patch.object(config, "APP_CLI_ENTRYPOINT", entry), \
+                 mock.patch.object(config, "PREBUILT_BIN", app_bin), \
+                 mock.patch.object(config, "PREBUILT_LAUNCHER_BIN", launcher), \
+                 mock.patch.object(cli, "installed_app_meta", return_value=(config.APP_VERSION, cli.file_sha256(app_bin))), \
+                 mock.patch.object(cli, "installed_app_launcher_sha", return_value=cli.file_sha256(launcher)), \
+                 mock.patch.object(cli, "compute_runtime_sha", return_value="rtsha"), \
+                 mock.patch.object(cli, "installed_app_runtime_sha", return_value="rtsha"), \
+                 mock.patch.object(cli, "compute_resources_sha", return_value=sha_v1):
+                with mock.patch.object(cli, "installed_app_resources_sha", return_value=None):
+                    self.assertEqual(cli.app_update_reason(), "localized resources updated")
+                with mock.patch.object(cli, "installed_app_resources_sha", return_value="stale"):
+                    self.assertEqual(cli.app_update_reason(), "localized resources updated")
+                with mock.patch.object(cli, "installed_app_resources_sha", return_value=sha_v1):
                     self.assertIsNone(cli.app_update_reason())
 
     def test_compute_runtime_sha_excludes_ds_store(self) -> None:

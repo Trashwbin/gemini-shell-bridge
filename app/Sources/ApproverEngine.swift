@@ -1553,10 +1553,11 @@ final class ApproverEngine {
         }
 
         var switchedAny = false
+        var preemptedAny = false
         var phaseUpdates: [String: BgAttentionPhase] = [:]
 
         defer {
-          if switchedAny {
+          if switchedAny && !preemptedAny {
             self.heartbeat.beat()
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
@@ -1657,6 +1658,7 @@ final class ApproverEngine {
           }
 
           if preempted {
+            preemptedAny = true
             fputs("[\(ts())] [bg-yield] conv=\(item.id) yielding to higher-priority UI waiter\n", stderr)
             break
           }
@@ -1679,7 +1681,7 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: L10n.t("attention.reason.question"),
+                reasonKey: "attention.reason.question",
                 detail: sig,
                 scrollHint: currentScrollHint
               )
@@ -1720,7 +1722,7 @@ final class ApproverEngine {
               TakeoverOverlayController.shared.upsertHumanAttentionItem(
                 convId: item.id,
                 title: SessionManager.cleanDisplayTitle(from: item.label),
-                reasonLabel: L10n.t("attention.reason.confirm"),
+                reasonKey: "attention.reason.confirm",
                 detail: "",
                 scrollHint: currentScrollHint
               )

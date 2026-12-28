@@ -192,6 +192,34 @@ if [ -d "$DIR/Resources" ]; then
   find "$RESOURCES" -maxdepth 2 -name ".DS_Store" -delete 2>/dev/null || true
 fi
 
+RESOURCES_SHA="$(python3 - "$DIR/Resources" <<'PY'
+import hashlib, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rels = []
+if base.is_dir():
+    for lproj in sorted(base.glob("*.lproj")):
+        if not lproj.is_dir():
+            continue
+        for p in sorted(lproj.rglob("*")):
+            if not p.is_file() or p.name == ".DS_Store":
+                continue
+            rels.append(p.relative_to(base).as_posix())
+if rels:
+    h = hashlib.sha256()
+    for rel in sorted(set(rels)):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((base / rel).read_bytes())
+        h.update(b"\0")
+    print(h.hexdigest())
+PY
+)"
+/usr/libexec/PlistBuddy -c "Delete :GSBResourcesSHA256" "$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+if [ -n "$RESOURCES_SHA" ]; then
+  /usr/libexec/PlistBuddy -c "Add :GSBResourcesSHA256 string $RESOURCES_SHA" "$STAGE_APP/Contents/Info.plist"
+fi
+
 resolve_codesign_identity() {
   # 1. Explicit env override (set GSB_CODESIGN_IDENTITY=- to force ad-hoc)
   if [ -n "${GSB_CODESIGN_IDENTITY:-}" ]; then

@@ -6,10 +6,14 @@ import Foundation
 struct HumanAttentionItem: Equatable {
   let convId: String
   let title: String
-  let reasonLabel: String   // e.g. "提问" / "需确认"
+  let reasonKey: String     // L10n key e.g. "attention.reason.question" / "attention.reason.confirm"
   let detail: String        // short snippet for tooltip
   let detectedAt: Date
   let scrollHint: Double?
+
+  var reasonLabel: String {
+    L10n.t(reasonKey)
+  }
 }
 
 private final class HumanAttentionRowView: NSView {

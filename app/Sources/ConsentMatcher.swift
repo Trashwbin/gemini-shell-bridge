@@ -43,10 +43,15 @@ func isHumanInputWaitingText(_ text: String) -> Bool {
 func isHydrationLoadingText(_ text: String) -> Bool {
   if text.isEmpty || text.count > 120 { return false }
   let norm = GeminiLexicon.normalize(text)
-  if norm == "connecting" || norm.hasPrefix("connecting...") || norm.hasPrefix("connecting…") {
-    return true
+  guard !norm.isEmpty else { return false }
+  for rawTerm in GeminiLexicon.shared.current.loadingTerms {
+    let base = rawTerm.trimmingCharacters(in: CharacterSet(charactersIn: ".… \t"))
+    guard !base.isEmpty else { continue }
+    if norm == base || norm == rawTerm || norm.hasPrefix(base + "...") || norm.hasPrefix(base + "…") {
+      return true
+    }
   }
-  return GeminiLexicon.containsAny(text, terms: GeminiLexicon.shared.current.loadingTerms)
+  return false
 }
 
 func isChoiceSkipLabel(_ text: String) -> Bool {

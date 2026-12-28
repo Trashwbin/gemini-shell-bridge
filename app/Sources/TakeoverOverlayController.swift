@@ -754,7 +754,9 @@ final class TakeoverOverlayController {
   private var lastLockPollTime: CFTimeInterval = 0
   private var currentTargetFrame: NSRect = .zero
   private var currentTargetWindowNumber: Int = 0
+  private var currentReason: String = ""
   private var currentStatusText: String = L10n.t("takeover.default")
+  private var languageObserver: NSObjectProtocol?
 
   private static func displayLabel(for reason: String) -> String {
     switch reason {
@@ -840,8 +842,10 @@ final class TakeoverOverlayController {
         self.idleGraceUntil = 0
         self.graceCapUntil = 0
         if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+          self.currentReason = reason
           self.currentStatusText = Self.displayLabel(for: reason)
         } else if !isStillVisibleOnScreen {
+          self.currentReason = reason
           self.currentStatusText = Self.displayLabel(for: reason)
         }
         self.capsuleView?.setStatusText(self.currentStatusText)
@@ -867,6 +871,7 @@ final class TakeoverOverlayController {
     guard isEnabled else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      self.currentReason = ""
       self.currentStatusText = text
       self.capsuleView?.setStatusText(text)
     }
@@ -884,7 +889,7 @@ final class TakeoverOverlayController {
   func upsertHumanAttentionItem(
     convId: String,
     title: String,
-    reasonLabel: String,
+    reasonKey: String,
     detail: String = "",
     scrollHint: Double? = nil
   ) {
@@ -896,7 +901,7 @@ final class TakeoverOverlayController {
       let newItem = HumanAttentionItem(
         convId: convId,
         title: displayTitle,
-        reasonLabel: reasonLabel,
+        reasonKey: reasonKey,
         detail: detail,
         detectedAt: Date(),
         scrollHint: scrollHint
@@ -987,6 +992,28 @@ final class TakeoverOverlayController {
         self.setSustainedTakeover(stillHeld, reason: "ipc_unlock")
       }
     }
+    languageObserver = NotificationCenter.default.addObserver(
+      forName: AppLanguage.didChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.refreshLocalizedOverlayOnMain()
+    }
+  }
+
+  private func refreshLocalizedOverlayOnMain() {
+    if !currentReason.isEmpty {
+      currentStatusText = Self.displayLabel(for: currentReason)
+      capsuleView?.setStatusText(currentStatusText)
+    }
+    if !humanAttentionItems.isEmpty {
+      if isAttentionModeVisible {
+        capsuleView?.setAttentionMode(items: humanAttentionItems, expanded: isAttentionDrawerExpanded)
+      }
+      if isAttentionDrawerExpanded {
+        refreshAttentionDrawerContentsOnMain()
+      }
+    }
   }
 
   private func removeObserversOnMain() {
@@ -998,6 +1025,10 @@ final class TakeoverOverlayController {
     if let obs = distObserver {
       DistributedNotificationCenter.default().removeObserver(obs)
       distObserver = nil
+    }
+    if let obs = languageObserver {
+      NotificationCenter.default.removeObserver(obs)
+      languageObserver = nil
     }
   }
 
@@ -1014,6 +1045,7 @@ final class TakeoverOverlayController {
     let isStillVisibleOnScreen = isCurrentlyVisible && masterAlpha >= 0.08
     let inSustainedOrGrace = sustainedActive || now < idleGraceUntil
     if !inSustainedOrGrace || forceFreshSweep {
+      currentReason = reason
       currentStatusText = Self.displayLabel(for: reason)
       capsuleView?.setStatusText(currentStatusText)
     }
