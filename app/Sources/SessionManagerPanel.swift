@@ -353,6 +353,11 @@ final class SessionManagerTabView: NSView, NSTableViewDataSource, NSTableViewDel
     tableView.reloadData()
   }
 
+  func selectGsbSubagentFilter() {
+    currentFilter = .gsbSubagent
+    reloadUI()
+  }
+
   private func rebuildFilterPopup() {
     filterPopup.removeAllItems()
     for kind in FilterKind.allCases {

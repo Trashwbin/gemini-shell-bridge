@@ -98,8 +98,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void)
   func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void)
   func updateSubagentConfigFromPanel(defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
-  func forceCloseSubagentFromPanel(taskId: String, completion: @escaping (Bool, String) -> Void)
-  func cleanupDoneSubagentsFromPanel(completion: @escaping (Bool, String) -> Void)
+  func openSubagentTasksDirectoryFromPanel()
 }
 
 // MARK: - Shared Apple Liquid Glass UI Helpers (macOS 26 NSGlassEffectView + 14/15 translucent fallback)
@@ -1673,7 +1672,13 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       }
     )
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
-    subagentTab = SubagentTabView(bridge: bridge, onBanner: bannerCallback)
+    subagentTab = SubagentTabView(
+      bridge: bridge,
+      onBanner: bannerCallback,
+      onOpenSessionManager: { [weak self] in
+        self?.openSessionsForSubagents()
+      }
+    )
 
     for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!, subagentTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
@@ -1721,5 +1726,10 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     remoteTab.isHidden = (tab != .remote)
     subagentTab.isHidden = (tab != .subagents)
     refreshAll(refreshAsync: refreshAsync)
+  }
+
+  private func openSessionsForSubagents() {
+    sessionTab.selectGsbSubagentFilter()
+    selectTab(.sessions, animated: true, refreshAsync: false)
   }
 }

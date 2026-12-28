@@ -1399,7 +1399,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       guard let self = self else { return }
       let (setupRc, setupOut) = self.runCliCapture(args: ["agent", "setup", "--status", "--json"], timeoutSeconds: 10.0)
       let (cfgRc, cfgOut) = self.runCliCapture(args: ["agent", "config", "--json"], timeoutSeconds: 10.0)
-      let (stRc, stOut) = self.runCliCapture(args: ["agent", "status", "--json"], timeoutSeconds: 10.0)
 
       var harnesses: [SubagentHarnessInfo] = []
       var universalSnippet = ""
@@ -1437,31 +1436,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         )
       }
 
-      var tasks: [SubagentTaskItem] = []
-      if stRc == 0, let obj = self.parseJsonObject(stOut), let arr = obj["tasks"] as? [[String: Any]] {
-        for item in arr {
-          let elapsed = (item["elapsed_seconds"] as? Double)
-            ?? Double((item["elapsed_seconds"] as? Int) ?? 0)
-          tasks.append(
-            SubagentTaskItem(
-              taskId: (item["task_id"] as? String) ?? "",
-              role: (item["role"] as? String) ?? "",
-              title: (item["title"] as? String) ?? "",
-              status: (item["status"] as? String) ?? "",
-              outcome: (item["outcome"] as? String) ?? "",
-              cleanupPolicy: (item["cleanup_policy"] as? String) ?? "",
-              humanAdopted: (item["human_adopted"] as? Bool) ?? false,
-              elapsedSeconds: elapsed
-            )
-          )
-        }
-      }
-
       let snap = SubagentSnapshot(
         harnesses: harnesses,
         universalSnippet: universalSnippet,
-        config: cfg,
-        tasks: tasks
+        config: cfg
       )
       DispatchQueue.main.async {
         completion(snap)
@@ -1541,57 +1519,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  func forceCloseSubagentFromPanel(taskId: String, completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self else { return }
-      let (code, output) = self.runCliCapture(
-        args: ["agent", "close", taskId, "--force", "--json"],
-        timeoutSeconds: 35.0,
-        extraEnv: ["GSB_HUMAN_OVERRIDE": "1"]
-      )
-      var ok = (code == 0)
-      var msg = ""
-      if let obj = self.parseJsonObject(output) {
-        ok = ok && ((obj["ok"] as? Bool) ?? false)
-        msg = (obj["message"] as? String) ?? (obj["error"] as? String) ?? ""
-      }
-      if !ok && msg.isEmpty {
-        msg = output.split(separator: "\n").last.map(String.init) ?? "清理失败 (rc=\(code))"
-      }
-      DispatchQueue.main.async {
-        completion(ok, msg)
-      }
-    }
-  }
-
-  func cleanupDoneSubagentsFromPanel(completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self else { return }
-      let (code, output) = self.runCliCapture(
-        args: ["agent", "cleanup", "--all-done", "--force", "--json"],
-        timeoutSeconds: 60.0,
-        extraEnv: ["GSB_HUMAN_OVERRIDE": "1"]
-      )
-      var ok = (code == 0)
-      var msg = ""
-      if let obj = self.parseJsonObject(output) {
-        ok = ok && ((obj["ok"] as? Bool) ?? false)
-        let cleaned = (obj["cleaned_count"] as? Int) ?? 0
-        let skipped = (obj["skipped_count"] as? Int) ?? 0
-        if ok {
-          msg = skipped > 0
-            ? "已清理 \(cleaned) 项，保留 \(skipped) 项人工接管会话"
-            : "已清理 \(cleaned) 项已完成会话"
-        } else {
-          msg = (obj["error"] as? String) ?? "批量清理存在失败项"
-        }
-      }
-      if !ok && msg.isEmpty {
-        msg = output.split(separator: "\n").last.map(String.init) ?? "批量清理失败 (rc=\(code))"
-      }
-      DispatchQueue.main.async {
-        completion(ok, msg)
-      }
-    }
+  func openSubagentTasksDirectoryFromPanel() {
+    let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gsb/tasks")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    NSWorkspace.shared.open(dir)
   }
 }

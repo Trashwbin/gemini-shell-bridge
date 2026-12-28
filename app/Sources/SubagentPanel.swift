@@ -20,22 +20,10 @@ struct SubagentConfigInfo {
   let defaultTimeoutMin: Int
 }
 
-struct SubagentTaskItem {
-  let taskId: String
-  let role: String
-  let title: String
-  let status: String
-  let outcome: String
-  let cleanupPolicy: String
-  let humanAdopted: Bool
-  let elapsedSeconds: Double
-}
-
 struct SubagentSnapshot {
   let harnesses: [SubagentHarnessInfo]
   let universalSnippet: String
   let config: SubagentConfigInfo
-  let tasks: [SubagentTaskItem]
 }
 
 // MARK: - Flipped Clip View (Matches McpPreregisterTabView)
@@ -49,6 +37,7 @@ private final class FlippedClipView: NSClipView {
 final class SubagentTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
+  private let onOpenSessionManager: () -> Void
 
   // Card 1: External AI Harnesses (shows top 3 registered/common + bottom arrow to expand/collapse)
   private let harnessSummaryLabel = NSTextField(labelWithString: "检测中…")
@@ -67,13 +56,6 @@ final class SubagentTabView: NSView {
   private var cleanupPopup: NSPopUpButton!
   private var autoGcSwitch: NSSwitch!
   private var idlePopup: NSPopUpButton!
-
-  // Card 3: Task Ledger (internal transparent scroll view, no outer scroll wrapper)
-  private let taskCountLabel = NSTextField(labelWithString: "0 项")
-  private var cleanupDoneBtn: NSButton!
-  private let taskScroll = NSScrollView()
-  private let taskClip = FlippedClipView()
-  private let taskListStack = NSStackView()
 
   private var snapshot: SubagentSnapshot?
   private var isWorking = false
@@ -95,9 +77,14 @@ final class SubagentTabView: NSView {
     ("600 秒（10 分钟）", 600),
   ]
 
-  init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
+  init(
+    bridge: PreferencesPanelBridge,
+    onBanner: @escaping (PanelBannerMessage) -> Void,
+    onOpenSessionManager: @escaping () -> Void
+  ) {
     self.bridge = bridge
     self.onBanner = onBanner
+    self.onOpenSessionManager = onOpenSessionManager
     super.init(frame: .zero)
     buildUI()
   }
@@ -228,8 +215,6 @@ final class SubagentTabView: NSView {
       content: harnessStack,
       padding: NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
     )
-    harnessCard.setContentHuggingPriority(.required, for: .vertical)
-    harnessCard.setContentCompressionResistancePriority(.required, for: .vertical)
 
     // --- Card 2: Cleanup & Anti-Disturbance ---
     let cfgTitle = NSTextField(labelWithString: "后台回收与防打扰")
@@ -287,78 +272,54 @@ final class SubagentTabView: NSView {
       v.widthAnchor.constraint(equalTo: cfgStack.widthAnchor).isActive = true
     }
     let cfgCard = makeGlassCard(content: cfgStack)
-    cfgCard.setContentHuggingPriority(.required, for: .vertical)
-    cfgCard.setContentCompressionResistancePriority(.required, for: .vertical)
 
-    // --- Card 3: Task Ledger (flex height with internal transparent scroll view) ---
-    let ledgerTitle = NSTextField(labelWithString: "子代理任务台账")
-    ledgerTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-    taskCountLabel.font = NSFont.systemFont(ofSize: 11.5)
-    taskCountLabel.textColor = .secondaryLabelColor
+    // --- Footer Row (Matches GeneralTabView & RemoteMcpTabView) ---
+    let footerLabel = NSTextField(labelWithString: "子代理会话可在「会话管理」中筛选查看与清理")
+    footerLabel.font = NSFont.systemFont(ofSize: 11)
+    footerLabel.textColor = .secondaryLabelColor
+    footerLabel.lineBreakMode = .byTruncatingTail
+    footerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    cleanupDoneBtn = NSButton(title: "清空已结束", target: self, action: #selector(onCleanupDone))
-    cleanupDoneBtn.bezelStyle = .rounded
-    cleanupDoneBtn.controlSize = .small
-    cleanupDoneBtn.toolTip = "批量删除台账中已结束的子代理 Gemini 会话（保留本地 result.md，跳过运行中与人工接管任务）"
-    cleanupDoneBtn.isHidden = true
+    let tasksDirBtn = NSButton(title: "任务日志", target: self, action: #selector(onOpenTasksDirectory))
+    tasksDirBtn.bezelStyle = .rounded
+    tasksDirBtn.controlSize = .small
+    tasksDirBtn.toolTip = "在访达中打开 ~/.gsb/tasks 任务结果目录"
 
-    let ledgerHeader = NSStackView(views: [ledgerTitle, taskCountLabel, makeSpacer(), cleanupDoneBtn])
-    ledgerHeader.orientation = .horizontal
-    ledgerHeader.alignment = .centerY
-    ledgerHeader.spacing = 8
-    ledgerHeader.setContentHuggingPriority(.required, for: .vertical)
-    ledgerHeader.translatesAutoresizingMaskIntoConstraints = false
+    let openSessionsBtn = NSButton(title: "前往会话管理", target: self, action: #selector(onOpenSessions))
+    openSessionsBtn.bezelStyle = .rounded
+    openSessionsBtn.controlSize = .small
+    openSessionsBtn.toolTip = "跳转到「会话管理」并自动筛选 GSB 子任务"
 
-    let ledgerSep = makeSeparator()
-    ledgerSep.setContentHuggingPriority(.required, for: .vertical)
+    let footerRow = NSStackView(views: [footerLabel, makeSpacer(), tasksDirBtn, openSessionsBtn])
+    footerRow.orientation = .horizontal
+    footerRow.alignment = .centerY
+    footerRow.spacing = 8
+    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
 
-    configureInternalScroll(taskScroll, clip: taskClip, docStack: taskListStack)
-    taskScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
-    taskScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    let vSpacer = NSView()
+    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    for fixed in [harnessCard, cfgCard, footerRow] {
+      fixed.setContentHuggingPriority(.required, for: .vertical)
+    }
 
-    let ledgerContent = NSView()
-    ledgerContent.translatesAutoresizingMaskIntoConstraints = false
-    ledgerContent.addSubview(ledgerHeader)
-    ledgerContent.addSubview(ledgerSep)
-    ledgerContent.addSubview(taskScroll)
+    let mainStack = NSStackView(views: [harnessCard, cfgCard, vSpacer, footerRow])
+    mainStack.orientation = .vertical
+    mainStack.distribution = .fill
+    mainStack.alignment = .leading
+    mainStack.spacing = 12
+    mainStack.translatesAutoresizingMaskIntoConstraints = false
+
+    addSubview(mainStack)
     NSLayoutConstraint.activate([
-      ledgerHeader.topAnchor.constraint(equalTo: ledgerContent.topAnchor),
-      ledgerHeader.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
-      ledgerHeader.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
+      mainStack.topAnchor.constraint(equalTo: topAnchor),
+      mainStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      mainStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      mainStack.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-      ledgerSep.topAnchor.constraint(equalTo: ledgerHeader.bottomAnchor, constant: 8),
-      ledgerSep.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
-      ledgerSep.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
-
-      taskScroll.topAnchor.constraint(equalTo: ledgerSep.bottomAnchor, constant: 8),
-      taskScroll.leadingAnchor.constraint(equalTo: ledgerContent.leadingAnchor),
-      taskScroll.trailingAnchor.constraint(equalTo: ledgerContent.trailingAnchor),
-      taskScroll.bottomAnchor.constraint(equalTo: ledgerContent.bottomAnchor),
-      taskScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
-    ])
-
-    let ledgerCard = makeGlassCard(content: ledgerContent)
-    ledgerCard.setContentHuggingPriority(.defaultLow, for: .vertical)
-    ledgerCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
-    // Place cards directly in self (no outer NSScrollView wrapper -> zero shadow clipping or tinted scroll box).
-    addSubview(harnessCard)
-    addSubview(cfgCard)
-    addSubview(ledgerCard)
-
-    NSLayoutConstraint.activate([
-      harnessCard.topAnchor.constraint(equalTo: topAnchor),
-      harnessCard.leadingAnchor.constraint(equalTo: leadingAnchor),
-      harnessCard.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-      cfgCard.topAnchor.constraint(equalTo: harnessCard.bottomAnchor, constant: 12),
-      cfgCard.leadingAnchor.constraint(equalTo: leadingAnchor),
-      cfgCard.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-      ledgerCard.topAnchor.constraint(equalTo: cfgCard.bottomAnchor, constant: 12),
-      ledgerCard.leadingAnchor.constraint(equalTo: leadingAnchor),
-      ledgerCard.trailingAnchor.constraint(equalTo: trailingAnchor),
-      ledgerCard.bottomAnchor.constraint(equalTo: bottomAnchor),
+      harnessCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
     ])
 
     renderPlaceholder()
@@ -382,12 +343,6 @@ final class SubagentTabView: NSView {
     harnessScrollHeightConstraint.constant = 22
     expandArrowSep.isHidden = true
     expandArrowBtn.isHidden = true
-
-    clearStack(taskListStack)
-    let tLoading = NSTextField(labelWithString: "正在加载任务台账…")
-    tLoading.font = NSFont.systemFont(ofSize: 12)
-    tLoading.textColor = .secondaryLabelColor
-    taskListStack.addArrangedSubview(tLoading)
   }
 
   private func clearStack(_ stack: NSStackView) {
@@ -429,39 +384,12 @@ final class SubagentTabView: NSView {
       let detectedUnregistered = detected.contains { !$0.registered }
       installAllBtn.isHidden = !detectedUnregistered
       installAllBtn.isEnabled = !isWorking && detectedUnregistered
-
-      let hasCleanable = snap.tasks.contains { $0.status != "running" && $0.status != "dispatching" && !$0.humanAdopted }
-      cleanupDoneBtn.isHidden = !hasCleanable
-      cleanupDoneBtn.isEnabled = !isWorking && hasCleanable
     } else {
       installAllBtn.isHidden = true
-      cleanupDoneBtn.isHidden = true
     }
     cleanupPopup.isEnabled = !isWorking && hasSnap
     autoGcSwitch.isEnabled = !isWorking && hasSnap
     idlePopup.isEnabled = !isWorking && hasSnap
-  }
-
-  private func localizedStatus(_ status: String) -> String {
-    switch status {
-    case "running": return "运行中"
-    case "dispatching": return "派发中"
-    case "completed": return "已完成"
-    case "failed": return "失败"
-    case "timed_out": return "已超时"
-    case "cancelled": return "已取消"
-    case "cleaned": return "已清理"
-    default: return status
-    }
-  }
-
-  private func localizedCleanupPolicy(_ policy: String) -> String {
-    if policy == "after_done" { return "完成后清理" }
-    if policy == "keep" { return "永久保留" }
-    if policy.hasPrefix("ttl:") {
-      return "保留 \(policy.dropFirst(4))"
-    }
-    return policy
   }
 
   private func renderSnapshot(_ snap: SubagentSnapshot) {
@@ -498,9 +426,9 @@ final class SubagentTabView: NSView {
         row.widthAnchor.constraint(equalTo: harnessListStack.widthAnchor).isActive = true
       }
 
-      // Compute tight row height (each row ~22pt + 15pt separator/spacing); cap expanded height at 176pt so Card 2 & 3 stay visible.
+      // Compute tight row height (each row ~22pt + 15pt separator/spacing); cap expanded height at 220pt so Card 2 & footer stay visible.
       let naturalHeight = CGFloat(visibleItems.count) * 22.0 + CGFloat(max(0, visibleItems.count - 1)) * 15.0
-      harnessScrollHeightConstraint.constant = min(naturalHeight, isHarnessesExpanded ? 176.0 : naturalHeight)
+      harnessScrollHeightConstraint.constant = min(naturalHeight, isHarnessesExpanded ? 220.0 : naturalHeight)
 
       expandArrowSep.isHidden = !canCollapse
       expandArrowBtn.isHidden = !canCollapse
@@ -526,27 +454,6 @@ final class SubagentTabView: NSView {
       idlePopup.selectItem(at: closestIdx)
     }
     isSyncingControls = false
-
-    // 3. Task ledger
-    clearStack(taskListStack)
-    taskCountLabel.stringValue = "\(snap.tasks.count) 项"
-    if snap.tasks.isEmpty {
-      let empty = NSTextField(labelWithString: "当前没有待处理的子代理任务")
-      empty.font = NSFont.systemFont(ofSize: 12)
-      empty.textColor = .secondaryLabelColor
-      taskListStack.addArrangedSubview(empty)
-    } else {
-      for (idx, task) in snap.tasks.prefix(20).enumerated() {
-        if idx > 0 {
-          let sep = makeSeparator()
-          taskListStack.addArrangedSubview(sep)
-          sep.widthAnchor.constraint(equalTo: taskListStack.widthAnchor).isActive = true
-        }
-        let row = makeTaskRow(task)
-        taskListStack.addArrangedSubview(row)
-        row.widthAnchor.constraint(equalTo: taskListStack.widthAnchor).isActive = true
-      }
-    }
   }
 
   private func makeHarnessRow(_ h: SubagentHarnessInfo) -> NSStackView {
@@ -582,62 +489,6 @@ final class SubagentTabView: NSView {
     btn.isEnabled = !isWorking
 
     let row = NSStackView(views: [dot, nameLbl, makeSpacer(), statusLbl, btn])
-    row.orientation = .horizontal
-    row.alignment = .centerY
-    row.spacing = 8
-    row.translatesAutoresizingMaskIntoConstraints = false
-    return row
-  }
-
-  private func makeTaskRow(_ task: SubagentTaskItem) -> NSStackView {
-    let dotColor: NSColor
-    switch task.status {
-    case "running", "dispatching":
-      dotColor = .controlAccentColor
-    case "completed":
-      dotColor = .systemGreen
-    case "failed", "timed_out":
-      dotColor = .systemRed
-    default:
-      dotColor = .tertiaryLabelColor
-    }
-    let dot = makeDot(dotColor)
-
-    let baseTitle = !task.role.isEmpty ? task.role : (!task.title.isEmpty ? task.title : task.taskId)
-    let adoptedTag = task.humanAdopted ? " · 人工接管" : ""
-    let titleLbl = NSTextField(labelWithString: "\(baseTitle)\(adoptedTag)")
-    titleLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-    titleLbl.lineBreakMode = .byTruncatingTail
-
-    let elapsedStr = task.elapsedSeconds >= 60
-      ? "\(Int(task.elapsedSeconds / 60))m\(Int(task.elapsedSeconds.truncatingRemainder(dividingBy: 60)))s"
-      : "\(Int(task.elapsedSeconds))s"
-    let subLbl = NSTextField(
-      labelWithString: "\(localizedStatus(task.status)) · \(elapsedStr) · \(localizedCleanupPolicy(task.cleanupPolicy))"
-    )
-    subLbl.font = NSFont.systemFont(ofSize: 11)
-    subLbl.textColor = .secondaryLabelColor
-    subLbl.lineBreakMode = .byTruncatingTail
-    subLbl.toolTip = task.taskId
-
-    let textStack = NSStackView(views: [titleLbl, subLbl])
-    textStack.orientation = .vertical
-    textStack.alignment = .leading
-    textStack.spacing = 2
-    textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-    let cleanBtn = NSButton(
-      title: "立即清理",
-      target: self,
-      action: #selector(onForceCloseTask(_:))
-    )
-    cleanBtn.bezelStyle = .rounded
-    cleanBtn.controlSize = .small
-    cleanBtn.toolTip = "立即从 Gemini 侧边栏删除该子代理会话（保留本地 result.md）"
-    cleanBtn.identifier = NSUserInterfaceItemIdentifier(task.taskId)
-    cleanBtn.isEnabled = !isWorking
-
-    let row = NSStackView(views: [dot, textStack, makeSpacer(), cleanBtn])
     row.orientation = .horizontal
     row.alignment = .centerY
     row.spacing = 8
@@ -763,37 +614,11 @@ final class SubagentTabView: NSView {
     }
   }
 
-  @objc private func onForceCloseTask(_ sender: NSButton) {
-    guard !isWorking, let bridge = bridge, let taskId = sender.identifier?.rawValue, !taskId.isEmpty else { return }
-    isWorking = true
-    updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: "正在清理任务 \(taskId)…"))
-    bridge.forceCloseSubagentFromPanel(taskId: taskId) { [weak self] ok, msg in
-      guard let self = self else { return }
-      self.isWorking = false
-      if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: "已清理任务 \(taskId)", autoDismissSeconds: 3.5))
-      } else {
-        self.onBanner(PanelBannerMessage(level: .error, text: msg))
-      }
-      self.fetchSnapshot()
-    }
+  @objc private func onOpenTasksDirectory() {
+    bridge?.openSubagentTasksDirectoryFromPanel()
   }
 
-  @objc private func onCleanupDone() {
-    guard !isWorking, let bridge = bridge else { return }
-    isWorking = true
-    updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: "正在批量清理已结束的子代理会话…"))
-    bridge.cleanupDoneSubagentsFromPanel { [weak self] ok, msg in
-      guard let self = self else { return }
-      self.isWorking = false
-      if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: msg, autoDismissSeconds: 4.0))
-      } else {
-        self.onBanner(PanelBannerMessage(level: .error, text: msg))
-      }
-      self.fetchSnapshot()
-    }
+  @objc private func onOpenSessions() {
+    onOpenSessionManager()
   }
 }
