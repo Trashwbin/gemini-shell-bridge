@@ -22,9 +22,22 @@ Built on **Gemini Mac App's Task Mode**, freeing local MCP servers from macOS Se
 - **Required for Full-Access Mode / Desktop Automation**: enable the auto-registered `GeminiShellBridge.app` in **System Settings → Privacy & Security → Accessibility** (`helper` and `approver` share this bundle identity, enabling both auto-approval and desktop tools like `cua-driver`)
 - **Optional for Remote MCP**: install `cloudflared` (`brew install cloudflared`), or pass `--no-tunnel` behind your own reverse proxy
 
-## Usage
+## Installation
 
-For a first-time install from source, run `./bin/gsb install`, which automatically links the global `gsb` CLI into `~/.local/bin/gsb` (or use `gsb install-cli` / the standalone `GeminiShellBridge.app` menu bar or Preferences panel):
+### Option 1: Download DMG (Recommended)
+
+1. Download the latest `GeminiShellBridge-<version>-arm64.dmg` from [GitHub Releases](https://github.com/Trashwbin/gemini-shell-bridge/releases/latest), open it, and drag `GeminiShellBridge.app` into **Applications**.
+2. Release builds are currently ad-hoc signed (not notarized by Apple). If macOS Gatekeeper warns that the app is damaged or from an unverified developer on first launch, clear the quarantine attribute once and relaunch:
+   ```sh
+   xattr -cr /Applications/GeminiShellBridge.app
+   ```
+3. Launch the app and use the **General** tab in the menu bar Preferences panel to grant **Accessibility** / **Full Disk Access** as needed and install the global `gsb` CLI symlink into `~/.local/bin/gsb` (no git checkout required).
+
+### Option 2: Install from Source
+
+Clone this repository and run `./bin/gsb install` to assemble and sign `GeminiShellBridge.app`, install background services, and symlink the global `gsb` CLI to `~/.local/bin/gsb`. To build a distributable `.dmg` locally under `dist/`, run `./app/package-dmg.sh` (supports `--zip`, `--sign`, and `--notarize`).
+
+## Usage
 
 ```sh
 ./bin/gsb install [--full-disk-access]        # First-time source install: assemble & sign GeminiShellBridge.app, install services & global gsb CLI

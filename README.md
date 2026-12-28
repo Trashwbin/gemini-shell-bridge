@@ -22,9 +22,22 @@
 - **完全访问模式 / 桌面控制需要**：在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用自动注册的 `GeminiShellBridge.app`（`helper` 与 `approver` 共用此 App 身份，启用后桌面控制工具如 `cua-driver` 与自动审批均可使用）
 - **远程 MCP 模式需要（可选）**：安装 `cloudflared`（`brew install cloudflared`），或配合 `--no-tunnel` 使用自备反向代理
 
-## 使用
+## 安装
 
-首次从源码安装时运行 `./bin/gsb install`，会自动安装全局 `gsb` CLI 软链到 `~/.local/bin/gsb`（若独立运行 `GeminiShellBridge.app`，也可通过菜单栏 / 偏好面板或 `gsb install-cli` 一键安装）：
+### 方式一：下载 DMG 安装（推荐）
+
+1. 前往 [GitHub Releases](https://github.com/Trashwbin/gemini-shell-bridge/releases/latest) 下载最新的 `GeminiShellBridge-<version>-arm64.dmg`，双击打开并将 `GeminiShellBridge.app` 拖入 **Applications（应用程序）**。
+2. 当前 Release 使用 ad-hoc 签名（暂未经过 Apple 公证），首次打开若遇到 macOS 提示「已损坏」或「无法验证开发者」，在终端执行一次以下命令移除下载隔离属性后再打开：
+   ```sh
+   xattr -cr /Applications/GeminiShellBridge.app
+   ```
+3. 启动应用后，在顶部菜单栏偏好面板的「通用」页即可按需授权**辅助功能**与**完全磁盘访问**，并一键安装全局 `gsb` CLI 到 `~/.local/bin/gsb`（无需克隆本仓库）。
+
+### 方式二：从源码安装
+
+克隆本仓库后运行 `./bin/gsb install`，会自动组装并签名 `GeminiShellBridge.app`、安装后台服务并软链全局 `gsb` CLI 到 `~/.local/bin/gsb`；如需本地打包可分发的 `.dmg`（输出到 `dist/`），运行 `./app/package-dmg.sh`（支持 `--zip`、`--sign`、`--notarize`）。
+
+## 使用
 
 ```sh
 ./bin/gsb install [--full-disk-access]        # 首次从源码安装：组装并签名 GeminiShellBridge.app，安装后台服务与全局 gsb CLI
