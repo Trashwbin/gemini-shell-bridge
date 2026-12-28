@@ -381,7 +381,7 @@ def require_full_disk_access(
         print("error: --full-disk-access requires macOS Full Disk Access permission.", file=sys.stderr)
     else:
         print("full disk : not granted (recommended for Desktop/Documents/Mail)")
-    dismiss_hint = "close card or click 取消 to cancel" if required else "close card or click 跳过 to skip"
+    dismiss_hint = "close card or click Cancel to cancel" if required else "close card or click Skip to skip"
     print(
         f"  drag GeminiShellBridge.app from the floating card into 'Full Disk Access' "
         f"(auto-detecting every 2s; {dismiss_hint})...",
@@ -1278,7 +1278,7 @@ def _maybe_sync_remote_after_start(state: dict | None, args: argparse.Namespace)
             print("sync      : skipped (Gemini Mac App not running; open Gemini and run 'gsb remote sync')")
             return
         try:
-            ans = input("是否自动同步到 Gemini（删旧并填入新链接，同步至网页版，约需 10-15 秒）? [y/N]: ")
+            ans = input("Auto-sync to Gemini (replaces stale entry and syncs to Web, ~10-15s)? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
             print("")
             print("sync      : skipped (run 'gsb remote sync' anytime)")
