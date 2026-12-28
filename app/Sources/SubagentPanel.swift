@@ -41,6 +41,7 @@ final class SubagentTabView: NSView {
   // Card 1: External AI Harnesses (shows top 3 registered/common + bottom arrow to expand/collapse)
   private let harnessSummaryLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var installAllBtn: NSButton!
+  private var skillMenuBtn: NSButton!
   private var copySnippetBtn: NSButton!
   private let harnessScroll = NSScrollView()
   private let harnessClip = FlippedClipView()
@@ -163,6 +164,11 @@ final class SubagentTabView: NSView {
     installAllBtn.controlSize = .small
     installAllBtn.isHidden = true
 
+    skillMenuBtn = NSButton(title: L10n.t("subagent.harnesses.skill"), target: self, action: #selector(onShowSkillMenu(_:)))
+    skillMenuBtn.bezelStyle = .rounded
+    skillMenuBtn.controlSize = .small
+    skillMenuBtn.toolTip = L10n.t("subagent.harnesses.skill_tooltip")
+
     copySnippetBtn = NSButton(title: L10n.t("subagent.harnesses.copy_snippet"), target: self, action: #selector(onCopySnippet))
     copySnippetBtn.bezelStyle = .rounded
     copySnippetBtn.controlSize = .small
@@ -173,6 +179,7 @@ final class SubagentTabView: NSView {
       harnessSummaryLabel,
       makeSpacer(),
       installAllBtn,
+      skillMenuBtn,
       copySnippetBtn,
     ])
     harnessHeader.orientation = .horizontal
@@ -491,6 +498,70 @@ final class SubagentTabView: NSView {
     if isHarnessesExpanded && !isWorking {
       fetchSnapshot()
     }
+  }
+
+  private func resolveSkillFileURL() -> URL? {
+    let fm = FileManager.default
+    var candidates: [URL] = []
+    if let res = Bundle.main.resourceURL {
+      candidates.append(res.appendingPathComponent("runtime/skills/gsb-agent/SKILL.md"))
+    }
+    candidates.append(
+      Bundle.main.bundleURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("skills/gsb-agent/SKILL.md")
+    )
+    candidates.append(
+      fm.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills/gsb-agent/SKILL.md")
+    )
+    return candidates.first { fm.fileExists(atPath: $0.path) }
+  }
+
+  @objc private func onShowSkillMenu(_ sender: NSButton) {
+    let menu = NSMenu()
+    let copyItem = NSMenuItem(title: L10n.t("subagent.skill.copy"), action: #selector(onCopySkillContent), keyEquivalent: "")
+    copyItem.target = self
+    menu.addItem(copyItem)
+
+    let openItem = NSMenuItem(title: L10n.t("subagent.skill.open"), action: #selector(onOpenSkillFile), keyEquivalent: "")
+    openItem.target = self
+    menu.addItem(openItem)
+
+    let revealItem = NSMenuItem(title: L10n.t("subagent.skill.reveal"), action: #selector(onRevealSkillFolder), keyEquivalent: "")
+    revealItem.target = self
+    menu.addItem(revealItem)
+
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+  }
+
+  @objc private func onCopySkillContent() {
+    guard let url = resolveSkillFileURL(),
+          let text = try? String(contentsOf: url, encoding: .utf8),
+          !text.isEmpty else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("subagent.banner.skill_copied"), autoDismissSeconds: 4.0))
+  }
+
+  @objc private func onOpenSkillFile() {
+    guard let url = resolveSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.open(url)
+  }
+
+  @objc private func onRevealSkillFolder() {
+    guard let url = resolveSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("subagent.banner.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.activateFileViewerSelecting([url])
   }
 
   @objc private func onCopySnippet() {
