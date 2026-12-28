@@ -21,6 +21,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
+  private var fdaWatchDeadline: Date?
+  private var lastFdaHelperKickstartAt: Date = .distantPast
 
   private let contextMenu = NSMenu()
   private let headerItem = NSMenuItem(title: "Gemini Shell Bridge", action: nil, keyEquivalent: "")
@@ -107,6 +109,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     self.geminiAppState = AXSupport.checkGeminiAppState()
     self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     super.init()
+    rotateApproverLogIfNeeded()
     self.sleepController = SleepAssertionController(dataDir: dataDirURL())
     TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
@@ -208,6 +211,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.sleepController.evaluateAsync(remoteRunning: self.remoteState != nil) { [weak self] in
           self?.refreshUI()
         }
+      }
+      if self.sleepEvalTickCounter % 300 == 0 {
+        self.rotateApproverLogIfNeeded()
       }
     }
 
@@ -910,12 +916,86 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   private func requestFullDiskAccessPermission() {
     fputs("[\(ts())] [menu] launching Full Disk Access drag-card prompt\n", stderr)
-    DispatchQueue.global(qos: .userInitiated).async {
+    fdaWatchDeadline = Date().addingTimeInterval(180)
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let proc = Process()
       proc.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
       proc.arguments = ["fda-prompt"]
+      proc.terminationHandler = { _ in
+        DispatchQueue.main.async { [weak self] in
+          self?.preferencesPanel?.refreshAll(refreshAsync: true)
+        }
+      }
       try? proc.run()
     }
+  }
+
+  private static func currentProcessHasFullDiskAccess() -> Bool {
+    let probes = [
+      NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db",
+      "/Library/Application Support/com.apple.TCC/TCC.db",
+    ]
+    for path in probes {
+      let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+      if fd >= 0 {
+        var byte: UInt8 = 0
+        let n = Darwin.read(fd, &byte, 1)
+        Darwin.close(fd)
+        if n >= 0 { return true }
+      }
+    }
+    return false
+  }
+
+  private func kickstartHelperLaunchAgent() -> Bool {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    proc.arguments = ["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      return proc.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
+
+  private func rotateApproverLogIfNeeded(maxBytes: Int64 = 5 * 1024 * 1024, backupCount: Int = 3) {
+    let logPath = logDirURL().appendingPathComponent("approver.log").path
+    var errStat = Darwin.stat()
+    var fileStat = Darwin.stat()
+    guard Darwin.fstat(STDERR_FILENO, &errStat) == 0,
+          Darwin.lstat(logPath, &fileStat) == 0,
+          errStat.st_dev == fileStat.st_dev,
+          errStat.st_ino == fileStat.st_ino,
+          Int64(errStat.st_size) >= maxBytes else {
+      return
+    }
+    let fm = FileManager.default
+    for i in stride(from: backupCount - 1, through: 1, by: -1) {
+      let src = "\(logPath).\(i)"
+      let dst = "\(logPath).\(i + 1)"
+      if fm.fileExists(atPath: src) {
+        _ = Darwin.rename(src, dst)
+      }
+    }
+    let firstBackup = "\(logPath).1"
+    guard Darwin.rename(logPath, firstBackup) == 0 else { return }
+    let newFd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+    guard newFd >= 0 else { return }
+    var outStat = Darwin.stat()
+    let stdoutSameFile = (Darwin.fstat(STDOUT_FILENO, &outStat) == 0)
+      && outStat.st_dev == errStat.st_dev
+      && outStat.st_ino == errStat.st_ino
+    _ = Darwin.dup2(newFd, STDERR_FILENO)
+    if stdoutSameFile {
+      _ = Darwin.dup2(newFd, STDOUT_FILENO)
+    }
+    Darwin.close(newFd)
+    setbuf(stderr, nil)
+    fputs("[\(ts())] [log] rotated approver.log (prev_size=\(errStat.st_size) bytes)\n", stderr)
   }
 
   @objc private func togglePrefill() {
@@ -1109,36 +1189,85 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func parseGeneralStatusJson(_ output: String) -> PreferencesGeneralAsyncStatus {
+    var helperRunning = false
+    var fda: Bool? = nil
+    var cliInstalled = false
+    var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
+    if let data = output.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      helperRunning = (obj["helper_running"] as? Bool) ?? false
+      if let f = obj["full_disk_access"] as? Bool {
+        fda = f
+      }
+      if let cliObj = obj["cli_link"] as? [String: Any] {
+        cliInstalled = (cliObj["installed"] as? Bool) ?? false
+        if let p = cliObj["path"] as? String, !p.isEmpty {
+          cliPath = p
+        }
+      }
+    }
+    return PreferencesGeneralAsyncStatus(
+      helperRunning: helperRunning,
+      fullDiskAccess: fda,
+      cliInstalled: cliInstalled,
+      cliPath: cliPath
+    )
+  }
+
   func fetchGeneralAsyncStatus(completion: @escaping (PreferencesGeneralAsyncStatus) -> Void) {
+    let now = Date()
+    let watchingFda: Bool
+    if let deadline = fdaWatchDeadline {
+      if now <= deadline {
+        watchingFda = true
+      } else {
+        fdaWatchDeadline = nil
+        watchingFda = false
+      }
+    } else {
+      watchingFda = false
+    }
+    let canKickstartHelper = now.timeIntervalSince(lastFdaHelperKickstartAt) >= 12.0
+
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
-      var helperRunning = false
-      var fda: Bool? = nil
-      var cliInstalled = false
-      var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
+      var result = (code == 0)
+        ? self.parseGeneralStatusJson(output)
+        : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
+      var fdaBecameGranted = false
 
-      if code == 0,
-         let data = output.data(using: .utf8),
-         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        helperRunning = (obj["helper_running"] as? Bool) ?? false
-        if let f = obj["full_disk_access"] as? Bool {
-          fda = f
-        }
-        if let cliObj = obj["cli_link"] as? [String: Any] {
-          cliInstalled = (cliObj["installed"] as? Bool) ?? false
-          if let p = cliObj["path"] as? String, !p.isEmpty {
-            cliPath = p
+      // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
+      // If helper is still running with fda=false while either (a) user just returned from FDA prompt
+      // or (b) this app process itself already has FDA, kickstart helper once so it picks up the grant.
+      if result.helperRunning && result.fullDiskAccess == false && canKickstartHelper {
+        let shouldRefreshHelper = watchingFda || Self.currentProcessHasFullDiskAccess()
+        if shouldRefreshHelper {
+          DispatchQueue.main.async { [weak self] in
+            self?.lastFdaHelperKickstartAt = Date()
+          }
+          fputs("[\(ts())] [fda] helper reports fda=false; kickstarting helper to pick up TCC grant (watching=\(watchingFda))\n", stderr)
+          if self.kickstartHelperLaunchAgent() {
+            Thread.sleep(forTimeInterval: 0.85)
+            let (rc2, out2) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+            if rc2 == 0 {
+              result = self.parseGeneralStatusJson(out2)
+              if result.fullDiskAccess == true {
+                fdaBecameGranted = true
+              }
+            }
           }
         }
       }
-      let result = PreferencesGeneralAsyncStatus(
-        helperRunning: helperRunning,
-        fullDiskAccess: fda,
-        cliInstalled: cliInstalled,
-        cliPath: cliPath
-      )
-      DispatchQueue.main.async {
+
+      DispatchQueue.main.async { [weak self] in
+        if result.fullDiskAccess == true {
+          self?.fdaWatchDeadline = nil
+          if fdaBecameGranted {
+            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: "完全磁盘访问权限已生效", autoDismissSeconds: 3.5))
+          }
+        }
         completion(result)
       }
     }

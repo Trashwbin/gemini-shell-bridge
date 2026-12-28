@@ -1658,13 +1658,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       }
     )
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
-    subagentTab = SubagentTabView(
-      bridge: bridge,
-      onBanner: bannerCallback,
-      onOpenSessionManager: { [weak self] in
-        self?.openSessionsForSubagents()
-      }
-    )
+    subagentTab = SubagentTabView(bridge: bridge, onBanner: bannerCallback)
 
     for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!, subagentTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
@@ -1714,8 +1708,4 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     refreshAll(refreshAsync: refreshAsync)
   }
 
-  private func openSessionsForSubagents() {
-    sessionTab.selectGsbSubagentFilter()
-    selectTab(.sessions, animated: true, refreshAsync: false)
-  }
 }

@@ -37,7 +37,6 @@ private final class FlippedClipView: NSClipView {
 final class SubagentTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
-  private let onOpenSessionManager: () -> Void
 
   // Card 1: External AI Harnesses (shows top 3 registered/common + bottom arrow to expand/collapse)
   private let harnessSummaryLabel = NSTextField(labelWithString: "检测中…")
@@ -80,12 +79,10 @@ final class SubagentTabView: NSView {
 
   init(
     bridge: PreferencesPanelBridge,
-    onBanner: @escaping (PanelBannerMessage) -> Void,
-    onOpenSessionManager: @escaping () -> Void
+    onBanner: @escaping (PanelBannerMessage) -> Void
   ) {
     self.bridge = bridge
     self.onBanner = onBanner
-    self.onOpenSessionManager = onOpenSessionManager
     super.init(frame: .zero)
     buildUI()
   }
@@ -274,31 +271,14 @@ final class SubagentTabView: NSView {
     }
     let cfgCard = makeGlassCard(content: cfgStack)
 
-    // --- Footer Row (Matches GeneralTabView: right-aligned quick actions, no redundant hint text) ---
-    let tasksDirBtn = NSButton(title: "任务日志", target: self, action: #selector(onOpenTasksDirectory))
-    tasksDirBtn.bezelStyle = .rounded
-    tasksDirBtn.controlSize = .small
-    tasksDirBtn.toolTip = "在访达中打开 ~/.gsb/tasks 任务结果目录"
-
-    let openSessionsBtn = NSButton(title: "前往会话管理", target: self, action: #selector(onOpenSessions))
-    openSessionsBtn.bezelStyle = .rounded
-    openSessionsBtn.controlSize = .small
-    openSessionsBtn.toolTip = "跳转到「会话管理」并自动筛选 GSB 子任务"
-
-    let footerRow = NSStackView(views: [makeSpacer(), tasksDirBtn, openSessionsBtn])
-    footerRow.orientation = .horizontal
-    footerRow.alignment = .centerY
-    footerRow.spacing = 8
-    footerRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
-
     let vSpacer = NSView()
     vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
     vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-    for fixed in [harnessCard, cfgCard, footerRow] {
+    for fixed in [harnessCard, cfgCard] {
       fixed.setContentHuggingPriority(.required, for: .vertical)
     }
 
-    let mainStack = NSStackView(views: [harnessCard, cfgCard, vSpacer, footerRow])
+    let mainStack = NSStackView(views: [harnessCard, cfgCard, vSpacer])
     mainStack.orientation = .vertical
     mainStack.distribution = .fill
     mainStack.alignment = .leading
@@ -314,7 +294,6 @@ final class SubagentTabView: NSView {
 
       harnessCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
       cfgCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
     ])
 
     renderPlaceholder()
@@ -611,11 +590,4 @@ final class SubagentTabView: NSView {
     }
   }
 
-  @objc private func onOpenTasksDirectory() {
-    bridge?.openSubagentTasksDirectoryFromPanel()
-  }
-
-  @objc private func onOpenSessions() {
-    onOpenSessionManager()
-  }
 }
