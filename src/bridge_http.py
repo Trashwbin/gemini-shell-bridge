@@ -1037,6 +1037,7 @@ def run_gateway(
 
         origin = runtime.public_origin or f"http://127.0.0.1:{actual_port}"
         mcp_url = f"{origin}/{secret}/mcp"
+        probe_ok = True
         if mode in {"quick", "fixed"} and origin.lower().startswith("https://"):
             probe_timeout = 12.0 if mode == "quick" else 8.0
             probe_ok, probe_ms = wait_for_public_mcp_ready(mcp_url, timeout_sec=probe_timeout)
@@ -1055,6 +1056,7 @@ def run_gateway(
             "port": actual_port,
             "public_origin": origin,
             "mcp_url": mcp_url,
+            "public_probe_ok": probe_ok,
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts)),
             "expires_at": (
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expires_at)) if expires_at else None

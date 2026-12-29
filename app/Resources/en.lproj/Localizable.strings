@@ -46,10 +46,12 @@
 "takeover.bg_sweep" = "Checking pending chats…";
 "takeover.agent_dispatch" = "Dispatching background task…";
 "takeover.agent_gc" = "Cleaning up subagent chats…";
+"takeover.agent_models" = "Scanning available models…";
 "takeover.session_scan" = "Scanning chat list…";
 "takeover.session_delete" = "Deleting chats…";
 "takeover.session_open" = "Opening chat…";
 "takeover.preregister" = "MCP attached";
+"takeover.model_guard" = "Restoring selected model…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — Full Disk Access";
@@ -57,7 +59,11 @@
 "perm.subtitle.fda" = "Drag the icon into the Full Disk Access list on the right";
 "perm.subtitle.ax" = "Drag the icon into the Accessibility list on the right";
 "perm.hint.ax" = "Closes automatically once granted";
-"perm.hint.fda" = "Close this window or return to the panel after granting";
+"perm.hint.fda" = "If an older GeminiShellBridge is listed, select it and click \"-\" first, then drag the new one in";
+"perm.upgrade.ax_version" = "App updated (v%@ → v%@). Stale Accessibility entries were cleared automatically — drag the icon in to re-authorize.";
+"perm.upgrade.ax_sig" = "App signature changed. Stale Accessibility entries were cleared automatically — drag the icon in to re-authorize.";
+"perm.upgrade.fda_version" = "App updated (v%@ → v%@). Select the old GeminiShellBridge on the right, click \"-\" to remove it, then drag the new one in.";
+"perm.upgrade.fda_sig" = "App signature changed. Select the old GeminiShellBridge on the right, click \"-\" to remove it, then drag the new one in.";
 "perm.open_settings" = "Open Settings";
 
 /* Preferences Panel Tabs */
@@ -77,6 +83,8 @@
 "general.not_authorized" = "Not Granted";
 "general.not_checked" = "Unknown";
 "general.auto_approve" = "Auto-approve consent cards";
+"general.model_guard" = "Keep selected model after send";
+"general.model_guard.subtitle" = "Log pre/post-send model and restore if peak-load fallback switches it";
 "general.prevent_sleep" = "Keep Mac awake while active";
 "general.prevent_sleep.off" = "Off · Mac may sleep during background tasks";
 "general.prevent_sleep.active" = "Awake · Active task detected, preventing system sleep (display may dim)";
@@ -87,17 +95,19 @@
 "general.cli_installed" = "Installed · %@";
 "general.cli_not_installed" = "Install to ~/.local/bin/gsb for terminal and AI tools";
 "general.logs" = "Logs";
-"general.stop_assistant" = "Stop Assistant";
-"general.starting_helper" = "Starting local shell service…";
-"general.helper_ready" = "Local shell service is ready";
+"general.stop_assistant" = "Quit Gemini Shell Bridge";
+"general.starting_helper" = "Repairing background service…";
+"general.helper_ready" = "Background service is ready";
+"general.service_unhealthy" = "Background service is not running — local shell commands are paused";
+"general.service_repair" = "Repair";
 "general.installing_cli" = "Installing gsb…";
 "general.removing_cli" = "Removing gsb…";
 "general.cli_installed_ok" = "Installed gsb";
 "general.cli_removed_ok" = "Removed gsb";
-"general.log.audit" = "Audit Log (audit.jsonl)";
-"general.log.approver" = "Assistant Log (approver.log)";
-"general.log.helper" = "Shell Service Log (helper.log)";
-"general.log.remote" = "Remote Terminal Log (remote.log)";
+"general.log.audit" = "Command Audit Log";
+"general.log.approver" = "App Runtime Log";
+"general.log.helper" = "Shell Execution Log";
+"general.log.remote" = "Remote Access Log";
 "general.log.open_dir" = "Open Logs Folder";
 "general.log.open_tasks_dir" = "Open Subagent Tasks Folder";
 
@@ -147,16 +157,17 @@
 "remote.mode.local_http" = "Local HTTP";
 "remote.field.domain" = "Public URL";
 "remote.field.token" = "Token";
-"remote.field.tunnel" = "Tunnel Name";
 "remote.field.port" = "Local Port";
-"remote.placeholder.token" = "Cloudflare Tunnel Token (or leave blank for tunnel name)";
-"remote.placeholder.tunnel" = "Local cloudflared tunnel name (optional)";
+"remote.placeholder.token" = "Paste Token or full 'cloudflared tunnel run --token ...' command";
+"remote.fixed_hint" = "Cloudflare → Networks → Tunnels: copy Token & point Public Hostname to http://127.0.0.1:%@";
 "remote.save_config" = "Save Config";
 "remote.err.port_range" = "Local port must be an integer between 1 and 65535";
-"remote.err.domain_https" = "Public URL must start with https://";
-"remote.err.fixed_auth" = "Fixed domain mode requires a Token or Tunnel Name";
+"remote.err.domain_https" = "Invalid public URL — enter e.g. https://mcp.example.com";
+"remote.err.fixed_token" = "Please paste your Cloudflare Tunnel Token";
+"remote.err.fixed_unreachable" = "Local server started, but %@ is unreachable — check Cloudflare Public Hostname points to http://127.0.0.1:%@";
 "remote.err.save_failed" = "Failed to save config: %@";
 "remote.saved_ok" = "Remote configuration saved";
+"remote.saved_restarting" = "Config saved — reconnecting Remote Terminal…";
 "remote.cf_installing_banner" = "Installing cloudflared via Homebrew…";
 "remote.cf_installed_banner" = "cloudflared installed — you can now start Remote Terminal";
 "remote.cf_cmd_copied" = "Copied command: brew install cloudflared";
@@ -165,6 +176,7 @@
 "remote.sync_ok" = "Synced to Gemini Mac App & Web";
 "remote.sync_failed" = "Sync failed: %@";
 "remote.busy.stopping" = "Stopping Remote Terminal…";
+"remote.busy.restarting" = "Reconnecting Remote Terminal…";
 "remote.busy.starting_fixed" = "Starting Fixed Domain…";
 "remote.busy.starting_quick" = "Starting Quick Tunnel…";
 "remote.busy.rotating" = "Rotating URL…";
@@ -303,14 +315,19 @@
 "subagent.harnesses.install_all" = "Connect All";
 "subagent.harnesses.copy_snippet" = "Copy MCP JSON";
 "subagent.harnesses.copy_tooltip" = "Copy standard stdio MCP JSON snippet for any MCP-compatible client";
-"subagent.harnesses.skill" = "Skill ▾";
+"subagent.harnesses.skill" = "Skill";
 "subagent.harnesses.skill_tooltip" = "Copy SKILL.md content, open it, or reveal the skill folder in Finder";
 "subagent.skill.copy" = "Copy SKILL.md";
 "subagent.skill.open" = "Open SKILL.md";
 "subagent.skill.reveal" = "Reveal Skill Folder in Finder";
 "subagent.banner.skill_copied" = "Copied gsb-agent SKILL.md to clipboard";
 "subagent.banner.skill_missing" = "Could not locate gsb-agent SKILL.md";
-"subagent.cfg.title" = "Background GC & Quiet Hours";
+"subagent.cfg.title" = "Subagent Settings & Cleanup";
+"subagent.cfg.default_model" = "Default model";
+"subagent.cfg.model_follow" = "Follow Gemini's current model";
+"subagent.cfg.scan_models" = "Scan";
+"subagent.cfg.scanning_models" = "Scanning…";
+"subagent.cfg.scan_models_tooltip" = "Scan available Gemini models silently via the menu bar and restore the current model";
 "subagent.cfg.default_cleanup" = "Default cleanup policy";
 "subagent.cfg.auto_gc" = "Auto-clean expired chats in background";
 "subagent.cfg.auto_gc_sub" = "Runs silently only when idle and Gemini is in background";
@@ -336,3 +353,19 @@
 "subagent.banner.gc_on" = "Background auto-cleanup enabled";
 "subagent.banner.gc_off" = "Background auto-cleanup disabled";
 "subagent.banner.idle_updated" = "Idle threshold updated: %ds";
+"subagent.banner.model_updated" = "Default model updated: %@";
+"subagent.banner.models_scanning" = "Scanning available Gemini models…";
+"subagent.banner.models_scanned" = "Found %d available models";
+"subagent.banner.models_scan_failed" = "Model scan failed: %@";
+"subagent.banner.need_ax_scan" = "Accessibility permission required to scan models";
+
+/* Updates */
+"update.menu_check" = "Check for Updates…";
+"update.menu_available" = "Update Available: v%@…";
+"update.btn_check" = "Check for Updates";
+"update.checking" = "Checking for updates…";
+"update.banner.available" = "Version v%@ is available — download and replace the old app";
+"update.action.download" = "Download";
+"update.up_to_date" = "You're up to date (v%@)";
+"update.check_failed" = "Update check failed: %@";
+"update.err.parse" = "Could not parse release info";

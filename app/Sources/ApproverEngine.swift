@@ -32,6 +32,7 @@ final class ApproverEngine {
     let composer: AXUIElement?
     let sendButton: AXUIElement?
     let sendButtonEnabled: Bool
+    let modelSelectorButton: AXUIElement?
     let classification: AttentionPageClassification
   }
 
@@ -110,6 +111,29 @@ final class ApproverEngine {
       stateLock.unlock()
     }
   }
+
+  private var _modelGuardEnabled: Bool
+  var modelGuardEnabled: Bool {
+    get {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return _modelGuardEnabled
+    }
+    set {
+      stateLock.lock()
+      _modelGuardEnabled = newValue
+      stateLock.unlock()
+      sendInterceptor.setModelGuardActive(newValue)
+      if !newValue {
+        cancelModelGuardCheckpoints(reason: "disabled")
+      }
+    }
+  }
+  private var modelGuardGeneration: UInt64 = 0
+  private var modelGuardRestoresForGen: Int = 0
+  private var modelGuardActiveConvId: String? = nil
+  private var modelGuardWorkItems: [DispatchWorkItem] = []
+
   var autoPrefillEnabled: Bool {
     get { preregisterStore.isEnabled }
     set {
@@ -122,12 +146,14 @@ final class ApproverEngine {
   init(
     heartbeat: Heartbeat,
     preregisterStore: McpPreregisterStore = .shared,
-    autoApproveEnabled: Bool = true
+    autoApproveEnabled: Bool = true,
+    modelGuardEnabled: Bool = true
   ) {
     self.heartbeat = heartbeat
     self.preregisterStore = preregisterStore
     self.sendInterceptor = SendInterceptor(store: preregisterStore)
     self._autoApproveEnabled = autoApproveEnabled
+    self._modelGuardEnabled = modelGuardEnabled
     let dataDir: String
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
       dataDir = custom
@@ -209,6 +235,20 @@ final class ApproverEngine {
       }
     }
 
+    sendInterceptor.onUserSentMessage = { [weak self] pid, window, convId, preSendModel, preSendExistingIds in
+      self?.handleUserSentMessageForModelGuard(
+        pid: pid,
+        window: window,
+        convId: convId,
+        preSendModel: preSendModel,
+        preSendExistingIds: preSendExistingIds
+      )
+    }
+
+    sendInterceptor.onUserClickedModelSelector = { [weak self] in
+      self?.cancelModelGuardCheckpoints(reason: "user_clicked_model_selector")
+    }
+
     let nc = NSWorkspace.shared.notificationCenter
     let launchToken = nc.addObserver(
       forName: NSWorkspace.didLaunchApplicationNotification,
@@ -237,6 +277,7 @@ final class ApproverEngine {
     stateLock.unlock()
 
     // Start CGEventTap pre-send interceptor on its dedicated .userInteractive thread.
+    sendInterceptor.setModelGuardActive(modelGuardEnabled)
     _ = sendInterceptor.start()
     McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
 
@@ -270,6 +311,9 @@ final class ApproverEngine {
     stopped = true
     let scansToCancel = Array(pendingScans.values)
     pendingScans.removeAll()
+    let guardItemsToCancel = modelGuardWorkItems
+    modelGuardWorkItems.removeAll()
+    modelGuardGeneration &+= 1
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
@@ -278,6 +322,9 @@ final class ApproverEngine {
     stateLock.unlock()
 
     for item in scansToCancel {
+      item.cancel()
+    }
+    for item in guardItemsToCancel {
       item.cancel()
     }
 
@@ -303,6 +350,8 @@ final class ApproverEngine {
     UiAutomationLock.shared.onLocalLockChange = nil
     sendInterceptor.onGeminiActivated = nil
     sendInterceptor.onUserSentInConversation = nil
+    sendInterceptor.onUserSentMessage = nil
+    sendInterceptor.onUserClickedModelSelector = nil
     sendInterceptor.stop()
   }
 
@@ -368,10 +417,11 @@ final class ApproverEngine {
     trustRevokedLogged = false
 
     let snap = preregisterStore.snapshot()
-    if snap.enabled, snap.mode.usesSendInterceptor, !sendInterceptor.isRunning {
+    if ((snap.enabled && snap.mode.usesSendInterceptor) || modelGuardEnabled), !sendInterceptor.isRunning {
       let now = Date()
       if now.timeIntervalSince(lastTapRetry) >= 5.0 {
         lastTapRetry = now
+        sendInterceptor.setModelGuardActive(modelGuardEnabled)
         _ = sendInterceptor.start()
       }
     }
@@ -703,7 +753,7 @@ final class ApproverEngine {
   }
 
   func scanPid(_ pid: pid_t, allowBgSweep: Bool = false) {
-    if !autoApproveEnabled && !autoPrefillEnabled {
+    if !autoApproveEnabled && !autoPrefillEnabled && !modelGuardEnabled {
       heartbeat.beat()
       return
     }
@@ -747,7 +797,7 @@ final class ApproverEngine {
       let windows = (rawWindows as? [AXUIElement]) ?? []
       var anyWindowClicked = false
       var primaryWindowForBgSweep: (window: AXUIElement, composer: AXUIElement?)? = nil
-      var geometryCandidate: (window: AXUIElement, sendButton: AXUIElement?, sendButtonEnabled: Bool)? = nil
+      var geometryCandidate: (window: AXUIElement, sendButton: AXUIElement?, sendButtonEnabled: Bool, modelSelectorButton: AXUIElement?)? = nil
 
       let frontState = sendInterceptor.cachedFrontmostState()
       let isFrontGemini = frontState.geminiFrontmost && frontState.frontGeminiPid == pid
@@ -769,7 +819,7 @@ final class ApproverEngine {
         if let comp = outcome.composer {
           primaryWindowForBgSweep = (window, comp)
           if geometryCandidate == nil {
-            geometryCandidate = (window, outcome.sendButton, outcome.sendButtonEnabled)
+            geometryCandidate = (window, outcome.sendButton, outcome.sendButtonEnabled, outcome.modelSelectorButton)
           }
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
@@ -777,9 +827,14 @@ final class ApproverEngine {
       }
 
       // Refresh SendButtonGeometryCache while Gemini is frontmost so CGEventTap exits in 0 AX IPC for 99%+ of clicks/keys.
-      if isFrontGemini, let geoWin = geometryCandidate ?? primaryWindowForBgSweep.map({ ($0.window, nil, false) }) {
+      if isFrontGemini, let geoWin = geometryCandidate ?? primaryWindowForBgSweep.map({ ($0.window, nil, false, nil) }) {
         if let wf = AXSupport.axFrame(geoWin.window) {
           let sendFrame = geoWin.sendButton.flatMap { AXSupport.axFrame($0) }
+          let modelFrame = geoWin.modelSelectorButton.flatMap { AXSupport.axFrame($0) }
+          let modelName: String? = geoWin.modelSelectorButton.flatMap { btn in
+            let n = AgentDispatcher.extractModelName(from: btn)
+            return n.isEmpty ? nil : n
+          }
           let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: geoWin.window)
           let activeConvId: String?
           switch activeView {
@@ -795,6 +850,8 @@ final class ApproverEngine {
               windowFrame: wf,
               sendButtonFrame: sendFrame,
               sendButtonEnabled: geoWin.sendButtonEnabled,
+              modelSelectorFrame: modelFrame,
+              currentModelName: modelName,
               activeConvId: activeConvId,
               needsInjectionForActiveConv: needsInj,
               updatedAt: CFAbsoluteTimeGetCurrent()
@@ -846,6 +903,7 @@ final class ApproverEngine {
     var foundComposer: (el: AXUIElement, desc: String)? = nil
     var foundSendButton: AXUIElement? = nil
     var foundSendButtonEnabled = false
+    var foundModelButton: AXUIElement? = nil
     let scanStart = Date()
 
     // Classification signals collected in the exact same single tree walk (zero extra AX traversal).
@@ -900,7 +958,7 @@ final class ApproverEngine {
 
     func scanWindow(_ el: AXUIElement, _ depth: Int) {
       if visited >= nodeBudget || depth > 28 { return }
-      if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil { return }
+      if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil && (!modelGuardEnabled || foundModelButton != nil) { return }
       if clicked && (!allowPrefill || !autoPrefillEnabled || foundComposer != nil) { return }
       if visited > 0 && visited % 15 == 0 {
         heartbeat.beat()
@@ -910,15 +968,18 @@ final class ApproverEngine {
       guard let node = fetchScanNode(el) else { return }
       if depth > 0 && shouldPruneSubtree(node) { return }
 
-      // Capture send_button geometry handle for SendButtonGeometryCache.
+      // Capture send_button and model selector geometry handles for SendButtonGeometryCache.
       if foundSendButton == nil && node.identifier == "send_button" {
         foundSendButton = el
         foundSendButtonEnabled = node.enabled
       }
+      if foundModelButton == nil && node.identifier == "tab_stop_model_selector" {
+        foundModelButton = el
+      }
 
       if foundComposer == nil, node.role == (kAXTextAreaRole as String), isComposerDescription(node.description) {
         foundComposer = (el, node.description)
-        if !autoApproveEnabled && foundSendButton != nil { return }
+        if !autoApproveEnabled && foundSendButton != nil && (!modelGuardEnabled || foundModelButton != nil) { return }
       }
 
       // Collect attention page classification signals (zero extra IPC).
@@ -1008,7 +1069,7 @@ final class ApproverEngine {
       }
       for child in fetchScanChildren(el).reversed() {
         if visited >= nodeBudget { return }
-        if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil { return }
+        if !autoApproveEnabled && foundComposer != nil && foundSendButton != nil && (!modelGuardEnabled || foundModelButton != nil) { return }
         if clicked && (!allowPrefill || !autoPrefillEnabled || foundComposer != nil) { return }
         scanWindow(child, depth + 1)
       }
@@ -1077,8 +1138,219 @@ final class ApproverEngine {
       composer: foundComposer?.el,
       sendButton: foundSendButton,
       sendButtonEnabled: foundSendButtonEnabled,
+      modelSelectorButton: foundModelButton,
       classification: classification
     )
+  }
+
+  // MARK: - Post-Send Model Guard (Log Pre/Post Model & Auto-Restore on Server Fallback)
+
+  private func cancelModelGuardCheckpoints(reason: String) {
+    stateLock.lock()
+    let items = modelGuardWorkItems
+    modelGuardWorkItems.removeAll()
+    let hadPending = !items.isEmpty
+    if hadPending {
+      modelGuardGeneration &+= 1
+    }
+    stateLock.unlock()
+
+    for item in items {
+      item.cancel()
+    }
+    if hadPending {
+      fputs("[\(ts())] [model-guard] canceled pending checkpoints reason=\(reason)\n", stderr)
+    }
+  }
+
+  private func handleUserSentMessageForModelGuard(
+    pid: pid_t,
+    window: AXUIElement,
+    convId: String?,
+    preSendModel: String?,
+    preSendExistingIds: Set<String>? = nil
+  ) {
+    let expected = (preSendModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let convLabel = convId ?? "<new-chat>"
+    let guardOn = modelGuardEnabled
+
+    guard !expected.isEmpty else {
+      fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=<unknown> guard=\(guardOn)\n", stderr)
+      return
+    }
+
+    fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=[\(expected)] guard=\(guardOn)\n", stderr)
+    guard guardOn else { return }
+
+    stateLock.lock()
+    let prevItems = modelGuardWorkItems
+    modelGuardWorkItems.removeAll()
+    modelGuardGeneration &+= 1
+    modelGuardRestoresForGen = 0
+    modelGuardActiveConvId = convId
+    let myGen = modelGuardGeneration
+    stateLock.unlock()
+
+    for item in prevItems {
+      item.cancel()
+    }
+
+    // For brand-new chats, resolve & bind the newly created sidebar conversation ID once it appears.
+    if convId == nil {
+      let existingIds = preSendExistingIds ?? AXSupport.collectVisibleConversationIds(in: window)
+      for bindDelay in [1.5, 3.5] as [TimeInterval] {
+        bgSweepQueue.asyncAfter(deadline: .now() + bindDelay) { [weak self] in
+          guard let self = self else { return }
+          autoreleasepool {
+            self.stateLock.lock()
+            let needsBind = !self.stopped && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil
+            self.stateLock.unlock()
+            guard needsBind else { return }
+            AXUIElementSetMessagingTimeout(window, 0.3)
+            if case .conversation(let newId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+               !existingIds.contains(newId) {
+              self.stateLock.lock()
+              if self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
+                self.modelGuardActiveConvId = newId
+                self.stateLock.unlock()
+                fputs("[\(ts())] [model-guard] bound new conv=\(newId) model=[\(expected)]\n", stderr)
+              } else {
+                self.stateLock.unlock()
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let delays: [TimeInterval] = [4.0, 10.0, 20.0, 35.0]
+    var scheduled: [DispatchWorkItem] = []
+    for (idx, delay) in delays.enumerated() {
+      let isFinal = (idx == delays.count - 1)
+      let item = DispatchWorkItem { [weak self] in
+        guard let self = self else { return }
+        autoreleasepool {
+          self.checkModelGuardCheckpoint(
+            gen: myGen,
+            pid: pid,
+            window: window,
+            convId: convId,
+            expectedModel: expected,
+            delaySec: delay,
+            isFinal: isFinal
+          )
+        }
+      }
+      scheduled.append(item)
+    }
+
+    stateLock.lock()
+    if !stopped && modelGuardGeneration == myGen {
+      modelGuardWorkItems = scheduled
+      stateLock.unlock()
+      for (idx, item) in scheduled.enumerated() {
+        bgSweepQueue.asyncAfter(deadline: .now() + delays[idx], execute: item)
+      }
+    } else {
+      stateLock.unlock()
+    }
+  }
+
+  private func checkModelGuardCheckpoint(
+    gen: UInt64,
+    pid: pid_t,
+    window: AXUIElement,
+    convId: String?,
+    expectedModel: String,
+    delaySec: TimeInterval,
+    isFinal: Bool
+  ) {
+    stateLock.lock()
+    let valid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
+    let restoresSoFar = modelGuardRestoresForGen
+    let resolvedSentConvId = convId ?? modelGuardActiveConvId
+    stateLock.unlock()
+    guard valid else { return }
+
+    let convLabel = resolvedSentConvId ?? "<new-chat>"
+    let delayLabel = String(format: "+%.1fs", delaySec)
+
+    // Never interfere with an active subagent dispatch, remote sync, or background sweep.
+    if UiAutomationLock.shared.isBusy() {
+      fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) skipped=ui_lock_busy\n", stderr)
+      return
+    }
+
+    AXUIElementSetMessagingTimeout(window, 0.4)
+    let current = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !current.isEmpty else {
+      if isFinal {
+        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) model=<unreadable>\n", stderr)
+      }
+      return
+    }
+
+    func currentConvSuffix() -> String {
+      if case .conversation(let curId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+         curId != resolvedSentConvId {
+        return " cur_conv=\(curId)"
+      }
+      return ""
+    }
+
+    if current.caseInsensitiveCompare(expectedModel) == .orderedSame {
+      if isFinal && restoresSoFar == 0 {
+        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel)\(currentConvSuffix()) model=[\(current)] (unchanged)\n", stderr)
+      }
+      return
+    }
+
+    let curSuffix = currentConvSuffix()
+    fputs(
+      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel)\(curSuffix) before=[\(expectedModel)] after=[\(current)]\n",
+      stderr
+    )
+    guard restoresSoFar < 2 else {
+      fputs("[\(ts())] [model-guard] restore cap reached for conv=\(convLabel); skipping\n", stderr)
+      return
+    }
+
+    let acquired = UiAutomationLock.shared.acquire(timeout: 2.0, reason: "model_guard", enqueue: false)
+    guard acquired else {
+      fputs("[\(ts())] [model-guard] skipped restore (lock busy) conv=\(convLabel)\n", stderr)
+      return
+    }
+    defer { UiAutomationLock.shared.release() }
+
+    // Re-verify generation and current model after acquiring the lock.
+    stateLock.lock()
+    let stillValid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen && modelGuardRestoresForGen < 2
+    stateLock.unlock()
+    guard stillValid else { return }
+
+    let liveCur = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
+    if liveCur.isEmpty || liveCur.caseInsensitiveCompare(expectedModel) == .orderedSame {
+      return
+    }
+
+    let restored = AgentDispatcher.restoreModel(expectedModel, in: window, pid: pid)
+    stateLock.lock()
+    if modelGuardGeneration == gen {
+      modelGuardRestoresForGen += 1
+    }
+    stateLock.unlock()
+
+    if restored {
+      fputs(
+        "[\(ts())] [model-guard] restored conv=\(convLabel) from=[\(liveCur)] to=[\(expectedModel)]\n",
+        stderr
+      )
+    } else {
+      fputs(
+        "[\(ts())] [model-guard] restore_failed conv=\(convLabel) target=[\(expectedModel)] current=[\(liveCur)]\n",
+        stderr
+      )
+    }
   }
 
   /// Strategy B smart sidebar resting position:
@@ -1801,6 +2073,7 @@ func runApproverMode(
 
   let defaults = UserDefaults.standard
   let autoApprove = defaults.object(forKey: "GSBAutoApproveEnabled") as? Bool ?? defaultAutoApproveIfUnset
+  let modelGuard = defaults.object(forKey: "GSBModelGuardEnabled") as? Bool ?? true
 
   if !trusted {
     fputs(
@@ -1811,9 +2084,11 @@ func runApproverMode(
 
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
+  installStandardEditMainMenu(for: app)
 
   let statusBar = StatusBarController(
     autoApproveEnabled: autoApprove,
+    modelGuardEnabled: modelGuard,
     axTrusted: trusted,
     openPanelOnLaunch: openPanelOnLaunch
   )
@@ -1823,4 +2098,31 @@ func runApproverMode(
     app.run()
   }
   exit(0)
+}
+
+/// Accessory (LSUIElement) apps without a nib have `NSApp.mainMenu == nil`, which breaks
+/// standard Cmd+C / Cmd+V / Cmd+X / Cmd+A / Cmd+Z / Cmd+W shortcuts inside NSTextField & NSSecureTextField.
+private func installStandardEditMainMenu(for app: NSApplication) {
+  let mainMenu = NSMenu()
+
+  let appMenuItem = NSMenuItem()
+  mainMenu.addItem(appMenuItem)
+  let appMenu = NSMenu()
+  appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+  appMenuItem.submenu = appMenu
+
+  let editMenuItem = NSMenuItem()
+  mainMenu.addItem(editMenuItem)
+  let editMenu = NSMenu(title: "Edit")
+  editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+  let redoItem = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+  redoItem.keyEquivalentModifierMask = [.command, .shift]
+  editMenu.addItem(.separator())
+  editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+  editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+  editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+  editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+  editMenuItem.submenu = editMenu
+
+  app.mainMenu = mainMenu
 }

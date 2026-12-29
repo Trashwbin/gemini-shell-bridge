@@ -32,6 +32,7 @@ enum PanelBannerLevel {
 enum PanelBannerAction {
   case openGemini
   case requestAccessibility
+  case repairService
 }
 
 struct PanelBannerMessage {
@@ -57,12 +58,18 @@ protocol PreferencesPanelBridge: AnyObject {
   var axTrusted: Bool { get }
   var geminiAppState: GeminiAppState { get }
   var autoApproveEnabled: Bool { get }
+  var modelGuardEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
   var isSleepAssertionActive: Bool { get }
   var takeoverOverlayEnabled: Bool { get }
   var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
+  var availableUpdate: AvailableUpdateInfo? { get }
+
+  func checkForUpdatesFromPanel(completion: @escaping (UpdateCheckResult) -> Void)
+  func openUpdateReleasePageFromPanel()
+  func dismissAvailableUpdateFromPanel()
 
   func remoteSnapshot() -> PreferencesRemoteSnapshot
   func clearRemoteErrorFromPanel()
@@ -71,6 +78,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func requestAccessibilityPermissionFromPanel()
   func requestFullDiskAccessPermissionFromPanel()
   func setAutoApproveFromPanel(_ enabled: Bool)
+  func setModelGuardFromPanel(_ enabled: Bool)
   func setPreventSleepFromPanel(_ enabled: Bool)
   func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
@@ -82,6 +90,7 @@ protocol PreferencesPanelBridge: AnyObject {
     tunnel: String,
     port: Int?
   )
+  func restartRemoteFromPanel(fixed: Bool)
   func isCloudflaredInstalled() -> Bool
   func isHomebrewInstalled() -> Bool
   func installCloudflaredFromPanel(completion: @escaping (Bool, String) -> Void)
@@ -98,7 +107,8 @@ protocol PreferencesPanelBridge: AnyObject {
   func preregisterChangedFromPanel()
   func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void)
   func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void)
-  func updateSubagentConfigFromPanel(defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func updateSubagentConfigFromPanel(defaultModel: String?, defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func scanSubagentModelsFromPanel(completion: @escaping (Bool, [String], String?, String) -> Void)
   func openSubagentTasksDirectoryFromPanel()
 }
 
@@ -191,6 +201,8 @@ private func makeFlexSpacer() -> NSView {
 private final class GeneralTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
+  private let onClearBanner: () -> Void
+  private let onServiceHealthChanged: (Bool) -> Void
 
   private let axDot = makeStatusDot()
   private let axStatusLabel = NSTextField(labelWithString: "")
@@ -200,15 +212,12 @@ private final class GeneralTabView: NSView {
   private let fdaStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var fdaActionBtn: NSButton!
 
-  private let helperDot = makeStatusDot()
-  private let helperStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
-  private var helperActionBtn: NSButton!
-
   private let geminiDot = makeStatusDot()
   private let geminiStatusLabel = NSTextField(labelWithString: "")
   private var geminiActionBtn: NSButton!
 
   private var autoApproveSwitch: NSSwitch!
+  private var modelGuardSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
   private let preventSleepSubtitleLabel = NSTextField(labelWithString: L10n.t("general.prevent_sleep.idle"))
   private var takeoverOverlaySwitch: NSSwitch!
@@ -216,14 +225,23 @@ private final class GeneralTabView: NSView {
 
   private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var cliActionBtn: NSButton!
+  private var checkUpdateBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
   private var isWorking = false
+  private var isCheckingUpdates = false
   private var statusGeneration: UInt64 = 0
 
-  init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
+  init(
+    bridge: PreferencesPanelBridge,
+    onBanner: @escaping (PanelBannerMessage) -> Void,
+    onClearBanner: @escaping () -> Void,
+    onServiceHealthChanged: @escaping (Bool) -> Void
+  ) {
     self.bridge = bridge
     self.onBanner = onBanner
+    self.onClearBanner = onClearBanner
+    self.onServiceHealthChanged = onServiceHealthChanged
     super.init(frame: .zero)
     buildUI()
   }
@@ -241,10 +259,6 @@ private final class GeneralTabView: NSView {
     fdaActionBtn.bezelStyle = .rounded
     fdaActionBtn.controlSize = .small
 
-    helperActionBtn = NSButton(title: L10n.t("common.start"), target: self, action: #selector(onStartHelper))
-    helperActionBtn.bezelStyle = .rounded
-    helperActionBtn.controlSize = .small
-
     geminiActionBtn = NSButton(title: L10n.t("ax.action.open_gemini"), target: self, action: #selector(onLaunchGemini))
     geminiActionBtn.bezelStyle = .rounded
     geminiActionBtn.controlSize = .small
@@ -253,8 +267,6 @@ private final class GeneralTabView: NSView {
       makeServiceRow(title: L10n.t("general.ax"), dot: axDot, status: axStatusLabel, button: axActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.fda"), dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
-      makeRowSeparator(),
-      makeServiceRow(title: L10n.t("general.helper"), dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.gemini"), dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
     ])
@@ -277,6 +289,27 @@ private final class GeneralTabView: NSView {
     let approveRow = NSStackView(views: [approveTitle, makeFlexSpacer(), autoApproveSwitch])
     approveRow.orientation = .horizontal
     approveRow.alignment = .centerY
+
+    let modelGuardTitle = NSTextField(labelWithString: L10n.t("general.model_guard"))
+    modelGuardTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let modelGuardSubtitle = NSTextField(labelWithString: L10n.t("general.model_guard.subtitle"))
+    modelGuardSubtitle.font = NSFont.systemFont(ofSize: 11)
+    modelGuardSubtitle.textColor = .secondaryLabelColor
+    modelGuardSubtitle.lineBreakMode = .byTruncatingTail
+
+    let modelGuardTextStack = NSStackView(views: [modelGuardTitle, modelGuardSubtitle])
+    modelGuardTextStack.orientation = .vertical
+    modelGuardTextStack.alignment = .leading
+    modelGuardTextStack.spacing = 2
+
+    modelGuardSwitch = NSSwitch()
+    modelGuardSwitch.controlSize = .small
+    modelGuardSwitch.target = self
+    modelGuardSwitch.action = #selector(onToggleModelGuard)
+
+    let modelGuardRow = NSStackView(views: [modelGuardTextStack, makeFlexSpacer(), modelGuardSwitch])
+    modelGuardRow.orientation = .horizontal
+    modelGuardRow.alignment = .centerY
 
     let preventSleepTitle = NSTextField(labelWithString: L10n.t("general.prevent_sleep"))
     preventSleepTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -337,6 +370,8 @@ private final class GeneralTabView: NSView {
     let behaviorStack = NSStackView(views: [
       approveRow,
       makeRowSeparator(),
+      modelGuardRow,
+      makeRowSeparator(),
       preventSleepRow,
       makeRowSeparator(),
       takeoverOverlayRow,
@@ -373,6 +408,14 @@ private final class GeneralTabView: NSView {
     let cliCard = makeGlassCard(content: cliRow)
 
     // Footer
+    let versionLbl = NSTextField(labelWithString: "v\(bridge?.appVersionString ?? "dev")")
+    versionLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    versionLbl.textColor = .secondaryLabelColor
+
+    checkUpdateBtn = NSButton(title: L10n.t("update.btn_check"), target: self, action: #selector(onCheckForUpdates))
+    checkUpdateBtn.bezelStyle = .rounded
+    checkUpdateBtn.controlSize = .small
+
     let logBtn = NSButton(title: L10n.t("general.logs"), target: self, action: #selector(onOpenLogMenu(_:)))
     logBtn.bezelStyle = .rounded
     logBtn.controlSize = .small
@@ -381,7 +424,7 @@ private final class GeneralTabView: NSView {
     quitBtn.bezelStyle = .rounded
     quitBtn.controlSize = .small
 
-    let footerRow = NSStackView(views: [makeFlexSpacer(), logBtn, quitBtn])
+    let footerRow = NSStackView(views: [versionLbl, checkUpdateBtn, makeFlexSpacer(), logBtn, quitBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
@@ -455,6 +498,9 @@ private final class GeneralTabView: NSView {
     autoApproveSwitch.isEnabled = axOk
     autoApproveSwitch.state = (axOk && bridge.autoApproveEnabled) ? .on : .off
 
+    modelGuardSwitch.isEnabled = axOk
+    modelGuardSwitch.state = (axOk && bridge.modelGuardEnabled) ? .on : .off
+
     let sleepOn = bridge.preventSleepEnabled
     preventSleepSwitch.isEnabled = true
     preventSleepSwitch.state = sleepOn ? .on : .off
@@ -485,11 +531,6 @@ private final class GeneralTabView: NSView {
         fdaActionBtn.isHidden = false
       }
 
-      helperDot.layer?.backgroundColor = (st.helperRunning ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-      helperStatusLabel.stringValue = st.helperRunning ? L10n.t("ax.state.running") : L10n.t("ax.state.not_running")
-      helperActionBtn.isHidden = st.helperRunning
-      helperActionBtn.isEnabled = !isWorking
-
       if st.cliInstalled {
         let shortPath = st.cliPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         cliStatusLabel.stringValue = L10n.f("general.cli_installed", shortPath)
@@ -501,9 +542,11 @@ private final class GeneralTabView: NSView {
       cliActionBtn.isEnabled = !isWorking
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      helperDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       cliActionBtn.isEnabled = false
     }
+
+    checkUpdateBtn.isEnabled = !isCheckingUpdates
+    checkUpdateBtn.title = isCheckingUpdates ? L10n.t("update.checking") : L10n.t("update.btn_check")
 
     if refreshAsync {
       statusGeneration &+= 1
@@ -511,6 +554,7 @@ private final class GeneralTabView: NSView {
       bridge.fetchGeneralAsyncStatus { [weak self] st in
         guard let self = self, self.statusGeneration == gen else { return }
         self.asyncStatus = st
+        self.onServiceHealthChanged(st.helperRunning)
         self.reloadUI(refreshAsync: false)
       }
     }
@@ -528,25 +572,13 @@ private final class GeneralTabView: NSView {
     bridge?.launchGeminiFromPanel()
   }
 
-  @objc private func onStartHelper() {
-    guard !isWorking else { return }
-    isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
-    reloadUI(refreshAsync: false)
-    bridge?.startHelperFromPanel { [weak self] ok, msg in
-      guard let self = self else { return }
-      self.isWorking = false
-      if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
-      } else {
-        self.onBanner(PanelBannerMessage(level: .error, text: msg))
-      }
-      self.reloadUI(refreshAsync: true)
-    }
-  }
-
   @objc private func onToggleApprove() {
     bridge?.setAutoApproveFromPanel(autoApproveSwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
+  @objc private func onToggleModelGuard() {
+    bridge?.setModelGuardFromPanel(modelGuardSwitch.state == .on)
     reloadUI(refreshAsync: false)
   }
 
@@ -631,6 +663,26 @@ private final class GeneralTabView: NSView {
     bridge?.openSubagentTasksDirectoryFromPanel()
   }
 
+  @objc private func onCheckForUpdates() {
+    guard !isCheckingUpdates else { return }
+    isCheckingUpdates = true
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("update.checking")))
+    reloadUI(refreshAsync: false)
+    bridge?.checkForUpdatesFromPanel { [weak self] result in
+      guard let self = self else { return }
+      self.isCheckingUpdates = false
+      switch result {
+      case .updateAvailable:
+        self.onClearBanner()
+      case .upToDate(let v):
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("update.up_to_date", v), autoDismissSeconds: 3.5))
+      case .failed(let err):
+        self.onBanner(PanelBannerMessage(level: .error, text: L10n.f("update.check_failed", err), autoDismissSeconds: 5.0))
+      }
+      self.reloadUI(refreshAsync: false)
+    }
+  }
+
   @objc private func onStopAssistant() {
     bridge?.stopAssistantFromPanel()
   }
@@ -663,8 +715,8 @@ private final class RemoteMcpTabView: NSView {
   private let fixedFormStack = NSStackView()
   private let domainField = NSTextField(string: "")
   private let tokenField = NSSecureTextField(string: "")
-  private let tunnelField = NSTextField(string: "")
   private let portField = NSTextField(string: "18765")
+  private let fixedHintLabel = NSTextField(wrappingLabelWithString: "")
   private var saveBtn: NSButton!
 
   private var loadedConfigOnce = false
@@ -781,8 +833,15 @@ private final class RemoteMcpTabView: NSView {
 
     domainField.placeholderString = "https://mcp.example.com"
     tokenField.placeholderString = L10n.t("remote.placeholder.token")
-    tunnelField.placeholderString = L10n.t("remote.placeholder.tunnel")
     portField.placeholderString = "18765"
+    portField.target = self
+    portField.action = #selector(onPortChanged)
+
+    fixedHintLabel.font = NSFont.systemFont(ofSize: 11)
+    fixedHintLabel.textColor = .secondaryLabelColor
+    fixedHintLabel.maximumNumberOfLines = 2
+    fixedHintLabel.lineBreakMode = .byWordWrapping
+    fixedHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
     saveBtn = NSButton(title: L10n.t("remote.save_config"), target: self, action: #selector(onSaveConfig))
     saveBtn.bezelStyle = .rounded
@@ -798,8 +857,8 @@ private final class RemoteMcpTabView: NSView {
     fixedFormStack.addArrangedSubview(makeRowSeparator())
     fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.domain"), field: domainField))
     fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.token"), field: tokenField))
-    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.tunnel"), field: tunnelField))
     fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.port"), field: portField))
+    fixedFormStack.addArrangedSubview(fixedHintLabel)
     fixedFormStack.addArrangedSubview(saveRow)
     for v in fixedFormStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: fixedFormStack.widthAnchor).isActive = true
@@ -874,25 +933,91 @@ private final class RemoteMcpTabView: NSView {
     }
     let savedUrl = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let savedToken = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let savedTunnel = (obj["tunnel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let savedPort = obj["port"] as? Int
 
     domainField.stringValue = savedUrl
     tokenField.stringValue = savedToken
-    tunnelField.stringValue = savedTunnel
     if let p = savedPort, p > 0 {
       portField.stringValue = String(p)
     }
-    modeSegment.selectedSegment = (!savedUrl.isEmpty && (!savedToken.isEmpty || !savedTunnel.isEmpty)) ? 1 : 0
+    modeSegment.selectedSegment = (!savedUrl.isEmpty && !savedToken.isEmpty) ? 1 : 0
     updateFixedFormVisibility()
+  }
+
+  /// Extract raw Cloudflare tunnel token if the user pasted a full command such as
+  /// `cloudflared tunnel run --token eyJ...` or `sudo cloudflared service install eyJ...`.
+  private static func normalizeTunnelToken(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    func stripQuotes(_ s: String) -> String {
+      var v = s.trimmingCharacters(in: .whitespacesAndNewlines)
+      if (v.hasPrefix("\"") && v.hasSuffix("\"")) || (v.hasPrefix("'") && v.hasSuffix("'")) {
+        if v.count >= 2 {
+          v = String(v.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+      return v
+    }
+    let parts = trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+    if parts.count == 1 {
+      let one = parts[0]
+      if one.lowercased().hasPrefix("--token=") {
+        return stripQuotes(String(one.dropFirst("--token=".count)))
+      }
+      return stripQuotes(one)
+    }
+    for (idx, part) in parts.enumerated() {
+      let lower = part.lowercased()
+      if lower == "--token" || lower == "-t" {
+        if idx + 1 < parts.count {
+          return stripQuotes(parts[idx + 1])
+        }
+      } else if lower.hasPrefix("--token=") {
+        return stripQuotes(String(part.dropFirst("--token=".count)))
+      }
+    }
+    if parts.contains(where: { $0.lowercased().contains("cloudflared") }), let last = parts.last {
+      return stripQuotes(last)
+    }
+    return stripQuotes(trimmed)
+  }
+
+  /// Auto-prepend `https://` and strip trailing slashes if the user typed a bare hostname.
+  private static func normalizeFixedDomain(_ raw: String) -> String {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    while trimmed.hasSuffix("/") {
+      trimmed.removeLast()
+    }
+    if !trimmed.contains("://") {
+      trimmed = "https://" + trimmed
+    }
+    return trimmed
+  }
+
+  private static func isValidFixedDomain(_ normalized: String) -> Bool {
+    guard normalized.lowercased().hasPrefix("https://"),
+          !normalized.contains(where: { $0.isWhitespace }),
+          let comps = URLComponents(string: normalized),
+          let host = comps.host,
+          !host.isEmpty,
+          host.contains(".") else {
+      return false
+    }
+    return true
   }
 
   @discardableResult
   private func saveRemoteConfigToDisk() -> Bool {
     guard let url = remoteConfigURL else { return false }
-    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = Self.normalizeFixedDomain(domainField.stringValue)
+    if domain != domainField.stringValue {
+      domainField.stringValue = domain
+    }
+    let token = Self.normalizeTunnelToken(tokenField.stringValue)
+    if token != tokenField.stringValue {
+      tokenField.stringValue = token
+    }
     let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let isFixed = modeSegment.selectedSegment == 1
 
@@ -906,12 +1031,12 @@ private final class RemoteMcpTabView: NSView {
     }
 
     if isFixed {
-      guard domain.lowercased().hasPrefix("https://") else {
+      guard Self.isValidFixedDomain(domain) else {
         onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.domain_https")))
         return false
       }
-      guard !token.isEmpty || !tunnel.isEmpty else {
-        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_auth")))
+      guard !token.isEmpty else {
+        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_token")))
         return false
       }
     }
@@ -924,7 +1049,7 @@ private final class RemoteMcpTabView: NSView {
     obj["mode"] = isFixed ? "fixed" : "quick"
     obj["url"] = domain
     obj["token"] = token
-    obj["tunnel"] = tunnel
+    obj["tunnel"] = ""
     obj["port"] = portVal
 
     do {
@@ -966,8 +1091,15 @@ private final class RemoteMcpTabView: NSView {
     }
   }
 
+  private func updateFixedHint() {
+    let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let p = Int(rawPort).flatMap { (1...65535).contains($0) ? $0 : nil } ?? 18765
+    fixedHintLabel.stringValue = L10n.f("remote.fixed_hint", String(p))
+  }
+
   private func updateFixedFormVisibility() {
     fixedFormStack.isHidden = (modeSegment.selectedSegment != 1)
+    updateFixedHint()
   }
 
   func reloadUI() {
@@ -1025,8 +1157,19 @@ private final class RemoteMcpTabView: NSView {
     reloadUI()
   }
 
+  @objc private func onPortChanged() {
+    updateFixedHint()
+  }
+
   @objc private func onSaveConfig() {
-    if saveRemoteConfigToDisk() {
+    guard saveRemoteConfigToDisk() else {
+      reloadUI()
+      return
+    }
+    if let bridge = bridge, bridge.remoteSnapshot().isRunning {
+      onBanner(PanelBannerMessage(level: .info, text: L10n.t("remote.saved_restarting"), autoDismissSeconds: 4.0))
+      bridge.restartRemoteFromPanel(fixed: modeSegment.selectedSegment == 1)
+    } else {
       onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.saved_ok"), autoDismissSeconds: 3.5))
     }
     reloadUI()
@@ -1046,15 +1189,20 @@ private final class RemoteMcpTabView: NSView {
         return
       }
     }
-    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = Self.normalizeFixedDomain(domainField.stringValue)
+    if domain != domainField.stringValue {
+      domainField.stringValue = domain
+    }
+    let token = Self.normalizeTunnelToken(tokenField.stringValue)
+    if token != tokenField.stringValue {
+      tokenField.stringValue = token
+    }
     let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
     bridge.startRemoteFromPanel(
       fixed: isFixed,
       url: domain,
       token: token,
-      tunnel: tunnel,
+      tunnel: "",
       port: portVal
     )
   }
@@ -1428,6 +1576,8 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
   private var transientBanner: PanelBannerMessage?
   private var bannerDismissWorkItem: DispatchWorkItem?
+  private var isServiceHealthy: Bool = true
+  private var isRepairingService: Bool = false
 
   init(bridge: PreferencesPanelBridge, preregisterStore: McpPreregisterStore = .shared) {
     self.bridge = bridge
@@ -1538,6 +1688,8 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       return bridge.geminiAppState.actionTitle ?? L10n.t("ax.action.open_gemini")
     case .requestAccessibility:
       return L10n.t("general.authorize")
+    case .repairService:
+      return L10n.t("general.service_repair")
     }
   }
 
@@ -1548,6 +1700,21 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       bridge.launchGeminiFromPanel()
     case .requestAccessibility:
       bridge.requestAccessibilityPermissionFromPanel()
+    case .repairService:
+      guard !isRepairingService else { return }
+      isRepairingService = true
+      showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
+      bridge.startHelperFromPanel { [weak self] ok, msg in
+        guard let self = self else { return }
+        self.isRepairingService = false
+        if ok {
+          self.isServiceHealthy = true
+          self.showBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
+        } else {
+          self.showBanner(PanelBannerMessage(level: .error, text: msg))
+        }
+        self.refreshAll(refreshAsync: true)
+      }
     }
   }
 
@@ -1619,6 +1786,19 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       return
     }
 
+    if !isServiceHealthy && !isRepairingService {
+      banner.configure(
+        level: .warning,
+        text: L10n.t("general.service_unhealthy"),
+        actionTitle: L10n.t("general.service_repair"),
+        dismissible: false,
+        onAction: { [weak self] in self?.handleBannerAction(.repairService) },
+        onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
     if !bridge.geminiAppState.isReady {
       let msg = bridge.geminiAppState.blockingMessage ?? L10n.t("ax.block.not_running")
       banner.configure(
@@ -1628,6 +1808,22 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         dismissible: false,
         onAction: { [weak self] in self?.bridge?.launchGeminiFromPanel() },
         onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if let upd = bridge.availableUpdate, !upd.isDismissed {
+      banner.configure(
+        level: .info,
+        text: L10n.f("update.banner.available", upd.version),
+        actionTitle: L10n.t("update.action.download"),
+        dismissible: true,
+        onAction: { [weak self] in self?.bridge?.openUpdateReleasePageFromPanel() },
+        onDismiss: { [weak self] in
+          self?.bridge?.dismissAvailableUpdateFromPanel()
+          self?.updateSharedBanner()
+        }
       )
       banner.isHidden = false
       return
@@ -1689,7 +1885,18 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       self?.showBanner(msg)
     }
 
-    generalTab = GeneralTabView(bridge: bridge, onBanner: bannerCallback)
+    generalTab = GeneralTabView(
+      bridge: bridge,
+      onBanner: bannerCallback,
+      onClearBanner: { [weak self] in self?.clearTransientBanner() },
+      onServiceHealthChanged: { [weak self] healthy in
+        guard let self = self else { return }
+        if self.isServiceHealthy != healthy {
+          self.isServiceHealthy = healthy
+          self.updateSharedBanner()
+        }
+      }
+    )
     preregisterTab = McpPreregisterTabView(
       store: preregisterStore,
       isTapActiveProvider: { [weak self] in self?.bridge?.isSendInterceptorActive ?? false },

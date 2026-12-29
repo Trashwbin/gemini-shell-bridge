@@ -767,10 +767,12 @@ final class TakeoverOverlayController {
     case "bg_sweep": return L10n.t("takeover.bg_sweep")
     case "agent_dispatch": return L10n.t("takeover.agent_dispatch")
     case "agent_gc": return L10n.t("takeover.agent_gc")
+    case "agent_models": return L10n.t("takeover.agent_models")
     case "session_scan": return L10n.t("takeover.session_scan")
     case "session_delete": return L10n.t("takeover.session_delete")
     case "session_open": return L10n.t("takeover.session_open")
     case "preregister": return L10n.t("takeover.preregister")
+    case "model_guard": return L10n.t("takeover.model_guard")
     default: return L10n.t("takeover.default")
     }
   }

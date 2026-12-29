@@ -46,10 +46,12 @@
 "takeover.bg_sweep" = "正在巡检待审批会话…";
 "takeover.agent_dispatch" = "正在派发后台任务…";
 "takeover.agent_gc" = "正在清理历史子任务…";
+"takeover.agent_models" = "正在扫描可用模型…";
 "takeover.session_scan" = "正在扫描会话列表…";
 "takeover.session_delete" = "正在清理会话…";
 "takeover.session_open" = "正在打开会话…";
 "takeover.preregister" = "已挂载 MCP";
+"takeover.model_guard" = "正在恢复原模型…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — 完全磁盘访问";
@@ -57,7 +59,11 @@
 "perm.subtitle.fda" = "按住图标，直接拖进右侧「完全磁盘访问权限」列表";
 "perm.subtitle.ax" = "按住图标，直接拖进右侧「辅助功能」列表（会自动开启）";
 "perm.hint.ax" = "授权生效后本窗口会自动关闭";
-"perm.hint.fda" = "授权后关闭本窗口或切回面板即可生效";
+"perm.hint.fda" = "若列表已有旧的 GeminiShellBridge，请先选中点「-」删除再拖入；完成后关闭即可";
+"perm.upgrade.ax_version" = "检测到版本更新（v%@ → v%@），已自动清理旧的辅助功能条目，请重新拖入图标授权。";
+"perm.upgrade.ax_sig" = "检测到应用签名变更，已自动清理旧的辅助功能条目，请重新拖入图标授权。";
+"perm.upgrade.fda_version" = "检测到版本更新（v%@ → v%@），旧权限可能已失效。请先在右侧选中旧的 GeminiShellBridge 点「-」删除，再拖入新版。";
+"perm.upgrade.fda_sig" = "检测到应用签名变更，旧权限可能已失效。请先在右侧选中旧的 GeminiShellBridge 点「-」删除，再拖入新版。";
 "perm.open_settings" = "打开设置";
 
 /* Preferences Panel Tabs */
@@ -77,6 +83,8 @@
 "general.not_authorized" = "未授权";
 "general.not_checked" = "未检测";
 "general.auto_approve" = "自动审批确认卡片";
+"general.model_guard" = "发送后保持原模型";
+"general.model_guard.subtitle" = "记录发送前后模型，若被高峰回落自动切换则恢复";
 "general.prevent_sleep" = "运行时保持 Mac 唤醒";
 "general.prevent_sleep.off" = "已关闭 · 后台任务运行时系统可能自动休眠";
 "general.prevent_sleep.active" = "唤醒中 · 检测到活跃任务，正在防止系统休眠（允许息屏）";
@@ -87,18 +95,20 @@
 "general.cli_installed" = "已安装 · %@";
 "general.cli_not_installed" = "安装到 ~/.local/bin/gsb，供终端和 AI 直接调用";
 "general.logs" = "日志";
-"general.stop_assistant" = "停止助手";
-"general.starting_helper" = "正在启动本地终端服务…";
-"general.helper_ready" = "本地终端服务已就绪";
+"general.stop_assistant" = "退出 Gemini Shell Bridge";
+"general.starting_helper" = "正在修复后台服务…";
+"general.helper_ready" = "后台服务已就绪";
+"general.service_unhealthy" = "后台服务未运行，本地终端命令暂不可用";
+"general.service_repair" = "立即修复";
 "general.installing_cli" = "正在安装 gsb…";
 "general.removing_cli" = "正在移除 gsb…";
 "general.cli_installed_ok" = "已安装 gsb";
 "general.cli_removed_ok" = "已移除 gsb";
-"general.log.audit" = "审计日志 (audit.jsonl)";
-"general.log.approver" = "助手日志 (approver.log)";
-"general.log.helper" = "终端服务日志 (helper.log)";
-"general.log.remote" = "远程终端日志 (remote.log)";
-"general.log.open_dir" = "打开日志目录";
+"general.log.audit" = "命令审计记录";
+"general.log.approver" = "应用运行日志";
+"general.log.helper" = "终端执行日志";
+"general.log.remote" = "远程访问日志";
+"general.log.open_dir" = "打开日志文件夹";
 "general.log.open_tasks_dir" = "打开子代理任务目录";
 
 /* Shared Banners */
@@ -147,16 +157,17 @@
 "remote.mode.local_http" = "本地 HTTP";
 "remote.field.domain" = "公网域名";
 "remote.field.token" = "Token";
-"remote.field.tunnel" = "隧道名称";
 "remote.field.port" = "本地端口";
-"remote.placeholder.token" = "Cloudflare Tunnel Token（或留空填隧道名）";
-"remote.placeholder.tunnel" = "本地 cloudflared 隧道名称（可选）";
+"remote.placeholder.token" = "粘贴 Token 或整条 cloudflared tunnel run --token 命令";
+"remote.fixed_hint" = "Cloudflare 后台 → Networks → Tunnels：复制 Token，并将 Public Hostname 指向 http://127.0.0.1:%@";
 "remote.save_config" = "保存配置";
 "remote.err.port_range" = "本地端口须为 1–65535 之间的整数";
-"remote.err.domain_https" = "公网域名必须以 https:// 开头";
-"remote.err.fixed_auth" = "固定域名模式需填写 Token 或隧道名称";
+"remote.err.domain_https" = "公网域名格式无效，请填写如 https://mcp.example.com";
+"remote.err.fixed_token" = "请粘贴 Cloudflare Tunnel Token";
+"remote.err.fixed_unreachable" = "本地服务已启动，但 %@ 无法连通 — 请检查 Cloudflare 后台 Public Hostname 是否指向 http://127.0.0.1:%@";
 "remote.err.save_failed" = "保存配置失败：%@";
 "remote.saved_ok" = "已保存远程配置";
+"remote.saved_restarting" = "配置已保存，正在重连远程终端…";
 "remote.cf_installing_banner" = "正在通过 Homebrew 安装 cloudflared…";
 "remote.cf_installed_banner" = "cloudflared 安装完成，可开启远程终端";
 "remote.cf_cmd_copied" = "已复制安装命令：brew install cloudflared";
@@ -165,6 +176,7 @@
 "remote.sync_ok" = "已同步到 Gemini 桌面端与网页版";
 "remote.sync_failed" = "同步失败：%@";
 "remote.busy.stopping" = "正在停止远程终端…";
+"remote.busy.restarting" = "正在重连远程终端…";
 "remote.busy.starting_fixed" = "正在启动固定域名…";
 "remote.busy.starting_quick" = "正在启动临时隧道…";
 "remote.busy.rotating" = "正在轮换链接…";
@@ -303,14 +315,19 @@
 "subagent.harnesses.install_all" = "一键接入";
 "subagent.harnesses.copy_snippet" = "复制通用配置";
 "subagent.harnesses.copy_tooltip" = "复制标准 stdio MCP JSON 配置，可粘贴到任意支持 MCP 的客户端";
-"subagent.harnesses.skill" = "Skill ▾";
+"subagent.harnesses.skill" = "Skill";
 "subagent.harnesses.skill_tooltip" = "复制 SKILL.md 内容、直接打开文件，或在访达中显示 Skill 目录";
 "subagent.skill.copy" = "复制 SKILL.md 内容";
 "subagent.skill.open" = "打开 SKILL.md 文件";
 "subagent.skill.reveal" = "在访达中显示 Skill 目录";
 "subagent.banner.skill_copied" = "已复制 gsb-agent SKILL.md 内容到剪贴板";
 "subagent.banner.skill_missing" = "未找到 gsb-agent SKILL.md 文件";
-"subagent.cfg.title" = "后台回收与防打扰";
+"subagent.cfg.title" = "子代理设置与回收";
+"subagent.cfg.default_model" = "默认模型";
+"subagent.cfg.model_follow" = "跟随 Gemini 当前模型";
+"subagent.cfg.scan_models" = "扫描";
+"subagent.cfg.scanning_models" = "扫描中…";
+"subagent.cfg.scan_models_tooltip" = "通过菜单栏静默扫描 Gemini 可用模型，并自动恢复原模型";
 "subagent.cfg.default_cleanup" = "默认清理策略";
 "subagent.cfg.auto_gc" = "后台自动回收过期会话";
 "subagent.cfg.auto_gc_sub" = "仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点";
@@ -336,3 +353,19 @@
 "subagent.banner.gc_on" = "已开启后台自动回收";
 "subagent.banner.gc_off" = "已关闭后台自动回收";
 "subagent.banner.idle_updated" = "已更新防打扰空闲阈值：%d 秒";
+"subagent.banner.model_updated" = "已更新默认模型：%@";
+"subagent.banner.models_scanning" = "正在扫描 Gemini 可用模型…";
+"subagent.banner.models_scanned" = "已发现 %d 个可用模型";
+"subagent.banner.models_scan_failed" = "扫描模型失败：%@";
+"subagent.banner.need_ax_scan" = "需要辅助功能权限才能扫描模型";
+
+/* Updates */
+"update.menu_check" = "检查更新…";
+"update.menu_available" = "发现新版本 v%@…";
+"update.btn_check" = "检查更新";
+"update.checking" = "正在检查更新…";
+"update.banner.available" = "发现新版本 v%@，建议下载覆盖替换旧版";
+"update.action.download" = "前往下载";
+"update.up_to_date" = "当前已是最新版本 (v%@)";
+"update.check_failed" = "检查更新失败：%@";
+"update.err.parse" = "无法解析版本信息";

@@ -63,11 +63,28 @@ DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "version": 1,
     "default_cleanup": DEFAULT_CLEANUP_POLICY,
     "default_model": "",
+    "available_models": [],
     "default_timeout_min": DEFAULT_TIMEOUT_MIN,
     "auto_gc_enabled": True,
     "disk_retention_days": DEFAULT_DISK_RETENTION_DAYS,
     "cleanup_idle_seconds": DEFAULT_CLEANUP_IDLE_SECONDS,
 }
+
+
+def _normalize_model_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
 
 
 # MARK: - Duration & Cleanup Policy Parsing
@@ -207,6 +224,7 @@ def load_agent_config() -> dict[str, Any]:
         cfg["default_timeout_min"] = DEFAULT_TIMEOUT_MIN
     cfg["auto_gc_enabled"] = bool(cfg.get("auto_gc_enabled", True))
     cfg["default_model"] = str(cfg.get("default_model") or "").strip()
+    cfg["available_models"] = _normalize_model_list(cfg.get("available_models"))
     try:
         days = int(cfg.get("disk_retention_days") or DEFAULT_DISK_RETENTION_DAYS)
         cfg["disk_retention_days"] = max(1, min(days, 365))
@@ -230,6 +248,8 @@ def save_agent_config(updates: dict[str, Any]) -> dict[str, Any]:
         cfg["default_cleanup"] = policy
     if "default_model" in updates and updates["default_model"] is not None:
         cfg["default_model"] = str(updates["default_model"]).strip()
+    if "available_models" in updates and updates["available_models"] is not None:
+        cfg["available_models"] = _normalize_model_list(updates["available_models"])
     if "default_timeout_min" in updates and updates["default_timeout_min"] is not None:
         val = int(updates["default_timeout_min"])
         if val < 1 or val > 120:
@@ -618,6 +638,42 @@ def _stop_monitor_pid(pid: int | None) -> None:
         pass
 
 
+# MARK: - Model Discovery & Caching
+
+def scan_available_models(*, save: bool = True) -> dict[str, Any]:
+    """Scan available Gemini models via AXMenuBar 'Next Model' without popping up menus."""
+    args = ["--save"] if save else []
+    res = invoke_app_subcommand("agent-models", args, timeout=25.0)
+    models = _normalize_model_list(res.get("available_models"))
+    current_model = str(res.get("current_model") or "").strip()
+    if res.get("ok") and save and models:
+        save_agent_config({"available_models": models})
+    cfg = load_agent_config()
+    return {
+        "ok": bool(res.get("ok")),
+        "scanned": True,
+        "current_model": current_model,
+        "default_model": cfg["default_model"],
+        "available_models": models if models else cfg["available_models"],
+        "message": str(res.get("message") or ("ok" if res.get("ok") else "agent-models failed")),
+    }
+
+
+def get_models(*, scan: bool = False) -> dict[str, Any]:
+    """Return cached available models + default_model, or perform a live AX scan if scan=True."""
+    if scan:
+        return scan_available_models(save=True)
+    cfg = load_agent_config()
+    return {
+        "ok": True,
+        "scanned": False,
+        "current_model": "",
+        "default_model": cfg["default_model"],
+        "available_models": cfg["available_models"],
+        "message": "cached" if cfg["available_models"] else "not scanned yet",
+    }
+
+
 # MARK: - Core Subagent Primitives (spawn / send / status / close / cleanup)
 
 def spawn_task(
@@ -734,6 +790,14 @@ def spawn_task(
     title = str(ax_res.get("title") or "")
     injected_mcps = list(ax_res.get("injected_mcps") or [])
     model_note = str(ax_res.get("model_note") or "")
+    seen_models = _normalize_model_list(ax_res.get("available_models"))
+    if seen_models:
+        try:
+            merged_models = _normalize_model_list([*cfg.get("available_models", []), *seen_models])
+            if merged_models != cfg.get("available_models"):
+                save_agent_config({"available_models": merged_models})
+        except Exception:
+            pass
     started_ts = time.time()
 
     runner_pid: int | None = None

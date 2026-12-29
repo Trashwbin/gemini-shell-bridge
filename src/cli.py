@@ -618,7 +618,12 @@ def _is_stable_designated_requirement(req: str) -> bool:
     return ("certificate leaf" in low) or ("anchor apple generic" in low)
 
 
-def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda: bool = False) -> int:
+def cmd_install(
+    rebuild: bool = False,
+    full_disk_access: bool = False,
+    skip_fda: bool = False,
+    keep_approver: bool = False,
+) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
         return 2
@@ -639,11 +644,14 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
             pass
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
+    # When invoked from inside the running menu bar app (--keep-approver), never bootout APPROVER_LABEL
+    # or launchd will send SIGTERM to the caller itself without restarting it.
     helper_was_running = agent_running(config.HELPER_LABEL)
     prev_remote = bridge_http.get_running_remote_state()
     if prev_remote:
         bridge_http.stop_remote_daemon()
-    bootout_agent(config.APPROVER_LABEL)
+    if not keep_approver:
+        bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
     reason = "forced --rebuild" if rebuild else app_update_reason()
@@ -1193,15 +1201,20 @@ def cmd_status(*, as_json: bool = False) -> int:
 
     print(f"repo      : {config.REPO_DIR}{' (bundled)' if config.IS_BUNDLED_APP else ''}")
     print(f"app       : {f'v{inst_ver} ({config.APP_BUNDLE})' if config.APP_BIN.exists() else 'not built'}")
-    print(f"helper    : {'running' if helper_ok else 'stopped'}")
-    print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
+    if helper_ok and sock_ok and approver_ok:
+        svc_label = (
+            "running (menu bar + shell + Accessibility)"
+            if trusted is True
+            else "running (menu bar + shell; Accessibility not granted)"
+        )
+    elif helper_ok and sock_ok:
+        svc_label = "partial (shell running; menu bar off)"
+    elif approver_ok:
+        svc_label = "degraded (menu bar running; shell service stopped)"
+    else:
+        svc_label = "stopped"
+    print(f"service   : {svc_label}")
     print(f"full disk : {fda_text}")
-    approver_label = (
-        "ACTIVE (menu bar + Accessibility)"
-        if approver_ok and trusted is True
-        else ("ACTIVE (menu bar only; Accessibility not granted)" if approver_ok else "off")
-    )
-    print(f"approver  : {approver_label}")
     print(f"ax trust  : {trust_text}")
     if sock_ok:
         info = ping.get("info") or {}
@@ -2289,14 +2302,34 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if as_json:
             print(json.dumps(cfg, ensure_ascii=False, indent=2))
         else:
+            models = cfg.get("available_models") or []
             print(f"config file     : {config.AGENT_CONFIG_FILE}")
             print(f"default_cleanup : {cfg['default_cleanup']}")
             print(f"default_model   : {cfg['default_model'] or '(current)'}")
+            print(f"available_models: {', '.join(models) if models else '(not scanned)'}")
             print(f"timeout_min     : {cfg['default_timeout_min']}m")
             print(f"auto_gc_enabled : {'on' if cfg['auto_gc_enabled'] else 'off'}")
             print(f"disk_retention  : {cfg['disk_retention_days']}d")
             print(f"idle_seconds    : {cfg['cleanup_idle_seconds']}s")
         return 0
+
+    if action == "models":
+        res = agent_runner.get_models(scan=bool(getattr(args, "scan", False)))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('message') or 'failed to scan models'}", file=sys.stderr)
+                return 1
+            models = res.get("available_models") or []
+            print(f"default_model   : {res.get('default_model') or '(current)'}")
+            if res.get("current_model"):
+                print(f"current_model   : {res['current_model']}")
+            if models:
+                print(f"available_models: {', '.join(models)}")
+            else:
+                print("available_models: (none cached — run 'gsb agent models --scan')")
+        return 0 if res.get("ok") else 1
 
     if action == "setup":
         if bool(getattr(args, "snippet", False)):
@@ -2409,6 +2442,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="skip_fda",
         action="store_true",
         help="Skip the interactive Full Disk Access setup card during install.",
+    )
+    p_install.add_argument(
+        "--keep-approver",
+        dest="keep_approver",
+        action="store_true",
+        help="Do not bootout the running menu bar assistant (used for in-app reconciliation/repair).",
     )
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
@@ -2535,6 +2574,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_acfg.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=None, help="Idle seconds before after_done auto-cleanup (0 disables idle/fullscreen/media gating).")
     p_acfg.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
+    p_amodels = agent_sub.add_parser("models", help="List cached Gemini models or scan live via AXMenuBar.")
+    p_amodels.add_argument("--scan", action="store_true", help="Silently scan available models from Gemini Mac App and cache them.")
+    p_amodels.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
     agent_sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server ('gsb-agent').")
 
     p_asetup = agent_sub.add_parser("setup", help="Register (or remove) gsb-agent MCP & Skill across AI harnesses.")
@@ -2600,6 +2643,7 @@ def main(argv: list[str] | None = None) -> int:
                 rebuild=bool(getattr(args, "rebuild", False)),
                 full_disk_access=bool(getattr(args, "full_disk_access", False)),
                 skip_fda=bool(getattr(args, "skip_fda", False)),
+                keep_approver=bool(getattr(args, "keep_approver", False)),
             )
         if cmd == "remote":
             return cmd_remote(args)

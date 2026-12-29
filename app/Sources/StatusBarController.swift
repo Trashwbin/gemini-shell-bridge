@@ -9,6 +9,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let pid: pid_t
     let mode: String
     let mcpUrl: String
+    let port: Int
+    let publicProbeOk: Bool
   }
 
   private let statusItem: NSStatusItem
@@ -16,6 +18,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var preferencesPanel: PreferencesPanelController?
   private var autoPrefillEnabled: Bool
   private(set) var autoApproveEnabled: Bool
+  private(set) var modelGuardEnabled: Bool
   private(set) var axTrusted: Bool
   private(set) var geminiAppState: GeminiAppState = .notRunning
   private var engine: ApproverEngine?
@@ -84,6 +87,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     action: #selector(openRemoteLog),
     keyEquivalent: ""
   )
+  private let checkUpdateItem = NSMenuItem(
+    title: L10n.t("update.menu_check"),
+    action: #selector(handleCheckUpdateFromMenu),
+    keyEquivalent: ""
+  )
   private let logItem = NSMenuItem(
     title: L10n.t("menu.view_log"),
     action: #selector(openLog),
@@ -114,10 +122,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   init(
     autoApproveEnabled: Bool,
+    modelGuardEnabled: Bool = true,
     axTrusted: Bool,
     openPanelOnLaunch: Bool = false
   ) {
     self.autoApproveEnabled = autoApproveEnabled
+    self.modelGuardEnabled = modelGuardEnabled
     self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
     self.axTrusted = axTrusted
     self.geminiAppState = AXSupport.checkGeminiAppState()
@@ -128,7 +138,18 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
     if axTrusted {
+      PermissionAuthState.recordAuthorized(kind: .accessibility)
       activateAxEngine()
+    } else {
+      DispatchQueue.global(qos: .utility).async {
+        PermissionAuthState.autoResetStaleAccessibilityIfUpgraded()
+      }
+    }
+    UpdateChecker.shared.startBackgroundChecks { [weak self] in
+      self?.refreshUI()
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+      self?.ensureHelperRunningAndCurrent()
     }
     reloadRemoteStateFast()
     refreshUI()
@@ -200,6 +221,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           self.axWatchDeadline = nil
           self.axTrusted = true
           fputs("[\(ts())] approver_trust=true\n", stderr)
+          PermissionAuthState.recordAuthorized(kind: .accessibility)
           self.activateAxEngine()
           uiDirty = true
         }
@@ -299,13 +321,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let eng = ApproverEngine(
       heartbeat: hb,
       preregisterStore: preregisterStore,
-      autoApproveEnabled: autoApproveEnabled
+      autoApproveEnabled: autoApproveEnabled,
+      modelGuardEnabled: modelGuardEnabled
     )
     self.engine = eng
     let snap = preregisterStore.snapshot()
     self.autoPrefillEnabled = snap.enabled
     fputs(
-      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled)\n",
+      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
       stderr
     )
     eng.start()
@@ -417,6 +440,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     contextMenu.addItem(remoteMenuItem)
     contextMenu.addItem(.separator())
 
+    checkUpdateItem.target = self
+    contextMenu.addItem(checkUpdateItem)
+
     logItem.target = self
     contextMenu.addItem(logItem)
 
@@ -433,6 +459,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     remoteRotateItem.title = L10n.t("remote.rotate_url")
     remoteSyncItem.title = L10n.t("remote.sync_gemini")
     remoteLogItem.title = L10n.t("menu.view_log")
+    if let upd = UpdateChecker.shared.availableUpdate {
+      checkUpdateItem.title = L10n.f("update.menu_available", upd.version)
+    } else {
+      checkUpdateItem.title = L10n.t("update.menu_check")
+    }
     logItem.title = L10n.t("menu.view_log")
     quitItem.title = L10n.t("general.stop_assistant")
   }
@@ -474,6 +505,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       axTrusted = true
       axWatchDeadline = nil
       fputs("[\(ts())] approver_trust=true\n", stderr)
+      PermissionAuthState.recordAuthorized(kind: .accessibility)
       activateAxEngine()
     } else if axTrusted && !nowTrusted {
       axTrusted = false
@@ -681,7 +713,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let pid = pid_t(pidNum)
     if kill(pid, 0) == 0 || errno == EPERM {
       let mode = (obj["mode"] as? String) ?? "quick"
-      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
+      let port = (obj["port"] as? Int) ?? 18765
+      let publicProbeOk = (obj["public_probe_ok"] as? Bool) ?? true
+      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, port: port, publicProbeOk: publicProbeOk)
       remoteLastError = nil
       if prevUrl != nil && prevUrl != mcpUrl {
         remoteSyncError = nil
@@ -732,7 +766,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           nextVerifiedStart = expected
         }
         let mode = (obj["mode"] as? String) ?? "quick"
-        nextState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
+        let port = (obj["port"] as? Int) ?? 18765
+        let publicProbeOk = (obj["public_probe_ok"] as? Bool) ?? true
+        nextState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, port: port, publicProbeOk: publicProbeOk)
       }
 
       DispatchQueue.main.async { [weak self] in
@@ -833,6 +869,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       remoteSyncItem.isEnabled = false
     }
 
+    if let upd = UpdateChecker.shared.availableUpdate {
+      checkUpdateItem.title = L10n.f("update.menu_available", upd.version)
+    } else {
+      checkUpdateItem.title = L10n.t("update.menu_check")
+    }
+
     let isActive = (axTrusted && (autoPrefillEnabled || autoApproveEnabled)) || (remoteState != nil)
     headerItem.title = "Gemini Shell Bridge"
     statusItem.button?.toolTip = "Gemini Shell Bridge"
@@ -845,7 +887,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   // MARK: - Remote CLI & Sync Execution
 
-  private func runRemoteCli(args: [String], busyLabel: String, autoSyncAfterSuccess: Bool = false) {
+  private func runRemoteCli(
+    args: [String],
+    busyLabel: String,
+    autoSyncAfterSuccess: Bool = false,
+    stopFirst: Bool = false
+  ) {
     guard !remoteBusy else { return }
     guard resolveCliExecutable() != nil else {
       remoteLastError = L10n.t("menu.err.no_cli")
@@ -861,6 +908,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
+      if stopFirst {
+        _ = self.runCliCapture(args: ["remote", "stop"], timeoutSeconds: 20.0)
+      }
       let (exitCode, outputText) = self.runCliCapture(args: args, timeoutSeconds: 65.0)
       DispatchQueue.main.async {
         self.reloadRemoteState()
@@ -878,6 +928,20 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         self.remoteLastError = nil
         fputs("[\(ts())] [menu] remote \(args.joined(separator: " ")) ok\n", stderr)
+
+        if autoSyncAfterSuccess,
+           let st = self.remoteState,
+           st.mode == "fixed",
+           !st.publicProbeOk {
+          let hostDisplay = URL(string: st.mcpUrl)?.host ?? st.mcpUrl
+          self.remoteSyncError = L10n.f("remote.err.fixed_unreachable", hostDisplay, String(st.port))
+          self.remoteSyncErrorIsGeminiState = false
+          fputs("[\(ts())] [menu] skipped auto-sync: fixed domain public probe failed (\(hostDisplay) -> 127.0.0.1:\(st.port))\n", stderr)
+          self.remoteBusy = false
+          self.remoteBusyLabel = ""
+          self.refreshUI()
+          return
+        }
 
         if autoSyncAfterSuccess,
            let st = self.remoteState,
@@ -1099,6 +1163,17 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func setModelGuardEnabled(_ enabled: Bool) {
+    modelGuardEnabled = enabled
+    engine?.modelGuardEnabled = enabled
+    UserDefaults.standard.set(enabled, forKey: "GSBModelGuardEnabled")
+    fputs("[\(ts())] [menu] modelGuard=\(enabled)\n", stderr)
+    refreshUI()
+    if enabled {
+      engine?.scanAllNow()
+    }
+  }
+
   @objc private func toggleRemoteMcp() {
     reloadRemoteState()
     if remoteState != nil {
@@ -1182,20 +1257,195 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     openLogFile(named: "remote.log")
   }
 
+  @objc private func handleCheckUpdateFromMenu() {
+    if UpdateChecker.shared.availableUpdate != nil {
+      UpdateChecker.shared.openReleasePage()
+      return
+    }
+    showPreferencesPanel(tab: .general)
+    preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("update.checking")))
+    UpdateChecker.shared.checkNow(force: true) { [weak self] result in
+      guard let self = self else { return }
+      switch result {
+      case .updateAvailable:
+        self.preferencesPanel?.clearTransientBanner()
+      case .upToDate(let v):
+        self.preferencesPanel?.showBanner(
+          PanelBannerMessage(level: .success, text: L10n.f("update.up_to_date", v), autoDismissSeconds: 3.5)
+        )
+      case .failed(let msg):
+        self.preferencesPanel?.showBanner(
+          PanelBannerMessage(level: .error, text: L10n.f("update.check_failed", msg), autoDismissSeconds: 5.0)
+        )
+      }
+      self.refreshUI()
+    }
+  }
+
   @objc private func openLog() {
     openLogFile(named: "approver.log")
   }
 
-  @objc private func stopAssistant() {
-    fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
-    TakeoverOverlayController.shared.stop()
-    sleepController?.releaseNow()
+  private func runLaunchctlSync(_ args: [String], timeoutSeconds: TimeInterval = 4.0) -> Int32 {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    proc.arguments = ["bootout", "gui/\(getuid())/com.gemini-shell-bridge.approver"]
-    try? proc.run()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-      NSApp.terminate(nil)
+    proc.arguments = args
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    let sem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in sem.signal() }
+    do {
+      try proc.run()
+      if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        if proc.isRunning { proc.terminate() }
+        return -2
+      }
+      return proc.terminationStatus
+    } catch {
+      return -1
+    }
+  }
+
+  /// On app launch (including after Stop Assistant or a DMG drag-and-replace upgrade),
+  /// automatically bootstrap `com.gemini-shell-bridge.helper` if stopped, or restart it
+  /// if a previously recorded bundle stamp differs from the newly launched app.
+  private func ensureHelperRunningAndCurrent() {
+    let helperPlistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.gemini-shell-bridge.helper.plist"
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: helperPlistPath) else { return }
+
+    let currentExec = Bundle.main.executablePath ?? ""
+    let currentVersion = appVersionString
+    let currentRuntimeSha = (Bundle.main.object(forInfoDictionaryKey: "GSBRuntimeSHA256") as? String) ?? ""
+
+    var plistExec = ""
+    if let dict = NSDictionary(contentsOfFile: helperPlistPath) as? [String: Any],
+       let progArgs = dict["ProgramArguments"] as? [String],
+       let first = progArgs.first {
+      plistExec = first
+    }
+
+    let stampURL = dataDirURL().appendingPathComponent("helper-runtime.json")
+    var prevVersion: String? = nil
+    var prevRuntimeSha: String? = nil
+    var prevExec: String? = nil
+    if let data = try? Data(contentsOf: stampURL),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      prevVersion = obj["version"] as? String
+      prevRuntimeSha = obj["runtime_sha"] as? String
+      prevExec = obj["exec_path"] as? String
+    }
+
+    func saveStamp() {
+      let payload: [String: Any] = [
+        "version": currentVersion,
+        "runtime_sha": currentRuntimeSha,
+        "exec_path": currentExec,
+      ]
+      guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
+      let dir = stampURL.deletingLastPathComponent()
+      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      let tmpURL = dir.appendingPathComponent(".helper-runtime.\(getpid()).\(UUID().uuidString).tmp")
+      let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { return }
+      var ok = false
+      defer {
+        Darwin.close(fd)
+        if !ok { try? fm.removeItem(at: tmpURL) }
+      }
+      let wrote: Bool = data.withUnsafeBytes { buf in
+        guard let base = buf.baseAddress else { return false }
+        var off = 0
+        while off < data.count {
+          let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+          if n <= 0 { return false }
+          off += n
+        }
+        return true
+      }
+      if wrote, Darwin.rename(tmpURL.path, stampURL.path) == 0 { ok = true }
+    }
+
+    let (rc, out) = runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+    let status = (rc == 0) ? parseGeneralStatusJson(out) : nil
+    let helperRunning = status?.helperRunning ?? false
+
+    let plistMatchesCurrent = !currentExec.isEmpty && plistExec == currentExec
+    let stampChanged = (prevVersion != nil && prevVersion != currentVersion)
+      || (prevRuntimeSha != nil && !currentRuntimeSha.isEmpty && prevRuntimeSha != currentRuntimeSha)
+      || (prevExec != nil && !currentExec.isEmpty && prevExec != currentExec)
+
+    if !helperRunning {
+      if plistMatchesCurrent {
+        fputs("[\(ts())] [startup] helper not running; bootstrapping com.gemini-shell-bridge.helper\n", stderr)
+        var okRc = runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
+        if okRc != 0 {
+          okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+        }
+        if okRc == 0 {
+          saveStamp()
+        }
+        DispatchQueue.main.async { [weak self] in
+          self?.preferencesPanel?.refreshAll(refreshAsync: true)
+        }
+      } else {
+        fputs("[\(ts())] [startup] helper not running and plist points elsewhere; syncing via gsb install --skip-fda --keep-approver\n", stderr)
+        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
+        if installRc == 0 {
+          saveStamp()
+        }
+      }
+      return
+    }
+
+    if stampChanged {
+      let okRc: Int32
+      if plistMatchesCurrent {
+        fputs("[\(ts())] [startup] detected upgraded app bundle; kickstarting com.gemini-shell-bridge.helper\n", stderr)
+        okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+      } else {
+        fputs("[\(ts())] [startup] detected moved/upgraded app bundle; re-syncing LaunchAgents\n", stderr)
+        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
+        okRc = installRc
+      }
+      if okRc == 0 {
+        saveStamp()
+      }
+      return
+    }
+    saveStamp()
+  }
+
+  @objc private func stopAssistant() {
+    fputs("[\(ts())] [menu] stopping all Gemini Shell Bridge services (remote + helper + approver)\n", stderr)
+    refreshTimer?.invalidate()
+    refreshTimer = nil
+    engine?.stop()
+    TakeoverOverlayController.shared.stop()
+    sleepController?.releaseNow()
+
+    let hasRemote = (remoteState != nil)
+      || FileManager.default.fileExists(atPath: dataDirURL().appendingPathComponent("remote-state.json").path)
+    let uid = getuid()
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      if hasRemote {
+        fputs("[\(ts())] [menu] stopping remote daemon...\n", stderr)
+        _ = self.runCliCapture(args: ["remote", "stop"], timeoutSeconds: 8.0)
+      }
+      fputs("[\(ts())] [menu] booting out com.gemini-shell-bridge.helper...\n", stderr)
+      _ = self.runLaunchctlSync(["bootout", "gui/\(uid)/com.gemini-shell-bridge.helper"], timeoutSeconds: 4.0)
+      fputs("[\(ts())] [menu] booting out com.gemini-shell-bridge.approver...\n", stderr)
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+      proc.arguments = ["bootout", "gui/\(uid)/com.gemini-shell-bridge.approver"]
+      proc.standardOutput = FileHandle.nullDevice
+      proc.standardError = FileHandle.nullDevice
+      try? proc.run()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        NSApp.terminate(nil)
+      }
     }
   }
 
@@ -1223,6 +1473,26 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   var dataDirPath: String {
     dataDirURL().path
+  }
+
+  var availableUpdate: AvailableUpdateInfo? {
+    UpdateChecker.shared.availableUpdate
+  }
+
+  func checkForUpdatesFromPanel(completion: @escaping (UpdateCheckResult) -> Void) {
+    UpdateChecker.shared.checkNow(force: true) { [weak self] result in
+      self?.refreshUI()
+      completion(result)
+    }
+  }
+
+  func openUpdateReleasePageFromPanel() {
+    UpdateChecker.shared.openReleasePage()
+  }
+
+  func dismissAvailableUpdateFromPanel() {
+    UpdateChecker.shared.dismissCurrentUpdate()
+    refreshUI()
   }
 
   func remoteSnapshot() -> PreferencesRemoteSnapshot {
@@ -1327,6 +1597,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
 
+      if result.fullDiskAccess == true {
+        PermissionAuthState.recordAuthorized(kind: .fullDiskAccess)
+      }
       DispatchQueue.main.async { [weak self] in
         if result.fullDiskAccess == true {
           self?.fdaWatchDeadline = nil
@@ -1352,6 +1625,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     setAutoApproveEnabled(enabled)
   }
 
+  func setModelGuardFromPanel(_ enabled: Bool) {
+    guard axTrusted else { return }
+    setModelGuardEnabled(enabled)
+  }
+
   func setPreventSleepFromPanel(_ enabled: Bool) {
     sleepController.setEnabled(enabled, remoteRunning: remoteState != nil) { [weak self] in
       self?.refreshUI()
@@ -1367,7 +1645,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
-      let (code, output) = self.runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 30.0)
+      let (code, output) = self.runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 30.0)
       let tail = output.split(separator: "\n").last.map(String.init) ?? ""
       DispatchQueue.main.async {
         completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? L10n.f("menu.err.start_failed", code) : tail))
@@ -1409,6 +1687,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     let label = fixed ? L10n.t("remote.busy.starting_fixed") : L10n.t("remote.busy.starting_quick")
     runRemoteCli(args: args, busyLabel: label, autoSyncAfterSuccess: true)
+  }
+
+  func restartRemoteFromPanel(fixed: Bool) {
+    var args = ["remote", "--no-sync", "--no-copy"]
+    if fixed {
+      args.append("--fixed")
+    }
+    runRemoteCli(
+      args: args,
+      busyLabel: L10n.t("remote.busy.restarting"),
+      autoSyncAfterSuccess: true,
+      stopFirst: true
+    )
   }
 
   private func findExecutableInPath(names: [String], extraPaths: [String]) -> String? {
@@ -1617,6 +1908,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
 
       var cfg = SubagentConfigInfo(
+        defaultModel: "",
+        availableModels: [],
         defaultCleanup: "ttl:30m",
         autoGcEnabled: true,
         cleanupIdleSeconds: 180,
@@ -1624,6 +1917,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       )
       if cfgRc == 0, let obj = self.parseJsonObject(cfgOut) {
         cfg = SubagentConfigInfo(
+          defaultModel: (obj["default_model"] as? String) ?? "",
+          availableModels: (obj["available_models"] as? [String]) ?? [],
           defaultCleanup: (obj["default_cleanup"] as? String) ?? "ttl:30m",
           autoGcEnabled: (obj["auto_gc_enabled"] as? Bool) ?? true,
           cleanupIdleSeconds: (obj["cleanup_idle_seconds"] as? Int) ?? 180,
@@ -1681,6 +1976,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func updateSubagentConfigFromPanel(
+    defaultModel: String?,
     defaultCleanup: String?,
     autoGcEnabled: Bool?,
     cleanupIdleSeconds: Int?,
@@ -1689,6 +1985,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
       var args = ["agent", "config", "--json"]
+      if let m = defaultModel {
+        args.append(contentsOf: ["--default-model", m])
+      }
       if let c = defaultCleanup {
         args.append(contentsOf: ["--default-cleanup", c])
       }
@@ -1710,6 +2009,17 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       DispatchQueue.main.async {
         completion(ok, msg)
+      }
+    }
+  }
+
+  func scanSubagentModelsFromPanel(completion: @escaping (Bool, [String], String?, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let res = autoreleasepool {
+        AgentDispatcher.scanAvailableModels(persistToConfig: true)
+      }
+      DispatchQueue.main.async {
+        completion(res.ok, res.available_models, res.current_model.isEmpty ? nil : res.current_model, res.message)
       }
     }
   }

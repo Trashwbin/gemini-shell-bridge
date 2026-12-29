@@ -12,6 +12,14 @@ struct AgentDispatchResult: Codable {
   let title: String
   let injected_mcps: [String]
   let model_note: String
+  var available_models: [String] = []
+  let message: String
+}
+
+struct AgentModelsResult: Codable {
+  let ok: Bool
+  let current_model: String
+  let available_models: [String]
   let message: String
 }
 
@@ -206,89 +214,333 @@ enum AgentDispatcher {
     }
   }
 
-  private static func trySelectModel(_ requestedModel: String, in window: AXUIElement, pid: pid_t) -> String {
-    let target = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !target.isEmpty else { return "" }
-    let targetLower = target.lowercased()
+  // MARK: - Zero-Popup Model Selector (AXMenuBar "Next Model" Cycling)
 
-    // Find Gemini's model picker button near the composer.
-    let pickerBtn = AXSupport.findInChatAreaPruned(in: window, maxNodes: 280) { el in
+  private static func findModelSelectorButton(in window: AXUIElement) -> AXUIElement? {
+    if let byId = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: {
+      AXSupport.axId($0) == "tab_stop_model_selector"
+    }) {
+      return byId
+    }
+    let lex = GeminiLexicon.shared.current
+    return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
       let role = AXSupport.axRole(el)
-      guard role == (kAXButtonRole as String) || role == (kAXPopUpButtonRole as String) else {
+      guard role == (kAXButtonRole as String)
+        || role == (kAXPopUpButtonRole as String)
+        || role == (kAXMenuButtonRole as String) else {
         return false
       }
-      let id = AXSupport.axId(el).lowercased()
-      if id.contains("model") || id.contains("mode-picker") || id.contains("mode_picker") {
+      let desc = AXSupport.axDesc(el)
+      if GeminiLexicon.containsAny(desc, terms: lex.modelSelectorDescTerms) {
         return true
       }
-      let desc = AXSupport.axDesc(el).lowercased()
-      let title = AXSupport.axTitle(el).lowercased()
-      let combined = "\(desc) \(title)"
-      return combined.contains("模式选择器")
-        || combined.contains("model picker")
-        || combined.contains("select model")
-        || combined.contains("neon")
-        || combined.contains("hydrogen")
-        || combined.contains("carbon")
-        || combined.contains("2.5 pro")
-        || combined.contains("2.5 flash")
-        || combined.contains("gemini 3")
+      let help = attr(el, kAXHelpAttribute)
+      if GeminiLexicon.containsAny(help, terms: lex.nextModelTooltipTerms) {
+        return true
+      }
+      return false
+    }
+  }
+
+  static func extractModelName(from button: AXUIElement) -> String {
+    let candidates = [AXSupport.axDesc(button), AXSupport.axTitle(button), AXSupport.axValueStr(button)]
+    guard let firstNonEmpty = candidates.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+      return ""
+    }
+    var text = firstNonEmpty.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lex = GeminiLexicon.shared.current
+
+    // Dynamically strip localized prefix/suffix around "%@" from MODEL_SELECTOR_CHOOSE_MODEL.
+    for tpl in lex.modelSelectorChooseTemplates {
+      let parts = tpl.components(separatedBy: "%@")
+      guard parts.count == 2 else { continue }
+      let prefix = parts[0]
+      let suffix = parts[1]
+      let matchesPrefix = prefix.isEmpty || text.lowercased().hasPrefix(prefix.lowercased())
+      let matchesSuffix = suffix.isEmpty || text.lowercased().hasSuffix(suffix.lowercased())
+      if matchesPrefix && matchesSuffix && !(prefix.isEmpty && suffix.isEmpty) {
+        var stripped = text
+        if !prefix.isEmpty {
+          stripped = String(stripped.dropFirst(prefix.count))
+        }
+        if !suffix.isEmpty {
+          stripped = String(stripped.dropLast(suffix.count))
+        }
+        let clean = stripped.trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—\t\n"))
+        if !clean.isEmpty {
+          return clean
+        }
+      }
     }
 
-    guard let picker = pickerBtn else {
-      return "model_picker_not_found"
+    // Static fallback suffixes for en / zh_CN.
+    let fallbackSuffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "选择模型", "Select model"]
+    for suffix in fallbackSuffixes {
+      if text.lowercased().hasSuffix(suffix.lowercased()) {
+        text = String(text.dropLast(suffix.count))
+        break
+      }
     }
-    let currentLabel = "\(AXSupport.axDesc(picker)) \(AXSupport.axTitle(picker))".lowercased()
-    if currentLabel.contains(targetLower) {
-      return "already:\(target)"
-    }
+    return text.trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—\t\n"))
+  }
 
-    let pressErr = AXUIElementPerformAction(picker, kAXPressAction as CFString)
-    if pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205 {
-      return "picker_press_failed:\(pressErr.rawValue)"
-    }
+  static func readCurrentModelName(in window: AXUIElement) -> String {
+    guard let btn = findModelSelectorButton(in: window) else { return "" }
+    return extractModelName(from: btn)
+  }
 
+  private static func findNextModelMenuItem(pid: pid_t) -> AXUIElement? {
     let axApp = AXUIElementCreateApplication(pid)
-    let matchedItem = AXSupport.waitFor(timeout: 1.5, pollMs: 80) { () -> AXUIElement? in
-      // Prefer explicit popup/popover/menu containers and prune AXOutline so we never click sidebar chats.
-      if let menu = findOpenContextMenu(pid: pid, axApp: axApp, near: AXSupport.axFrame(picker), excludeWindowNumbers: []) {
-        for item in AXSupport.axChildren(menu) {
-          guard AXSupport.axRole(item) == (kAXMenuItemRole as String) else { continue }
-          let lbl = "\(AXSupport.axTitle(item)) \(AXSupport.axDesc(item))".lowercased()
-          if !lbl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lbl.contains(targetLower) {
-            return item
-          }
-        }
-      }
-      if let pop = AXSupport.findInChatAreaPruned(in: window, maxNodes: 300, matching: { el in
-        let r = AXSupport.axRole(el)
-        return r == "AXPopover" || r == (kAXMenuRole as String)
-      }) {
-        if let item = AXSupport.findFirst(in: pop, maxNodes: 150, matching: { el in
-          let role = AXSupport.axRole(el)
-          guard role == (kAXMenuItemRole as String) || role == (kAXButtonRole as String) else {
-            return false
-          }
-          if el == picker || AXSupport.axId(el).hasPrefix("sidebar.") { return false }
-          let lbl = "\(AXSupport.axTitle(el)) \(AXSupport.axDesc(el))".lowercased()
-          return !lbl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lbl.contains(targetLower)
-        }) {
-          return item
-        }
-      }
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+    var menuBarRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+          let barRef = menuBarRef else {
       return nil
     }
+    let menuBar = barRef as! AXUIElement
+    let lex = GeminiLexicon.shared.current
 
-    if let item = matchedItem {
-      _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
-      usleep(160_000)
-      return "selected:\(target)"
+    var queue: [(el: AXUIElement, depth: Int)] = [(menuBar, 0)]
+    var head = 0
+    var visited = 0
+    let maxNodes = 420
+    let maxDepth = 6
+
+    while head < queue.count && visited < maxNodes {
+      let (cur, depth) = queue[head]
+      head += 1
+      visited += 1
+
+      let title = AXSupport.axTitle(cur)
+      if !title.isEmpty && GeminiLexicon.matchesButtonLabel(title, in: lex.nextModelMenuLabels) {
+        return cur
+      }
+      guard depth < maxDepth else { continue }
+      for child in AXSupport.axChildren(cur) {
+        queue.append((child, depth + 1))
+      }
+    }
+    return nil
+  }
+
+  private static func modelNameMatchesExact(_ actual: String, target: String) -> Bool {
+    let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !a.isEmpty && a == t
+  }
+
+  private static func modelNameMatches(_ actual: String, target: String) -> Bool {
+    let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !a.isEmpty, !t.isEmpty else { return false }
+    return a == t || a.contains(t) || t.contains(a)
+  }
+
+  private static func stepNextModel(
+    window: AXUIElement,
+    nextItem: AXUIElement,
+    prevModel: String
+  ) -> String? {
+    AXUIElementSetMessagingTimeout(nextItem, 0.8)
+    let err = AXUIElementPerformAction(nextItem, kAXPressAction as CFString)
+    guard err == .success || err.rawValue == -25200 || err.rawValue == -25205 else {
+      return nil
+    }
+    return AXSupport.waitFor(timeout: 1.5, pollMs: 40) { () -> String? in
+      let now = readCurrentModelName(in: window)
+      return (!now.isEmpty && now != prevModel) ? now : nil
+    }
+  }
+
+  @discardableResult
+  static func restoreModel(_ targetModel: String, in window: AXUIElement, pid: pid_t) -> Bool {
+    let trimmed = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    var cur = readCurrentModelName(in: window)
+    guard !cur.isEmpty else { return false }
+    if cur == trimmed { return true }
+    guard let nextItem = findNextModelMenuItem(pid: pid) else { return false }
+    let startCur = cur
+    for _ in 0..<8 {
+      guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
+        break
+      }
+      cur = nxt
+      if nxt == trimmed { return true }
+      if nxt == startCur { break }
+    }
+    return cur == trimmed
+  }
+
+  private static func trySelectModel(
+    _ requestedModel: String,
+    in window: AXUIElement,
+    pid: pid_t
+  ) -> (note: String, seen: [String], previousModel: String?) {
+    let target = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !target.isEmpty else { return ("", [], nil) }
+
+    let startModel = readCurrentModelName(in: window)
+    guard !startModel.isEmpty else {
+      return ("model_selector_not_found", [], nil)
+    }
+    if modelNameMatchesExact(startModel, target: target) {
+      return ("already:\(startModel)", [startModel], nil)
+    }
+    guard let nextItem = findNextModelMenuItem(pid: pid) else {
+      if modelNameMatches(startModel, target: target) {
+        return ("already:\(startModel)", [startModel], nil)
+      }
+      return ("next_model_menu_not_found", [startModel], nil)
     }
 
-    // Dismiss popover/menu cleanly if target model was not found.
-    _ = AXUIElementPerformAction(picker, kAXPressAction as CFString)
-    usleep(80_000)
-    return "model_option_not_found:\(target)"
+    var seen: [String] = [startModel]
+    var cur = startModel
+    var firstPartialMatch: String? = modelNameMatches(startModel, target: target) ? startModel : nil
+    for _ in 0..<8 {
+      guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
+        break
+      }
+      if !seen.contains(nxt) { seen.append(nxt) }
+      cur = nxt
+      if modelNameMatchesExact(nxt, target: target) {
+        return ("selected:\(nxt)", seen, startModel)
+      }
+      if firstPartialMatch == nil && modelNameMatches(nxt, target: target) {
+        firstPartialMatch = nxt
+      }
+      if nxt == startModel {
+        break
+      }
+    }
+
+    // No exact match found; fall back to first partial match if any.
+    if let partial = firstPartialMatch {
+      if partial == startModel {
+        if cur != startModel {
+          restoreModel(startModel, in: window, pid: pid)
+        }
+        return ("already:\(startModel)", seen, nil)
+      }
+      if cur != partial {
+        restoreModel(partial, in: window, pid: pid)
+      }
+      return ("selected:\(partial)", seen, startModel)
+    }
+
+    // Target not found after cycling: roll back cleanly to startModel.
+    if cur != startModel {
+      restoreModel(startModel, in: window, pid: pid)
+    }
+    return ("model_not_found:\(target)(available:\(seen.joined(separator: ",")))", seen, nil)
+  }
+
+  /// Persist discovered available models into `agent-config.json` atomically without clobbering other keys.
+  static func persistAvailableModels(_ models: [String]) {
+    var cleaned: [String] = []
+    var seen = Set<String>()
+    for raw in models {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      if seen.insert(trimmed.lowercased()).inserted {
+        cleaned.append(trimmed)
+      }
+    }
+    guard !cleaned.isEmpty else { return }
+    let dataDir = resolveDataDir()
+    let cfgPath = dataDir + "/agent-config.json"
+    var obj: [String: Any] = [:]
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+       let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      obj = existing
+    }
+    obj["available_models"] = cleaned
+    if obj["version"] == nil { obj["version"] = 1 }
+    try? FileManager.default.createDirectory(
+      atPath: dataDir,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    guard let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else {
+      return
+    }
+    writePrivateAtomic(data: out, to: URL(fileURLWithPath: cfgPath), in: dataDir, tmpPrefix: ".agent-config")
+  }
+
+  /// Zero-popup scan of all available models in Gemini Mac App via AXMenuBar "Next Model",
+  /// always restoring the original model before returning.
+  static func scanAvailableModels(persistToConfig: Bool = false) -> AgentModelsResult {
+    guard AXIsProcessTrusted() else {
+      return AgentModelsResult(
+        ok: false, current_model: "", available_models: [],
+        message: "Accessibility permission not granted for GeminiShellBridge.app"
+      )
+    }
+    guard let (pid, _, window) = findGeminiMainWindow() else {
+      return AgentModelsResult(
+        ok: false, current_model: "", available_models: [],
+        message: "Gemini Mac App is not running or has no open window"
+      )
+    }
+    guard UiAutomationLock.shared.acquire(timeout: 25.0, reason: "agent_models") else {
+      return AgentModelsResult(
+        ok: false, current_model: "", available_models: [],
+        message: "Timed out waiting for Gemini UI automation lock"
+      )
+    }
+    defer { UiAutomationLock.shared.release() }
+
+    AXUIElementSetMessagingTimeout(window, 1.2)
+    let startModel = readCurrentModelName(in: window)
+    guard !startModel.isEmpty else {
+      return AgentModelsResult(
+        ok: false, current_model: "", available_models: [],
+        message: "Model selector not found in current Gemini window"
+      )
+    }
+    guard let nextItem = findNextModelMenuItem(pid: pid) else {
+      let single = [startModel]
+      if persistToConfig { persistAvailableModels(single) }
+      return AgentModelsResult(
+        ok: true, current_model: startModel, available_models: single,
+        message: "next_model_menu_not_found"
+      )
+    }
+
+    var seen: [String] = [startModel]
+    var cur = startModel
+    for _ in 0..<8 {
+      guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
+        break
+      }
+      cur = nxt
+      if !seen.contains(nxt) {
+        seen.append(nxt)
+      }
+      if nxt == startModel {
+        break
+      }
+    }
+
+    if cur != startModel {
+      for _ in 0..<8 {
+        guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
+          break
+        }
+        cur = nxt
+        if nxt == startModel { break }
+      }
+    }
+
+    if persistToConfig {
+      persistAvailableModels(seen)
+    }
+    return AgentModelsResult(
+      ok: true,
+      current_model: startModel,
+      available_models: seen,
+      message: "scanned \(seen.count) models"
+    )
   }
 
   private static func buildPromptWithMentions(
@@ -725,7 +977,14 @@ enum AgentDispatcher {
     }
 
     selectTaskModeIfAvailable(in: window)
-    let modelNote = trySelectModel(model, in: window, pid: pid)
+    let (modelNote, seenModels, previousModel) = trySelectModel(model, in: window, pid: pid)
+    defer {
+      // Restore the user's original global model selection before returning to savedView
+      // so subagent --model overrides never leave Gemini's model selector changed.
+      if let prev = previousModel {
+        restoreModel(prev, in: window, pid: pid)
+      }
+    }
 
     // Re-locate composer after potential mode/model toggle.
     let activeComposer = findComposer(in: window) ?? targetComposer
@@ -740,6 +999,7 @@ enum AgentDispatcher {
         ok: false, conv_id: "", title: "",
         injected_mcps: accountedEntries.map(\.name),
         model_note: modelNote,
+        available_models: seenModels,
         message: "Failed to populate composer or press send button"
       )
     }
@@ -797,6 +1057,7 @@ enum AgentDispatcher {
       title: capturedLabel,
       injected_mcps: accountedEntries.map(\.name),
       model_note: modelNote,
+      available_models: seenModels,
       message: ok ? "dispatched" : "message sent but timed out capturing new sidebar conv_id"
     )
   }
@@ -1474,8 +1735,9 @@ enum AgentDispatcher {
     // Gemini's main thread during sheet animation / backend RPC, and retry AXPress if the sheet
     // stayed open because the first press landed mid-slide-in animation.
     let confirmStart = Date()
-    var loopDeadline = confirmStart.addingTimeInterval(2.5)
+    var loopDeadline = confirmStart.addingTimeInterval(3.2)
     var confirmPressAttempts = 0
+    var retriedMenuDeletePress = false
     var lastConfirmPressAt = Date.distantPast
     var loopTick = 0
     var gone = false
@@ -1494,6 +1756,22 @@ enum AgentDispatcher {
         }
       }
 
+      // If no confirmation sheet has appeared after ~0.45s and the context menu is still open,
+      // the first AXPress on the Delete menu item was likely dropped during an outgoing animation.
+      // Retry pressing the Delete menu item once before continuing to wait for the confirmation sheet.
+      if confirmPressAttempts == 0 && !retriedMenuDeletePress && elapsed >= 0.45 && elapsed < 1.1 {
+        if let lingeringMenu = findOpenContextMenu(
+          pid: pid,
+          axApp: axApp,
+          near: targetFrame,
+          excludeWindowNumbers: preExistingMenuWinNumbers
+        ), let retryDelItem = extractDeleteItem(from: lingeringMenu) {
+          retriedMenuDeletePress = true
+          AXUIElementSetMessagingTimeout(retryDelItem, 0.25)
+          _ = AXUIElementPerformAction(retryDelItem, kAXPressAction as CFString)
+        }
+      }
+
       // Press confirm button on first appearance, and retry up to 3 times (320ms apart) if the
       // confirmation sheet is still present (e.g. first press dropped during sheet slide-in).
       let canTryConfirm = confirmPressAttempts == 0
@@ -1508,7 +1786,7 @@ enum AgentDispatcher {
             _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
             confirmPressAttempts += 1
             lastConfirmPressAt = Date()
-            let postPressDeadline = lastConfirmPressAt.addingTimeInterval(2.2)
+            let postPressDeadline = lastConfirmPressAt.addingTimeInterval(2.4)
             if postPressDeadline > loopDeadline {
               loopDeadline = postPressDeadline
             }
@@ -1517,9 +1795,9 @@ enum AgentDispatcher {
         }
       }
 
-      // If no confirmation sheet appeared within 1.2s of pressing Delete in the context menu,
+      // If no confirmation sheet appeared within 2.2s of pressing Delete in the context menu,
       // stop waiting early instead of burning a full double timeout.
-      if confirmPressAttempts == 0 && elapsed >= 1.2 {
+      if confirmPressAttempts == 0 && elapsed >= 2.2 {
         break
       }
     }
@@ -1529,9 +1807,9 @@ enum AgentDispatcher {
     }
 
     if gone {
-      // Wait briefly for the outgoing AXSheet dismiss animation to complete before returning,
+      // Wait for the outgoing AXSheet dismiss animation to complete before returning,
       // so the next item in a batch delete never collides with a still-closing sheet.
-      let dismissDeadline = Date().addingTimeInterval(0.40)
+      let dismissDeadline = Date().addingTimeInterval(0.80)
       while Date() < dismissDeadline {
         let appWins = AXSupport.axWindows(pid: pid)
         let roots = appWins.isEmpty ? [window] : appWins
@@ -1541,6 +1819,7 @@ enum AgentDispatcher {
         if !stillHasDialog { break }
         usleep(35_000)
       }
+      usleep(80_000)
     } else {
       // Clean up any lingering delete confirmation sheet/dialog or context menu across all Gemini windows.
       var dismissedSheet = false
@@ -2210,6 +2489,14 @@ func runAgentStopMode(args: [String]) -> Never {
   let resultFile = parseFlagValue(args, flag: "--result-file")
   let convId = parseFlagValue(args, flag: "--conv-id") ?? ""
   let res = AgentDispatcher.stopConversation(convId: convId)
+  emitJsonResult(res, resultFile: resultFile)
+  exit(res.ok ? 0 : 1)
+}
+
+func runAgentModelsMode(args: [String]) -> Never {
+  let resultFile = parseFlagValue(args, flag: "--result-file")
+  let persist = args.contains("--save")
+  let res = AgentDispatcher.scanAvailableModels(persistToConfig: persist)
   emitJsonResult(res, resultFile: resultFile)
   exit(res.ok ? 0 : 1)
 }
