@@ -32,6 +32,7 @@ enum PanelBannerLevel {
 enum PanelBannerAction {
   case openGemini
   case requestAccessibility
+  case repairService
 }
 
 struct PanelBannerMessage {
@@ -200,6 +201,7 @@ private func makeFlexSpacer() -> NSView {
 private final class GeneralTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
+  private let onServiceHealthChanged: (Bool) -> Void
 
   private let axDot = makeStatusDot()
   private let axStatusLabel = NSTextField(labelWithString: "")
@@ -208,10 +210,6 @@ private final class GeneralTabView: NSView {
   private let fdaDot = makeStatusDot()
   private let fdaStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var fdaActionBtn: NSButton!
-
-  private let helperDot = makeStatusDot()
-  private let helperStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
-  private var helperActionBtn: NSButton!
 
   private let geminiDot = makeStatusDot()
   private let geminiStatusLabel = NSTextField(labelWithString: "")
@@ -233,9 +231,14 @@ private final class GeneralTabView: NSView {
   private var isCheckingUpdates = false
   private var statusGeneration: UInt64 = 0
 
-  init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
+  init(
+    bridge: PreferencesPanelBridge,
+    onBanner: @escaping (PanelBannerMessage) -> Void,
+    onServiceHealthChanged: @escaping (Bool) -> Void
+  ) {
     self.bridge = bridge
     self.onBanner = onBanner
+    self.onServiceHealthChanged = onServiceHealthChanged
     super.init(frame: .zero)
     buildUI()
   }
@@ -253,10 +256,6 @@ private final class GeneralTabView: NSView {
     fdaActionBtn.bezelStyle = .rounded
     fdaActionBtn.controlSize = .small
 
-    helperActionBtn = NSButton(title: L10n.t("common.start"), target: self, action: #selector(onStartHelper))
-    helperActionBtn.bezelStyle = .rounded
-    helperActionBtn.controlSize = .small
-
     geminiActionBtn = NSButton(title: L10n.t("ax.action.open_gemini"), target: self, action: #selector(onLaunchGemini))
     geminiActionBtn.bezelStyle = .rounded
     geminiActionBtn.controlSize = .small
@@ -265,8 +264,6 @@ private final class GeneralTabView: NSView {
       makeServiceRow(title: L10n.t("general.ax"), dot: axDot, status: axStatusLabel, button: axActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.fda"), dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
-      makeRowSeparator(),
-      makeServiceRow(title: L10n.t("general.helper"), dot: helperDot, status: helperStatusLabel, button: helperActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.gemini"), dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
     ])
@@ -531,11 +528,6 @@ private final class GeneralTabView: NSView {
         fdaActionBtn.isHidden = false
       }
 
-      helperDot.layer?.backgroundColor = (st.helperRunning ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-      helperStatusLabel.stringValue = st.helperRunning ? L10n.t("ax.state.running") : L10n.t("ax.state.not_running")
-      helperActionBtn.isHidden = st.helperRunning
-      helperActionBtn.isEnabled = !isWorking
-
       if st.cliInstalled {
         let shortPath = st.cliPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         cliStatusLabel.stringValue = L10n.f("general.cli_installed", shortPath)
@@ -547,7 +539,6 @@ private final class GeneralTabView: NSView {
       cliActionBtn.isEnabled = !isWorking
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      helperDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       cliActionBtn.isEnabled = false
     }
 
@@ -560,6 +551,7 @@ private final class GeneralTabView: NSView {
       bridge.fetchGeneralAsyncStatus { [weak self] st in
         guard let self = self, self.statusGeneration == gen else { return }
         self.asyncStatus = st
+        self.onServiceHealthChanged(st.helperRunning)
         self.reloadUI(refreshAsync: false)
       }
     }
@@ -575,23 +567,6 @@ private final class GeneralTabView: NSView {
 
   @objc private func onLaunchGemini() {
     bridge?.launchGeminiFromPanel()
-  }
-
-  @objc private func onStartHelper() {
-    guard !isWorking else { return }
-    isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
-    reloadUI(refreshAsync: false)
-    bridge?.startHelperFromPanel { [weak self] ok, msg in
-      guard let self = self else { return }
-      self.isWorking = false
-      if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
-      } else {
-        self.onBanner(PanelBannerMessage(level: .error, text: msg))
-      }
-      self.reloadUI(refreshAsync: true)
-    }
   }
 
   @objc private func onToggleApprove() {
@@ -1598,6 +1573,8 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
 
   private var transientBanner: PanelBannerMessage?
   private var bannerDismissWorkItem: DispatchWorkItem?
+  private var isServiceHealthy: Bool = true
+  private var isRepairingService: Bool = false
 
   init(bridge: PreferencesPanelBridge, preregisterStore: McpPreregisterStore = .shared) {
     self.bridge = bridge
@@ -1708,6 +1685,8 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       return bridge.geminiAppState.actionTitle ?? L10n.t("ax.action.open_gemini")
     case .requestAccessibility:
       return L10n.t("general.authorize")
+    case .repairService:
+      return L10n.t("general.service_repair")
     }
   }
 
@@ -1718,6 +1697,21 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       bridge.launchGeminiFromPanel()
     case .requestAccessibility:
       bridge.requestAccessibilityPermissionFromPanel()
+    case .repairService:
+      guard !isRepairingService else { return }
+      isRepairingService = true
+      showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
+      bridge.startHelperFromPanel { [weak self] ok, msg in
+        guard let self = self else { return }
+        self.isRepairingService = false
+        if ok {
+          self.isServiceHealthy = true
+          self.showBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
+        } else {
+          self.showBanner(PanelBannerMessage(level: .error, text: msg))
+        }
+        self.refreshAll(refreshAsync: true)
+      }
     }
   }
 
@@ -1783,6 +1777,19 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         actionTitle: L10n.t("general.authorize"),
         dismissible: false,
         onAction: { [weak self] in self?.bridge?.requestAccessibilityPermissionFromPanel() },
+        onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if !isServiceHealthy && !isRepairingService {
+      banner.configure(
+        level: .warning,
+        text: L10n.t("general.service_unhealthy"),
+        actionTitle: L10n.t("general.service_repair"),
+        dismissible: false,
+        onAction: { [weak self] in self?.handleBannerAction(.repairService) },
         onDismiss: {}
       )
       banner.isHidden = false
@@ -1875,7 +1882,17 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       self?.showBanner(msg)
     }
 
-    generalTab = GeneralTabView(bridge: bridge, onBanner: bannerCallback)
+    generalTab = GeneralTabView(
+      bridge: bridge,
+      onBanner: bannerCallback,
+      onServiceHealthChanged: { [weak self] healthy in
+        guard let self = self else { return }
+        if self.isServiceHealthy != healthy {
+          self.isServiceHealthy = healthy
+          self.updateSharedBanner()
+        }
+      }
+    )
     preregisterTab = McpPreregisterTabView(
       store: preregisterStore,
       isTapActiveProvider: { [weak self] in self?.bridge?.isSendInterceptorActive ?? false },

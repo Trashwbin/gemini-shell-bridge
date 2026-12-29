@@ -95,17 +95,19 @@
 "general.cli_installed" = "Installed · %@";
 "general.cli_not_installed" = "Install to ~/.local/bin/gsb for terminal and AI tools";
 "general.logs" = "Logs";
-"general.stop_assistant" = "Stop Assistant";
-"general.starting_helper" = "Starting local shell service…";
-"general.helper_ready" = "Local shell service is ready";
+"general.stop_assistant" = "Quit Gemini Shell Bridge";
+"general.starting_helper" = "Repairing background service…";
+"general.helper_ready" = "Background service is ready";
+"general.service_unhealthy" = "Background service is not running — local shell commands are paused";
+"general.service_repair" = "Repair";
 "general.installing_cli" = "Installing gsb…";
 "general.removing_cli" = "Removing gsb…";
 "general.cli_installed_ok" = "Installed gsb";
 "general.cli_removed_ok" = "Removed gsb";
-"general.log.audit" = "Audit Log (audit.jsonl)";
-"general.log.approver" = "Assistant Log (approver.log)";
-"general.log.helper" = "Shell Service Log (helper.log)";
-"general.log.remote" = "Remote Terminal Log (remote.log)";
+"general.log.audit" = "Command Audit Log";
+"general.log.approver" = "App Runtime Log";
+"general.log.helper" = "Shell Execution Log";
+"general.log.remote" = "Remote Access Log";
 "general.log.open_dir" = "Open Logs Folder";
 "general.log.open_tasks_dir" = "Open Subagent Tasks Folder";
 

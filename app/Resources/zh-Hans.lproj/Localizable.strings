@@ -95,18 +95,20 @@
 "general.cli_installed" = "已安装 · %@";
 "general.cli_not_installed" = "安装到 ~/.local/bin/gsb，供终端和 AI 直接调用";
 "general.logs" = "日志";
-"general.stop_assistant" = "停止助手";
-"general.starting_helper" = "正在启动本地终端服务…";
-"general.helper_ready" = "本地终端服务已就绪";
+"general.stop_assistant" = "退出 Gemini Shell Bridge";
+"general.starting_helper" = "正在修复后台服务…";
+"general.helper_ready" = "后台服务已就绪";
+"general.service_unhealthy" = "后台服务未运行，本地终端命令暂不可用";
+"general.service_repair" = "立即修复";
 "general.installing_cli" = "正在安装 gsb…";
 "general.removing_cli" = "正在移除 gsb…";
 "general.cli_installed_ok" = "已安装 gsb";
 "general.cli_removed_ok" = "已移除 gsb";
-"general.log.audit" = "审计日志 (audit.jsonl)";
-"general.log.approver" = "助手日志 (approver.log)";
-"general.log.helper" = "终端服务日志 (helper.log)";
-"general.log.remote" = "远程终端日志 (remote.log)";
-"general.log.open_dir" = "打开日志目录";
+"general.log.audit" = "命令审计记录";
+"general.log.approver" = "应用运行日志";
+"general.log.helper" = "终端执行日志";
+"general.log.remote" = "远程访问日志";
+"general.log.open_dir" = "打开日志文件夹";
 "general.log.open_tasks_dir" = "打开子代理任务目录";
 
 /* Shared Banners */

@@ -131,6 +131,8 @@ final class ApproverEngine {
   }
   private var modelGuardGeneration: UInt64 = 0
   private var modelGuardRestoresForGen: Int = 0
+  private var modelGuardActiveConvId: String? = nil
+  private var modelByConversation: [String: String] = [:]
   private var modelGuardWorkItems: [DispatchWorkItem] = []
 
   var autoPrefillEnabled: Bool {
@@ -1184,6 +1186,13 @@ final class ApproverEngine {
     modelGuardWorkItems.removeAll()
     modelGuardGeneration &+= 1
     modelGuardRestoresForGen = 0
+    modelGuardActiveConvId = convId
+    if let cid = convId {
+      if modelByConversation.count >= 200 {
+        modelByConversation.removeAll(keepingCapacity: true)
+      }
+      modelByConversation[cid] = expected
+    }
     let myGen = modelGuardGeneration
     stateLock.unlock()
 
@@ -1191,7 +1200,39 @@ final class ApproverEngine {
       item.cancel()
     }
 
-    let delays: [TimeInterval] = [4.0, 8.5, 15.0]
+    // For brand-new chats, resolve & bind the newly created sidebar conversation ID once it appears.
+    if convId == nil {
+      let existingIds = AXSupport.collectVisibleConversationIds(in: window)
+      for bindDelay in [1.5, 3.5] as [TimeInterval] {
+        bgSweepQueue.asyncAfter(deadline: .now() + bindDelay) { [weak self] in
+          guard let self = self else { return }
+          autoreleasepool {
+            self.stateLock.lock()
+            let needsBind = !self.stopped && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil
+            self.stateLock.unlock()
+            guard needsBind else { return }
+            AXUIElementSetMessagingTimeout(window, 0.3)
+            if case .conversation(let newId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+               !existingIds.contains(newId) {
+              self.stateLock.lock()
+              if self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
+                self.modelGuardActiveConvId = newId
+                if self.modelByConversation.count >= 200 {
+                  self.modelByConversation.removeAll(keepingCapacity: true)
+                }
+                self.modelByConversation[newId] = expected
+                self.stateLock.unlock()
+                fputs("[\(ts())] [model-guard] bound new conv=\(newId) model=[\(expected)]\n", stderr)
+              } else {
+                self.stateLock.unlock()
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let delays: [TimeInterval] = [4.0, 10.0, 20.0, 35.0]
     var scheduled: [DispatchWorkItem] = []
     for (idx, delay) in delays.enumerated() {
       let isFinal = (idx == delays.count - 1)
@@ -1236,10 +1277,11 @@ final class ApproverEngine {
     stateLock.lock()
     let valid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
     let restoresSoFar = modelGuardRestoresForGen
+    let resolvedSentConvId = convId ?? modelGuardActiveConvId
     stateLock.unlock()
     guard valid else { return }
 
-    let convLabel = convId ?? "<new-chat>"
+    let convLabel = resolvedSentConvId ?? "<new-chat>"
     let delayLabel = String(format: "+%.1fs", delaySec)
 
     // Never interfere with an active subagent dispatch, remote sync, or background sweep.
@@ -1257,15 +1299,24 @@ final class ApproverEngine {
       return
     }
 
+    func currentConvSuffix() -> String {
+      if case .conversation(let curId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+         curId != resolvedSentConvId {
+        return " cur_conv=\(curId)"
+      }
+      return ""
+    }
+
     if current.caseInsensitiveCompare(expectedModel) == .orderedSame {
       if isFinal && restoresSoFar == 0 {
-        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) model=[\(current)] (unchanged)\n", stderr)
+        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel)\(currentConvSuffix()) model=[\(current)] (unchanged)\n", stderr)
       }
       return
     }
 
+    let curSuffix = currentConvSuffix()
     fputs(
-      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel) before=[\(expectedModel)] after=[\(current)]\n",
+      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel)\(curSuffix) before=[\(expectedModel)] after=[\(current)]\n",
       stderr
     )
     guard restoresSoFar < 2 else {

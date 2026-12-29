@@ -1193,15 +1193,20 @@ def cmd_status(*, as_json: bool = False) -> int:
 
     print(f"repo      : {config.REPO_DIR}{' (bundled)' if config.IS_BUNDLED_APP else ''}")
     print(f"app       : {f'v{inst_ver} ({config.APP_BUNDLE})' if config.APP_BIN.exists() else 'not built'}")
-    print(f"helper    : {'running' if helper_ok else 'stopped'}")
-    print(f"socket    : {'reachable' if sock_ok else 'unreachable'}")
+    if helper_ok and sock_ok and approver_ok:
+        svc_label = (
+            "running (menu bar + shell + Accessibility)"
+            if trusted is True
+            else "running (menu bar + shell; Accessibility not granted)"
+        )
+    elif helper_ok and sock_ok:
+        svc_label = "partial (shell running; menu bar off)"
+    elif approver_ok:
+        svc_label = "degraded (menu bar running; shell service stopped)"
+    else:
+        svc_label = "stopped"
+    print(f"service   : {svc_label}")
     print(f"full disk : {fda_text}")
-    approver_label = (
-        "ACTIVE (menu bar + Accessibility)"
-        if approver_ok and trusted is True
-        else ("ACTIVE (menu bar only; Accessibility not granted)" if approver_ok else "off")
-    )
-    print(f"approver  : {approver_label}")
     print(f"ax trust  : {trust_text}")
     if sock_ok:
         info = ping.get("info") or {}
