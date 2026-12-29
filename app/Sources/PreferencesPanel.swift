@@ -1078,7 +1078,7 @@ private final class RemoteMcpTabView: NSView {
   private func updateFixedHint() {
     let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let p = Int(rawPort).flatMap { (1...65535).contains($0) ? $0 : nil } ?? 18765
-    fixedHintLabel.stringValue = L10n.f("remote.fixed_hint", p)
+    fixedHintLabel.stringValue = L10n.f("remote.fixed_hint", String(p))
   }
 
   private func updateFixedFormVisibility() {

@@ -155,14 +155,14 @@
 "remote.field.port" = "本地端口";
 "remote.placeholder.token" = "粘贴 Token 或整条 cloudflared tunnel run --token 命令";
 "remote.placeholder.tunnel" = "本地 cloudflared 隧道名称";
-"remote.fixed_hint" = "Cloudflare 后台 → Networks → Tunnels：复制 Token，并将 Public Hostname 指向 http://127.0.0.1:%d";
+"remote.fixed_hint" = "Cloudflare 后台 → Networks → Tunnels：复制 Token，并将 Public Hostname 指向 http://127.0.0.1:%@";
 "remote.save_config" = "保存配置";
 "remote.err.port_range" = "本地端口须为 1–65535 之间的整数";
 "remote.err.domain_https" = "公网域名格式无效，请填写如 https://mcp.example.com";
 "remote.err.fixed_auth" = "固定域名模式需填写 Token 或隧道名称";
 "remote.err.fixed_token" = "请粘贴 Cloudflare Tunnel Token";
 "remote.err.fixed_tunnel" = "请填写本地 cloudflared 隧道名称";
-"remote.err.fixed_unreachable" = "本地服务已启动，但 %@ 无法连通 — 请检查 Cloudflare 后台 Public Hostname 是否指向 http://127.0.0.1:%d";
+"remote.err.fixed_unreachable" = "本地服务已启动，但 %@ 无法连通 — 请检查 Cloudflare 后台 Public Hostname 是否指向 http://127.0.0.1:%@";
 "remote.err.save_failed" = "保存配置失败：%@";
 "remote.saved_ok" = "已保存远程配置";
 "remote.saved_restarting" = "配置已保存，正在重连远程终端…";

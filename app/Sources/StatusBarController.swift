@@ -898,7 +898,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
            st.mode == "fixed",
            !st.publicProbeOk {
           let hostDisplay = URL(string: st.mcpUrl)?.host ?? st.mcpUrl
-          self.remoteSyncError = L10n.f("remote.err.fixed_unreachable", hostDisplay, st.port)
+          self.remoteSyncError = L10n.f("remote.err.fixed_unreachable", hostDisplay, String(st.port))
           self.remoteSyncErrorIsGeminiState = false
           fputs("[\(ts())] [menu] skipped auto-sync: fixed domain public probe failed (\(hostDisplay) -> 127.0.0.1:\(st.port))\n", stderr)
           self.remoteBusy = false
