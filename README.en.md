@@ -24,6 +24,18 @@ Gemini for macOS runs Task Mode commands inside a Seatbelt sandbox with restrict
 
 > **Security note:** Enabling **Auto-Approve Confirmation Cards** or `--dangerously-skip-permissions` allows Gemini to run local commands with your user privileges without manual confirmation. Do not use this mode with untrusted external content.
 
+## Preview
+
+<p align="center">
+  <img src="docs/assets/takeover-glow.jpg" alt="Gemini Shell Bridge takeover glow and top-edge status notch" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/assets/panel-general.png" alt="General settings panel" width="350">
+  &nbsp;
+  <img src="docs/assets/panel-subagent.png" alt="Subagent integration panel" width="350">
+</p>
+
 ## What it can do
 
 - **Unsandboxed local terminal** — Execute commands, access local directories, and reach the network as your macOS user. Persistent PTY sessions (`shell.exec` / `shell.write`) support interactive CLIs, dev servers, and full-screen TUIs.

@@ -24,6 +24,18 @@ Gemini Mac 客户端的任务模式运行在 Seatbelt 沙盒内，无法自由�
 
 > **安全提示**：开启「自动审批确认卡片」或 `--dangerously-skip-permissions` 后，Gemini 会以当前用户权限直接执行本机命令。请勿在该模式下处理不可信的外部内容。
 
+## 预览
+
+<p align="center">
+  <img src="docs/assets/takeover-glow.jpg" alt="Gemini Shell Bridge 接管光效与顶部状态提示" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/assets/panel-general.png" alt="通用设置面板" width="350">
+  &nbsp;
+  <img src="docs/assets/panel-subagent.png" alt="子代理接入面板" width="350">
+</p>
+
 ## 能做什么
 
 - **无沙盒本机终端** — 在 Gemini 任务模式中以当前用户身份执行命令、读写本地目录与访问网络，并通过持久 PTY 会话（`shell.exec` / `shell.write`）运行交互式 CLI、开发服务器和 TUI 程序。
