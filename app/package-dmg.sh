@@ -159,6 +159,7 @@ rm -f "$DMG_PATH" "$RW_DMG"
 /usr/bin/hdiutil create \
   -volname "$VOL_NAME" \
   -srcfolder "$STAGE_DIR" \
+  -fs HFS+ \
   -ov \
   -format UDRW \
   "$RW_DMG" >/dev/null
@@ -173,6 +174,7 @@ if [ "$HAS_DMG_BG" = "1" ]; then
 on run argv
   set mountPoint to item 1 of argv
   set targetAlias to POSIX file mountPoint as alias
+  set bgAlias to POSIX file (mountPoint & "/.background/dmg-bg.png") as alias
   tell application "Finder"
     set targetDisk to disk (name of item targetAlias)
     tell targetDisk
@@ -185,18 +187,53 @@ on run argv
       set arrangement of viewOptions to not arranged
       set icon size of viewOptions to 112
       set text size of viewOptions to 13
-      set background picture of viewOptions to file ".background:dmg-bg.png"
+      set background picture of viewOptions to bgAlias
       set position of item "GeminiShellBridge.app" of container window to {180, 175}
       set position of item "Applications" of container window to {480, 175}
-      update without registering applications
-      delay 1
       close
+      open
+      update without registering applications
+      delay 2
     end tell
   end tell
 end run
 OSA
 )"; then
       echo "warning: Finder layout customization skipped: $OSA_ERR" >&2
+    else
+      DS_CHECK="$(python3 - "$MOUNT_POINT/.DS_Store" <<'PYDS'
+import plistlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    print("missing")
+    sys.exit(0)
+b = p.read_bytes()
+idx = b.find(b"bplist00")
+while idx != -1:
+    for end in range(idx + 50, min(len(b) + 1, idx + 8192)):
+        try:
+            d = plistlib.loads(b[idx:end])
+            if isinstance(d, dict) and "backgroundType" in d:
+                bt = d.get("backgroundType")
+                sz = d.get("iconSize")
+                has_img = "backgroundImageAlias" in d or "dmg-bg.png" in b.decode("latin1", "ignore")
+                print(f"ok:{bt}:{sz}:{has_img}")
+                sys.exit(0)
+        except Exception:
+            pass
+    idx = b.find(b"bplist00", idx + 8)
+print("no-icvp")
+PYDS
+)"
+      case "$DS_CHECK" in
+        ok:2:*:True)
+          echo "==> Verified DMG Finder layout (.DS_Store: $DS_CHECK)"
+          ;;
+        *)
+          echo "warning: Finder layout may not have persisted to .DS_Store ($DS_CHECK)" >&2
+          ;;
+      esac
     fi
     sync
     /usr/bin/hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
