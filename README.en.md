@@ -1,42 +1,67 @@
-# Gemini Shell Bridge
+<p align="center">
+  <img src="src/assets/icon.png" alt="Gemini Shell Bridge" width="96" height="96">
+</p>
 
-[简体中文](README.md) | English
+<h1 align="center">Gemini Shell Bridge</h1>
 
-Gemini Shell Bridge is a lightweight companion app for the Gemini Mac App. It gives Task Mode unsandboxed local shell access, along with auto-approval, remote access, session management, and subagent support.
+<p align="center">
+  Run an unsandboxed local terminal directly from Gemini for macOS Task Mode.<br>
+  Auto-approval, model guard, remote access, session manager, and subagents — in one menu bar app.<br>
+  No client patching. Ready out of the box.
+</p>
 
-👉 [Download Latest Release](https://github.com/Trashwbin/gemini-shell-bridge/releases/latest)
-👉 [CLI & Advanced Usage](docs/usage.md)
-👉 [Build from Source](#build-from-source)
+<p align="center">
+  <a href="https://github.com/Trashwbin/gemini-shell-bridge/releases/latest">Download DMG</a> ·
+  <a href="docs/usage.md">Usage Guide</a> ·
+  <a href="#building-from-source">Build from Source</a> ·
+  <a href="https://linux.do">LINUX DO</a> ·
+  <a href="README.md">简体中文</a>
+</p>
 
-## Features
+---
 
-- Run local shell commands, scripts, and access local directories directly from Gemini Task Mode without sandbox restrictions.
-- Toggle auto-approval for tool consent cards from the menu bar.
-- Automatically attach selected MCPs when sending messages, and keep your selected model if peak-load fallback switches it.
-- Expose your local shell over Cloudflare Tunnel so you can use it from Gemini Web or mobile.
-- Built-in session manager to scan, search, jump to, and batch-delete Gemini chat history.
-- Use your local Gemini Mac App as a background subagent for Claude Code, Codex, Cursor, and other AI tools.
-- Automatic GitHub Releases update checks and one-click `gsb` CLI installation.
+Gemini for macOS runs Task Mode commands inside a Seatbelt sandbox with restricted filesystem, network, and interactive CLI access. Gemini Shell Bridge runs on the host as a local MCP server and menu bar companion app, giving Gemini a real macOS PTY terminal while adding auto-approval, model drift protection, remote access, and conversation management.
 
-## Installation
+> **Security note:** Enabling **Auto-Approve Confirmation Cards** or `--dangerously-skip-permissions` allows Gemini to run local commands with your user privileges without manual confirmation. Do not use this mode with untrusted external content.
+
+## What it can do
+
+- **Unsandboxed local terminal** — Execute commands, access local directories, and reach the network as your macOS user. Persistent PTY sessions (`shell.exec` / `shell.write`) support interactive CLIs, dev servers, and full-screen TUIs.
+- **One-click auto-approval** — Automatically detects and confirms Gemini tool approval cards from the menu bar, and can be paused or resumed anytime.
+- **Auto-attached MCP & Model Guard** — Automatically attaches selected MCP tools when sending prompts, then monitors the model selector after send and restores your original model if Gemini silently falls back during peak load.
+- **Remote terminal access** — Exposes the local terminal over HTTPS via Cloudflare Tunnel (quick tunnel or fixed domain with Bearer Token auth) so you can control your Mac from Gemini web or mobile.
+- **Conversation manager** — Scan, search, jump to, and batch-delete historical Gemini conversations from a dedicated panel.
+- **Subagent dispatch (`gsb agent`)** — Use the local Gemini Mac app as a scriptable background subagent from Claude Code, Codex, Cursor, or your own CLI, with popup-free model selection and automatic model restoration after dispatch.
+
+## How it works
+
+- **Host-side MCP server** — A standalone Python MCP server manages real `pty` sessions on the host, so restarting or upgrading the menu bar UI does not interrupt running commands.
+- **macOS Accessibility API** — Watches approval cards, prompt sends, and the model menu through standard AX APIs without injecting into or modifying the Gemini app binary.
+- **Cloudflare Tunnel bridge** — Remote mode starts `cloudflared` with Bearer Token authentication to expose the same host terminal to web and mobile clients.
+- **Update check & permission reconciliation** — Checks GitHub Releases for updates, resets stale Accessibility entries when the app version or signature changes, and guides re-granting permissions.
+
+## Requirements
+
+| Requirement | Details |
+| --- | --- |
+| **OS** | macOS 14 or later (Apple Silicon) |
+| **Client** | Gemini Mac app installed and signed in (used in Task Mode) |
+| **Permissions** | Accessibility (auto-approval, Model Guard, session manager, subagents) and Full Disk Access (as needed) |
+| **Remote mode (optional)** | `cloudflared`, installable in one click from the settings panel |
+
+## Getting started
 
 1. Download the latest `GeminiShellBridge-<version>-arm64.dmg` from [Releases](https://github.com/Trashwbin/gemini-shell-bridge/releases/latest).
 2. Open the DMG and drag `GeminiShellBridge.app` into **Applications**.
-   - When upgrading, quit the running Gemini Shell Bridge from the menu bar first, then drag and choose **Replace**.
-3. Current releases are not Apple-notarized. If macOS reports the app is damaged or from an unidentified developer on first launch, run once in Terminal:
+   - When upgrading from an earlier version, quit the running Gemini Shell Bridge from the menu bar first, then drag and choose **Replace**.
+3. Current builds are not notarized by Apple. If macOS reports the app as damaged or from an unverified developer on first launch, run once in Terminal:
    ```sh
    xattr -cr /Applications/GeminiShellBridge.app
    ```
-4. Launch the app and grant **Accessibility** and **Full Disk Access** as needed from the **General** tab.
-   - If permissions stop working after an upgrade, select the old entry in System Settings, click `-` to remove it, and add the new app again.
+4. Launch the app, grant the requested permissions in the **General** tab, and optionally install the global `gsb` CLI.
+   - If permissions stop working after an upgrade, remove the old entry with **−** in System Settings and add the new app again.
 
-## System Requirements
-
-- macOS 14 or later (Apple Silicon)
-- Gemini Mac App installed and signed in (used in Task Mode)
-- `cloudflared` for Remote Terminal (optional; can be installed from the settings panel)
-
-## Build from Source
+## Building from source
 
 ```sh
 git clone https://github.com/Trashwbin/gemini-shell-bridge.git
@@ -44,18 +69,17 @@ cd gemini-shell-bridge
 ./bin/gsb install
 ```
 
-To package a distributable DMG (output in `dist/`):
+To package a local DMG installer (written to `dist/`):
 
 ```sh
 ./app/package-dmg.sh
 ```
 
-For CLI flags, fixed-domain tunnel setup, and subagent commands, see [CLI & Advanced Usage](docs/usage.md).
+## Documentation
 
-## Security Note
-
-When auto-approval or `--dangerously-skip-permissions` is enabled, Gemini executes local commands with your user privileges. Avoid running untrusted prompts in that mode.
-
-## Community
-
-Published in the [LINUX DO](https://linux.do) community.
+| Document | Contents |
+| --- | --- |
+| [docs/usage.md](docs/usage.md) | `gsb` CLI commands, terminal tool reference, URL encoding, Cloudflare Tunnel, and subagent usage |
+| [docs/terminal-session-design.md](docs/terminal-session-design.md) | Persistent PTY terminal session and concurrency design |
+| [docs/gsb-agent-design.md](docs/gsb-agent-design.md) | `gsb agent` subagent orchestration and model switching |
+| [docs/gemini-app-mcp-reverse-analysis.md](docs/gemini-app-mcp-reverse-analysis.md) | Analysis of Gemini Mac app MCP integration |
