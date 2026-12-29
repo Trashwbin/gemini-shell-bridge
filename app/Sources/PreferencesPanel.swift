@@ -57,6 +57,7 @@ protocol PreferencesPanelBridge: AnyObject {
   var axTrusted: Bool { get }
   var geminiAppState: GeminiAppState { get }
   var autoApproveEnabled: Bool { get }
+  var modelGuardEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
   var isSleepAssertionActive: Bool { get }
   var takeoverOverlayEnabled: Bool { get }
@@ -76,6 +77,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func requestAccessibilityPermissionFromPanel()
   func requestFullDiskAccessPermissionFromPanel()
   func setAutoApproveFromPanel(_ enabled: Bool)
+  func setModelGuardFromPanel(_ enabled: Bool)
   func setPreventSleepFromPanel(_ enabled: Bool)
   func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
@@ -216,6 +218,7 @@ private final class GeneralTabView: NSView {
   private var geminiActionBtn: NSButton!
 
   private var autoApproveSwitch: NSSwitch!
+  private var modelGuardSwitch: NSSwitch!
   private var preventSleepSwitch: NSSwitch!
   private let preventSleepSubtitleLabel = NSTextField(labelWithString: L10n.t("general.prevent_sleep.idle"))
   private var takeoverOverlaySwitch: NSSwitch!
@@ -287,6 +290,27 @@ private final class GeneralTabView: NSView {
     approveRow.orientation = .horizontal
     approveRow.alignment = .centerY
 
+    let modelGuardTitle = NSTextField(labelWithString: L10n.t("general.model_guard"))
+    modelGuardTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let modelGuardSubtitle = NSTextField(labelWithString: L10n.t("general.model_guard.subtitle"))
+    modelGuardSubtitle.font = NSFont.systemFont(ofSize: 11)
+    modelGuardSubtitle.textColor = .secondaryLabelColor
+    modelGuardSubtitle.lineBreakMode = .byTruncatingTail
+
+    let modelGuardTextStack = NSStackView(views: [modelGuardTitle, modelGuardSubtitle])
+    modelGuardTextStack.orientation = .vertical
+    modelGuardTextStack.alignment = .leading
+    modelGuardTextStack.spacing = 2
+
+    modelGuardSwitch = NSSwitch()
+    modelGuardSwitch.controlSize = .small
+    modelGuardSwitch.target = self
+    modelGuardSwitch.action = #selector(onToggleModelGuard)
+
+    let modelGuardRow = NSStackView(views: [modelGuardTextStack, makeFlexSpacer(), modelGuardSwitch])
+    modelGuardRow.orientation = .horizontal
+    modelGuardRow.alignment = .centerY
+
     let preventSleepTitle = NSTextField(labelWithString: L10n.t("general.prevent_sleep"))
     preventSleepTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     preventSleepSubtitleLabel.font = NSFont.systemFont(ofSize: 11)
@@ -345,6 +369,8 @@ private final class GeneralTabView: NSView {
 
     let behaviorStack = NSStackView(views: [
       approveRow,
+      makeRowSeparator(),
+      modelGuardRow,
       makeRowSeparator(),
       preventSleepRow,
       makeRowSeparator(),
@@ -472,6 +498,9 @@ private final class GeneralTabView: NSView {
     autoApproveSwitch.isEnabled = axOk
     autoApproveSwitch.state = (axOk && bridge.autoApproveEnabled) ? .on : .off
 
+    modelGuardSwitch.isEnabled = axOk
+    modelGuardSwitch.state = (axOk && bridge.modelGuardEnabled) ? .on : .off
+
     let sleepOn = bridge.preventSleepEnabled
     preventSleepSwitch.isEnabled = true
     preventSleepSwitch.state = sleepOn ? .on : .off
@@ -567,6 +596,11 @@ private final class GeneralTabView: NSView {
 
   @objc private func onToggleApprove() {
     bridge?.setAutoApproveFromPanel(autoApproveSwitch.state == .on)
+    reloadUI(refreshAsync: false)
+  }
+
+  @objc private func onToggleModelGuard() {
+    bridge?.setModelGuardFromPanel(modelGuardSwitch.state == .on)
     reloadUI(refreshAsync: false)
   }
 

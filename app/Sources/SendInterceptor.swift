@@ -10,11 +10,12 @@ struct TapRuntimeState {
   var frontGeminiPid: pid_t = 0
   var frontBundleId: String? = nil
   var preregisterOnSendActive: Bool = false
+  var modelGuardActive: Bool = false
   var uiAutomationBusy: Bool = false
   var isInjecting: Bool = false
 
   var shouldEnableTap: Bool {
-    geminiFrontmost && preregisterOnSendActive
+    geminiFrontmost && (preregisterOnSendActive || modelGuardActive)
   }
 }
 
@@ -23,6 +24,8 @@ struct SendButtonGeometryCache {
   let windowFrame: CGRect
   let sendButtonFrame: CGRect?
   let sendButtonEnabled: Bool
+  let modelSelectorFrame: CGRect?
+  let currentModelName: String?
   let activeConvId: String?
   let needsInjectionForActiveConv: Bool
   let updatedAt: CFAbsoluteTime
@@ -63,6 +66,8 @@ final class SendInterceptor {
 
   private var _onGeminiActivated: ((pid_t) -> Void)?
   private var _onUserSentInConversation: ((String) -> Void)?
+  private var _onUserSentMessage: ((pid_t, AXUIElement, String?, String?) -> Void)?
+  private var _onUserClickedModelSelector: (() -> Void)?
 
   /// Invoked when Gemini becomes frontmost so ApproverEngine can immediately refresh geometry cache.
   var onGeminiActivated: ((pid_t) -> Void)? {
@@ -92,6 +97,34 @@ final class SendInterceptor {
     }
   }
 
+  /// Invoked on every user send with (pid, window, convId, preSendModel) for model-guard logging & restore.
+  var onUserSentMessage: ((pid_t, AXUIElement, String?, String?) -> Void)? {
+    get {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return _onUserSentMessage
+    }
+    set {
+      stateLock.lock()
+      _onUserSentMessage = newValue
+      stateLock.unlock()
+    }
+  }
+
+  /// Invoked when the user manually clicks the model selector button so pending model-guard restores are canceled.
+  var onUserClickedModelSelector: (() -> Void)? {
+    get {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      return _onUserClickedModelSelector
+    }
+    set {
+      stateLock.lock()
+      _onUserClickedModelSelector = newValue
+      stateLock.unlock()
+    }
+  }
+
   var isRunning: Bool {
     stateLock.lock()
     defer { stateLock.unlock() }
@@ -113,6 +146,22 @@ final class SendInterceptor {
     stateLock.lock()
     runtimeState.uiAutomationBusy = busy
     stateLock.unlock()
+  }
+
+  func setModelGuardActive(_ active: Bool) {
+    stateLock.lock()
+    runtimeState.modelGuardActive = active
+    let shouldEnable = runtimeState.shouldEnableTap
+    if !shouldEnable {
+      suppressNextLeftMouseUp = false
+      suppressLeftMouseUpDeadline = 0
+    }
+    let tap = eventTap
+    stateLock.unlock()
+
+    if let tap = tap {
+      CGEvent.tapEnable(tap: tap, enable: shouldEnable)
+    }
   }
 
   func updateGeometryCache(_ cache: SendButtonGeometryCache?) {
@@ -150,6 +199,8 @@ final class SendInterceptor {
           windowFrame: g.windowFrame,
           sendButtonFrame: g.sendButtonFrame,
           sendButtonEnabled: g.sendButtonEnabled,
+          modelSelectorFrame: g.modelSelectorFrame,
+          currentModelName: g.currentModelName,
           activeConvId: g.activeConvId,
           needsInjectionForActiveConv: needsInj,
           updatedAt: g.updatedAt
@@ -556,14 +607,28 @@ final class SendInterceptor {
     let pid = state.frontGeminiPid
 
     if type == .keyDown {
-      if tryInterceptReturn(pid: pid, geo: geo) {
+      if tryInterceptReturn(pid: pid, geo: geo, preregisterActive: state.preregisterOnSendActive) {
         return nil
       }
       return Unmanaged.passUnretained(event)
     }
 
     if type == .leftMouseDown {
-      if tryInterceptSendButtonClick(pid: pid, location: event.location, geo: geo, lastSendFrame: lastSendFrame) {
+      if let mf = geo?.modelSelectorFrame,
+         geo?.pid == pid,
+         mf.insetBy(dx: -18, dy: -18).contains(event.location) {
+        if let onClickModel = onUserClickedModelSelector {
+          injectionQueue.async { onClickModel() }
+        }
+        return Unmanaged.passUnretained(event)
+      }
+      if tryInterceptSendButtonClick(
+        pid: pid,
+        location: event.location,
+        geo: geo,
+        lastSendFrame: lastSendFrame,
+        preregisterActive: state.preregisterOnSendActive
+      ) {
         stateLock.lock()
         suppressNextLeftMouseUp = true
         suppressLeftMouseUpDeadline = CFAbsoluteTimeGetCurrent() + 2.0
@@ -576,9 +641,30 @@ final class SendInterceptor {
     return Unmanaged.passUnretained(event)
   }
 
+  private func notifyUserSentMessage(
+    pid: pid_t,
+    window: AXUIElement,
+    convId: String?,
+    cachedModel: String?
+  ) {
+    guard let callback = onUserSentMessage else { return }
+    injectionQueue.async {
+      autoreleasepool {
+        AXUIElementSetMessagingTimeout(window, 0.2)
+        let live = AgentDispatcher.readCurrentModelName(in: window)
+        let model = live.isEmpty ? cachedModel : live
+        callback(pid, window, convId, model)
+      }
+    }
+  }
+
   // MARK: - Return Key Interception (Fast-Path + 60ms Timeout)
 
-  private func tryInterceptReturn(pid: pid_t, geo: SendButtonGeometryCache?) -> Bool {
+  private func tryInterceptReturn(
+    pid: pid_t,
+    geo: SendButtonGeometryCache?,
+    preregisterActive: Bool
+  ) -> Bool {
     let now = CFAbsoluteTimeGetCurrent()
     let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
 
@@ -637,9 +723,27 @@ final class SendInterceptor {
       }
     }
 
+    if !preregisterActive {
+      let sendEnabled: Bool
+      if cacheFresh, let g = geo, g.sendButtonEnabled {
+        sendEnabled = true
+      } else if let btn = findSendButton(in: window, maxNodes: 140) {
+        sendEnabled = AXSupport.axEnabled(btn)
+      } else {
+        sendEnabled = false
+      }
+      if sendEnabled {
+        if let onSent = onUserSentInConversation, let cid = liveConvId {
+          injectionQueue.async { onSent(cid) }
+        }
+        notifyUserSentMessage(pid: pid, window: window, convId: liveConvId, cachedModel: geo?.currentModelName)
+      }
+      return false
+    }
+
     // Fast path ONLY after confirming focused composer, no IME/popover, and unchanged live convId.
     if cacheFresh, let g = geo, let cid = liveConvId, cid == g.activeConvId, !g.needsInjectionForActiveConv {
-      if let onSent = onUserSentInConversation {
+      if onUserSentInConversation != nil || onUserSentMessage != nil {
         let sendEnabled: Bool
         if g.sendButtonEnabled {
           sendEnabled = true
@@ -649,7 +753,10 @@ final class SendInterceptor {
           sendEnabled = false
         }
         if sendEnabled {
-          injectionQueue.async { onSent(cid) }
+          if let onSent = onUserSentInConversation {
+            injectionQueue.async { onSent(cid) }
+          }
+          notifyUserSentMessage(pid: pid, window: window, convId: cid, cachedModel: g.currentModelName)
         }
       }
       return false
@@ -674,6 +781,7 @@ final class SendInterceptor {
       sendButton: resolvedSendBtn,
       cachedConvId: liveConvId,
       useCachedConvId: true,
+      cachedModel: geo?.currentModelName,
       draft: draft,
       trigger: "return"
     )
@@ -700,7 +808,8 @@ final class SendInterceptor {
     pid: pid_t,
     location: CGPoint,
     geo: SendButtonGeometryCache?,
-    lastSendFrame: CGRect?
+    lastSendFrame: CGRect?,
+    preregisterActive: Bool
   ) -> Bool {
     let now = CFAbsoluteTimeGetCurrent()
     let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
@@ -750,6 +859,25 @@ final class SendInterceptor {
     }
 
     let isNewChat = isNewTaskComposerDescription(desc)
+    if !preregisterActive {
+      let convId: String?
+      if isNewChat {
+        convId = nil
+      } else {
+        switch AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+        case .conversation(let id):
+          convId = id
+        case .newChat, .connectors, .unknown:
+          convId = nil
+        }
+      }
+      if let onSent = onUserSentInConversation, let cid = convId {
+        injectionQueue.async { onSent(cid) }
+      }
+      notifyUserSentMessage(pid: pid, window: window, convId: convId, cachedModel: geo?.currentModelName)
+      return false
+    }
+
     return dispatchSilentInjection(
       pid: pid,
       window: window,
@@ -757,6 +885,7 @@ final class SendInterceptor {
       sendButton: sendBtn,
       cachedConvId: nil,
       useCachedConvId: isNewChat,
+      cachedModel: geo?.currentModelName,
       draft: draft,
       trigger: "click"
     )
@@ -771,6 +900,7 @@ final class SendInterceptor {
     sendButton: AXUIElement?,
     cachedConvId: String?,
     useCachedConvId: Bool,
+    cachedModel: String?,
     draft: String,
     trigger: String
   ) -> Bool {
@@ -795,6 +925,7 @@ final class SendInterceptor {
     let eval = store.evaluate(conversationId: convId, draftText: draft)
 
     if eval.missing.isEmpty {
+      notifyUserSentMessage(pid: pid, window: window, convId: convId, cachedModel: cachedModel)
       if !eval.manualMatches.isEmpty || convId != nil {
         let manualMatches = eval.manualMatches
         injectionQueue.async { [weak self] in
@@ -842,6 +973,8 @@ final class SendInterceptor {
           ? AXSupport.collectVisibleConversationIds(in: window)
           : []
         let initialBtn = sendButton ?? self.findSendButton(in: window, maxNodes: 200)
+        let livePreModel = AgentDispatcher.readCurrentModelName(in: window)
+        let preSendModel = livePreModel.isEmpty ? cachedModel : livePreModel
 
         let setErr = AXUIElementSetAttributeValue(
           composer,
@@ -852,8 +985,11 @@ final class SendInterceptor {
           fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
           if let btn = initialBtn {
             let pressed = AXSupport.press(btn)
-            if pressed, let cid = convId {
-              self.onUserSentInConversation?(cid)
+            if pressed {
+              if let cid = convId {
+                self.onUserSentInConversation?(cid)
+              }
+              self.onUserSentMessage?(pid, window, convId, preSendModel)
             }
           }
           self.setInjecting(false)
@@ -866,6 +1002,7 @@ final class SendInterceptor {
           composer: composer,
           initialButton: initialBtn,
           convId: convId,
+          preSendModel: preSendModel,
           existingIdsBeforeSend: existingIdsBeforeSend,
           missing: eval.missing,
           allEntriesToRecord: allEntriesToRecord,
@@ -893,6 +1030,8 @@ final class SendInterceptor {
         windowFrame: g.windowFrame,
         sendButtonFrame: g.sendButtonFrame,
         sendButtonEnabled: g.sendButtonEnabled,
+        modelSelectorFrame: g.modelSelectorFrame,
+        currentModelName: g.currentModelName,
         activeConvId: g.activeConvId,
         needsInjectionForActiveConv: stillNeeds,
         updatedAt: CFAbsoluteTimeGetCurrent()
@@ -908,6 +1047,7 @@ final class SendInterceptor {
     composer: AXUIElement,
     initialButton: AXUIElement?,
     convId: String?,
+    preSendModel: String?,
     existingIdsBeforeSend: Set<String>,
     missing: [McpPreregisterEntry],
     allEntriesToRecord: [McpPreregisterEntry],
@@ -933,6 +1073,7 @@ final class SendInterceptor {
             composer: composer,
             initialButton: initialButton,
             convId: convId,
+            preSendModel: preSendModel,
             existingIdsBeforeSend: existingIdsBeforeSend,
             missing: missing,
             allEntriesToRecord: allEntriesToRecord,
@@ -965,6 +1106,7 @@ final class SendInterceptor {
 
     let recordAfterVerify = { [weak self] in
       guard let self = self else { return }
+      self.onUserSentMessage?(pid, window, convId, preSendModel)
       if let cid = convId {
         self.onUserSentInConversation?(cid)
         self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)

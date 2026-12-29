@@ -242,7 +242,7 @@ enum AgentDispatcher {
     }
   }
 
-  private static func extractModelName(from button: AXUIElement) -> String {
+  static func extractModelName(from button: AXUIElement) -> String {
     let candidates = [AXSupport.axDesc(button), AXSupport.axTitle(button), AXSupport.axValueStr(button)]
     guard let firstNonEmpty = candidates.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
       return ""
@@ -284,7 +284,7 @@ enum AgentDispatcher {
     return text.trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—\t\n"))
   }
 
-  private static func readCurrentModelName(in window: AXUIElement) -> String {
+  static func readCurrentModelName(in window: AXUIElement) -> String {
     guard let btn = findModelSelectorButton(in: window) else { return "" }
     return extractModelName(from: btn)
   }
@@ -346,19 +346,24 @@ enum AgentDispatcher {
     }
   }
 
-  private static func restoreModel(_ targetModel: String, in window: AXUIElement, pid: pid_t) {
+  @discardableResult
+  static func restoreModel(_ targetModel: String, in window: AXUIElement, pid: pid_t) -> Bool {
     let trimmed = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
+    guard !trimmed.isEmpty else { return false }
     var cur = readCurrentModelName(in: window)
-    guard !cur.isEmpty, cur != trimmed else { return }
-    guard let nextItem = findNextModelMenuItem(pid: pid) else { return }
+    guard !cur.isEmpty else { return false }
+    if cur == trimmed { return true }
+    guard let nextItem = findNextModelMenuItem(pid: pid) else { return false }
+    let startCur = cur
     for _ in 0..<8 {
       guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
         break
       }
       cur = nxt
-      if nxt == trimmed { break }
+      if nxt == trimmed { return true }
+      if nxt == startCur { break }
     }
+    return cur == trimmed
   }
 
   private static func trySelectModel(

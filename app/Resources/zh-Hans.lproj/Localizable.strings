@@ -51,6 +51,7 @@
 "takeover.session_delete" = "正在清理会话…";
 "takeover.session_open" = "正在打开会话…";
 "takeover.preregister" = "已挂载 MCP";
+"takeover.model_guard" = "正在恢复原模型…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — 完全磁盘访问";
@@ -82,6 +83,8 @@
 "general.not_authorized" = "未授权";
 "general.not_checked" = "未检测";
 "general.auto_approve" = "自动审批确认卡片";
+"general.model_guard" = "发送后保持原模型";
+"general.model_guard.subtitle" = "记录发送前后模型，若被高峰回落自动切换则恢复";
 "general.prevent_sleep" = "运行时保持 Mac 唤醒";
 "general.prevent_sleep.off" = "已关闭 · 后台任务运行时系统可能自动休眠";
 "general.prevent_sleep.active" = "唤醒中 · 检测到活跃任务，正在防止系统休眠（允许息屏）";

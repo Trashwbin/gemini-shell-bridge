@@ -51,6 +51,7 @@
 "takeover.session_delete" = "Deleting chats…";
 "takeover.session_open" = "Opening chat…";
 "takeover.preregister" = "MCP attached";
+"takeover.model_guard" = "Restoring selected model…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — Full Disk Access";
@@ -82,6 +83,8 @@
 "general.not_authorized" = "Not Granted";
 "general.not_checked" = "Unknown";
 "general.auto_approve" = "Auto-approve consent cards";
+"general.model_guard" = "Keep selected model after send";
+"general.model_guard.subtitle" = "Log pre/post-send model and restore if peak-load fallback switches it";
 "general.prevent_sleep" = "Keep Mac awake while active";
 "general.prevent_sleep.off" = "Off · Mac may sleep during background tasks";
 "general.prevent_sleep.active" = "Awake · Active task detected, preventing system sleep (display may dim)";

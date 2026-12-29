@@ -18,6 +18,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var preferencesPanel: PreferencesPanelController?
   private var autoPrefillEnabled: Bool
   private(set) var autoApproveEnabled: Bool
+  private(set) var modelGuardEnabled: Bool
   private(set) var axTrusted: Bool
   private(set) var geminiAppState: GeminiAppState = .notRunning
   private var engine: ApproverEngine?
@@ -121,10 +122,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   init(
     autoApproveEnabled: Bool,
+    modelGuardEnabled: Bool = true,
     axTrusted: Bool,
     openPanelOnLaunch: Bool = false
   ) {
     self.autoApproveEnabled = autoApproveEnabled
+    self.modelGuardEnabled = modelGuardEnabled
     self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
     self.axTrusted = axTrusted
     self.geminiAppState = AXSupport.checkGeminiAppState()
@@ -318,13 +321,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let eng = ApproverEngine(
       heartbeat: hb,
       preregisterStore: preregisterStore,
-      autoApproveEnabled: autoApproveEnabled
+      autoApproveEnabled: autoApproveEnabled,
+      modelGuardEnabled: modelGuardEnabled
     )
     self.engine = eng
     let snap = preregisterStore.snapshot()
     self.autoPrefillEnabled = snap.enabled
     fputs(
-      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled)\n",
+      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
       stderr
     )
     eng.start()
@@ -1159,6 +1163,17 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func setModelGuardEnabled(_ enabled: Bool) {
+    modelGuardEnabled = enabled
+    engine?.modelGuardEnabled = enabled
+    UserDefaults.standard.set(enabled, forKey: "GSBModelGuardEnabled")
+    fputs("[\(ts())] [menu] modelGuard=\(enabled)\n", stderr)
+    refreshUI()
+    if enabled {
+      engine?.scanAllNow()
+    }
+  }
+
   @objc private func toggleRemoteMcp() {
     reloadRemoteState()
     if remoteState != nil {
@@ -1598,6 +1613,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   func setAutoApproveFromPanel(_ enabled: Bool) {
     guard axTrusted else { return }
     setAutoApproveEnabled(enabled)
+  }
+
+  func setModelGuardFromPanel(_ enabled: Bool) {
+    guard axTrusted else { return }
+    setModelGuardEnabled(enabled)
   }
 
   func setPreventSleepFromPanel(_ enabled: Bool) {
