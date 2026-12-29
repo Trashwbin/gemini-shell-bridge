@@ -1687,8 +1687,9 @@ enum AgentDispatcher {
     // Gemini's main thread during sheet animation / backend RPC, and retry AXPress if the sheet
     // stayed open because the first press landed mid-slide-in animation.
     let confirmStart = Date()
-    var loopDeadline = confirmStart.addingTimeInterval(2.5)
+    var loopDeadline = confirmStart.addingTimeInterval(3.2)
     var confirmPressAttempts = 0
+    var retriedMenuDeletePress = false
     var lastConfirmPressAt = Date.distantPast
     var loopTick = 0
     var gone = false
@@ -1707,6 +1708,22 @@ enum AgentDispatcher {
         }
       }
 
+      // If no confirmation sheet has appeared after ~0.45s and the context menu is still open,
+      // the first AXPress on the Delete menu item was likely dropped during an outgoing animation.
+      // Retry pressing the Delete menu item once before continuing to wait for the confirmation sheet.
+      if confirmPressAttempts == 0 && !retriedMenuDeletePress && elapsed >= 0.45 && elapsed < 1.1 {
+        if let lingeringMenu = findOpenContextMenu(
+          pid: pid,
+          axApp: axApp,
+          near: targetFrame,
+          excludeWindowNumbers: preExistingMenuWinNumbers
+        ), let retryDelItem = extractDeleteItem(from: lingeringMenu) {
+          retriedMenuDeletePress = true
+          AXUIElementSetMessagingTimeout(retryDelItem, 0.25)
+          _ = AXUIElementPerformAction(retryDelItem, kAXPressAction as CFString)
+        }
+      }
+
       // Press confirm button on first appearance, and retry up to 3 times (320ms apart) if the
       // confirmation sheet is still present (e.g. first press dropped during sheet slide-in).
       let canTryConfirm = confirmPressAttempts == 0
@@ -1721,7 +1738,7 @@ enum AgentDispatcher {
             _ = AXUIElementPerformAction(confirmBtn, kAXPressAction as CFString)
             confirmPressAttempts += 1
             lastConfirmPressAt = Date()
-            let postPressDeadline = lastConfirmPressAt.addingTimeInterval(2.2)
+            let postPressDeadline = lastConfirmPressAt.addingTimeInterval(2.4)
             if postPressDeadline > loopDeadline {
               loopDeadline = postPressDeadline
             }
@@ -1730,9 +1747,9 @@ enum AgentDispatcher {
         }
       }
 
-      // If no confirmation sheet appeared within 1.2s of pressing Delete in the context menu,
+      // If no confirmation sheet appeared within 2.2s of pressing Delete in the context menu,
       // stop waiting early instead of burning a full double timeout.
-      if confirmPressAttempts == 0 && elapsed >= 1.2 {
+      if confirmPressAttempts == 0 && elapsed >= 2.2 {
         break
       }
     }
@@ -1742,9 +1759,9 @@ enum AgentDispatcher {
     }
 
     if gone {
-      // Wait briefly for the outgoing AXSheet dismiss animation to complete before returning,
+      // Wait for the outgoing AXSheet dismiss animation to complete before returning,
       // so the next item in a batch delete never collides with a still-closing sheet.
-      let dismissDeadline = Date().addingTimeInterval(0.40)
+      let dismissDeadline = Date().addingTimeInterval(0.80)
       while Date() < dismissDeadline {
         let appWins = AXSupport.axWindows(pid: pid)
         let roots = appWins.isEmpty ? [window] : appWins
@@ -1754,6 +1771,7 @@ enum AgentDispatcher {
         if !stillHasDialog { break }
         usleep(35_000)
       }
+      usleep(80_000)
     } else {
       // Clean up any lingering delete confirmation sheet/dialog or context menu across all Gemini windows.
       var dismissedSheet = false

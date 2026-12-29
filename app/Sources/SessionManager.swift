@@ -858,6 +858,8 @@ enum SessionManager {
         return lhs.sidebarIndex > rhs.sidebarIndex
       }
 
+      var transientRetryItems: [GeminiSessionItem] = []
+
       for (idx, item) in ordered.enumerated() {
         if shouldCancel() {
           wasCancelled = true
@@ -889,6 +891,11 @@ enum SessionManager {
           fputs("[\(ts())] [session-delete] deleted \(idx + 1)/\(total) conv=\(item.id) status=\(res.status) elapsed=\(itemMs)ms\n", stderr)
         } else {
           failedIds.append(item.id)
+          if res.message.contains("confirmPresses=0")
+              || res.message.contains("Delete menu item did not appear")
+              || res.message.contains("AXShowMenu failed") {
+            transientRetryItems.append(item)
+          }
           onProgress(idx + 1, total, item.title, nil)
           fputs("[\(ts())] [session-delete] failed \(idx + 1)/\(total) conv=\(item.id) status=\(res.status) elapsed=\(itemMs)ms msg=\(res.message)\n", stderr)
         }
@@ -916,7 +923,50 @@ enum SessionManager {
             _ = AXSupport.waitFor(timeout: 2.0, pollMs: 60) { AXSupport.isSidebarVisible(in: window) ? true : nil }
           }
         } else if idx + 1 < ordered.count {
-          usleep(30_000)
+          usleep(120_000)
+        }
+      }
+
+      // Automatic second pass for transient AX menu/sheet misses (e.g. swallowed AXPress during rapid batch deletes).
+      if !transientRetryItems.isEmpty && !shouldCancel() && holdsLock {
+        fputs("[\(ts())] [session-delete] retrying \(transientRetryItems.count) transient failure(s) after settle\n", stderr)
+        usleep(500_000)
+        for (rIdx, item) in transientRetryItems.enumerated() {
+          if shouldCancel() {
+            wasCancelled = true
+            break
+          }
+          TakeoverOverlayController.shared.updateStatusText(
+            L10n.f("sessions.mgr.deleting_progress", deletedIds.count + 1, total)
+          )
+          let retryStart = Date()
+          let res = autoreleasepool {
+            AgentDispatcher.deleteConversation(
+              convId: item.id,
+              allowSelected: true,
+              allowForeground: true,
+              acquireLock: false,
+              respectIdle: false,
+              restoreViewAfterDelete: false,
+              restoreFrontAppAfterDelete: false,
+              scrollHint: item.scrollHint,
+              allowScrollSearch: true,
+              preResolvedWindow: (geminiPid, window),
+              syncStore: false
+            )
+          }
+          let retryMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+          if res.ok && (res.status == "deleted" || res.status == "already_gone") {
+            deletedIds.insert(item.id)
+            failedIds.removeAll { $0 == item.id }
+            onProgress(deletedIds.count, total, item.title, item.id)
+            fputs("[\(ts())] [session-delete] retry-ok \(rIdx + 1)/\(transientRetryItems.count) conv=\(item.id) status=\(res.status) elapsed=\(retryMs)ms\n", stderr)
+          } else {
+            fputs("[\(ts())] [session-delete] retry-failed \(rIdx + 1)/\(transientRetryItems.count) conv=\(item.id) status=\(res.status) elapsed=\(retryMs)ms msg=\(res.message)\n", stderr)
+          }
+          if rIdx + 1 < transientRetryItems.count {
+            usleep(150_000)
+          }
         }
       }
 
