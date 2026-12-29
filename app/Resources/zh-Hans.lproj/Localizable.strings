@@ -46,6 +46,7 @@
 "takeover.bg_sweep" = "正在巡检待审批会话…";
 "takeover.agent_dispatch" = "正在派发后台任务…";
 "takeover.agent_gc" = "正在清理历史子任务…";
+"takeover.agent_models" = "正在扫描可用模型…";
 "takeover.session_scan" = "正在扫描会话列表…";
 "takeover.session_delete" = "正在清理会话…";
 "takeover.session_open" = "正在打开会话…";
@@ -310,7 +311,12 @@
 "subagent.skill.reveal" = "在访达中显示 Skill 目录";
 "subagent.banner.skill_copied" = "已复制 gsb-agent SKILL.md 内容到剪贴板";
 "subagent.banner.skill_missing" = "未找到 gsb-agent SKILL.md 文件";
-"subagent.cfg.title" = "后台回收与防打扰";
+"subagent.cfg.title" = "子代理设置与回收";
+"subagent.cfg.default_model" = "默认模型";
+"subagent.cfg.model_follow" = "跟随 Gemini 当前模型";
+"subagent.cfg.scan_models" = "扫描";
+"subagent.cfg.scanning_models" = "扫描中…";
+"subagent.cfg.scan_models_tooltip" = "通过菜单栏静默扫描 Gemini 可用模型，并自动恢复原模型";
 "subagent.cfg.default_cleanup" = "默认清理策略";
 "subagent.cfg.auto_gc" = "后台自动回收过期会话";
 "subagent.cfg.auto_gc_sub" = "仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点";
@@ -336,3 +342,8 @@
 "subagent.banner.gc_on" = "已开启后台自动回收";
 "subagent.banner.gc_off" = "已关闭后台自动回收";
 "subagent.banner.idle_updated" = "已更新防打扰空闲阈值：%d 秒";
+"subagent.banner.model_updated" = "已更新默认模型：%@";
+"subagent.banner.models_scanning" = "正在扫描 Gemini 可用模型…";
+"subagent.banner.models_scanned" = "已发现 %d 个可用模型";
+"subagent.banner.models_scan_failed" = "扫描模型失败：%@";
+"subagent.banner.need_ax_scan" = "需要辅助功能权限才能扫描模型";

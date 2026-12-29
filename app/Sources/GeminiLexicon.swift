@@ -32,6 +32,11 @@ final class GeminiLexicon {
     let skipLabels: Set<String>
     let submitLabels: Set<String>
     let whatsNextTerms: [String]
+    // Model selector & zero-popup switching
+    let nextModelMenuLabels: Set<String>
+    let nextModelTooltipTerms: [String]
+    let modelSelectorChooseTemplates: [String]
+    let modelSelectorDescTerms: [String]
   }
 
   private static let geminiBundleId = "com.google.GeminiMacOS"
@@ -386,6 +391,41 @@ final class GeminiLexicon {
       fallbacks: ["接下来做什么", "下一步做什么", "what's next"]
     )
 
+    // Model selector & zero-popup switching
+    let nextModelMenu = collectNormalizedSet(
+      appKeys: ["MENU_NEXT_MODEL"],
+      fallbacks: ["下一个模型", "Next Model"]
+    )
+
+    let nextModelTooltip = collectNormalizedTerms(
+      appKeys: ["TOOLTIP_NEXT_MODEL", "MENU_NEXT_MODEL"],
+      fallbacks: ["下一个模型", "next model"]
+    )
+
+    let modelSelectorTemplates = collectRaw(
+      appKeys: ["MODEL_SELECTOR_CHOOSE_MODEL"],
+      fallbacks: ["%@，选择模型", "%@, Select model"]
+    )
+
+    var modelDescTermsSeen = Set<String>()
+    var modelDescTerms: [String] = []
+    func addModelDescTerm(_ raw: String) {
+      let n = normalize(raw).trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—"))
+      guard n.count >= 2 else { return }
+      if modelDescTermsSeen.insert(n).inserted {
+        modelDescTerms.append(n)
+      }
+    }
+    for tpl in modelSelectorTemplates {
+      let parts = tpl.components(separatedBy: "%@")
+      for part in parts {
+        addModelDescTerm(part)
+      }
+    }
+    for fb in ["选择模型", "select model", "choose model", "model picker", "模式选择器"] {
+      addModelDescTerm(fb)
+    }
+
     return Snapshot(
       localeKey: localeKey,
       alreadyConnectedNotices: alreadyConnected,
@@ -406,7 +446,11 @@ final class GeminiLexicon {
       loadingTerms: loading,
       skipLabels: skip,
       submitLabels: submit,
-      whatsNextTerms: whatsNext
+      whatsNextTerms: whatsNext,
+      nextModelMenuLabels: nextModelMenu,
+      nextModelTooltipTerms: nextModelTooltip,
+      modelSelectorChooseTemplates: modelSelectorTemplates,
+      modelSelectorDescTerms: modelDescTerms
     )
   }
 }

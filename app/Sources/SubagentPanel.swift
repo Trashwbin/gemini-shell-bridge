@@ -14,6 +14,8 @@ struct SubagentHarnessInfo {
 }
 
 struct SubagentConfigInfo {
+  let defaultModel: String
+  let availableModels: [String]
   let defaultCleanup: String
   let autoGcEnabled: Bool
   let cleanupIdleSeconds: Int
@@ -52,7 +54,9 @@ final class SubagentTabView: NSView {
   private var isHarnessesExpanded = false
   private let collapsedVisibleCount = 3
 
-  // Card 2: Cleanup & Anti-Disturbance Config
+  // Card 2: Model, Cleanup & Anti-Disturbance Config
+  private var modelPopup: NSPopUpButton!
+  private var scanModelsBtn: NSButton!
   private var cleanupPopup: NSPopUpButton!
   private var autoGcSwitch: NSSwitch!
   private var idleLabel: NSTextField!
@@ -60,8 +64,11 @@ final class SubagentTabView: NSView {
 
   private var snapshot: SubagentSnapshot?
   private var isWorking = false
+  private var isScanningModels = false
+  private var didAutoScanModels = false
   private var fetchGeneration: UInt64 = 0
   private var isSyncingControls = false
+  private var modelOptions: [(title: String, value: String)] = []
 
   private let cleanupOptions: [(title: String, value: String)] = [
     (L10n.t("subagent.cleanup.after_done"), "after_done"),
@@ -221,9 +228,27 @@ final class SubagentTabView: NSView {
       padding: NSEdgeInsets(top: 12, left: 14, bottom: 8, right: 14)
     )
 
-    // --- Card 2: Cleanup & Anti-Disturbance ---
+    // --- Card 2: Model, Cleanup & Anti-Disturbance ---
     let cfgTitle = NSTextField(labelWithString: L10n.t("subagent.cfg.title"))
     cfgTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+
+    let modelLbl = NSTextField(labelWithString: L10n.t("subagent.cfg.default_model"))
+    modelLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    modelPopup.controlSize = .small
+    modelPopup.addItem(withTitle: L10n.t("subagent.cfg.model_follow"))
+    modelPopup.target = self
+    modelPopup.action = #selector(onDefaultModelChanged)
+
+    scanModelsBtn = NSButton(title: L10n.t("subagent.cfg.scan_models"), target: self, action: #selector(onScanModelsClicked))
+    scanModelsBtn.bezelStyle = .rounded
+    scanModelsBtn.controlSize = .small
+    scanModelsBtn.toolTip = L10n.t("subagent.cfg.scan_models_tooltip")
+
+    let modelRow = NSStackView(views: [modelLbl, makeSpacer(), modelPopup, scanModelsBtn])
+    modelRow.orientation = .horizontal
+    modelRow.alignment = .centerY
+    modelRow.spacing = 6
 
     let cleanupLbl = NSTextField(labelWithString: L10n.t("subagent.cfg.default_cleanup"))
     cleanupLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -269,7 +294,7 @@ final class SubagentTabView: NSView {
     idleRow.orientation = .horizontal
     idleRow.alignment = .centerY
 
-    let cfgStack = NSStackView(views: [cfgTitle, makeSeparator(), cleanupRow, makeSeparator(), gcRow, makeSeparator(), idleRow])
+    let cfgStack = NSStackView(views: [cfgTitle, makeSeparator(), modelRow, makeSeparator(), cleanupRow, makeSeparator(), gcRow, makeSeparator(), idleRow])
     cfgStack.orientation = .vertical
     cfgStack.alignment = .leading
     cfgStack.spacing = 10
@@ -352,6 +377,15 @@ final class SubagentTabView: NSView {
       if let snap = snap {
         self.snapshot = snap
         self.renderSnapshot(snap)
+        if snap.config.availableModels.isEmpty,
+           !self.didAutoScanModels,
+           !self.isScanningModels,
+           let b = self.bridge,
+           b.axTrusted,
+           b.geminiAppState.isReady {
+          self.didAutoScanModels = true
+          self.triggerModelScan(silent: true)
+        }
       }
       self.updateButtonsEnabled()
     }
@@ -369,6 +403,9 @@ final class SubagentTabView: NSView {
       installAllBtn.isHidden = true
     }
     let gcOn = snapshot?.config.autoGcEnabled ?? true
+    modelPopup.isEnabled = !isWorking && !isScanningModels && hasSnap
+    scanModelsBtn.isEnabled = !isWorking && !isScanningModels
+    scanModelsBtn.title = isScanningModels ? L10n.t("subagent.cfg.scanning_models") : L10n.t("subagent.cfg.scan_models")
     cleanupPopup.isEnabled = !isWorking && hasSnap
     autoGcSwitch.isEnabled = !isWorking && hasSnap
     idlePopup.isEnabled = !isWorking && hasSnap && gcOn
@@ -431,6 +468,30 @@ final class SubagentTabView: NSView {
 
     // 2. Config controls
     isSyncingControls = true
+    var opts: [(title: String, value: String)] = [(L10n.t("subagent.cfg.model_follow"), "")]
+    var seenModels = Set<String>()
+    for m in snap.config.availableModels {
+      let trimmed = m.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, seenModels.insert(trimmed.lowercased()).inserted else { continue }
+      opts.append((trimmed, trimmed))
+    }
+    let configuredModel = snap.config.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !configuredModel.isEmpty && seenModels.insert(configuredModel.lowercased()).inserted {
+      opts.append((configuredModel, configuredModel))
+    }
+    modelOptions = opts
+    modelPopup.removeAllItems()
+    for opt in opts {
+      modelPopup.addItem(withTitle: opt.title)
+    }
+    if configuredModel.isEmpty {
+      modelPopup.selectItem(at: 0)
+    } else if let idx = opts.firstIndex(where: { $0.value.lowercased() == configuredModel.lowercased() }) {
+      modelPopup.selectItem(at: idx)
+    } else {
+      modelPopup.selectItem(at: 0)
+    }
+
     if let idx = cleanupOptions.firstIndex(where: { $0.value == snap.config.defaultCleanup }) {
       cleanupPopup.selectItem(at: idx)
     } else {
@@ -615,6 +676,64 @@ final class SubagentTabView: NSView {
     }
   }
 
+  @objc private func onDefaultModelChanged() {
+    guard !isSyncingControls, !isWorking, let bridge = bridge else { return }
+    let idx = modelPopup.indexOfSelectedItem
+    guard idx >= 0 && idx < modelOptions.count else { return }
+    let opt = modelOptions[idx]
+    isWorking = true
+    updateButtonsEnabled()
+    bridge.updateSubagentConfigFromPanel(defaultModel: opt.value, defaultCleanup: nil, autoGcEnabled: nil, cleanupIdleSeconds: nil) { [weak self] ok, msg in
+      guard let self = self else { return }
+      self.isWorking = false
+      if ok {
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("subagent.banner.model_updated", opt.title), autoDismissSeconds: 3.0))
+      } else {
+        self.onBanner(PanelBannerMessage(level: .error, text: msg))
+      }
+      self.fetchSnapshot()
+    }
+  }
+
+  @objc private func onScanModelsClicked() {
+    guard !isWorking, !isScanningModels, let bridge = bridge else { return }
+    guard bridge.axTrusted else {
+      onBanner(PanelBannerMessage(level: .warning, text: L10n.t("subagent.banner.need_ax_scan"), action: .requestAccessibility))
+      return
+    }
+    let gState = bridge.geminiAppState
+    guard gState.isReady else {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: gState.blockingMessage ?? L10n.t("ax.block.not_running"),
+        action: gState.actionTitle != nil ? .openGemini : nil
+      ))
+      return
+    }
+    triggerModelScan(silent: false)
+  }
+
+  private func triggerModelScan(silent: Bool) {
+    guard !isScanningModels, let bridge = bridge else { return }
+    isScanningModels = true
+    updateButtonsEnabled()
+    if !silent {
+      onBanner(PanelBannerMessage(level: .info, text: L10n.t("subagent.banner.models_scanning")))
+    }
+    bridge.scanSubagentModelsFromPanel { [weak self] ok, models, _, msg in
+      guard let self = self else { return }
+      self.isScanningModels = false
+      if !silent {
+        if ok {
+          self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("subagent.banner.models_scanned", models.count), autoDismissSeconds: 3.5))
+        } else {
+          self.onBanner(PanelBannerMessage(level: .error, text: L10n.f("subagent.banner.models_scan_failed", msg)))
+        }
+      }
+      self.fetchSnapshot()
+    }
+  }
+
   @objc private func onCleanupPolicyChanged() {
     guard !isSyncingControls, !isWorking, let bridge = bridge else { return }
     let idx = cleanupPopup.indexOfSelectedItem
@@ -622,7 +741,7 @@ final class SubagentTabView: NSView {
     let opt = cleanupOptions[idx]
     isWorking = true
     updateButtonsEnabled()
-    bridge.updateSubagentConfigFromPanel(defaultCleanup: opt.value, autoGcEnabled: nil, cleanupIdleSeconds: nil) { [weak self] ok, msg in
+    bridge.updateSubagentConfigFromPanel(defaultModel: nil, defaultCleanup: opt.value, autoGcEnabled: nil, cleanupIdleSeconds: nil) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
@@ -639,7 +758,7 @@ final class SubagentTabView: NSView {
     let enabled = autoGcSwitch.state == .on
     isWorking = true
     updateButtonsEnabled()
-    bridge.updateSubagentConfigFromPanel(defaultCleanup: nil, autoGcEnabled: enabled, cleanupIdleSeconds: nil) { [weak self] ok, msg in
+    bridge.updateSubagentConfigFromPanel(defaultModel: nil, defaultCleanup: nil, autoGcEnabled: enabled, cleanupIdleSeconds: nil) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
@@ -658,7 +777,7 @@ final class SubagentTabView: NSView {
     let secs = idleOptions[idx].value
     isWorking = true
     updateButtonsEnabled()
-    bridge.updateSubagentConfigFromPanel(defaultCleanup: nil, autoGcEnabled: nil, cleanupIdleSeconds: secs) { [weak self] ok, msg in
+    bridge.updateSubagentConfigFromPanel(defaultModel: nil, defaultCleanup: nil, autoGcEnabled: nil, cleanupIdleSeconds: secs) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {

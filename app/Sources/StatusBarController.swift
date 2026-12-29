@@ -1617,6 +1617,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
 
       var cfg = SubagentConfigInfo(
+        defaultModel: "",
+        availableModels: [],
         defaultCleanup: "ttl:30m",
         autoGcEnabled: true,
         cleanupIdleSeconds: 180,
@@ -1624,6 +1626,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       )
       if cfgRc == 0, let obj = self.parseJsonObject(cfgOut) {
         cfg = SubagentConfigInfo(
+          defaultModel: (obj["default_model"] as? String) ?? "",
+          availableModels: (obj["available_models"] as? [String]) ?? [],
           defaultCleanup: (obj["default_cleanup"] as? String) ?? "ttl:30m",
           autoGcEnabled: (obj["auto_gc_enabled"] as? Bool) ?? true,
           cleanupIdleSeconds: (obj["cleanup_idle_seconds"] as? Int) ?? 180,
@@ -1681,6 +1685,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func updateSubagentConfigFromPanel(
+    defaultModel: String?,
     defaultCleanup: String?,
     autoGcEnabled: Bool?,
     cleanupIdleSeconds: Int?,
@@ -1689,6 +1694,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
       var args = ["agent", "config", "--json"]
+      if let m = defaultModel {
+        args.append(contentsOf: ["--default-model", m])
+      }
       if let c = defaultCleanup {
         args.append(contentsOf: ["--default-cleanup", c])
       }
@@ -1710,6 +1718,17 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       DispatchQueue.main.async {
         completion(ok, msg)
+      }
+    }
+  }
+
+  func scanSubagentModelsFromPanel(completion: @escaping (Bool, [String], String?, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let res = autoreleasepool {
+        AgentDispatcher.scanAvailableModels(persistToConfig: true)
+      }
+      DispatchQueue.main.async {
+        completion(res.ok, res.available_models, res.current_model.isEmpty ? nil : res.current_model, res.message)
       }
     }
   }

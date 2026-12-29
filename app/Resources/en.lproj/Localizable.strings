@@ -46,6 +46,7 @@
 "takeover.bg_sweep" = "Checking pending chats…";
 "takeover.agent_dispatch" = "Dispatching background task…";
 "takeover.agent_gc" = "Cleaning up subagent chats…";
+"takeover.agent_models" = "Scanning available models…";
 "takeover.session_scan" = "Scanning chat list…";
 "takeover.session_delete" = "Deleting chats…";
 "takeover.session_open" = "Opening chat…";
@@ -310,7 +311,12 @@
 "subagent.skill.reveal" = "Reveal Skill Folder in Finder";
 "subagent.banner.skill_copied" = "Copied gsb-agent SKILL.md to clipboard";
 "subagent.banner.skill_missing" = "Could not locate gsb-agent SKILL.md";
-"subagent.cfg.title" = "Background GC & Quiet Hours";
+"subagent.cfg.title" = "Subagent Settings & Cleanup";
+"subagent.cfg.default_model" = "Default model";
+"subagent.cfg.model_follow" = "Follow Gemini's current model";
+"subagent.cfg.scan_models" = "Scan";
+"subagent.cfg.scanning_models" = "Scanning…";
+"subagent.cfg.scan_models_tooltip" = "Scan available Gemini models silently via the menu bar and restore the current model";
 "subagent.cfg.default_cleanup" = "Default cleanup policy";
 "subagent.cfg.auto_gc" = "Auto-clean expired chats in background";
 "subagent.cfg.auto_gc_sub" = "Runs silently only when idle and Gemini is in background";
@@ -336,3 +342,8 @@
 "subagent.banner.gc_on" = "Background auto-cleanup enabled";
 "subagent.banner.gc_off" = "Background auto-cleanup disabled";
 "subagent.banner.idle_updated" = "Idle threshold updated: %ds";
+"subagent.banner.model_updated" = "Default model updated: %@";
+"subagent.banner.models_scanning" = "Scanning available Gemini models…";
+"subagent.banner.models_scanned" = "Found %d available models";
+"subagent.banner.models_scan_failed" = "Model scan failed: %@";
+"subagent.banner.need_ax_scan" = "Accessibility permission required to scan models";

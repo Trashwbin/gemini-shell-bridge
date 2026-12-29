@@ -149,6 +149,8 @@ case "agent-probe":
   runAgentProbeMode(args: Array(cliArgs.dropFirst()))
 case "agent-stop":
   runAgentStopMode(args: Array(cliArgs.dropFirst()))
+case "agent-models":
+  runAgentModelsMode(args: Array(cliArgs.dropFirst()))
 case "approver":
   runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
 case nil:

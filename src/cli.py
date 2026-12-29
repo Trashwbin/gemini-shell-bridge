@@ -2289,14 +2289,34 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if as_json:
             print(json.dumps(cfg, ensure_ascii=False, indent=2))
         else:
+            models = cfg.get("available_models") or []
             print(f"config file     : {config.AGENT_CONFIG_FILE}")
             print(f"default_cleanup : {cfg['default_cleanup']}")
             print(f"default_model   : {cfg['default_model'] or '(current)'}")
+            print(f"available_models: {', '.join(models) if models else '(not scanned)'}")
             print(f"timeout_min     : {cfg['default_timeout_min']}m")
             print(f"auto_gc_enabled : {'on' if cfg['auto_gc_enabled'] else 'off'}")
             print(f"disk_retention  : {cfg['disk_retention_days']}d")
             print(f"idle_seconds    : {cfg['cleanup_idle_seconds']}s")
         return 0
+
+    if action == "models":
+        res = agent_runner.get_models(scan=bool(getattr(args, "scan", False)))
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"error: {res.get('message') or 'failed to scan models'}", file=sys.stderr)
+                return 1
+            models = res.get("available_models") or []
+            print(f"default_model   : {res.get('default_model') or '(current)'}")
+            if res.get("current_model"):
+                print(f"current_model   : {res['current_model']}")
+            if models:
+                print(f"available_models: {', '.join(models)}")
+            else:
+                print("available_models: (none cached — run 'gsb agent models --scan')")
+        return 0 if res.get("ok") else 1
 
     if action == "setup":
         if bool(getattr(args, "snippet", False)):
@@ -2534,6 +2554,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_acfg.add_argument("--disk-retention-days", dest="disk_retention_days", type=int, default=None, help="Days to retain on-disk task logs.")
     p_acfg.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=None, help="Idle seconds before after_done auto-cleanup (0 disables idle/fullscreen/media gating).")
     p_acfg.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
+
+    p_amodels = agent_sub.add_parser("models", help="List cached Gemini models or scan live via AXMenuBar.")
+    p_amodels.add_argument("--scan", action="store_true", help="Silently scan available models from Gemini Mac App and cache them.")
+    p_amodels.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
 
     agent_sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server ('gsb-agent').")
 

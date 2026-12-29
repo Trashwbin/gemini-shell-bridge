@@ -1419,5 +1419,134 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(agent_runner._resolve_trae_config_path(fake_home), cn_cfg)
 
 
+class TestSubagentModelSelector(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def test_available_models_dedup_and_default_model_config(self) -> None:
+        cfg0 = agent_runner.load_agent_config()
+        self.assertEqual(cfg0["default_model"], "")
+        self.assertEqual(cfg0["available_models"], [])
+
+        updated = agent_runner.update_agent_config(
+            {
+                "default_model": "  Pro  ",
+                "available_models": ["Fast", "Thinking", "fast", "Pro", "", "  Thinking  "],
+            }
+        )
+        self.assertEqual(updated["default_model"], "Pro")
+        self.assertEqual(updated["available_models"], ["Fast", "Thinking", "Pro"])
+
+        # Clearing default_model back to empty string (follow Gemini's current model).
+        cleared = agent_runner.update_agent_config({"default_model": ""})
+        self.assertEqual(cleared["default_model"], "")
+        self.assertEqual(cleared["available_models"], ["Fast", "Thinking", "Pro"])
+
+    def test_spawn_task_opportunistically_merges_available_models_and_uses_default(self) -> None:
+        agent_runner.update_agent_config({"default_model": "Thinking", "available_models": ["Fast"]})
+        seen_args: list[list[str]] = []
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            self.assertEqual(subcmd, "agent-dispatch")
+            seen_args.append(list(extra_args))
+            return {
+                "ok": True,
+                "conv_id": "sidebar.conversation.c_mod1",
+                "title": "Model test",
+                "injected_mcps": [],
+                "model_note": "",
+                "available_models": ["Fast", "Thinking", "Pro"],
+                "message": "dispatched",
+            }
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax):
+            res = agent_runner.spawn_task(
+                workspace_dir=str(self.ws),
+                prompt="Check model",
+                start_monitor=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertIn("--model", seen_args[0])
+        self.assertEqual(seen_args[0][seen_args[0].index("--model") + 1], "Thinking")
+        self.assertEqual(agent_runner.load_agent_config()["available_models"], ["Fast", "Thinking", "Pro"])
+
+    def test_scan_available_models_and_get_models_cache_vs_live(self) -> None:
+        agent_runner.update_agent_config({"default_model": "Pro", "available_models": ["Fast", "Pro"]})
+
+        # Cached read must not invoke AX helper.
+        with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax:
+            cached = agent_runner.get_models(scan=False)
+        mock_ax.assert_not_called()
+        self.assertTrue(cached["ok"])
+        self.assertFalse(cached["scanned"])
+        self.assertEqual(cached["default_model"], "Pro")
+        self.assertEqual(cached["available_models"], ["Fast", "Pro"])
+
+        # Live scan calls agent-models and persists deduplicated list.
+        def fake_scan(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            self.assertEqual(subcmd, "agent-models")
+            return {
+                "ok": True,
+                "current_model": "Thinking",
+                "available_models": ["Fast", "Thinking", "Pro", "fast"],
+                "message": "Scanned 3 model(s).",
+            }
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_scan):
+            live = agent_runner.get_models(scan=True)
+        self.assertTrue(live["ok"])
+        self.assertTrue(live["scanned"])
+        self.assertEqual(live["current_model"], "Thinking")
+        self.assertEqual(live["available_models"], ["Fast", "Thinking", "Pro"])
+        self.assertEqual(agent_runner.load_agent_config()["available_models"], ["Fast", "Thinking", "Pro"])
+
+    def test_cli_agent_models_and_config_output(self) -> None:
+        from contextlib import redirect_stdout
+
+        agent_runner.update_agent_config({"default_model": "Thinking", "available_models": ["Fast", "Thinking"]})
+
+        buf_cached = io.StringIO()
+        with redirect_stdout(buf_cached):
+            rc = cli.main(["agent", "models", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf_cached.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["scanned"])
+        self.assertEqual(data["default_model"], "Thinking")
+        self.assertEqual(data["available_models"], ["Fast", "Thinking"])
+
+        buf_scan = io.StringIO()
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={
+                "ok": True,
+                "current_model": "Pro",
+                "available_models": ["Fast", "Thinking", "Pro"],
+                "message": "ok",
+            },
+        ), redirect_stdout(buf_scan):
+            rc2 = cli.main(["agent", "models", "--scan", "--json"])
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf_scan.getvalue())
+        self.assertTrue(data2["ok"])
+        self.assertTrue(data2["scanned"])
+        self.assertEqual(data2["current_model"], "Pro")
+        self.assertEqual(data2["available_models"], ["Fast", "Thinking", "Pro"])
+
+        buf_cfg = io.StringIO()
+        with redirect_stdout(buf_cfg):
+            rc3 = cli.main(["agent", "config"])
+        self.assertEqual(rc3, 0)
+        txt = buf_cfg.getvalue()
+        self.assertIn("default_model   : Thinking", txt)
+        self.assertIn("available_models: Fast, Thinking, Pro", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

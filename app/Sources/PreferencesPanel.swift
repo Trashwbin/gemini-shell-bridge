@@ -98,7 +98,8 @@ protocol PreferencesPanelBridge: AnyObject {
   func preregisterChangedFromPanel()
   func fetchSubagentSnapshot(completion: @escaping (SubagentSnapshot?) -> Void)
   func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void)
-  func updateSubagentConfigFromPanel(defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func updateSubagentConfigFromPanel(defaultModel: String?, defaultCleanup: String?, autoGcEnabled: Bool?, cleanupIdleSeconds: Int?, completion: @escaping (Bool, String) -> Void)
+  func scanSubagentModelsFromPanel(completion: @escaping (Bool, [String], String?, String) -> Void)
   func openSubagentTasksDirectoryFromPanel()
 }
 
