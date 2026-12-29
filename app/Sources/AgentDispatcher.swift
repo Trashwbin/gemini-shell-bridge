@@ -346,23 +346,38 @@ enum AgentDispatcher {
     }
   }
 
+  private static func restoreModel(_ targetModel: String, in window: AXUIElement, pid: pid_t) {
+    let trimmed = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    var cur = readCurrentModelName(in: window)
+    guard !cur.isEmpty, cur != trimmed else { return }
+    guard let nextItem = findNextModelMenuItem(pid: pid) else { return }
+    for _ in 0..<8 {
+      guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
+        break
+      }
+      cur = nxt
+      if nxt == trimmed { break }
+    }
+  }
+
   private static func trySelectModel(
     _ requestedModel: String,
     in window: AXUIElement,
     pid: pid_t
-  ) -> (note: String, seen: [String]) {
+  ) -> (note: String, seen: [String], previousModel: String?) {
     let target = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !target.isEmpty else { return ("", []) }
+    guard !target.isEmpty else { return ("", [], nil) }
 
     let startModel = readCurrentModelName(in: window)
     guard !startModel.isEmpty else {
-      return ("model_selector_not_found", [])
+      return ("model_selector_not_found", [], nil)
     }
     if modelNameMatches(startModel, target: target) {
-      return ("already:\(startModel)", [startModel])
+      return ("already:\(startModel)", [startModel], nil)
     }
     guard let nextItem = findNextModelMenuItem(pid: pid) else {
-      return ("next_model_menu_not_found", [startModel])
+      return ("next_model_menu_not_found", [startModel], nil)
     }
 
     var seen: [String] = [startModel]
@@ -374,7 +389,7 @@ enum AgentDispatcher {
       if !seen.contains(nxt) { seen.append(nxt) }
       cur = nxt
       if modelNameMatches(nxt, target: target) {
-        return ("selected:\(nxt)", seen)
+        return ("selected:\(nxt)", seen, startModel)
       }
       if nxt == startModel {
         break
@@ -383,15 +398,9 @@ enum AgentDispatcher {
 
     // Target not found after cycling: roll back cleanly to startModel.
     if cur != startModel {
-      for _ in 0..<8 {
-        guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
-          break
-        }
-        cur = nxt
-        if nxt == startModel { break }
-      }
+      restoreModel(startModel, in: window, pid: pid)
     }
-    return ("model_not_found:\(target)(available:\(seen.joined(separator: ",")))", seen)
+    return ("model_not_found:\(target)(available:\(seen.joined(separator: ",")))", seen, nil)
   }
 
   /// Persist discovered available models into `agent-config.json` atomically without clobbering other keys.
@@ -936,7 +945,14 @@ enum AgentDispatcher {
     }
 
     selectTaskModeIfAvailable(in: window)
-    let (modelNote, seenModels) = trySelectModel(model, in: window, pid: pid)
+    let (modelNote, seenModels, previousModel) = trySelectModel(model, in: window, pid: pid)
+    defer {
+      // Restore the user's original global model selection before returning to savedView
+      // so subagent --model overrides never leave Gemini's model selector changed.
+      if let prev = previousModel {
+        restoreModel(prev, in: window, pid: pid)
+      }
+    }
 
     // Re-locate composer after potential mode/model toggle.
     let activeComposer = findComposer(in: window) ?? targetComposer
