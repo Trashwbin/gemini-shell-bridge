@@ -170,7 +170,49 @@ if [ "$HAS_DMG_BG" = "1" ]; then
   MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | sed -nE 's|^/dev/disk[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(/Volumes/.+)$|\1|p' | head -n 1)"
   if [ -n "$MOUNT_DEV" ] && [ -n "$MOUNT_POINT" ]; then
     echo "==> Styling DMG Finder window layout..."
-    if ! OSA_ERR="$(/usr/bin/osascript - "$MOUNT_POINT" <<'OSA' 2>&1
+    STYLING_DONE=0
+    if [ -f "$DIR/scripts/write_dmg_ds_store.py" ] && command -v uvx >/dev/null 2>&1; then
+      if uvx --from dmgbuild python3 "$DIR/scripts/write_dmg_ds_store.py" "$MOUNT_POINT" ".background/dmg-bg.png"; then
+        STYLING_DONE=1
+      else
+        echo "warning: Python .DS_Store writer failed; falling back to Finder AppleScript" >&2
+      fi
+    fi
+    if [ "$STYLING_DONE" = "1" ]; then
+      DS_CHECK="$(python3 - "$MOUNT_POINT/.DS_Store" <<'PYDS'
+import plistlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    print("missing")
+    sys.exit(0)
+b = p.read_bytes()
+idx = b.find(b"bplist00")
+while idx != -1:
+    for end in range(idx + 50, min(len(b) + 1, idx + 8192)):
+        try:
+            d = plistlib.loads(b[idx:end])
+            if isinstance(d, dict) and "backgroundType" in d:
+                bt = d.get("backgroundType")
+                sz = d.get("iconSize")
+                has_img = "backgroundImageAlias" in d
+                print(f"ok:{bt}:{sz}:{has_img}")
+                sys.exit(0)
+        except Exception:
+            pass
+    idx = b.find(b"bplist00", idx + 8)
+print("no-icvp")
+PYDS
+)"
+      case "$DS_CHECK" in
+        ok:2:*:True)
+          echo "==> Verified DMG Finder layout (.DS_Store: $DS_CHECK)"
+          ;;
+        *)
+          echo "warning: Python .DS_Store verification failed ($DS_CHECK)" >&2
+          ;;
+      esac
+    elif ! OSA_ERR="$(/usr/bin/osascript - "$MOUNT_POINT" <<'OSA' 2>&1
 on run argv
   set mountPoint to item 1 of argv
   set targetAlias to POSIX file mountPoint as alias
