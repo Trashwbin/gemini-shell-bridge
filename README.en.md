@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src/assets/icon.png" alt="Gemini Shell Bridge" width="96" height="96">
+  <img src="docs/assets/app-icon.png" alt="Gemini Shell Bridge" width="96" height="96">
 </p>
 
 <h1 align="center">Gemini Shell Bridge</h1>
@@ -31,9 +31,9 @@ Gemini for macOS runs Task Mode commands inside a Seatbelt sandbox with restrict
 </p>
 
 <p align="center">
-  <img src="docs/assets/panel-general.png" alt="General settings panel" width="350">
+  <img src="docs/assets/panel-general-en.png" alt="General settings panel" width="350">
   &nbsp;
-  <img src="docs/assets/panel-subagent.png" alt="Subagent integration panel" width="350">
+  <img src="docs/assets/panel-subagent-en.png" alt="Subagent integration panel" width="350">
 </p>
 
 ## What it can do
