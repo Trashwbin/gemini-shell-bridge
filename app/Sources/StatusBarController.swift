@@ -145,6 +145,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     UpdateChecker.shared.startBackgroundChecks { [weak self] in
       self?.refreshUI()
     }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+      self?.ensureHelperRunningAndCurrent()
+    }
     reloadRemoteStateFast()
     refreshUI()
     sleepController.evaluateAsync(remoteRunning: remoteState != nil) { [weak self] in
@@ -1268,16 +1271,156 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     openLogFile(named: "approver.log")
   }
 
-  @objc private func stopAssistant() {
-    fputs("[\(ts())] [menu] stopping com.gemini-shell-bridge.approver\n", stderr)
-    TakeoverOverlayController.shared.stop()
-    sleepController?.releaseNow()
+  private func runLaunchctlSync(_ args: [String], timeoutSeconds: TimeInterval = 4.0) -> Int32 {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    proc.arguments = ["bootout", "gui/\(getuid())/com.gemini-shell-bridge.approver"]
-    try? proc.run()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-      NSApp.terminate(nil)
+    proc.arguments = args
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    let sem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in sem.signal() }
+    do {
+      try proc.run()
+      if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        if proc.isRunning { proc.terminate() }
+        return -2
+      }
+      return proc.terminationStatus
+    } catch {
+      return -1
+    }
+  }
+
+  /// On app launch (including after Stop Assistant or a DMG drag-and-replace upgrade),
+  /// automatically bootstrap `com.gemini-shell-bridge.helper` if stopped, or restart it
+  /// if a previously recorded bundle stamp differs from the newly launched app.
+  private func ensureHelperRunningAndCurrent() {
+    let helperPlistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.gemini-shell-bridge.helper.plist"
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: helperPlistPath) else { return }
+
+    let currentExec = Bundle.main.executablePath ?? ""
+    let currentVersion = appVersionString
+    let currentRuntimeSha = (Bundle.main.object(forInfoDictionaryKey: "GSBRuntimeSHA256") as? String) ?? ""
+
+    var plistExec = ""
+    if let dict = NSDictionary(contentsOfFile: helperPlistPath) as? [String: Any],
+       let progArgs = dict["ProgramArguments"] as? [String],
+       let first = progArgs.first {
+      plistExec = first
+    }
+
+    let stampURL = dataDirURL().appendingPathComponent("helper-runtime.json")
+    var prevVersion: String? = nil
+    var prevRuntimeSha: String? = nil
+    var prevExec: String? = nil
+    if let data = try? Data(contentsOf: stampURL),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      prevVersion = obj["version"] as? String
+      prevRuntimeSha = obj["runtime_sha"] as? String
+      prevExec = obj["exec_path"] as? String
+    }
+
+    func saveStamp() {
+      let payload: [String: Any] = [
+        "version": currentVersion,
+        "runtime_sha": currentRuntimeSha,
+        "exec_path": currentExec,
+      ]
+      guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
+      let dir = stampURL.deletingLastPathComponent()
+      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      let tmpURL = dir.appendingPathComponent(".helper-runtime.\(getpid()).\(UUID().uuidString).tmp")
+      let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { return }
+      var ok = false
+      defer {
+        Darwin.close(fd)
+        if !ok { try? fm.removeItem(at: tmpURL) }
+      }
+      let wrote: Bool = data.withUnsafeBytes { buf in
+        guard let base = buf.baseAddress else { return false }
+        var off = 0
+        while off < data.count {
+          let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+          if n <= 0 { return false }
+          off += n
+        }
+        return true
+      }
+      if wrote, Darwin.rename(tmpURL.path, stampURL.path) == 0 { ok = true }
+    }
+
+    let (rc, out) = runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+    let status = (rc == 0) ? parseGeneralStatusJson(out) : nil
+    let helperRunning = status?.helperRunning ?? false
+
+    let plistMatchesCurrent = !currentExec.isEmpty && plistExec == currentExec
+    let stampChanged = (prevVersion != nil && prevVersion != currentVersion)
+      || (prevRuntimeSha != nil && !currentRuntimeSha.isEmpty && prevRuntimeSha != currentRuntimeSha)
+      || (prevExec != nil && !currentExec.isEmpty && prevExec != currentExec)
+
+    if !helperRunning {
+      if plistMatchesCurrent {
+        fputs("[\(ts())] [startup] helper not running; bootstrapping com.gemini-shell-bridge.helper\n", stderr)
+        let bootRc = runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
+        if bootRc != 0 {
+          _ = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+        }
+        saveStamp()
+        DispatchQueue.main.async { [weak self] in
+          self?.preferencesPanel?.refreshAll(refreshAsync: true)
+        }
+      } else {
+        fputs("[\(ts())] [startup] helper not running and plist points elsewhere; syncing via gsb install --skip-fda\n", stderr)
+        _ = runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 25.0)
+        saveStamp()
+      }
+      return
+    }
+
+    if stampChanged {
+      if plistMatchesCurrent {
+        fputs("[\(ts())] [startup] detected upgraded app bundle; kickstarting com.gemini-shell-bridge.helper\n", stderr)
+        _ = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+      } else {
+        fputs("[\(ts())] [startup] detected moved/upgraded app bundle; re-syncing LaunchAgents\n", stderr)
+        _ = runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 25.0)
+      }
+    }
+    saveStamp()
+  }
+
+  @objc private func stopAssistant() {
+    fputs("[\(ts())] [menu] stopping all Gemini Shell Bridge services (remote + helper + approver)\n", stderr)
+    refreshTimer?.invalidate()
+    refreshTimer = nil
+    engine?.stop()
+    TakeoverOverlayController.shared.stop()
+    sleepController?.releaseNow()
+
+    let hasRemote = (remoteState != nil)
+      || FileManager.default.fileExists(atPath: dataDirURL().appendingPathComponent("remote-state.json").path)
+    let uid = getuid()
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      if hasRemote {
+        fputs("[\(ts())] [menu] stopping remote daemon...\n", stderr)
+        _ = self.runCliCapture(args: ["remote", "stop"], timeoutSeconds: 8.0)
+      }
+      fputs("[\(ts())] [menu] booting out com.gemini-shell-bridge.helper...\n", stderr)
+      _ = self.runLaunchctlSync(["bootout", "gui/\(uid)/com.gemini-shell-bridge.helper"], timeoutSeconds: 4.0)
+      fputs("[\(ts())] [menu] booting out com.gemini-shell-bridge.approver...\n", stderr)
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+      proc.arguments = ["bootout", "gui/\(uid)/com.gemini-shell-bridge.approver"]
+      proc.standardOutput = FileHandle.nullDevice
+      proc.standardError = FileHandle.nullDevice
+      try? proc.run()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        NSApp.terminate(nil)
+      }
     }
   }
 
