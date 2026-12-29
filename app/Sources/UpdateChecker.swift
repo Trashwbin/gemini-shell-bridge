@@ -71,6 +71,8 @@ final class UpdateChecker {
   private let lock = NSLock()
   private var state: PersistedState
   private var isChecking = false
+  private var inFlightForce = false
+  private var pendingCompletions: [(UpdateCheckResult) -> Void] = []
   private var onChangeHandlers: [() -> Void] = []
   private var backgroundTimer: Timer?
   private var started = false
@@ -240,10 +242,20 @@ final class UpdateChecker {
       return
     }
     if isChecking {
+      if force {
+        inFlightForce = true
+      }
+      if let completion = completion {
+        pendingCompletions.append(completion)
+      }
       lock.unlock()
       return
     }
     isChecking = true
+    inFlightForce = force
+    if let completion = completion {
+      pendingCompletions.append(completion)
+    }
     lock.unlock()
 
     let cfg = URLSessionConfiguration.ephemeral
@@ -292,7 +304,7 @@ final class UpdateChecker {
           if isStable && Self.isVersion(latest, newerThan: current) {
             self.state.latestVersion = latest
             self.state.releaseUrl = releaseUrl.absoluteString
-            if force && self.state.dismissedVersion == latest {
+            if self.inFlightForce && self.state.dismissedVersion == latest {
               self.state.dismissedVersion = nil
             }
             let info = AvailableUpdateInfo(
@@ -323,12 +335,15 @@ final class UpdateChecker {
 
       self.lock.lock()
       self.isChecking = false
+      self.inFlightForce = false
+      let completions = self.pendingCompletions
+      self.pendingCompletions.removeAll()
       let handlers = didMutateState ? self.onChangeHandlers : []
       self.lock.unlock()
 
       DispatchQueue.main.async {
         for h in handlers { h() }
-        completion?(result)
+        for cb in completions { cb(result) }
       }
     }.resume()
   }
