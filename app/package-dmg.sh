@@ -169,26 +169,30 @@ if [ "$HAS_DMG_BG" = "1" ]; then
   MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | sed -nE 's|^/dev/disk[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(/Volumes/.+)$|\1|p' | head -n 1)"
   if [ -n "$MOUNT_DEV" ] && [ -n "$MOUNT_POINT" ]; then
     echo "==> Styling DMG Finder window layout..."
-    /usr/bin/osascript <<OSA >/dev/null 2>&1 || echo "warning: Finder layout customization skipped (headless session?)" >&2
-tell application "Finder"
-  tell disk "$VOL_NAME"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set the bounds of container window to {200, 120, 860, 520}
-    set viewOptions to the icon view options of container window
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 112
-    set text size of viewOptions to 13
-    set background picture of viewOptions to file ".background:dmg-bg.png"
-    set position of item "GeminiShellBridge.app" of container window to {180, 175}
-    set position of item "Applications" of container window to {480, 175}
-    update without registering applications
-    delay 1
-    close
+    /usr/bin/osascript - "$MOUNT_POINT" <<OSA >/dev/null 2>&1 || echo "warning: Finder layout customization skipped (headless session?)" >&2
+on run argv
+  set mountPoint to item 1 of argv
+  set targetDisk to POSIX file mountPoint as alias
+  tell application "Finder"
+    tell targetDisk
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set the bounds of container window to {200, 120, 860, 520}
+      set viewOptions to the icon view options of container window
+      set arrangement of viewOptions to not arranged
+      set icon size of viewOptions to 112
+      set text size of viewOptions to 13
+      set background picture of viewOptions to file ".background:dmg-bg.png"
+      set position of item "GeminiShellBridge.app" of container window to {180, 175}
+      set position of item "Applications" of container window to {480, 175}
+      update without registering applications
+      delay 1
+      close
+    end tell
   end tell
-end tell
+end run
 OSA
     sync
     /usr/bin/hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true

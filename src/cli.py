@@ -618,7 +618,12 @@ def _is_stable_designated_requirement(req: str) -> bool:
     return ("certificate leaf" in low) or ("anchor apple generic" in low)
 
 
-def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda: bool = False) -> int:
+def cmd_install(
+    rebuild: bool = False,
+    full_disk_access: bool = False,
+    skip_fda: bool = False,
+    keep_approver: bool = False,
+) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
         return 2
@@ -639,11 +644,14 @@ def cmd_install(rebuild: bool = False, full_disk_access: bool = False, skip_fda:
             pass
 
     # Stop running agents BEFORE replacing GeminiShellBridge.app to avoid stale TCC / Mach-O handles.
+    # When invoked from inside the running menu bar app (--keep-approver), never bootout APPROVER_LABEL
+    # or launchd will send SIGTERM to the caller itself without restarting it.
     helper_was_running = agent_running(config.HELPER_LABEL)
     prev_remote = bridge_http.get_running_remote_state()
     if prev_remote:
         bridge_http.stop_remote_daemon()
-    bootout_agent(config.APPROVER_LABEL)
+    if not keep_approver:
+        bootout_agent(config.APPROVER_LABEL)
     bootout_agent(config.HELPER_LABEL)
 
     reason = "forced --rebuild" if rebuild else app_update_reason()
@@ -2435,6 +2443,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the interactive Full Disk Access setup card during install.",
     )
+    p_install.add_argument(
+        "--keep-approver",
+        dest="keep_approver",
+        action="store_true",
+        help="Do not bootout the running menu bar assistant (used for in-app reconciliation/repair).",
+    )
 
     sub.add_parser("uninstall", help="Unload LaunchAgents, remove connector and socket.")
     sub.add_parser("stop", help="Stop the menu bar assistant / auto-approver (exit full-access mode).")
@@ -2629,6 +2643,7 @@ def main(argv: list[str] | None = None) -> int:
                 rebuild=bool(getattr(args, "rebuild", False)),
                 full_disk_access=bool(getattr(args, "full_disk_access", False)),
                 skip_fda=bool(getattr(args, "skip_fda", False)),
+                keep_approver=bool(getattr(args, "keep_approver", False)),
             )
         if cmd == "remote":
             return cmd_remote(args)

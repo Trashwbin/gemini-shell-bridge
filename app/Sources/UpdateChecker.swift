@@ -274,10 +274,19 @@ final class UpdateChecker {
 
       let result: UpdateCheckResult
       var didMutateState = false
+      let completions: [(UpdateCheckResult) -> Void]
+      let handlers: [() -> Void]
 
       if let error = error {
         fputs("[\(ts())] [update] check failed: \(error.localizedDescription)\n", stderr)
         result = .failed(error.localizedDescription)
+        self.lock.lock()
+        self.isChecking = false
+        self.inFlightForce = false
+        completions = self.pendingCompletions
+        self.pendingCompletions.removeAll()
+        handlers = []
+        self.lock.unlock()
       } else if let http = response as? HTTPURLResponse {
         if http.statusCode == 404 {
           // Repository has no published release yet; treat as up-to-date and record check timestamp.
@@ -286,18 +295,35 @@ final class UpdateChecker {
           self.state.latestVersion = nil
           self.state.releaseUrl = nil
           Self.saveState(self.state)
-          self.lock.unlock()
           didMutateState = true
           result = .upToDate(currentVersion: current)
+          self.isChecking = false
+          self.inFlightForce = false
+          completions = self.pendingCompletions
+          self.pendingCompletions.removeAll()
+          handlers = self.onChangeHandlers
+          self.lock.unlock()
         } else if http.statusCode != 200 {
           fputs("[\(ts())] [update] GitHub API returned HTTP \(http.statusCode)\n", stderr)
           result = .failed("HTTP \(http.statusCode)")
+          self.lock.lock()
+          self.isChecking = false
+          self.inFlightForce = false
+          completions = self.pendingCompletions
+          self.pendingCompletions.removeAll()
+          handlers = []
+          self.lock.unlock()
         } else if let data = data,
                   let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) {
           let latest = Self.normalizeVersion(payload.tagName)
           let isStable = (payload.draft != true) && (payload.prerelease != true)
-          let releaseUrlStr = payload.htmlUrl ?? Self.fallbackReleaseURL.absoluteString
-          let releaseUrl = URL(string: releaseUrlStr) ?? Self.fallbackReleaseURL
+          let parsedUrl = payload.htmlUrl.flatMap(URL.init(string:))
+          let releaseUrl: URL
+          if let u = parsedUrl, u.scheme?.lowercased() == "https" {
+            releaseUrl = u
+          } else {
+            releaseUrl = Self.fallbackReleaseURL
+          }
 
           self.lock.lock()
           self.state.lastCheckedAt = Date().timeIntervalSince1970
@@ -313,7 +339,6 @@ final class UpdateChecker {
               isDismissed: self.state.dismissedVersion == latest
             )
             Self.saveState(self.state)
-            self.lock.unlock()
             didMutateState = true
             fputs("[\(ts())] [update] new version available: v\(latest) (current v\(current))\n", stderr)
             result = .updateAvailable(info)
@@ -322,24 +347,35 @@ final class UpdateChecker {
             self.state.releaseUrl = nil
             self.state.dismissedVersion = nil
             Self.saveState(self.state)
-            self.lock.unlock()
             didMutateState = true
             result = .upToDate(currentVersion: current)
           }
+          self.isChecking = false
+          self.inFlightForce = false
+          completions = self.pendingCompletions
+          self.pendingCompletions.removeAll()
+          handlers = didMutateState ? self.onChangeHandlers : []
+          self.lock.unlock()
         } else {
           result = .failed(L10n.t("update.err.parse"))
+          self.lock.lock()
+          self.isChecking = false
+          self.inFlightForce = false
+          completions = self.pendingCompletions
+          self.pendingCompletions.removeAll()
+          handlers = []
+          self.lock.unlock()
         }
       } else {
         result = .failed(L10n.t("update.err.parse"))
+        self.lock.lock()
+        self.isChecking = false
+        self.inFlightForce = false
+        completions = self.pendingCompletions
+        self.pendingCompletions.removeAll()
+        handlers = []
+        self.lock.unlock()
       }
-
-      self.lock.lock()
-      self.isChecking = false
-      self.inFlightForce = false
-      let completions = self.pendingCompletions
-      self.pendingCompletions.removeAll()
-      let handlers = didMutateState ? self.onChangeHandlers : []
-      self.lock.unlock()
 
       DispatchQueue.main.async {
         for h in handlers { h() }

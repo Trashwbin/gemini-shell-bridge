@@ -323,6 +323,12 @@ enum AgentDispatcher {
     return nil
   }
 
+  private static func modelNameMatchesExact(_ actual: String, target: String) -> Bool {
+    let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !a.isEmpty && a == t
+  }
+
   private static func modelNameMatches(_ actual: String, target: String) -> Bool {
     let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -378,27 +384,48 @@ enum AgentDispatcher {
     guard !startModel.isEmpty else {
       return ("model_selector_not_found", [], nil)
     }
-    if modelNameMatches(startModel, target: target) {
+    if modelNameMatchesExact(startModel, target: target) {
       return ("already:\(startModel)", [startModel], nil)
     }
     guard let nextItem = findNextModelMenuItem(pid: pid) else {
+      if modelNameMatches(startModel, target: target) {
+        return ("already:\(startModel)", [startModel], nil)
+      }
       return ("next_model_menu_not_found", [startModel], nil)
     }
 
     var seen: [String] = [startModel]
     var cur = startModel
+    var firstPartialMatch: String? = modelNameMatches(startModel, target: target) ? startModel : nil
     for _ in 0..<8 {
       guard let nxt = stepNextModel(window: window, nextItem: nextItem, prevModel: cur) else {
         break
       }
       if !seen.contains(nxt) { seen.append(nxt) }
       cur = nxt
-      if modelNameMatches(nxt, target: target) {
+      if modelNameMatchesExact(nxt, target: target) {
         return ("selected:\(nxt)", seen, startModel)
+      }
+      if firstPartialMatch == nil && modelNameMatches(nxt, target: target) {
+        firstPartialMatch = nxt
       }
       if nxt == startModel {
         break
       }
+    }
+
+    // No exact match found; fall back to first partial match if any.
+    if let partial = firstPartialMatch {
+      if partial == startModel {
+        if cur != startModel {
+          restoreModel(startModel, in: window, pid: pid)
+        }
+        return ("already:\(startModel)", seen, nil)
+      }
+      if cur != partial {
+        restoreModel(partial, in: window, pid: pid)
+      }
+      return ("selected:\(partial)", seen, startModel)
     }
 
     // Target not found after cycling: roll back cleanly to startModel.

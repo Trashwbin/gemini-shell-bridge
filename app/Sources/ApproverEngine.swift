@@ -132,7 +132,6 @@ final class ApproverEngine {
   private var modelGuardGeneration: UInt64 = 0
   private var modelGuardRestoresForGen: Int = 0
   private var modelGuardActiveConvId: String? = nil
-  private var modelByConversation: [String: String] = [:]
   private var modelGuardWorkItems: [DispatchWorkItem] = []
 
   var autoPrefillEnabled: Bool {
@@ -236,12 +235,13 @@ final class ApproverEngine {
       }
     }
 
-    sendInterceptor.onUserSentMessage = { [weak self] pid, window, convId, preSendModel in
+    sendInterceptor.onUserSentMessage = { [weak self] pid, window, convId, preSendModel, preSendExistingIds in
       self?.handleUserSentMessageForModelGuard(
         pid: pid,
         window: window,
         convId: convId,
-        preSendModel: preSendModel
+        preSendModel: preSendModel,
+        preSendExistingIds: preSendExistingIds
       )
     }
 
@@ -1167,7 +1167,8 @@ final class ApproverEngine {
     pid: pid_t,
     window: AXUIElement,
     convId: String?,
-    preSendModel: String?
+    preSendModel: String?,
+    preSendExistingIds: Set<String>? = nil
   ) {
     let expected = (preSendModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let convLabel = convId ?? "<new-chat>"
@@ -1187,12 +1188,6 @@ final class ApproverEngine {
     modelGuardGeneration &+= 1
     modelGuardRestoresForGen = 0
     modelGuardActiveConvId = convId
-    if let cid = convId {
-      if modelByConversation.count >= 200 {
-        modelByConversation.removeAll(keepingCapacity: true)
-      }
-      modelByConversation[cid] = expected
-    }
     let myGen = modelGuardGeneration
     stateLock.unlock()
 
@@ -1202,7 +1197,7 @@ final class ApproverEngine {
 
     // For brand-new chats, resolve & bind the newly created sidebar conversation ID once it appears.
     if convId == nil {
-      let existingIds = AXSupport.collectVisibleConversationIds(in: window)
+      let existingIds = preSendExistingIds ?? AXSupport.collectVisibleConversationIds(in: window)
       for bindDelay in [1.5, 3.5] as [TimeInterval] {
         bgSweepQueue.asyncAfter(deadline: .now() + bindDelay) { [weak self] in
           guard let self = self else { return }
@@ -1217,10 +1212,6 @@ final class ApproverEngine {
               self.stateLock.lock()
               if self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
                 self.modelGuardActiveConvId = newId
-                if self.modelByConversation.count >= 200 {
-                  self.modelByConversation.removeAll(keepingCapacity: true)
-                }
-                self.modelByConversation[newId] = expected
                 self.stateLock.unlock()
                 fputs("[\(ts())] [model-guard] bound new conv=\(newId) model=[\(expected)]\n", stderr)
               } else {

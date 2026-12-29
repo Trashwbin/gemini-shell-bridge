@@ -201,6 +201,7 @@ private func makeFlexSpacer() -> NSView {
 private final class GeneralTabView: NSView {
   private weak var bridge: PreferencesPanelBridge?
   private let onBanner: (PanelBannerMessage) -> Void
+  private let onClearBanner: () -> Void
   private let onServiceHealthChanged: (Bool) -> Void
 
   private let axDot = makeStatusDot()
@@ -234,10 +235,12 @@ private final class GeneralTabView: NSView {
   init(
     bridge: PreferencesPanelBridge,
     onBanner: @escaping (PanelBannerMessage) -> Void,
+    onClearBanner: @escaping () -> Void,
     onServiceHealthChanged: @escaping (Bool) -> Void
   ) {
     self.bridge = bridge
     self.onBanner = onBanner
+    self.onClearBanner = onClearBanner
     self.onServiceHealthChanged = onServiceHealthChanged
     super.init(frame: .zero)
     buildUI()
@@ -669,8 +672,8 @@ private final class GeneralTabView: NSView {
       guard let self = self else { return }
       self.isCheckingUpdates = false
       switch result {
-      case .updateAvailable(let info):
-        self.onBanner(PanelBannerMessage(level: .info, text: L10n.f("update.banner.available", info.version), autoDismissSeconds: 0.01))
+      case .updateAvailable:
+        self.onClearBanner()
       case .upToDate(let v):
         self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("update.up_to_date", v), autoDismissSeconds: 3.5))
       case .failed(let err):
@@ -1885,6 +1888,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     generalTab = GeneralTabView(
       bridge: bridge,
       onBanner: bannerCallback,
+      onClearBanner: { [weak self] in self?.clearTransientBanner() },
       onServiceHealthChanged: { [weak self] healthy in
         guard let self = self else { return }
         if self.isServiceHealthy != healthy {

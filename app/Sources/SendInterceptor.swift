@@ -66,7 +66,7 @@ final class SendInterceptor {
 
   private var _onGeminiActivated: ((pid_t) -> Void)?
   private var _onUserSentInConversation: ((String) -> Void)?
-  private var _onUserSentMessage: ((pid_t, AXUIElement, String?, String?) -> Void)?
+  private var _onUserSentMessage: ((pid_t, AXUIElement, String?, String?, Set<String>?) -> Void)?
   private var _onUserClickedModelSelector: (() -> Void)?
 
   /// Invoked when Gemini becomes frontmost so ApproverEngine can immediately refresh geometry cache.
@@ -98,7 +98,7 @@ final class SendInterceptor {
   }
 
   /// Invoked on every user send with (pid, window, convId, preSendModel) for model-guard logging & restore.
-  var onUserSentMessage: ((pid_t, AXUIElement, String?, String?) -> Void)? {
+  var onUserSentMessage: ((pid_t, AXUIElement, String?, String?, Set<String>?) -> Void)? {
     get {
       stateLock.lock()
       defer { stateLock.unlock() }
@@ -648,12 +648,15 @@ final class SendInterceptor {
     cachedModel: String?
   ) {
     guard let callback = onUserSentMessage else { return }
+    let existingIds: Set<String>? = convId == nil
+      ? AXSupport.collectVisibleConversationIds(in: window)
+      : nil
     injectionQueue.async {
       autoreleasepool {
         AXUIElementSetMessagingTimeout(window, 0.2)
         let live = AgentDispatcher.readCurrentModelName(in: window)
         let model = live.isEmpty ? cachedModel : live
-        callback(pid, window, convId, model)
+        callback(pid, window, convId, model, existingIds)
       }
     }
   }
@@ -989,7 +992,7 @@ final class SendInterceptor {
               if let cid = convId {
                 self.onUserSentInConversation?(cid)
               }
-              self.onUserSentMessage?(pid, window, convId, preSendModel)
+              self.onUserSentMessage?(pid, window, convId, preSendModel, convId == nil ? existingIdsBeforeSend : nil)
             }
           }
           self.setInjecting(false)
@@ -1106,7 +1109,7 @@ final class SendInterceptor {
 
     let recordAfterVerify = { [weak self] in
       guard let self = self else { return }
-      self.onUserSentMessage?(pid, window, convId, preSendModel)
+      self.onUserSentMessage?(pid, window, convId, preSendModel, convId == nil ? existingIdsBeforeSend : nil)
       if let cid = convId {
         self.onUserSentInConversation?(cid)
         self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)

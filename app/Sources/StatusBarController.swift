@@ -1378,30 +1378,40 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     if !helperRunning {
       if plistMatchesCurrent {
         fputs("[\(ts())] [startup] helper not running; bootstrapping com.gemini-shell-bridge.helper\n", stderr)
-        let bootRc = runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
-        if bootRc != 0 {
-          _ = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+        var okRc = runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
+        if okRc != 0 {
+          okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
         }
-        saveStamp()
+        if okRc == 0 {
+          saveStamp()
+        }
         DispatchQueue.main.async { [weak self] in
           self?.preferencesPanel?.refreshAll(refreshAsync: true)
         }
       } else {
-        fputs("[\(ts())] [startup] helper not running and plist points elsewhere; syncing via gsb install --skip-fda\n", stderr)
-        _ = runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 25.0)
-        saveStamp()
+        fputs("[\(ts())] [startup] helper not running and plist points elsewhere; syncing via gsb install --skip-fda --keep-approver\n", stderr)
+        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
+        if installRc == 0 {
+          saveStamp()
+        }
       }
       return
     }
 
     if stampChanged {
+      let okRc: Int32
       if plistMatchesCurrent {
         fputs("[\(ts())] [startup] detected upgraded app bundle; kickstarting com.gemini-shell-bridge.helper\n", stderr)
-        _ = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+        okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
       } else {
         fputs("[\(ts())] [startup] detected moved/upgraded app bundle; re-syncing LaunchAgents\n", stderr)
-        _ = runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 25.0)
+        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
+        okRc = installRc
       }
+      if okRc == 0 {
+        saveStamp()
+      }
+      return
     }
     saveStamp()
   }
@@ -1635,7 +1645,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
-      let (code, output) = self.runCliCapture(args: ["install", "--skip-fda"], timeoutSeconds: 30.0)
+      let (code, output) = self.runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 30.0)
       let tail = output.split(separator: "\n").last.map(String.init) ?? ""
       DispatchQueue.main.async {
         completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? L10n.f("menu.err.start_failed", code) : tail))

@@ -132,7 +132,7 @@ head.stroke()
 
 // 5. Primary two-step quit-then-replace instruction
 let mainHint = NSAttributedString(
-  string: "① 先退出旧版助手（状态栏 → 停止助手）   ② 拖入 Applications 并选择「替换」",
+  string: "① 先退出旧版应用（状态栏 → 退出 Gemini Shell Bridge）   ② 拖入 Applications 并选择「替换」",
   attributes: [
     .font: NSFont.systemFont(ofSize: 13.0, weight: .semibold),
     .foregroundColor: NSColor(calibratedWhite: 0.16, alpha: 1.0),
