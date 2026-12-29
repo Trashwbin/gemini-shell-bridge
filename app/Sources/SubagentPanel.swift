@@ -174,6 +174,10 @@ final class SubagentTabView: NSView {
     skillMenuBtn = NSButton(title: L10n.t("subagent.harnesses.skill"), target: self, action: #selector(onShowSkillMenu(_:)))
     skillMenuBtn.bezelStyle = .rounded
     skillMenuBtn.controlSize = .small
+    let skillIconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+    skillMenuBtn.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+      .withSymbolConfiguration(skillIconCfg)
+    skillMenuBtn.imagePosition = .imageLeading
     skillMenuBtn.toolTip = L10n.t("subagent.harnesses.skill_tooltip")
 
     copySnippetBtn = NSButton(title: L10n.t("subagent.harnesses.copy_snippet"), target: self, action: #selector(onCopySnippet))

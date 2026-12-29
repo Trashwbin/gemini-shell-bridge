@@ -304,7 +304,7 @@
 "subagent.harnesses.install_all" = "Connect All";
 "subagent.harnesses.copy_snippet" = "Copy MCP JSON";
 "subagent.harnesses.copy_tooltip" = "Copy standard stdio MCP JSON snippet for any MCP-compatible client";
-"subagent.harnesses.skill" = "Skill ▾";
+"subagent.harnesses.skill" = "Skill";
 "subagent.harnesses.skill_tooltip" = "Copy SKILL.md content, open it, or reveal the skill folder in Finder";
 "subagent.skill.copy" = "Copy SKILL.md";
 "subagent.skill.open" = "Open SKILL.md";

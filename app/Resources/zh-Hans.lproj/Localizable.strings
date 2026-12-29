@@ -304,7 +304,7 @@
 "subagent.harnesses.install_all" = "一键接入";
 "subagent.harnesses.copy_snippet" = "复制通用配置";
 "subagent.harnesses.copy_tooltip" = "复制标准 stdio MCP JSON 配置，可粘贴到任意支持 MCP 的客户端";
-"subagent.harnesses.skill" = "Skill ▾";
+"subagent.harnesses.skill" = "Skill";
 "subagent.harnesses.skill_tooltip" = "复制 SKILL.md 内容、直接打开文件，或在访达中显示 Skill 目录";
 "subagent.skill.copy" = "复制 SKILL.md 内容";
 "subagent.skill.open" = "打开 SKILL.md 文件";
