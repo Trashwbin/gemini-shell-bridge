@@ -169,11 +169,12 @@ if [ "$HAS_DMG_BG" = "1" ]; then
   MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | sed -nE 's|^/dev/disk[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(/Volumes/.+)$|\1|p' | head -n 1)"
   if [ -n "$MOUNT_DEV" ] && [ -n "$MOUNT_POINT" ]; then
     echo "==> Styling DMG Finder window layout..."
-    /usr/bin/osascript - "$MOUNT_POINT" <<OSA >/dev/null 2>&1 || echo "warning: Finder layout customization skipped (headless session?)" >&2
+    if ! OSA_ERR="$(/usr/bin/osascript - "$MOUNT_POINT" <<'OSA' 2>&1
 on run argv
   set mountPoint to item 1 of argv
-  set targetDisk to POSIX file mountPoint as alias
+  set targetAlias to POSIX file mountPoint as alias
   tell application "Finder"
+    set targetDisk to disk (name of item targetAlias)
     tell targetDisk
       open
       set current view of container window to icon view
@@ -194,6 +195,9 @@ on run argv
   end tell
 end run
 OSA
+)"; then
+      echo "warning: Finder layout customization skipped: $OSA_ERR" >&2
+    fi
     sync
     /usr/bin/hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
     MOUNT_DEV=""
