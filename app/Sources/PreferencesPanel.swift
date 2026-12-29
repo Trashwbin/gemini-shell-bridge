@@ -888,11 +888,52 @@ private final class RemoteMcpTabView: NSView {
     updateFixedFormVisibility()
   }
 
+  /// Extract raw Cloudflare tunnel token if the user pasted a full command such as
+  /// `cloudflared tunnel run --token eyJ...` or `sudo cloudflared service install eyJ...`.
+  private static func normalizeTunnelToken(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    func stripQuotes(_ s: String) -> String {
+      var v = s.trimmingCharacters(in: .whitespacesAndNewlines)
+      if (v.hasPrefix("\"") && v.hasSuffix("\"")) || (v.hasPrefix("'") && v.hasSuffix("'")) {
+        if v.count >= 2 {
+          v = String(v.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+      return v
+    }
+    let parts = trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+    if parts.count == 1 {
+      let one = parts[0]
+      if one.lowercased().hasPrefix("--token=") {
+        return stripQuotes(String(one.dropFirst("--token=".count)))
+      }
+      return stripQuotes(one)
+    }
+    for (idx, part) in parts.enumerated() {
+      let lower = part.lowercased()
+      if lower == "--token" || lower == "-t" {
+        if idx + 1 < parts.count {
+          return stripQuotes(parts[idx + 1])
+        }
+      } else if lower.hasPrefix("--token=") {
+        return stripQuotes(String(part.dropFirst("--token=".count)))
+      }
+    }
+    if parts.contains(where: { $0.lowercased().contains("cloudflared") }), let last = parts.last {
+      return stripQuotes(last)
+    }
+    return stripQuotes(trimmed)
+  }
+
   @discardableResult
   private func saveRemoteConfigToDisk() -> Bool {
     guard let url = remoteConfigURL else { return false }
     let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = Self.normalizeTunnelToken(tokenField.stringValue)
+    if token != tokenField.stringValue {
+      tokenField.stringValue = token
+    }
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let isFixed = modeSegment.selectedSegment == 1
@@ -1048,7 +1089,10 @@ private final class RemoteMcpTabView: NSView {
       }
     }
     let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = Self.normalizeTunnelToken(tokenField.stringValue)
+    if token != tokenField.stringValue {
+      tokenField.stringValue = token
+    }
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
     bridge.startRemoteFromPanel(
