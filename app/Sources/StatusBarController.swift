@@ -9,6 +9,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let pid: pid_t
     let mode: String
     let mcpUrl: String
+    let port: Int
+    let publicProbeOk: Bool
   }
 
   private let statusItem: NSStatusItem
@@ -681,7 +683,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let pid = pid_t(pidNum)
     if kill(pid, 0) == 0 || errno == EPERM {
       let mode = (obj["mode"] as? String) ?? "quick"
-      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
+      let port = (obj["port"] as? Int) ?? 18765
+      let publicProbeOk = (obj["public_probe_ok"] as? Bool) ?? true
+      remoteState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, port: port, publicProbeOk: publicProbeOk)
       remoteLastError = nil
       if prevUrl != nil && prevUrl != mcpUrl {
         remoteSyncError = nil
@@ -732,7 +736,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           nextVerifiedStart = expected
         }
         let mode = (obj["mode"] as? String) ?? "quick"
-        nextState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl)
+        let port = (obj["port"] as? Int) ?? 18765
+        let publicProbeOk = (obj["public_probe_ok"] as? Bool) ?? true
+        nextState = RemoteState(pid: pid, mode: mode, mcpUrl: mcpUrl, port: port, publicProbeOk: publicProbeOk)
       }
 
       DispatchQueue.main.async { [weak self] in
@@ -845,7 +851,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   // MARK: - Remote CLI & Sync Execution
 
-  private func runRemoteCli(args: [String], busyLabel: String, autoSyncAfterSuccess: Bool = false) {
+  private func runRemoteCli(
+    args: [String],
+    busyLabel: String,
+    autoSyncAfterSuccess: Bool = false,
+    stopFirst: Bool = false
+  ) {
     guard !remoteBusy else { return }
     guard resolveCliExecutable() != nil else {
       remoteLastError = L10n.t("menu.err.no_cli")
@@ -861,6 +872,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
+      if stopFirst {
+        _ = self.runCliCapture(args: ["remote", "stop"], timeoutSeconds: 20.0)
+      }
       let (exitCode, outputText) = self.runCliCapture(args: args, timeoutSeconds: 65.0)
       DispatchQueue.main.async {
         self.reloadRemoteState()
@@ -878,6 +892,20 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         self.remoteLastError = nil
         fputs("[\(ts())] [menu] remote \(args.joined(separator: " ")) ok\n", stderr)
+
+        if autoSyncAfterSuccess,
+           let st = self.remoteState,
+           st.mode == "fixed",
+           !st.publicProbeOk {
+          let hostDisplay = URL(string: st.mcpUrl)?.host ?? st.mcpUrl
+          self.remoteSyncError = L10n.f("remote.err.fixed_unreachable", hostDisplay, st.port)
+          self.remoteSyncErrorIsGeminiState = false
+          fputs("[\(ts())] [menu] skipped auto-sync: fixed domain public probe failed (\(hostDisplay) -> 127.0.0.1:\(st.port))\n", stderr)
+          self.remoteBusy = false
+          self.remoteBusyLabel = ""
+          self.refreshUI()
+          return
+        }
 
         if autoSyncAfterSuccess,
            let st = self.remoteState,
@@ -1409,6 +1437,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     let label = fixed ? L10n.t("remote.busy.starting_fixed") : L10n.t("remote.busy.starting_quick")
     runRemoteCli(args: args, busyLabel: label, autoSyncAfterSuccess: true)
+  }
+
+  func restartRemoteFromPanel(fixed: Bool) {
+    var args = ["remote", "--no-sync", "--no-copy"]
+    if fixed {
+      args.append("--fixed")
+    }
+    runRemoteCli(
+      args: args,
+      busyLabel: L10n.t("remote.busy.restarting"),
+      autoSyncAfterSuccess: true,
+      stopFirst: true
+    )
   }
 
   private func findExecutableInPath(names: [String], extraPaths: [String]) -> String? {

@@ -82,6 +82,7 @@ protocol PreferencesPanelBridge: AnyObject {
     tunnel: String,
     port: Int?
   )
+  func restartRemoteFromPanel(fixed: Bool)
   func isCloudflaredInstalled() -> Bool
   func isHomebrewInstalled() -> Bool
   func installCloudflaredFromPanel(completion: @escaping (Bool, String) -> Void)
@@ -660,12 +661,16 @@ private final class RemoteMcpTabView: NSView {
   private var syncBtn: NSButton!
 
   private var modeSegment: NSSegmentedControl!
+  private var authModeSegment: NSSegmentedControl!
 
   private let fixedFormStack = NSStackView()
   private let domainField = NSTextField(string: "")
   private let tokenField = NSSecureTextField(string: "")
   private let tunnelField = NSTextField(string: "")
   private let portField = NSTextField(string: "18765")
+  private var tokenRow: NSStackView!
+  private var tunnelRow: NSStackView!
+  private let fixedHintLabel = NSTextField(wrappingLabelWithString: "")
   private var saveBtn: NSButton!
 
   private var loadedConfigOnce = false
@@ -784,6 +789,23 @@ private final class RemoteMcpTabView: NSView {
     tokenField.placeholderString = L10n.t("remote.placeholder.token")
     tunnelField.placeholderString = L10n.t("remote.placeholder.tunnel")
     portField.placeholderString = "18765"
+    portField.target = self
+    portField.action = #selector(onPortChanged)
+
+    authModeSegment = NSSegmentedControl(
+      labels: [L10n.t("remote.auth.token"), L10n.t("remote.auth.tunnel")],
+      trackingMode: .selectOne,
+      target: self,
+      action: #selector(onAuthModeChanged)
+    )
+    authModeSegment.controlSize = .small
+    authModeSegment.selectedSegment = 0
+
+    fixedHintLabel.font = NSFont.systemFont(ofSize: 11)
+    fixedHintLabel.textColor = .secondaryLabelColor
+    fixedHintLabel.maximumNumberOfLines = 2
+    fixedHintLabel.lineBreakMode = .byWordWrapping
+    fixedHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
     saveBtn = NSButton(title: L10n.t("remote.save_config"), target: self, action: #selector(onSaveConfig))
     saveBtn.bezelStyle = .rounded
@@ -793,14 +815,19 @@ private final class RemoteMcpTabView: NSView {
     saveRow.orientation = .horizontal
     saveRow.alignment = .centerY
 
+    tokenRow = makeFormRow(L10n.t("remote.field.token"), field: tokenField)
+    tunnelRow = makeFormRow(L10n.t("remote.field.tunnel"), field: tunnelField)
+
     fixedFormStack.orientation = .vertical
     fixedFormStack.alignment = .leading
     fixedFormStack.spacing = 8
     fixedFormStack.addArrangedSubview(makeRowSeparator())
     fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.domain"), field: domainField))
-    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.token"), field: tokenField))
-    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.tunnel"), field: tunnelField))
+    fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.auth_mode"), field: authModeSegment))
+    fixedFormStack.addArrangedSubview(tokenRow)
+    fixedFormStack.addArrangedSubview(tunnelRow)
     fixedFormStack.addArrangedSubview(makeFormRow(L10n.t("remote.field.port"), field: portField))
+    fixedFormStack.addArrangedSubview(fixedHintLabel)
     fixedFormStack.addArrangedSubview(saveRow)
     for v in fixedFormStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: fixedFormStack.widthAnchor).isActive = true
@@ -884,6 +911,7 @@ private final class RemoteMcpTabView: NSView {
     if let p = savedPort, p > 0 {
       portField.stringValue = String(p)
     }
+    authModeSegment.selectedSegment = (savedToken.isEmpty && !savedTunnel.isEmpty) ? 1 : 0
     modeSegment.selectedSegment = (!savedUrl.isEmpty && (!savedToken.isEmpty || !savedTunnel.isEmpty)) ? 1 : 0
     updateFixedFormVisibility()
   }
@@ -926,10 +954,38 @@ private final class RemoteMcpTabView: NSView {
     return stripQuotes(trimmed)
   }
 
+  /// Auto-prepend `https://` and strip trailing slashes if the user typed a bare hostname.
+  private static func normalizeFixedDomain(_ raw: String) -> String {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    while trimmed.hasSuffix("/") {
+      trimmed.removeLast()
+    }
+    if !trimmed.contains("://") {
+      trimmed = "https://" + trimmed
+    }
+    return trimmed
+  }
+
+  private static func isValidFixedDomain(_ normalized: String) -> Bool {
+    guard normalized.lowercased().hasPrefix("https://"),
+          !normalized.contains(where: { $0.isWhitespace }),
+          let comps = URLComponents(string: normalized),
+          let host = comps.host,
+          !host.isEmpty,
+          host.contains(".") else {
+      return false
+    }
+    return true
+  }
+
   @discardableResult
   private func saveRemoteConfigToDisk() -> Bool {
     guard let url = remoteConfigURL else { return false }
-    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = Self.normalizeFixedDomain(domainField.stringValue)
+    if domain != domainField.stringValue {
+      domainField.stringValue = domain
+    }
     let token = Self.normalizeTunnelToken(tokenField.stringValue)
     if token != tokenField.stringValue {
       tokenField.stringValue = token
@@ -937,6 +993,7 @@ private final class RemoteMcpTabView: NSView {
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let isFixed = modeSegment.selectedSegment == 1
+    let useTunnelName = authModeSegment.selectedSegment == 1
 
     var portVal = 18765
     if !rawPort.isEmpty {
@@ -948,15 +1005,25 @@ private final class RemoteMcpTabView: NSView {
     }
 
     if isFixed {
-      guard domain.lowercased().hasPrefix("https://") else {
+      guard Self.isValidFixedDomain(domain) else {
         onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.domain_https")))
         return false
       }
-      guard !token.isEmpty || !tunnel.isEmpty else {
-        onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_auth")))
-        return false
+      if useTunnelName {
+        guard !tunnel.isEmpty else {
+          onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_tunnel")))
+          return false
+        }
+      } else {
+        guard !token.isEmpty else {
+          onBanner(PanelBannerMessage(level: .error, text: L10n.t("remote.err.fixed_token")))
+          return false
+        }
       }
     }
+
+    let effectiveToken = useTunnelName ? "" : token
+    let effectiveTunnel = useTunnelName ? tunnel : ""
 
     var obj: [String: Any] = [:]
     if let data = try? Data(contentsOf: url),
@@ -965,8 +1032,8 @@ private final class RemoteMcpTabView: NSView {
     }
     obj["mode"] = isFixed ? "fixed" : "quick"
     obj["url"] = domain
-    obj["token"] = token
-    obj["tunnel"] = tunnel
+    obj["token"] = effectiveToken
+    obj["tunnel"] = effectiveTunnel
     obj["port"] = portVal
 
     do {
@@ -1008,8 +1075,18 @@ private final class RemoteMcpTabView: NSView {
     }
   }
 
+  private func updateFixedHint() {
+    let rawPort = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let p = Int(rawPort).flatMap { (1...65535).contains($0) ? $0 : nil } ?? 18765
+    fixedHintLabel.stringValue = L10n.f("remote.fixed_hint", p)
+  }
+
   private func updateFixedFormVisibility() {
     fixedFormStack.isHidden = (modeSegment.selectedSegment != 1)
+    let useTunnel = (authModeSegment.selectedSegment == 1)
+    tokenRow.isHidden = useTunnel
+    tunnelRow.isHidden = !useTunnel
+    updateFixedHint()
   }
 
   func reloadUI() {
@@ -1067,8 +1144,23 @@ private final class RemoteMcpTabView: NSView {
     reloadUI()
   }
 
+  @objc private func onAuthModeChanged() {
+    updateFixedFormVisibility()
+  }
+
+  @objc private func onPortChanged() {
+    updateFixedHint()
+  }
+
   @objc private func onSaveConfig() {
-    if saveRemoteConfigToDisk() {
+    guard saveRemoteConfigToDisk() else {
+      reloadUI()
+      return
+    }
+    if let bridge = bridge, bridge.remoteSnapshot().isRunning {
+      onBanner(PanelBannerMessage(level: .info, text: L10n.t("remote.saved_restarting"), autoDismissSeconds: 4.0))
+      bridge.restartRemoteFromPanel(fixed: modeSegment.selectedSegment == 1)
+    } else {
       onBanner(PanelBannerMessage(level: .success, text: L10n.t("remote.saved_ok"), autoDismissSeconds: 3.5))
     }
     reloadUI()
@@ -1088,18 +1180,22 @@ private final class RemoteMcpTabView: NSView {
         return
       }
     }
-    let domain = domainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = Self.normalizeFixedDomain(domainField.stringValue)
+    if domain != domainField.stringValue {
+      domainField.stringValue = domain
+    }
     let token = Self.normalizeTunnelToken(tokenField.stringValue)
     if token != tokenField.stringValue {
       tokenField.stringValue = token
     }
     let tunnel = tunnelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let useTunnelName = authModeSegment.selectedSegment == 1
     let portVal = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
     bridge.startRemoteFromPanel(
       fixed: isFixed,
       url: domain,
-      token: token,
-      tunnel: tunnel,
+      token: useTunnelName ? "" : token,
+      tunnel: useTunnelName ? tunnel : "",
       port: portVal
     )
   }
