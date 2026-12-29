@@ -12,6 +12,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$DIR/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist"
 BUILD_ARGS=()
+SKIP_BUILD=0
 SIGN_IDENTITY="${RELEASE_CODESIGN_IDENTITY:--}"
 NOTARIZE_PROFILE=""
 ALSO_ZIP=0
@@ -22,6 +23,7 @@ Usage: app/package-dmg.sh [options]
 
 Options:
   --compile                  Compile Swift/C sources instead of using app/prebuilt/
+  --skip-build               Package existing app/GeminiShellBridge.app without rebuilding
   --zip                      Also create a ditto-archived .zip alongside the .dmg
   --sign <identity>          Codesign identity (default: "-" ad-hoc; or "Developer ID Application: ...")
   --notarize <profile>       Notarize & staple the DMG via `xcrun notarytool` keychain profile
@@ -34,6 +36,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --compile)
       BUILD_ARGS+=(--compile)
+      shift
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
       shift
       ;;
     --zip)
@@ -87,8 +93,12 @@ SUMS_PATH="$OUT_DIR/SHA256SUMS.txt"
 TMP_DIR="$(mktemp -d /tmp/gsb_dmg.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "==> Building GeminiShellBridge.app v${APP_VERSION}..."
-"$DIR/build.sh" "${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}"
+if [ "$SKIP_BUILD" = "0" ]; then
+  echo "==> Building GeminiShellBridge.app v${APP_VERSION}..."
+  "$DIR/build.sh" "${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}"
+else
+  echo "==> Using existing GeminiShellBridge.app (--skip-build)..."
+fi
 
 APP_SRC="$DIR/GeminiShellBridge.app"
 STAGE_DIR="$TMP_DIR/stage"
@@ -119,15 +129,79 @@ echo "==> Verifying app bundle signature..."
 # Add /Applications symlink for drag-and-drop installation
 ln -s /Applications "$STAGE_DIR/Applications"
 
+# Render Retina DMG background image with drag-and-replace & permission upgrade guidance
+BG_DIR="$STAGE_DIR/.background"
+BG_PNG="$BG_DIR/dmg-bg.png"
+mkdir -p "$BG_DIR"
+HAS_DMG_BG=0
+if [ -f "$DIR/scripts/render_dmg_bg.swift" ] && command -v swift >/dev/null 2>&1; then
+  echo "==> Rendering DMG installer background..."
+  if swift "$DIR/scripts/render_dmg_bg.swift" "$BG_PNG" "$APP_VERSION"; then
+    HAS_DMG_BG=1
+  else
+    echo "warning: failed to render DMG background; continuing with plain layout" >&2
+  fi
+fi
+
+VOL_NAME="Gemini Shell Bridge ${APP_VERSION}"
+RW_DMG="$TMP_DIR/${BASE_NAME}-rw.dmg"
+MOUNT_DEV=""
+cleanup_dmg_tmp() {
+  if [ -n "$MOUNT_DEV" ]; then
+    /usr/bin/hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_dmg_tmp EXIT
+
 echo "==> Creating compressed DMG: $DMG_PATH"
-rm -f "$DMG_PATH"
+rm -f "$DMG_PATH" "$RW_DMG"
 /usr/bin/hdiutil create \
-  -volname "Gemini Shell Bridge ${APP_VERSION}" \
+  -volname "$VOL_NAME" \
   -srcfolder "$STAGE_DIR" \
   -ov \
+  -format UDRW \
+  "$RW_DMG" >/dev/null
+
+if [ "$HAS_DMG_BG" = "1" ]; then
+  ATTACH_OUT="$(/usr/bin/hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" 2>/dev/null || true)"
+  MOUNT_DEV="$(printf '%s\n' "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
+  MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | sed -nE 's|^/dev/disk[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(/Volumes/.+)$|\1|p' | head -n 1)"
+  if [ -n "$MOUNT_DEV" ] && [ -n "$MOUNT_POINT" ]; then
+    echo "==> Styling DMG Finder window layout..."
+    /usr/bin/osascript <<OSA >/dev/null 2>&1 || echo "warning: Finder layout customization skipped (headless session?)" >&2
+tell application "Finder"
+  tell disk "$VOL_NAME"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 860, 520}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 112
+    set text size of viewOptions to 13
+    set background picture of viewOptions to file ".background:dmg-bg.png"
+    set position of item "GeminiShellBridge.app" of container window to {180, 175}
+    set position of item "Applications" of container window to {480, 175}
+    update without registering applications
+    delay 1
+    close
+  end tell
+end tell
+OSA
+    sync
+    /usr/bin/hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
+    MOUNT_DEV=""
+  fi
+fi
+
+/usr/bin/hdiutil convert \
+  "$RW_DMG" \
   -format UDZO \
   -imagekey zlib-level=9 \
-  "$DMG_PATH" >/dev/null
+  -ov \
+  -o "$DMG_PATH" >/dev/null
 
 if [ "$SIGN_IDENTITY" != "-" ]; then
   echo "==> Signing DMG..."
