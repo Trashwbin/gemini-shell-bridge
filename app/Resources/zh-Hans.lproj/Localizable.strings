@@ -353,3 +353,14 @@
 "subagent.banner.models_scanned" = "已发现 %d 个可用模型";
 "subagent.banner.models_scan_failed" = "扫描模型失败：%@";
 "subagent.banner.need_ax_scan" = "需要辅助功能权限才能扫描模型";
+
+/* Updates */
+"update.menu_check" = "检查更新…";
+"update.menu_available" = "发现新版本 v%@…";
+"update.btn_check" = "检查更新";
+"update.checking" = "正在检查更新…";
+"update.banner.available" = "发现新版本 v%@，建议下载覆盖替换旧版";
+"update.action.download" = "前往下载";
+"update.up_to_date" = "当前已是最新版本 (v%@)";
+"update.check_failed" = "检查更新失败：%@";
+"update.err.parse" = "无法解析版本信息";

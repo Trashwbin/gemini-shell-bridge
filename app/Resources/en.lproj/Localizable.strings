@@ -353,3 +353,14 @@
 "subagent.banner.models_scanned" = "Found %d available models";
 "subagent.banner.models_scan_failed" = "Model scan failed: %@";
 "subagent.banner.need_ax_scan" = "Accessibility permission required to scan models";
+
+/* Updates */
+"update.menu_check" = "Check for Updates…";
+"update.menu_available" = "Update Available: v%@…";
+"update.btn_check" = "Check for Updates";
+"update.checking" = "Checking for updates…";
+"update.banner.available" = "Version v%@ is available — download and replace the old app";
+"update.action.download" = "Download";
+"update.up_to_date" = "You're up to date (v%@)";
+"update.check_failed" = "Update check failed: %@";
+"update.err.parse" = "Could not parse release info";

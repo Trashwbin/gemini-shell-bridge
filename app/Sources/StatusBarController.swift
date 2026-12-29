@@ -86,6 +86,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     action: #selector(openRemoteLog),
     keyEquivalent: ""
   )
+  private let checkUpdateItem = NSMenuItem(
+    title: L10n.t("update.menu_check"),
+    action: #selector(handleCheckUpdateFromMenu),
+    keyEquivalent: ""
+  )
   private let logItem = NSMenuItem(
     title: L10n.t("menu.view_log"),
     action: #selector(openLog),
@@ -136,6 +141,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       DispatchQueue.global(qos: .utility).async {
         PermissionAuthState.autoResetStaleAccessibilityIfUpgraded()
       }
+    }
+    UpdateChecker.shared.startBackgroundChecks { [weak self] in
+      self?.refreshUI()
     }
     reloadRemoteStateFast()
     refreshUI()
@@ -425,6 +433,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     contextMenu.addItem(remoteMenuItem)
     contextMenu.addItem(.separator())
 
+    checkUpdateItem.target = self
+    contextMenu.addItem(checkUpdateItem)
+
     logItem.target = self
     contextMenu.addItem(logItem)
 
@@ -441,6 +452,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     remoteRotateItem.title = L10n.t("remote.rotate_url")
     remoteSyncItem.title = L10n.t("remote.sync_gemini")
     remoteLogItem.title = L10n.t("menu.view_log")
+    if let upd = UpdateChecker.shared.availableUpdate {
+      checkUpdateItem.title = L10n.f("update.menu_available", upd.version)
+    } else {
+      checkUpdateItem.title = L10n.t("update.menu_check")
+    }
     logItem.title = L10n.t("menu.view_log")
     quitItem.title = L10n.t("general.stop_assistant")
   }
@@ -846,6 +862,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       remoteSyncItem.isEnabled = false
     }
 
+    if let upd = UpdateChecker.shared.availableUpdate {
+      checkUpdateItem.title = L10n.f("update.menu_available", upd.version)
+    } else {
+      checkUpdateItem.title = L10n.t("update.menu_check")
+    }
+
     let isActive = (axTrusted && (autoPrefillEnabled || autoApproveEnabled)) || (remoteState != nil)
     headerItem.title = "Gemini Shell Bridge"
     statusItem.button?.toolTip = "Gemini Shell Bridge"
@@ -1217,6 +1239,31 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     openLogFile(named: "remote.log")
   }
 
+  @objc private func handleCheckUpdateFromMenu() {
+    if UpdateChecker.shared.availableUpdate != nil {
+      UpdateChecker.shared.openReleasePage()
+      return
+    }
+    showPreferencesPanel(tab: .general)
+    preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("update.checking")))
+    UpdateChecker.shared.checkNow(force: true) { [weak self] result in
+      guard let self = self else { return }
+      switch result {
+      case .updateAvailable:
+        self.preferencesPanel?.clearTransientBanner()
+      case .upToDate(let v):
+        self.preferencesPanel?.showBanner(
+          PanelBannerMessage(level: .success, text: L10n.f("update.up_to_date", v), autoDismissSeconds: 3.5)
+        )
+      case .failed(let msg):
+        self.preferencesPanel?.showBanner(
+          PanelBannerMessage(level: .error, text: L10n.f("update.check_failed", msg), autoDismissSeconds: 5.0)
+        )
+      }
+      self.refreshUI()
+    }
+  }
+
   @objc private func openLog() {
     openLogFile(named: "approver.log")
   }
@@ -1258,6 +1305,26 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   var dataDirPath: String {
     dataDirURL().path
+  }
+
+  var availableUpdate: AvailableUpdateInfo? {
+    UpdateChecker.shared.availableUpdate
+  }
+
+  func checkForUpdatesFromPanel(completion: @escaping (UpdateCheckResult) -> Void) {
+    UpdateChecker.shared.checkNow(force: true) { [weak self] result in
+      self?.refreshUI()
+      completion(result)
+    }
+  }
+
+  func openUpdateReleasePageFromPanel() {
+    UpdateChecker.shared.openReleasePage()
+  }
+
+  func dismissAvailableUpdateFromPanel() {
+    UpdateChecker.shared.dismissCurrentUpdate()
+    refreshUI()
   }
 
   func remoteSnapshot() -> PreferencesRemoteSnapshot {

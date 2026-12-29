@@ -63,6 +63,11 @@ protocol PreferencesPanelBridge: AnyObject {
   var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
+  var availableUpdate: AvailableUpdateInfo? { get }
+
+  func checkForUpdatesFromPanel(completion: @escaping (UpdateCheckResult) -> Void)
+  func openUpdateReleasePageFromPanel()
+  func dismissAvailableUpdateFromPanel()
 
   func remoteSnapshot() -> PreferencesRemoteSnapshot
   func clearRemoteErrorFromPanel()
@@ -218,9 +223,11 @@ private final class GeneralTabView: NSView {
 
   private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var cliActionBtn: NSButton!
+  private var checkUpdateBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
   private var isWorking = false
+  private var isCheckingUpdates = false
   private var statusGeneration: UInt64 = 0
 
   init(bridge: PreferencesPanelBridge, onBanner: @escaping (PanelBannerMessage) -> Void) {
@@ -375,6 +382,14 @@ private final class GeneralTabView: NSView {
     let cliCard = makeGlassCard(content: cliRow)
 
     // Footer
+    let versionLbl = NSTextField(labelWithString: "v\(bridge?.appVersionString ?? "dev")")
+    versionLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    versionLbl.textColor = .secondaryLabelColor
+
+    checkUpdateBtn = NSButton(title: L10n.t("update.btn_check"), target: self, action: #selector(onCheckForUpdates))
+    checkUpdateBtn.bezelStyle = .rounded
+    checkUpdateBtn.controlSize = .small
+
     let logBtn = NSButton(title: L10n.t("general.logs"), target: self, action: #selector(onOpenLogMenu(_:)))
     logBtn.bezelStyle = .rounded
     logBtn.controlSize = .small
@@ -383,7 +398,7 @@ private final class GeneralTabView: NSView {
     quitBtn.bezelStyle = .rounded
     quitBtn.controlSize = .small
 
-    let footerRow = NSStackView(views: [makeFlexSpacer(), logBtn, quitBtn])
+    let footerRow = NSStackView(views: [versionLbl, checkUpdateBtn, makeFlexSpacer(), logBtn, quitBtn])
     footerRow.orientation = .horizontal
     footerRow.alignment = .centerY
     footerRow.spacing = 8
@@ -506,6 +521,9 @@ private final class GeneralTabView: NSView {
       helperDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       cliActionBtn.isEnabled = false
     }
+
+    checkUpdateBtn.isEnabled = !isCheckingUpdates
+    checkUpdateBtn.title = isCheckingUpdates ? L10n.t("update.checking") : L10n.t("update.btn_check")
 
     if refreshAsync {
       statusGeneration &+= 1
@@ -631,6 +649,26 @@ private final class GeneralTabView: NSView {
 
   @objc private func onOpenSubagentTasksDir() {
     bridge?.openSubagentTasksDirectoryFromPanel()
+  }
+
+  @objc private func onCheckForUpdates() {
+    guard !isCheckingUpdates else { return }
+    isCheckingUpdates = true
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("update.checking")))
+    reloadUI(refreshAsync: false)
+    bridge?.checkForUpdatesFromPanel { [weak self] result in
+      guard let self = self else { return }
+      self.isCheckingUpdates = false
+      switch result {
+      case .updateAvailable(let info):
+        self.onBanner(PanelBannerMessage(level: .info, text: L10n.f("update.banner.available", info.version), autoDismissSeconds: 0.01))
+      case .upToDate(let v):
+        self.onBanner(PanelBannerMessage(level: .success, text: L10n.f("update.up_to_date", v), autoDismissSeconds: 3.5))
+      case .failed(let err):
+        self.onBanner(PanelBannerMessage(level: .error, text: L10n.f("update.check_failed", err), autoDismissSeconds: 5.0))
+      }
+      self.reloadUI(refreshAsync: false)
+    }
   }
 
   @objc private func onStopAssistant() {
@@ -1726,6 +1764,22 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
         dismissible: false,
         onAction: { [weak self] in self?.bridge?.launchGeminiFromPanel() },
         onDismiss: {}
+      )
+      banner.isHidden = false
+      return
+    }
+
+    if let upd = bridge.availableUpdate, !upd.isDismissed {
+      banner.configure(
+        level: .info,
+        text: L10n.f("update.banner.available", upd.version),
+        actionTitle: L10n.t("update.action.download"),
+        dismissible: true,
+        onAction: { [weak self] in self?.bridge?.openUpdateReleasePageFromPanel() },
+        onDismiss: { [weak self] in
+          self?.bridge?.dismissAvailableUpdateFromPanel()
+          self?.updateSharedBanner()
+        }
       )
       banner.isHidden = false
       return
