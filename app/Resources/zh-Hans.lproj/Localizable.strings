@@ -58,7 +58,11 @@
 "perm.subtitle.fda" = "按住图标，直接拖进右侧「完全磁盘访问权限」列表";
 "perm.subtitle.ax" = "按住图标，直接拖进右侧「辅助功能」列表（会自动开启）";
 "perm.hint.ax" = "授权生效后本窗口会自动关闭";
-"perm.hint.fda" = "授权后关闭本窗口或切回面板即可生效";
+"perm.hint.fda" = "若列表已有旧的 GeminiShellBridge，请先选中点「-」删除再拖入；完成后关闭即可";
+"perm.upgrade.ax_version" = "检测到版本更新（v%@ → v%@），已自动清理旧的辅助功能条目，请重新拖入图标授权。";
+"perm.upgrade.ax_sig" = "检测到应用签名变更，已自动清理旧的辅助功能条目，请重新拖入图标授权。";
+"perm.upgrade.fda_version" = "检测到版本更新（v%@ → v%@），旧权限可能已失效。请先在右侧选中旧的 GeminiShellBridge 点「-」删除，再拖入新版。";
+"perm.upgrade.fda_sig" = "检测到应用签名变更，旧权限可能已失效。请先在右侧选中旧的 GeminiShellBridge 点「-」删除，再拖入新版。";
 "perm.open_settings" = "打开设置";
 
 /* Preferences Panel Tabs */

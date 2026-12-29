@@ -130,7 +130,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     TakeoverOverlayController.shared.start()
     setupStatusButtonAndContextMenu()
     if axTrusted {
+      PermissionAuthState.recordAuthorized(kind: .accessibility)
       activateAxEngine()
+    } else {
+      DispatchQueue.global(qos: .utility).async {
+        PermissionAuthState.autoResetStaleAccessibilityIfUpgraded()
+      }
     }
     reloadRemoteStateFast()
     refreshUI()
@@ -202,6 +207,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           self.axWatchDeadline = nil
           self.axTrusted = true
           fputs("[\(ts())] approver_trust=true\n", stderr)
+          PermissionAuthState.recordAuthorized(kind: .accessibility)
           self.activateAxEngine()
           uiDirty = true
         }
@@ -476,6 +482,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       axTrusted = true
       axWatchDeadline = nil
       fputs("[\(ts())] approver_trust=true\n", stderr)
+      PermissionAuthState.recordAuthorized(kind: .accessibility)
       activateAxEngine()
     } else if axTrusted && !nowTrusted {
       axTrusted = false
@@ -1355,6 +1362,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
 
+      if result.fullDiskAccess == true {
+        PermissionAuthState.recordAuthorized(kind: .fullDiskAccess)
+      }
       DispatchQueue.main.async { [weak self] in
         if result.fullDiskAccess == true {
           self?.fdaWatchDeadline = nil

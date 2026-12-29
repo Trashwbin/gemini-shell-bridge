@@ -58,7 +58,11 @@
 "perm.subtitle.fda" = "Drag the icon into the Full Disk Access list on the right";
 "perm.subtitle.ax" = "Drag the icon into the Accessibility list on the right";
 "perm.hint.ax" = "Closes automatically once granted";
-"perm.hint.fda" = "Close this window or return to the panel after granting";
+"perm.hint.fda" = "If an older GeminiShellBridge is listed, select it and click \"-\" first, then drag the new one in";
+"perm.upgrade.ax_version" = "App updated (v%@ → v%@). Stale Accessibility entries were cleared automatically — drag the icon in to re-authorize.";
+"perm.upgrade.ax_sig" = "App signature changed. Stale Accessibility entries were cleared automatically — drag the icon in to re-authorize.";
+"perm.upgrade.fda_version" = "App updated (v%@ → v%@). Select the old GeminiShellBridge on the right, click \"-\" to remove it, then drag the new one in.";
+"perm.upgrade.fda_sig" = "App signature changed. Select the old GeminiShellBridge on the right, click \"-\" to remove it, then drag the new one in.";
 "perm.open_settings" = "Open Settings";
 
 /* Preferences Panel Tabs */

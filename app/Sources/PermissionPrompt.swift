@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Darwin
+import Security
 
 // MARK: - Unified Floating Permission Drag-Card (Full Disk Access & Accessibility)
 
@@ -133,6 +134,168 @@ enum PermissionPromptKind {
   }
 }
 
+enum PermissionAuthState {
+  private static let lock = NSLock()
+
+  private static func stateFileURL() -> URL {
+    let dir: URL
+    if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+      dir = URL(fileURLWithPath: custom)
+    } else {
+      dir = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
+    }
+    return dir.appendingPathComponent("auth-state.json")
+  }
+
+  static func currentAppVersion() -> String {
+    (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+  }
+
+  static func currentCodeSignatureCdhash() -> String {
+    var selfCode: SecCode?
+    guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let code = selfCode else {
+      return ""
+    }
+    var staticCode: SecStaticCode?
+    guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let sCode = staticCode else {
+      return ""
+    }
+    var infoRef: CFDictionary?
+    let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+    guard SecCodeCopySigningInformation(sCode, flags, &infoRef) == errSecSuccess,
+          let info = infoRef as? [String: Any],
+          let uniqueData = info[kSecCodeInfoUnique as String] as? Data,
+          !uniqueData.isEmpty else {
+      return ""
+    }
+    return uniqueData.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func readStateUnlocked() -> [String: String] {
+    let url = stateFileURL()
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+      return [:]
+    }
+    return obj
+  }
+
+  private static func writeStateUnlocked(_ state: [String: String]) {
+    let url = stateFileURL()
+    let dir = url.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys]) else {
+      return
+    }
+    let tmpURL = dir.appendingPathComponent(".auth-state.\(getpid()).\(UUID().uuidString).tmp")
+    let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return }
+    var ok = false
+    defer {
+      Darwin.close(fd)
+      if !ok { try? FileManager.default.removeItem(at: tmpURL) }
+    }
+    let wroteAll = data.withUnsafeBytes { rawBuf -> Bool in
+      guard let base = rawBuf.baseAddress else { return false }
+      var written = 0
+      while written < data.count {
+        let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+        if n <= 0 { return false }
+        written += n
+      }
+      return true
+    }
+    if wroteAll && Darwin.rename(tmpURL.path, url.path) == 0 {
+      ok = true
+    }
+  }
+
+  static func recordAuthorized(kind: PermissionPromptKind) {
+    let ver = currentAppVersion()
+    let cdhash = currentCodeSignatureCdhash()
+    lock.lock()
+    defer { lock.unlock() }
+    var state = readStateUnlocked()
+    switch kind {
+    case .accessibility:
+      if state["last_ax_version"] == ver && state["last_ax_cdhash"] == cdhash && state["last_reset_ax_cdhash"] == nil {
+        return
+      }
+      state["last_ax_version"] = ver
+      state["last_ax_cdhash"] = cdhash
+      state.removeValue(forKey: "last_reset_ax_cdhash")
+    case .fullDiskAccess:
+      if state["last_fda_version"] == ver && state["last_fda_cdhash"] == cdhash {
+        return
+      }
+      state["last_fda_version"] = ver
+      state["last_fda_cdhash"] = cdhash
+    }
+    writeStateUnlocked(state)
+  }
+
+  /// Returns a localized upgrade notice when a previously authorized version/signature differs from current.
+  static func upgradeNotice(for kind: PermissionPromptKind) -> String? {
+    let curVer = currentAppVersion()
+    let curHash = currentCodeSignatureCdhash()
+    lock.lock()
+    let state = readStateUnlocked()
+    lock.unlock()
+
+    let prevVer: String?
+    let prevHash: String?
+    switch kind {
+    case .accessibility:
+      prevVer = state["last_ax_version"]
+      prevHash = state["last_ax_cdhash"]
+    case .fullDiskAccess:
+      prevVer = state["last_fda_version"]
+      prevHash = state["last_fda_cdhash"]
+    }
+
+    if let oldVer = prevVer, !oldVer.isEmpty, oldVer != curVer {
+      return (kind == .accessibility)
+        ? L10n.f("perm.upgrade.ax_version", oldVer, curVer)
+        : L10n.f("perm.upgrade.fda_version", oldVer, curVer)
+    }
+    if let oldHash = prevHash, !oldHash.isEmpty, !curHash.isEmpty, oldHash != curHash {
+      return (kind == .accessibility)
+        ? L10n.t("perm.upgrade.ax_sig")
+        : L10n.t("perm.upgrade.fda_sig")
+    }
+    return nil
+  }
+
+  /// Called on app startup when AXIsProcessTrusted() == false: if this build differs from the last
+  /// authorized version/cdhash (e.g. DMG drag-and-drop overwrite), auto-reset stale Accessibility TCC entries once.
+  @discardableResult
+  static func autoResetStaleAccessibilityIfUpgraded() -> Bool {
+    let curVer = currentAppVersion()
+    let curHash = currentCodeSignatureCdhash()
+    let resetKey = !curHash.isEmpty ? curHash : curVer
+
+    lock.lock()
+    var state = readStateUnlocked()
+    let prevVer = state["last_ax_version"] ?? ""
+    let prevHash = state["last_ax_cdhash"] ?? ""
+    let alreadyReset = state["last_reset_ax_cdhash"] == resetKey
+    let versionChanged = !prevVer.isEmpty && prevVer != curVer
+    let hashChanged = !prevHash.isEmpty && !curHash.isEmpty && prevHash != curHash
+    guard (versionChanged || hashChanged) && !alreadyReset else {
+      lock.unlock()
+      return false
+    }
+    state["last_reset_ax_cdhash"] = resetKey
+    writeStateUnlocked(state)
+    lock.unlock()
+
+    resetAccessibilityTCCEntry()
+    fputs("[\(ts())] [tcc] detected upgrade (\(prevVer) -> \(curVer)) with invalid AX grant; auto-reset stale Accessibility entry\n", stderr)
+    return true
+  }
+}
+
 func resetAccessibilityTCCEntry() {
   let bundleId = Bundle.main.bundleIdentifier ?? "com.gemini-shell-bridge.app"
   let proc = Process()
@@ -179,8 +342,9 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
   let controller = PermissionPromptController(settingsURL: kind.settingsURL)
   controller.openSettings()
 
-  let width: CGFloat = 460
-  let height: CGFloat = 236
+  let upgradeNotice = PermissionAuthState.upgradeNotice(for: kind)
+  let width: CGFloat = 468
+  let height: CGFloat = upgradeNotice != nil ? 304 : 252
   let window = NSWindow(
     contentRect: NSRect(x: 0, y: 0, width: width, height: height),
     styleMask: [.titled, .closable],
@@ -204,8 +368,35 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
 
   let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
 
+  let wellTopMargin: CGFloat = upgradeNotice != nil ? 70 : 18
+  let wellHeight: CGFloat = 148
+  let wellY: CGFloat = height - wellTopMargin - wellHeight
+
+  if let notice = upgradeNotice {
+    let bannerBox = NSView(frame: NSRect(x: 18, y: height - 58, width: width - 36, height: 42))
+    bannerBox.wantsLayer = true
+    bannerBox.layer?.cornerRadius = 8
+    bannerBox.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
+    bannerBox.layer?.borderWidth = 0.75
+    bannerBox.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
+
+    let noticeLbl = NSTextField(wrappingLabelWithString: notice)
+    noticeLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+    noticeLbl.textColor = .labelColor
+    noticeLbl.maximumNumberOfLines = 2
+    noticeLbl.lineBreakMode = .byWordWrapping
+    noticeLbl.translatesAutoresizingMaskIntoConstraints = false
+    bannerBox.addSubview(noticeLbl)
+    NSLayoutConstraint.activate([
+      noticeLbl.leadingAnchor.constraint(equalTo: bannerBox.leadingAnchor, constant: 10),
+      noticeLbl.trailingAnchor.constraint(equalTo: bannerBox.trailingAnchor, constant: -10),
+      noticeLbl.centerYAnchor.constraint(equalTo: bannerBox.centerYAnchor),
+    ])
+    content.addSubview(bannerBox)
+  }
+
   let well = DraggableAppWell(
-    frame: NSRect(x: 18, y: 68, width: width - 36, height: 148),
+    frame: NSRect(x: 18, y: wellY, width: width - 36, height: wellHeight),
     bundleURL: Bundle.main.bundleURL,
     subtitle: kind.subtitle
   )
@@ -216,8 +407,8 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
     : L10n.t("perm.hint.fda")
   let hint = NSTextField(wrappingLabelWithString: hintText)
   hint.font = NSFont.systemFont(ofSize: 11)
-  hint.textColor = .tertiaryLabelColor
-  hint.maximumNumberOfLines = 2
+  hint.textColor = .secondaryLabelColor
+  hint.maximumNumberOfLines = 3
   hint.lineBreakMode = .byWordWrapping
   hint.translatesAutoresizingMaskIntoConstraints = false
 
@@ -251,6 +442,7 @@ func runPermissionPromptMode(kind: PermissionPromptKind, required: Bool) -> Neve
   if kind == .accessibility {
     axTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
       if AXIsProcessTrusted() {
+        PermissionAuthState.recordAuthorized(kind: .accessibility)
         window.orderOut(nil)
         exit(0)
       }
