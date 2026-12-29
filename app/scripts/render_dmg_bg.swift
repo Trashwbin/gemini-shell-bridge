@@ -130,26 +130,26 @@ head.lineJoinStyle = .round
 NSColor(calibratedRed: 0.22, green: 0.47, blue: 0.92, alpha: 0.88).setStroke()
 head.stroke()
 
-// 5. Primary drag-and-replace instruction
+// 5. Primary two-step quit-then-replace instruction
 let mainHint = NSAttributedString(
-  string: "拖入 Applications，如弹窗提示请选择「替换」",
+  string: "① 先退出旧版助手（状态栏 → 停止助手）   ② 拖入 Applications 并选择「替换」",
   attributes: [
-    .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
+    .font: NSFont.systemFont(ofSize: 13.0, weight: .semibold),
     .foregroundColor: NSColor(calibratedWhite: 0.16, alpha: 1.0),
     .paragraphStyle: titleParagraph,
   ]
 )
-mainHint.draw(in: NSRect(x: 36, y: cgY(298), width: widthPt - 72, height: 22))
+mainHint.draw(in: NSRect(x: 24, y: cgY(298), width: widthPt - 48, height: 22))
 
 let subHint = NSAttributedString(
-  string: "Drag into Applications — choose \"Replace\" if prompted",
+  string: "1. Quit the old app first  ·  2. Drag into Applications and choose \"Replace\"",
   attributes: [
     .font: NSFont.systemFont(ofSize: 11, weight: .regular),
     .foregroundColor: NSColor(calibratedWhite: 0.45, alpha: 1.0),
     .paragraphStyle: titleParagraph,
   ]
 )
-subHint.draw(in: NSRect(x: 36, y: cgY(320), width: widthPt - 72, height: 18))
+subHint.draw(in: NSRect(x: 24, y: cgY(320), width: widthPt - 48, height: 18))
 
 // 6. Footer TCC permission reminder pill
 let pillRect = NSRect(x: 56, y: cgY(368), width: widthPt - 112, height: 32)
