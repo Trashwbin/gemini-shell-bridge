@@ -22,6 +22,8 @@ struct PreferencesGeneralAsyncStatus {
   let connectorReady: Bool
   let cliInstalled: Bool
   let cliPath: String
+  let shellSkillInstalled: Bool
+  let shellSkillPath: String
 }
 
 enum PanelBannerLevel {
@@ -89,6 +91,8 @@ protocol PreferencesPanelBridge: AnyObject {
   func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
   func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
+  func setShellSkillInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
+  func resolveShellSkillFileURL() -> URL?
   func startRemoteFromPanel(
     fixed: Bool,
     url: String,
@@ -237,6 +241,9 @@ private final class GeneralTabView: NSView {
 
   private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var cliActionBtn: NSButton!
+  private let shellSkillStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
+  private var shellSkillMenuBtn: NSButton!
+  private var shellSkillActionBtn: NSButton!
   private var checkUpdateBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
@@ -428,7 +435,48 @@ private final class GeneralTabView: NSView {
     let cliRow = NSStackView(views: [cliTextStack, makeFlexSpacer(), cliActionBtn])
     cliRow.orientation = .horizontal
     cliRow.alignment = .centerY
-    let cliCard = makeGlassCard(content: cliRow)
+
+    let skillTitle = NSTextField(labelWithString: L10n.t("general.skill_title"))
+    skillTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    shellSkillStatusLabel.font = NSFont.systemFont(ofSize: 11)
+    shellSkillStatusLabel.textColor = .secondaryLabelColor
+    shellSkillStatusLabel.lineBreakMode = .byTruncatingMiddle
+
+    let skillTextStack = NSStackView(views: [skillTitle, shellSkillStatusLabel])
+    skillTextStack.orientation = .vertical
+    skillTextStack.alignment = .leading
+    skillTextStack.spacing = 2
+
+    shellSkillMenuBtn = NSButton(title: L10n.t("general.skill_menu"), target: self, action: #selector(onShowShellSkillMenu(_:)))
+    shellSkillMenuBtn.bezelStyle = .rounded
+    shellSkillMenuBtn.controlSize = .small
+    let skillIconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+    shellSkillMenuBtn.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+      .withSymbolConfiguration(skillIconCfg)
+    shellSkillMenuBtn.imagePosition = .imageLeading
+    shellSkillMenuBtn.toolTip = L10n.t("general.skill_menu_tooltip")
+
+    shellSkillActionBtn = NSButton(title: L10n.t("common.install"), target: self, action: #selector(onToggleShellSkill))
+    shellSkillActionBtn.bezelStyle = .rounded
+    shellSkillActionBtn.controlSize = .small
+
+    let skillRow = NSStackView(views: [skillTextStack, makeFlexSpacer(), shellSkillMenuBtn, shellSkillActionBtn])
+    skillRow.orientation = .horizontal
+    skillRow.alignment = .centerY
+    skillRow.spacing = 6
+
+    let toolsStack = NSStackView(views: [
+      cliRow,
+      makeRowSeparator(),
+      skillRow,
+    ])
+    toolsStack.orientation = .vertical
+    toolsStack.alignment = .leading
+    toolsStack.spacing = 10
+    for v in toolsStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: toolsStack.widthAnchor).isActive = true
+    }
+    let cliCard = makeGlassCard(content: toolsStack)
 
     // Footer
     let versionLbl = NSTextField(labelWithString: "v\(bridge?.appVersionString ?? "dev")")
@@ -596,9 +644,21 @@ private final class GeneralTabView: NSView {
         cliActionBtn.title = L10n.t("common.install")
       }
       cliActionBtn.isEnabled = !isWorking && !repairBusy
+
+      if st.shellSkillInstalled {
+        let shortSkillPath = st.shellSkillPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        shellSkillStatusLabel.stringValue = L10n.f("general.skill_installed", shortSkillPath)
+        shellSkillActionBtn.title = L10n.t("common.remove")
+      } else {
+        shellSkillStatusLabel.stringValue = L10n.t("general.skill_not_installed")
+        shellSkillActionBtn.title = L10n.t("common.install")
+      }
+      shellSkillActionBtn.isEnabled = !isWorking && !repairBusy
+      shellSkillMenuBtn.isEnabled = !isWorking && !repairBusy
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       cliActionBtn.isEnabled = false
+      shellSkillActionBtn.isEnabled = false
     }
 
     checkUpdateBtn.isEnabled = !isCheckingUpdates
@@ -684,6 +744,70 @@ private final class GeneralTabView: NSView {
       }
       self.reloadUI(refreshAsync: true)
     }
+  }
+
+  @objc private func onToggleShellSkill() {
+    guard !isWorking else { return }
+    let shouldInstall = !(asyncStatus?.shellSkillInstalled ?? false)
+    isWorking = true
+    onBanner(PanelBannerMessage(level: .info, text: shouldInstall ? L10n.t("general.skill_installing") : L10n.t("general.skill_removing")))
+    reloadUI(refreshAsync: false)
+    bridge?.setShellSkillInstalledFromPanel(shouldInstall) { [weak self] ok, msg in
+      guard let self = self else { return }
+      self.isWorking = false
+      if ok {
+        self.onBanner(PanelBannerMessage(level: .success, text: shouldInstall ? L10n.t("general.skill_installed_ok") : L10n.t("general.skill_removed_ok"), autoDismissSeconds: 3.5))
+      } else {
+        self.onBanner(PanelBannerMessage(level: .error, text: msg))
+      }
+      self.reloadUI(refreshAsync: true)
+    }
+  }
+
+  @objc private func onShowShellSkillMenu(_ sender: NSButton) {
+    let menu = NSMenu()
+    let copyItem = NSMenuItem(title: L10n.t("general.skill_copy"), action: #selector(onCopyShellSkill), keyEquivalent: "")
+    copyItem.target = self
+    menu.addItem(copyItem)
+
+    let openItem = NSMenuItem(title: L10n.t("general.skill_open"), action: #selector(onOpenShellSkill), keyEquivalent: "")
+    openItem.target = self
+    menu.addItem(openItem)
+
+    let revealItem = NSMenuItem(title: L10n.t("general.skill_reveal"), action: #selector(onRevealShellSkill), keyEquivalent: "")
+    revealItem.target = self
+    menu.addItem(revealItem)
+
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+  }
+
+  @objc private func onCopyShellSkill() {
+    guard let url = bridge?.resolveShellSkillFileURL(),
+          let text = try? String(contentsOf: url, encoding: .utf8),
+          !text.isEmpty else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("general.skill_missing")))
+      return
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    onBanner(PanelBannerMessage(level: .success, text: L10n.t("general.skill_copied"), autoDismissSeconds: 4.0))
+  }
+
+  @objc private func onOpenShellSkill() {
+    guard let url = bridge?.resolveShellSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("general.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.open(url)
+  }
+
+  @objc private func onRevealShellSkill() {
+    guard let url = bridge?.resolveShellSkillFileURL() else {
+      onBanner(PanelBannerMessage(level: .error, text: L10n.t("general.skill_missing")))
+      return
+    }
+    NSWorkspace.shared.activateFileViewerSelecting([url])
   }
 
   @objc private func onOpenLogMenu(_ sender: NSButton) {
