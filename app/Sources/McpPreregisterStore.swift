@@ -23,6 +23,7 @@ struct McpPreregisterConfig: Codable {
   var version: Int
   var enabled: Bool
   var mode: McpPreregisterMode
+  var prefillShellSkill: Bool
   var mcps: [McpPreregisterEntry]
   var discoveredRemoteMcps: [String]
 
@@ -30,6 +31,7 @@ struct McpPreregisterConfig: Codable {
     case version
     case enabled
     case mode
+    case prefillShellSkill = "prefill_shell_skill"
     case mcps
     case discoveredRemoteMcps = "discovered_remote_mcps"
   }
@@ -38,12 +40,14 @@ struct McpPreregisterConfig: Codable {
     version: Int = 1,
     enabled: Bool = true,
     mode: McpPreregisterMode = .smart,
+    prefillShellSkill: Bool = true,
     mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)],
     discoveredRemoteMcps: [String] = []
   ) {
     self.version = version
     self.enabled = enabled
     self.mode = mode
+    self.prefillShellSkill = prefillShellSkill
     self.mcps = mcps
     self.discoveredRemoteMcps = discoveredRemoteMcps
   }
@@ -54,6 +58,7 @@ struct McpPreregisterConfig: Codable {
     enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     let rawMode = try c.decodeIfPresent(String.self, forKey: .mode)
     mode = rawMode.flatMap(McpPreregisterMode.init(rawValue:)) ?? .smart
+    prefillShellSkill = try c.decodeIfPresent(Bool.self, forKey: .prefillShellSkill) ?? true
     let rawMcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
       ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)]
     var seen = Set<String>()
@@ -204,6 +209,19 @@ final class McpPreregisterStore {
     lock.lock()
     reloadIfChangedLocked()
     config.mode = mode
+    saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
+  }
+
+  var prefillShellSkill: Bool {
+    snapshot().prefillShellSkill
+  }
+
+  func setPrefillShellSkill(_ enabled: Bool) {
+    lock.lock()
+    reloadIfChangedLocked()
+    config.prefillShellSkill = enabled
     saveToDiskLocked()
     lock.unlock()
     notifyConfigChanged()
@@ -471,19 +489,37 @@ final class McpPreregisterStore {
     return entries.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ") + " "
   }
 
+  private func activeMentionTokens(for snap: McpPreregisterConfig) -> [String] {
+    guard snap.enabled else { return [] }
+    var tokens: [String] = []
+    var seen = Set<String>()
+    for entry in snap.mcps where entry.enabled {
+      let clean = Self.cleanMcpName(entry.name)
+      guard !clean.isEmpty else { continue }
+      if seen.insert(clean.lowercased()).inserted {
+        tokens.append("@\(clean)")
+      }
+    }
+    if snap.prefillShellSkill, let skillName = GeminiSkillSyncer.installedSkillName() {
+      let cleanSkill = Self.cleanMcpName(skillName)
+      if !cleanSkill.isEmpty && seen.insert(cleanSkill.lowercased()).inserted {
+        tokens.append("@\(cleanSkill)")
+      }
+    }
+    return tokens
+  }
+
   func activeDefaultPrefix() -> String {
-    let snap = snapshot()
-    guard snap.enabled else { return "" }
-    return formatPrefix(for: snap.mcps.filter(\.enabled))
+    let tokens = activeMentionTokens(for: snapshot())
+    guard !tokens.isEmpty else { return "" }
+    return tokens.joined(separator: " ") + " "
   }
 
   /// Leading-space suffix form (`" @MCP1 @MCP2"`) for prefill mode with caret placed at index 0,
   /// so the user's message text naturally stays at the front and the caret never touches `@`.
   func activeDefaultSuffix() -> String {
-    let snap = snapshot()
-    guard snap.enabled else { return "" }
-    let enabled = snap.mcps.filter(\.enabled)
-    guard !enabled.isEmpty else { return "" }
-    return " " + enabled.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ")
+    let tokens = activeMentionTokens(for: snapshot())
+    guard !tokens.isEmpty else { return "" }
+    return " " + tokens.joined(separator: " ")
   }
 }

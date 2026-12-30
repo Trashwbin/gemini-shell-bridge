@@ -163,6 +163,9 @@
 "prereg.mode.always" = "Every Turn";
 "prereg.mode.smart_desc" = "Prefill new Task Mode chats only; auto re-attach after compaction (default)";
 "prereg.mode.always_desc" = "Prefill @MCP in every empty composer, including existing chats";
+"prereg.prefill_shell_skill" = "Also prefill Terminal Skill (@gemini-shell-bridge)";
+"prereg.prefill_shell_skill_desc" = "Include @gemini-shell-bridge alongside MCPs so Gemini loads shell guidelines immediately";
+"prereg.prefill_shell_skill_not_synced" = "Terminal Skill not synced yet — sync it in General tab for this to take effect";
 "prereg.list_title" = "Gemini Custom MCPs";
 "prereg.scan_remote" = "Scan Remote";
 "prereg.scanning" = "Scanning…";

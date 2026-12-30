@@ -25,6 +25,7 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 default = cli.load_preregister_config()
                 self.assertTrue(default["enabled"])
                 self.assertEqual(default["mode"], "smart")
+                self.assertTrue(default["prefill_shell_skill"])
                 self.assertEqual(default["mcps"], [{"name": config.SERVER_NAME, "enabled": True}])
                 self.assertNotIn("conversations", default)
 
@@ -43,6 +44,15 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 self.assertEqual(cli.load_preregister_config()["mode"], "smart")
                 self.assertEqual(cli.main(["preregister", "mode", "invalid_mode"]), 2)
                 self.assertEqual(cli.load_preregister_config()["mode"], "smart")
+
+                # Shell skill prefill command: view, off, on, reject invalid
+                self.assertEqual(cli.main(["preregister", "skill"]), 0)
+                self.assertEqual(cli.main(["preregister", "skill", "off"]), 0)
+                self.assertFalse(cli.load_preregister_config()["prefill_shell_skill"])
+                self.assertEqual(cli.main(["preregister", "skill", "on"]), 0)
+                self.assertTrue(cli.load_preregister_config()["prefill_shell_skill"])
+                self.assertEqual(cli.main(["preregister", "skill", "maybe"]), 2)
+                self.assertTrue(cli.load_preregister_config()["prefill_shell_skill"])
 
                 # Toggle specific MCP & global enabled
                 self.assertEqual(cli.main(["preregister", "toggle", "Keenable", "Web", "Search"]), 0)

@@ -158,6 +158,8 @@ final class McpPreregisterTabView: NSView {
   private var enabledSwitch: NSSwitch!
   private var modeSegment: NSSegmentedControl!
   private var modeDescLabel: NSTextField!
+  private var shellSkillSwitch: NSSwitch!
+  private var shellSkillDescLabel: NSTextField!
   private var scanRemoteButton: NSButton!
   private var listStack: NSStackView!
   private var customNameField: NSTextField!
@@ -238,12 +240,40 @@ final class McpPreregisterTabView: NSView {
     modeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     modeDescLabel.translatesAutoresizingMaskIntoConstraints = false
 
+    let shellSkillLabel = NSTextField(labelWithString: L10n.t("prereg.prefill_shell_skill"))
+    shellSkillLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    shellSkillSwitch = NSSwitch()
+    shellSkillSwitch.controlSize = .small
+    shellSkillSwitch.target = self
+    shellSkillSwitch.action = #selector(togglePrefillShellSkill)
+
+    let shellSkillSpacer = NSView()
+    shellSkillSpacer.translatesAutoresizingMaskIntoConstraints = false
+    shellSkillSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    shellSkillSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let shellSkillRow = NSStackView(views: [shellSkillLabel, shellSkillSpacer, shellSkillSwitch])
+    shellSkillRow.orientation = .horizontal
+    shellSkillRow.alignment = .centerY
+    shellSkillRow.spacing = 8
+    shellSkillRow.translatesAutoresizingMaskIntoConstraints = false
+
+    shellSkillDescLabel = NSTextField(wrappingLabelWithString: L10n.t("prereg.prefill_shell_skill_desc"))
+    shellSkillDescLabel.font = NSFont.systemFont(ofSize: 11)
+    shellSkillDescLabel.textColor = .secondaryLabelColor
+    shellSkillDescLabel.maximumNumberOfLines = 2
+    shellSkillDescLabel.lineBreakMode = .byWordWrapping
+    shellSkillDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    shellSkillDescLabel.translatesAutoresizingMaskIntoConstraints = false
+
     let modeSep = makeSeparator()
-    let topStack = NSStackView(views: [enableRow, modeSep, modeRow, modeDescLabel])
+    let skillSep = makeSeparator()
+    let topStack = NSStackView(views: [enableRow, modeSep, modeRow, modeDescLabel, skillSep, shellSkillRow, shellSkillDescLabel])
     topStack.orientation = .vertical
     topStack.alignment = .leading
     topStack.spacing = 8
     topStack.setCustomSpacing(4, after: modeRow)
+    topStack.setCustomSpacing(4, after: shellSkillRow)
     topStack.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
     topStack.translatesAutoresizingMaskIntoConstraints = false
     for v in topStack.arrangedSubviews {
@@ -403,6 +433,16 @@ final class McpPreregisterTabView: NSView {
       : L10n.t("prereg.mode.smart_desc")
     modeDescLabel.textColor = snap.enabled ? .secondaryLabelColor : .tertiaryLabelColor
 
+    let skillInstalled = GeminiSkillSyncer.installedSkillName() != nil
+    shellSkillSwitch.state = snap.prefillShellSkill ? .on : .off
+    shellSkillSwitch.isEnabled = snap.enabled
+    shellSkillDescLabel.stringValue = skillInstalled
+      ? L10n.t("prereg.prefill_shell_skill_desc")
+      : L10n.t("prereg.prefill_shell_skill_not_synced")
+    shellSkillDescLabel.textColor = snap.enabled
+      ? (skillInstalled ? .secondaryLabelColor : .systemOrange)
+      : .tertiaryLabelColor
+
     scanRemoteButton.isEnabled = !isScanningRemote
     scanRemoteButton.title = isScanningRemote ? L10n.t("prereg.scanning") : L10n.t("prereg.scan_remote")
 
@@ -531,6 +571,12 @@ final class McpPreregisterTabView: NSView {
   @objc private func modeSegmentChanged(_ sender: NSSegmentedControl) {
     let mode: McpPreregisterMode = (sender.selectedSegment == 1) ? .always : .smart
     store.setMode(mode)
+    onChange()
+    reloadUI()
+  }
+
+  @objc private func togglePrefillShellSkill() {
+    store.setPrefillShellSkill(shellSkillSwitch.state == .on)
     onChange()
     reloadUI()
   }

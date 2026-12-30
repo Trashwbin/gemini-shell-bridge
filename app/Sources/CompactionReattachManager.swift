@@ -377,6 +377,9 @@ final class CompactionReattachManager {
       for entry in snap.mcps where entry.enabled {
         appendUnique(entry.name)
       }
+      if snap.prefillShellSkill, let skillName = GeminiSkillSyncer.installedSkillName() {
+        appendUnique(skillName)
+      }
     }
 
     let mentions = desired.map { "@\($0.name)" }.joined(separator: " ")

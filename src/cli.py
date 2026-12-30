@@ -1294,6 +1294,7 @@ def cmd_status(*, as_json: bool = False) -> int:
             "preregister": {
                 "enabled": bool(prereg.get("enabled", True)),
                 "mode": prereg.get("mode", "smart"),
+                "prefill_shell_skill": bool(prereg.get("prefill_shell_skill", True)),
                 "mcps": prereg.get("mcps") or [],
             },
             "cli_link": cli_link,
@@ -2063,6 +2064,7 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
         "version": 1,
         "enabled": True,
         "mode": "smart",
+        "prefill_shell_skill": True,
         "mcps": [{"name": config.SERVER_NAME, "enabled": True}],
         "discovered_remote_mcps": [],
     }
@@ -2082,6 +2084,8 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
     for key in ("version", "enabled", "mcps", "discovered_remote_mcps"):
         if key in data:
             merged[key] = data[key]
+    if "prefill_shell_skill" in data:
+        merged["prefill_shell_skill"] = bool(data["prefill_shell_skill"])
     raw_mode = str(data.get("mode") or "").strip().lower()
     merged["mode"] = raw_mode if raw_mode in PREREGISTER_MODES else "smart"
     if not isinstance(merged.get("mcps"), list):
@@ -2117,6 +2121,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")
         print(f"mode          : {cfg.get('mode', 'smart')}")
+        print(f"shell skill   : {cfg.get('prefill_shell_skill', True)} (@gemini-shell-bridge)")
         print(f"config file   : {config.MCP_PREREGISTER_FILE}")
         mcps = cfg.get("mcps") or []
         if not mcps:
@@ -2142,6 +2147,23 @@ def cmd_preregister(args: argparse.Namespace) -> int:
         cfg["mode"] = desired
         save_preregister_config(cfg)
         print(f"preregister   : mode={desired}")
+        return 0
+
+    if action == "skill":
+        if not name_arg:
+            print(f"preregister   : prefill_shell_skill={cfg.get('prefill_shell_skill', True)}")
+            return 0
+        desired = name_arg.strip().lower()
+        if desired in ("on", "true", "1", "yes"):
+            val = True
+        elif desired in ("off", "false", "0", "no"):
+            val = False
+        else:
+            print(f"error: expected 'on' or 'off', got {name_arg!r}", file=sys.stderr)
+            return 2
+        cfg["prefill_shell_skill"] = val
+        save_preregister_config(cfg)
+        print(f"preregister   : prefill_shell_skill={val}")
         return 0
 
     if action == "add":
@@ -2605,11 +2627,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument(
         "prereg_action",
         nargs="?",
-        choices=["status", "add", "remove", "toggle", "mode"],
+        choices=["status", "add", "remove", "toggle", "mode", "skill"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], or mode [smart|always].",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode [smart|always], or skill [on|off].",
     )
-    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode (smart|always).")
+    p_pre.add_argument("target", nargs="*", help="Target MCP name, mode (smart|always), or skill toggle (on|off).")
 
     p_agent = sub.add_parser(
         "agent",

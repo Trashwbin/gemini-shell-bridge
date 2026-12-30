@@ -138,6 +138,18 @@ enum GeminiSkillSyncer {
     )
   }
 
+  /// Fast local-only check (no SKILL.md hashing) returning the synced skill name if installed.
+  static func installedSkillName() -> String? {
+    guard let data = try? Data(contentsOf: stateFileURL),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let installed = obj["installed"] as? Bool,
+          installed else {
+      return nil
+    }
+    let raw = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return raw.isEmpty ? defaultSkillName : raw
+  }
+
   private static func saveLocalState(spec: GeminiSkillSpec) {
     let iso = ISO8601DateFormatter().string(from: Date())
     let payload: [String: Any] = [
