@@ -222,10 +222,6 @@ final class CompactionReattachManager {
     let tmpRoot = Self.resolveTmpRoot()
     guard let req = Self.consumePendingRequest(tmpRoot: tmpRoot) else { return }
 
-    // Always invalidate per-conversation MCP cache immediately so even if auto-send is skipped
-    // (active editing / attachment draft / circuit open), the user's next manual send re-attaches MCP.
-    preregisterStore.invalidateConversation(req.conv_id)
-
     let now = Date().timeIntervalSince1970
     let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
     if let blockedReason = evaluateAndRecordBreaker(convId: req.conv_id, now: now, lastMcpCallTs: lastMcpTs) {
@@ -372,8 +368,7 @@ final class CompactionReattachManager {
       guard !clean.isEmpty else { return }
       let key = clean.lowercased()
       guard seen.insert(key).inserted else { return }
-      let epoch = snap.mcps.first(where: { $0.name.lowercased() == key })?.epoch ?? 1
-      desired.append(McpPreregisterEntry(name: clean, enabled: true, epoch: epoch))
+      desired.append(McpPreregisterEntry(name: clean, enabled: true))
     }
 
     // Always include local Gemini Shell Bridge, plus any other enabled pre-registered MCPs.
@@ -478,6 +473,7 @@ final class CompactionReattachManager {
     }
 
     let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+    let defaultSuffix = preregisterStore.activeDefaultSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
 
     // Case 1: Target conversation is already the active view.
     if isTargetCurrentlyActive {
@@ -498,7 +494,7 @@ final class CompactionReattachManager {
         return
       }
       let curDraft = AXSupport.axValueStr(composer).trimmingCharacters(in: .whitespacesAndNewlines)
-      let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix
+      let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
       let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
       if hasMeaningfulDraft || recentlyTyped {
         rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
@@ -512,7 +508,6 @@ final class CompactionReattachManager {
       let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
       let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
       if sent {
-        preregisterStore.markInjected(conversationId: convId, entries: entries)
         TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: "compaction_reattach")
         fputs("[\(ts())] [reattach] sent (active) conv=\(convId) source=\(source) mcps=\(entries.map(\.name))\n", stderr)
       } else {
@@ -586,12 +581,11 @@ final class CompactionReattachManager {
     // Preserve plain-text draft in background conversations across the re-attach send.
     let rawDraft = AXSupport.axValueStr(composer)
     let trimmedDraft = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    let savedPlainDraft: String? = (!trimmedDraft.isEmpty && trimmedDraft != defaultPrefix) ? rawDraft : nil
+    let savedPlainDraft: String? = (!trimmedDraft.isEmpty && trimmedDraft != defaultPrefix && trimmedDraft != defaultSuffix) ? rawDraft : nil
 
     let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
     let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
     if sent {
-      preregisterStore.markInjected(conversationId: convId, entries: entries)
       if let draftToRestore = savedPlainDraft {
         usleep(120_000)
         let restoreComposer = Self.findComposer(in: window) ?? composer

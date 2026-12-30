@@ -328,9 +328,10 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         sub_action = next(a for a in parser._actions if isinstance(a, cli.argparse._SubParsersAction))
         buf_pre = io.StringIO()
         sub_action.choices["preregister"].print_help(file=buf_pre)
-        pre_help = buf_pre.getvalue()
-        self.assertIn("mode <value>", pre_help)
-        self.assertIn("bump [name]", pre_help)
+        pre_help = " ".join(buf_pre.getvalue().split())
+        self.assertIn("add <name>", pre_help)
+        self.assertIn("toggle [name]", pre_help)
+        self.assertNotIn("mode <value>", pre_help)
 
         buf_rem = io.StringIO()
         sub_action.choices["remote"].print_help(file=buf_rem)

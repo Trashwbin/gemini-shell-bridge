@@ -1293,9 +1293,7 @@ def cmd_status(*, as_json: bool = False) -> int:
             },
             "preregister": {
                 "enabled": bool(prereg.get("enabled", True)),
-                "mode": prereg.get("mode", "on_send"),
                 "mcps": prereg.get("mcps") or [],
-                "tracked_conversations": len(prereg.get("conversations") or {}),
             },
             "cli_link": cli_link,
         }
@@ -2060,12 +2058,8 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
     default = {
         "version": 1,
         "enabled": True,
-        "mode": "every_send",
-        "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
-        "conversations": {},
-        "conversation_updated_at": {},
+        "mcps": [{"name": config.SERVER_NAME, "enabled": True}],
         "discovered_remote_mcps": [],
-        "fingerprints": {},
     }
     if not target.exists():
         return default
@@ -2080,17 +2074,19 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
             raise ValueError(f"preregister config is corrupted ({target}): {exc}") from exc
         return default
     merged = dict(default)
-    merged.update(data)
+    for key in ("version", "enabled", "mcps", "discovered_remote_mcps"):
+        if key in data:
+            merged[key] = data[key]
     if not isinstance(merged.get("mcps"), list):
         merged["mcps"] = default["mcps"]
-    if not isinstance(merged.get("conversations"), dict):
-        merged["conversations"] = {}
-    if not isinstance(merged.get("conversation_updated_at"), dict):
-        merged["conversation_updated_at"] = {}
+    else:
+        cleaned_mcps = []
+        for item in merged["mcps"]:
+            if isinstance(item, dict) and item.get("name"):
+                cleaned_mcps.append({"name": str(item["name"]), "enabled": bool(item.get("enabled", True))})
+        merged["mcps"] = cleaned_mcps
     if not isinstance(merged.get("discovered_remote_mcps"), list):
         merged["discovered_remote_mcps"] = []
-    if not isinstance(merged.get("fingerprints"), dict):
-        merged["fingerprints"] = {}
     return merged
 
 
@@ -2113,9 +2109,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")
-        print(f"mode          : {cfg.get('mode', 'on_send')}")
         print(f"config file   : {config.MCP_PREREGISTER_FILE}")
-        print(f"conversations : {len(cfg.get('conversations') or {})} tracked")
         mcps = cfg.get("mcps") or []
         if not mcps:
             print("mcps          : (none)")
@@ -2123,7 +2117,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
             print("mcps          :")
             for item in mcps:
                 mark = "ON " if item.get("enabled", True) else "OFF"
-                print(f"  [{mark}] @{item.get('name', '')}  (epoch=v{item.get('epoch', 1)})")
+                print(f"  [{mark}] @{item.get('name', '')}")
         return 0
 
     if action == "add":
@@ -2135,11 +2129,11 @@ def cmd_preregister(args: argparse.Namespace) -> int:
             if str(item.get("name", "")).lower() == name_arg.lower():
                 item["enabled"] = True
                 save_preregister_config(cfg)
-                print(f"preregister   : enabled @{item['name']} (epoch=v{item.get('epoch', 1)})")
+                print(f"preregister   : enabled @{item['name']}")
                 return 0
-        mcps.append({"name": name_arg, "enabled": True, "epoch": 1})
+        mcps.append({"name": name_arg, "enabled": True})
         save_preregister_config(cfg)
-        print(f"preregister   : added @{name_arg} (epoch=v1)")
+        print(f"preregister   : added @{name_arg}")
         return 0
 
     if action == "remove":
@@ -2169,35 +2163,6 @@ def cmd_preregister(args: argparse.Namespace) -> int:
                 return 0
         print(f"preregister   : not found (@{name_arg}); use 'add' first", file=sys.stderr)
         return 1
-
-    if action == "mode":
-        if name_arg not in ("every_send", "on_send", "prefill"):
-            print("error: mode must be 'every_send', 'on_send', or 'prefill'", file=sys.stderr)
-            return 2
-        cfg["mode"] = name_arg
-        save_preregister_config(cfg)
-        print(f"preregister   : mode={name_arg}")
-        return 0
-
-    if action == "bump":
-        bumped: list[str] = []
-        for item in cfg["mcps"]:
-            if not name_arg or str(item.get("name", "")).lower() == name_arg.lower():
-                item["epoch"] = max(1, int(item.get("epoch", 1))) + 1
-                bumped.append(f"@{item['name']}:v{item['epoch']}")
-        if not bumped:
-            print(f"preregister   : no matching MCP found ({name_arg})", file=sys.stderr)
-            return 1
-        save_preregister_config(cfg)
-        print(f"preregister   : bumped {', '.join(bumped)}")
-        return 0
-
-    if action == "clear":
-        cfg["conversations"] = {}
-        cfg["conversation_updated_at"] = {}
-        save_preregister_config(cfg)
-        print("preregister   : cleared tracked conversation records")
-        return 0
 
     return 2
 
@@ -2611,16 +2576,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser(
         "preregister",
-        help="Manage automatic per-conversation MCP pre-registration.",
+        help="Manage automatic MCP prefill & compaction re-attach list.",
     )
     p_pre.add_argument(
         "prereg_action",
         nargs="?",
-        choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
+        choices=["status", "add", "remove", "toggle"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], mode <value>, bump [name], or clear.",
+        help="Action: status, add <name>, remove <name>, or toggle [name].",
     )
-    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
+    p_pre.add_argument("target", nargs="*", help="Target MCP name.")
 
     p_agent = sub.add_parser(
         "agent",

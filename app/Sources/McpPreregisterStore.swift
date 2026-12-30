@@ -1,103 +1,65 @@
 import Foundation
 
-// MARK: - MCP Pre-Registration Config & Per-Conversation Epoch Store
-
-enum McpPreregisterMode: String, Codable {
-  case everySend = "every_send"
-  case onSend = "on_send"
-  case prefill = "prefill"
-
-  var usesSendInterceptor: Bool {
-    self == .everySend || self == .onSend
-  }
-}
+// MARK: - MCP Pre-Registration Config Store
 
 struct McpPreregisterEntry: Codable, Equatable {
   var name: String
   var enabled: Bool
-  var epoch: Int
 
-  init(name: String, enabled: Bool = true, epoch: Int = 1) {
+  init(name: String, enabled: Bool = true) {
     self.name = name
     self.enabled = enabled
-    self.epoch = max(1, epoch)
   }
 }
 
 struct McpPreregisterConfig: Codable {
   var version: Int
   var enabled: Bool
-  var mode: McpPreregisterMode
   var mcps: [McpPreregisterEntry]
-  var conversations: [String: [String: Int]]
-  var conversationUpdatedAt: [String: Double]
   var discoveredRemoteMcps: [String]
-  var fingerprints: [String: String]
 
   enum CodingKeys: String, CodingKey {
     case version
     case enabled
-    case mode
     case mcps
-    case conversations
-    case conversationUpdatedAt = "conversation_updated_at"
     case discoveredRemoteMcps = "discovered_remote_mcps"
-    case fingerprints
   }
 
   init(
     version: Int = 1,
     enabled: Bool = true,
-    mode: McpPreregisterMode = .everySend,
-    mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)],
-    conversations: [String: [String: Int]] = [:],
-    conversationUpdatedAt: [String: Double] = [:],
-    discoveredRemoteMcps: [String] = [],
-    fingerprints: [String: String] = [:]
+    mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)],
+    discoveredRemoteMcps: [String] = []
   ) {
     self.version = version
     self.enabled = enabled
-    self.mode = mode
     self.mcps = mcps
-    self.conversations = conversations
-    self.conversationUpdatedAt = conversationUpdatedAt
     self.discoveredRemoteMcps = discoveredRemoteMcps
-    self.fingerprints = fingerprints
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
     enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-    if let rawMode = try c.decodeIfPresent(String.self, forKey: .mode),
-       let parsed = McpPreregisterMode(rawValue: rawMode) {
-      mode = parsed
-    } else {
-      mode = .everySend
-    }
     let rawMcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
-      ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true, epoch: 1)]
+      ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)]
     var seen = Set<String>()
     var deduped: [McpPreregisterEntry] = []
     for entry in rawMcps {
       let clean = McpPreregisterStore.cleanMcpName(entry.name)
       guard !clean.isEmpty else { continue }
       if seen.insert(clean.lowercased()).inserted {
-        deduped.append(McpPreregisterEntry(name: clean, enabled: entry.enabled, epoch: entry.epoch))
+        deduped.append(McpPreregisterEntry(name: clean, enabled: entry.enabled))
       }
     }
     mcps = deduped
-    conversations = try c.decodeIfPresent([String: [String: Int]].self, forKey: .conversations) ?? [:]
-    conversationUpdatedAt = try c.decodeIfPresent([String: Double].self, forKey: .conversationUpdatedAt) ?? [:]
     discoveredRemoteMcps = try c.decodeIfPresent([String].self, forKey: .discoveredRemoteMcps) ?? []
-    fingerprints = try c.decodeIfPresent([String: String].self, forKey: .fingerprints) ?? [:]
   }
 }
 
 final class McpPreregisterStore {
   static let shared = McpPreregisterStore()
   static let configDidChangeNotification = Notification.Name("com.gemini-shell-bridge.preregisterConfigDidChange")
-  private static let maxTrackedConversations = 500
 
   private struct FileStatSignature: Equatable {
     let mtimeSec: Int
@@ -180,16 +142,6 @@ final class McpPreregisterStore {
     let dir = fileURL.deletingLastPathComponent()
     try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-    // Cap stored conversations by most-recent timestamp so the file stays compact.
-    if config.conversations.count > Self.maxTrackedConversations {
-      let sortedKeys = config.conversations.keys.sorted { a, b in
-        (config.conversationUpdatedAt[a] ?? 0) > (config.conversationUpdatedAt[b] ?? 0)
-      }
-      let keep = Set(sortedKeys.prefix(Self.maxTrackedConversations))
-      config.conversations = config.conversations.filter { keep.contains($0.key) }
-      config.conversationUpdatedAt = config.conversationUpdatedAt.filter { keep.contains($0.key) }
-    }
-
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let data = try? encoder.encode(config) else { return }
@@ -222,23 +174,10 @@ final class McpPreregisterStore {
     snapshot().enabled
   }
 
-  var mode: McpPreregisterMode {
-    snapshot().mode
-  }
-
   func setEnabled(_ enabled: Bool) {
     lock.lock()
     reloadIfChangedLocked()
     config.enabled = enabled
-    saveToDiskLocked()
-    lock.unlock()
-    notifyConfigChanged()
-  }
-
-  func setMode(_ mode: McpPreregisterMode) {
-    lock.lock()
-    reloadIfChangedLocked()
-    config.mode = mode
     saveToDiskLocked()
     lock.unlock()
     notifyConfigChanged()
@@ -258,7 +197,7 @@ final class McpPreregisterStore {
       saveToDiskLocked()
       changed = true
     } else if enabled {
-      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
+      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true))
       saveToDiskLocked()
       changed = true
     }
@@ -279,7 +218,7 @@ final class McpPreregisterStore {
     if let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
       config.mcps[idx].enabled = true
     } else {
-      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true, epoch: 1))
+      config.mcps.append(McpPreregisterEntry(name: trimmed, enabled: true))
     }
     saveToDiskLocked()
     lock.unlock()
@@ -294,27 +233,6 @@ final class McpPreregisterStore {
     saveToDiskLocked()
     lock.unlock()
     notifyConfigChanged()
-  }
-
-  /// Increment epoch for a configured MCP (e.g. after remote URL rotate/re-sync) so existing
-  /// conversations lazily re-register the new connector on their next turn.
-  @discardableResult
-  func bumpEpochIfConfigured(name: String) -> Int? {
-    lock.lock()
-    reloadIfChangedLocked()
-    let trimmed = Self.cleanMcpName(name)
-    guard let idx = config.mcps.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
-      lock.unlock()
-      return nil
-    }
-    config.mcps[idx].epoch += 1
-    let newEpoch = config.mcps[idx].epoch
-    let mcpName = config.mcps[idx].name
-    saveToDiskLocked()
-    lock.unlock()
-    fputs("[\(ts())] [preregister] bumped epoch name=[\(mcpName)] epoch=\(newEpoch)\n", stderr)
-    notifyConfigChanged()
-    return newEpoch
   }
 
   func setDiscoveredRemoteMcps(_ names: [String]) {
@@ -336,69 +254,7 @@ final class McpPreregisterStore {
     fputs("[\(ts())] [preregister] cached \(cleaned.count) discovered remote MCP(s)\n", stderr)
   }
 
-  /// Sync observed MCP fingerprints (`name -> hash/connectorId`).
-  /// First observation records the baseline without bumping; any subsequent change automatically
-  /// increments the matching MCP's epoch so existing conversations lazily re-register.
-  func syncFingerprints(_ observed: [String: String]) {
-    guard !observed.isEmpty else { return }
-    lock.lock()
-    reloadIfChangedLocked()
-
-    var dirty = false
-    var observedKeys = Set<String>()
-    var sawRemote = false
-    var sawLocal = false
-    for (rawName, fp) in observed {
-      let clean = Self.cleanMcpName(rawName)
-      guard !clean.isEmpty, !fp.isEmpty else { continue }
-      let key = clean.lowercased()
-      observedKeys.insert(key)
-      if fp.hasPrefix("remote:") {
-        sawRemote = true
-      } else {
-        sawLocal = true
-      }
-      if let prev = config.fingerprints[key] {
-        if prev != fp {
-          config.fingerprints[key] = fp
-          dirty = true
-          if let idx = config.mcps.firstIndex(where: { $0.name.lowercased() == key }) {
-            config.mcps[idx].epoch += 1
-            fputs(
-              "[\(ts())] [preregister] auto-detected MCP change name=[\(config.mcps[idx].name)] epoch=\(config.mcps[idx].epoch)\n",
-              stderr
-            )
-          }
-        }
-      } else {
-        config.fingerprints[key] = fp
-        dirty = true
-      }
-    }
-
-    // Prune stale keys within the observed scope (local vs remote) so fingerprints never grow unbounded.
-    let staleKeys = config.fingerprints.compactMap { key, val -> String? in
-      guard !observedKeys.contains(key) else { return nil }
-      let isRemote = val.hasPrefix("remote:")
-      if isRemote && sawRemote { return key }
-      if !isRemote && sawLocal { return key }
-      return nil
-    }
-    for stale in staleKeys {
-      config.fingerprints.removeValue(forKey: stale)
-      dirty = true
-    }
-
-    if dirty {
-      saveToDiskLocked()
-    }
-    lock.unlock()
-    if dirty {
-      notifyConfigChanged()
-    }
-  }
-
-  // MARK: - Mention / Diff / Accounting
+  // MARK: - Mention Helpers
 
   static func cleanMcpName(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -584,76 +440,9 @@ final class McpPreregisterStore {
     return false
   }
 
-  /// Lightweight pre-check used by ApproverEngine to populate SendButtonGeometryCache.
-  /// Returns true if pre-registration is enabled and at least one enabled MCP is missing or outdated
-  /// for `conversationId` (always true for nil/new-chat when any MCP is enabled).
-  func needsInjection(conversationId: String?) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    reloadIfChangedLocked()
-    guard config.enabled else { return false }
-    let enabledMcps = config.mcps.filter(\.enabled)
-    guard !enabledMcps.isEmpty else { return false }
-    if config.mode == .everySend {
-      return true
-    }
-    guard let cid = conversationId, !cid.isEmpty else { return true }
-    let convMap = config.conversations[cid] ?? [:]
-    return enabledMcps.contains { (convMap[$0.name] ?? 0) < $0.epoch }
-  }
-
-  /// Compute which enabled MCPs still need pre-registration for `conversationId` given current draft `text`.
-  /// Also returns MCPs the user already typed manually so callers can record them into epoch accounting.
-  func evaluate(
-    conversationId: String?,
-    draftText: String
-  ) -> (missing: [McpPreregisterEntry], manualMatches: [McpPreregisterEntry]) {
-    lock.lock()
-    defer { lock.unlock() }
-    reloadIfChangedLocked()
-    guard config.enabled else { return ([], []) }
-
-    let convMap = conversationId.flatMap { config.conversations[$0] } ?? [:]
-    let allNames = config.mcps.map(\.name) + config.discoveredRemoteMcps
-    let alwaysInject = (config.mode == .everySend)
-    var missing: [McpPreregisterEntry] = []
-    var manualMatches: [McpPreregisterEntry] = []
-
-    for entry in config.mcps where entry.enabled {
-      let recordedEpoch = convMap[entry.name] ?? 0
-      let mentionedInDraft = Self.textAlreadyMentions(
-        draftText,
-        mcpName: entry.name,
-        allConfiguredNames: allNames
-      )
-      if mentionedInDraft {
-        if recordedEpoch < entry.epoch {
-          manualMatches.append(entry)
-        }
-        continue
-      }
-      if alwaysInject || recordedEpoch < entry.epoch {
-        missing.append(entry)
-      }
-    }
-    return (missing, manualMatches)
-  }
-
   func formatPrefix(for entries: [McpPreregisterEntry]) -> String {
     guard !entries.isEmpty else { return "" }
     return entries.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ") + " "
-  }
-
-  /// Append missing `@MCP` mentions cleanly to the end of `draft` so Gemini's conversation
-  /// timeline/summary shows the user's actual message text first.
-  func appendMentions(to draft: String, entries: [McpPreregisterEntry]) -> String {
-    guard !entries.isEmpty else { return draft }
-    let mentions = entries.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ")
-    guard let lastChar = draft.last else { return mentions }
-    if lastChar.isWhitespace {
-      return draft + mentions
-    }
-    return draft + " " + mentions
   }
 
   func activeDefaultPrefix() -> String {
@@ -670,47 +459,5 @@ final class McpPreregisterStore {
     let enabled = snap.mcps.filter(\.enabled)
     guard !enabled.isEmpty else { return "" }
     return " " + enabled.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ")
-  }
-
-  func markInjected(conversationId: String, entries: [McpPreregisterEntry]) {
-    guard !conversationId.isEmpty, !entries.isEmpty else { return }
-    lock.lock()
-    defer { lock.unlock() }
-    reloadIfChangedLocked()
-    var convMap = config.conversations[conversationId] ?? [:]
-    var changed = false
-    for entry in entries {
-      let prev = convMap[entry.name] ?? 0
-      if prev < entry.epoch {
-        convMap[entry.name] = entry.epoch
-        changed = true
-      }
-    }
-    if changed {
-      config.conversations[conversationId] = convMap
-      config.conversationUpdatedAt[conversationId] = Date().timeIntervalSince1970
-      saveToDiskLocked()
-    }
-  }
-
-  /// Clear recorded MCP registration epochs for a single conversation (e.g. after context compaction)
-  /// so the next message in this conversation re-attaches all enabled MCPs.
-  @discardableResult
-  func invalidateConversation(_ conversationId: String) -> Bool {
-    guard !conversationId.isEmpty else { return false }
-    lock.lock()
-    reloadIfChangedLocked()
-    let removedConv = config.conversations.removeValue(forKey: conversationId) != nil
-    let removedTs = config.conversationUpdatedAt.removeValue(forKey: conversationId) != nil
-    let changed = removedConv || removedTs
-    if changed {
-      saveToDiskLocked()
-    }
-    lock.unlock()
-    if changed {
-      fputs("[\(ts())] [preregister] invalidated conv=\(conversationId)\n", stderr)
-      notifyConfigChanged()
-    }
-    return changed
   }
 }

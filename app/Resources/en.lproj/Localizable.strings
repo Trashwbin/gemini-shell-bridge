@@ -157,10 +157,7 @@
 
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "Auto Pre-register";
-"prereg.mode.always" = "Every Msg";
-"prereg.mode.first" = "First Only";
-"prereg.mode.prefill" = "Empty Box";
-"prereg.mode.tooltip" = "Every Msg: attach to every message (survives compaction); First Only: attach on first message per chat; Empty Box: prefill empty input when switching chats";
+"prereg.prefill_tooltip" = "Prefills @MCP in empty new Task Mode chats (caret at start); compaction self-heal re-attaches automatically when needed";
 "prereg.list_title" = "Gemini Custom MCPs";
 "prereg.scan_remote" = "Scan Remote";
 "prereg.scanning" = "Scanning…";

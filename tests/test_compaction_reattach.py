@@ -35,6 +35,18 @@ class CompactionReattachTests(unittest.TestCase):
         script2 = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
         self.assertEqual(os.lstat(script2).st_ino, st.st_ino)
 
+    def test_maybe_heal_reattach_script_recreates_when_deleted(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        # Healthy script -> no-op (False)
+        self.assertFalse(bridge_helper.maybe_heal_reattach_script(tmp_root=self.tmp_root))
+        # Simulate external tmp cleaner removing the script -> healed (True)
+        script.unlink()
+        self.assertFalse(script.exists())
+        self.assertTrue(bridge_helper.maybe_heal_reattach_script(tmp_root=self.tmp_root))
+        st = os.lstat(script)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+
     def test_script_extracts_conv_id_from_gemini_workspace_dir(self) -> None:
         script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
         env = {

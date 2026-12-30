@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for per-conversation MCP pre-registration config & epoch CLI."""
+"""Unit tests for MCP pre-registration config & CLI."""
 from __future__ import annotations
 
 import json
@@ -17,44 +17,23 @@ from src import cli, config  # noqa: E402
 
 
 class TestMcpPreregisterCli(unittest.TestCase):
-    def test_preregister_crud_mode_bump_and_clear(self) -> None:
+    def test_preregister_crud_and_legacy_migration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "mcp-preregister.json"
             with mock.patch.object(config, "MCP_PREREGISTER_FILE", cfg_path):
                 # Default config
                 default = cli.load_preregister_config()
                 self.assertTrue(default["enabled"])
-                self.assertEqual(default["mode"], "every_send")
-                self.assertEqual(default["mcps"][0]["name"], config.SERVER_NAME)
-                self.assertEqual(default["mcps"][0]["epoch"], 1)
+                self.assertEqual(default["mcps"], [{"name": config.SERVER_NAME, "enabled": True}])
+                self.assertNotIn("mode", default)
+                self.assertNotIn("conversations", default)
 
                 # Add a second MCP (strips leading '@')
                 self.assertEqual(cli.main(["preregister", "add", "@Keenable", "Web", "Search"]), 0)
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
                 names = [m["name"] for m in saved["mcps"]]
                 self.assertEqual(names, ["Gemini Shell Bridge", "Keenable Web Search"])
-                self.assertEqual(saved["mcps"][1]["epoch"], 1)
-
-                # Bump single MCP epoch
-                self.assertEqual(cli.main(["preregister", "bump", "Gemini", "Shell", "Bridge"]), 0)
-                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["mcps"][0]["epoch"], 2)
-                self.assertEqual(saved["mcps"][1]["epoch"], 1)
-
-                # Bump all MCP epochs
-                self.assertEqual(cli.main(["preregister", "bump"]), 0)
-                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["mcps"][0]["epoch"], 3)
-                self.assertEqual(saved["mcps"][1]["epoch"], 2)
-
-                # Switch mode
-                self.assertEqual(cli.main(["preregister", "mode", "on_send"]), 0)
-                self.assertEqual(cli.load_preregister_config()["mode"], "on_send")
-                self.assertEqual(cli.main(["preregister", "mode", "prefill"]), 0)
-                self.assertEqual(cli.load_preregister_config()["mode"], "prefill")
-                self.assertEqual(cli.main(["preregister", "mode", "every_send"]), 0)
-                self.assertEqual(cli.load_preregister_config()["mode"], "every_send")
-                self.assertEqual(cli.main(["preregister", "mode", "invalid"]), 2)
+                self.assertTrue(saved["mcps"][1]["enabled"])
 
                 # Toggle specific MCP & global enabled
                 self.assertEqual(cli.main(["preregister", "toggle", "Keenable", "Web", "Search"]), 0)
@@ -62,17 +41,25 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 self.assertEqual(cli.main(["preregister", "toggle"]), 0)
                 self.assertFalse(cli.load_preregister_config()["enabled"])
 
-                # Seed conversations and clear
-                data = cli.load_preregister_config()
-                data["conversations"]["sidebar.conversation.c_demo"] = {"Gemini Shell Bridge": 3}
-                data["conversation_updated_at"]["sidebar.conversation.c_demo"] = 12345.0
-                cli.save_preregister_config(data)
-                self.assertEqual(cli.main(["preregister", "clear"]), 0)
-                cleared = cli.load_preregister_config()
-                self.assertEqual(cleared["conversations"], {})
-                self.assertEqual(cleared["conversation_updated_at"], {})
+                # Legacy keys on disk (mode/conversations/fingerprints/epoch) are ignored cleanly
+                cfg_path.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "enabled": True,
+                        "mode": "every_send",
+                        "mcps": [{"name": "Gemini Shell Bridge", "enabled": True, "epoch": 5}],
+                        "conversations": {"sidebar.conversation.c_old": {"Gemini Shell Bridge": 5}},
+                        "fingerprints": {"gemini shell bridge": "local:abc"},
+                    }),
+                    encoding="utf-8",
+                )
+                migrated = cli.load_preregister_config()
+                self.assertEqual(migrated["mcps"], [{"name": "Gemini Shell Bridge", "enabled": True}])
+                self.assertNotIn("mode", migrated)
+                self.assertNotIn("conversations", migrated)
 
                 # Remove MCP
+                self.assertEqual(cli.main(["preregister", "add", "Keenable", "Web", "Search"]), 0)
                 self.assertEqual(cli.main(["preregister", "remove", "Keenable", "Web", "Search"]), 0)
                 self.assertEqual(
                     [m["name"] for m in cli.load_preregister_config()["mcps"]],
@@ -109,33 +96,27 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 # Status command works cleanly
                 self.assertEqual(cli.main(["preregister", "status"]), 0)
 
-                # Add, bump, disable, then re-add should re-enable and preserve epoch
+                # Add, disable, then re-add should re-enable
                 self.assertEqual(cli.main(["preregister", "add", "Keenable Web Search"]), 0)
-                self.assertEqual(cli.main(["preregister", "bump", "Keenable", "Web", "Search"]), 0)
                 self.assertEqual(cli.main(["preregister", "toggle", "Keenable", "Web", "Search"]), 0)
                 snap = cli.load_preregister_config()
                 keenable = [m for m in snap["mcps"] if m["name"] == "Keenable Web Search"][0]
                 self.assertFalse(keenable["enabled"])
-                self.assertEqual(keenable["epoch"], 2)
 
                 self.assertEqual(cli.main(["preregister", "add", "keenable web search"]), 0)
                 snap2 = cli.load_preregister_config()
                 keenable2 = [m for m in snap2["mcps"] if m["name"] == "Keenable Web Search"][0]
                 self.assertTrue(keenable2["enabled"])
-                self.assertEqual(keenable2["epoch"], 2)
 
-                # Toggle / bump on non-existent MCP returns 1
+                # Toggle on non-existent MCP returns 1
                 self.assertEqual(cli.main(["preregister", "toggle", "MissingMCP"]), 1)
-                self.assertEqual(cli.main(["preregister", "bump", "MissingMCP"]), 1)
 
                 # Corrupted JSON: write operations MUST fail (rc=1) and NOT overwrite the file
                 corrupted = "{not valid json"
                 cfg_path.write_text(corrupted, encoding="utf-8")
                 self.assertEqual(cli.main(["preregister", "add", "Linear"]), 1)
                 self.assertEqual(cli.main(["preregister", "toggle"]), 1)
-                self.assertEqual(cli.main(["preregister", "bump"]), 1)
-                self.assertEqual(cli.main(["preregister", "mode", "prefill"]), 1)
-                self.assertEqual(cli.main(["preregister", "clear"]), 1)
+                self.assertEqual(cli.main(["preregister", "remove", "Linear"]), 1)
                 self.assertEqual(cfg_path.read_text(encoding="utf-8"), corrupted)
                 # Read-only status remains resilient
                 self.assertEqual(cli.main(["preregister", "status"]), 0)

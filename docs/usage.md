@@ -15,7 +15,7 @@ gsb panel                                     # 打开偏好设置面板
 gsb status [--json]                           # 查看当前运行状态
 gsb doctor                                    # 检查运行环境与权限
 gsb logs [--stats|--failed|--transport]       # 查询命令审计日志
-gsb preregister [status|add|remove|toggle|mode|bump|clear]
+gsb preregister [status|add|remove|toggle]
 gsb remote [start|status|stop|rotate|sync|logs]
 gsb stop                                      # 停止菜单栏服务
 gsb uninstall                                 # 卸载后台服务并清理配置
@@ -34,8 +34,8 @@ MCP 对外提供三个工具：
 ## 宿主终端 Skill 与防压缩自动重挂载
 
 - **终端 Skill（Terminal Skill）**：仓库内置 `skills/gemini-shell-bridge/SKILL.md`，在菜单栏偏好设置的「通用」页顶部可直接点击「接入 Gemini」，通过无障碍自动化打开 Gemini 客户端「自定义 → Skill」自动创建或更新 `gemini-shell-bridge` 技能，教模型高效使用 `shell.exec` / `shell.write(waitForExit=true)` 与防压缩重挂载。
-- **输入框预填（`prefill` 模式）**：通过 `gsb preregister mode prefill` 或面板切换后，会自动在新建及已有对话的空输入框内预填带前导空格的 `@MCP` 后缀并将光标停在开头（位置 0），既不触发 `@` 联想弹窗也不污染侧边栏历史预览；手动清空后尊重用户意图，下次发送或切换对话后自动恢复。
-- **防压缩自动重挂载（`gsb-reattach`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach` 向菜单栏助手发出定向重挂载信号（携带精确 `conversation_id`）。助手会基于 `last_mcp_call.json` 与结果熔断器，仅在确需恢复且不打断用户草稿的前提下，自动向目标对话补发重挂载指令。
+- **新任务会话预填（仅任务模式）**：开启自动预注册后，仅在新建「任务模式（Assign）」对话的空输入框内预填带前导空格的 `@MCP` 后缀并将光标停在开头（位置 0），既不触发 `@` 联想弹窗也不污染侧边栏历史预览；已有对话与问答模式保持 100% 干净，手动清空后尊重用户意图。
+- **防压缩自动重挂载（`gsb-reattach`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach` 向菜单栏助手发出定向重挂载信号（携带精确 `conversation_id`）。助手会基于 `last_mcp_call.json` 与结果熔断器，仅在确需恢复且不打断用户草稿的前提下，自动向目标对话一起重挂所有已启用的 `@MCP` 并续跑。
 
 ## URL 编码引用
 

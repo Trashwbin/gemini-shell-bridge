@@ -348,7 +348,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let snap = preregisterStore.snapshot()
     self.autoPrefillEnabled = snap.enabled
     fputs(
-      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
+      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
       stderr
     )
     eng.start()
@@ -1156,7 +1156,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let next = !preregisterStore.isEnabled
     preregisterStore.setEnabled(next)
     autoPrefillEnabled = next
-    engine?.refreshTapState()
+    engine?.refreshPrefillState()
     fputs("[\(ts())] [menu] preregister.enabled=\(next)\n", stderr)
     refreshUI()
     if next {
@@ -1556,10 +1556,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
   var takeoverOverlayEnabled: Bool {
     TakeoverOverlayController.shared.isEnabled
-  }
-
-  var isSendInterceptorActive: Bool {
-    engine?.isSendInterceptorActive ?? false
   }
 
   var appVersionString: String {

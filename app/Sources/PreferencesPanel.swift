@@ -69,7 +69,6 @@ protocol PreferencesPanelBridge: AnyObject {
   var preventSleepEnabled: Bool { get }
   var isSleepAssertionActive: Bool { get }
   var takeoverOverlayEnabled: Bool { get }
-  var isSendInterceptorActive: Bool { get }
   var appVersionString: String { get }
   var dataDirPath: String { get }
   var availableUpdate: AvailableUpdateInfo? { get }
@@ -2138,7 +2137,6 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     )
     preregisterTab = McpPreregisterTabView(
       store: preregisterStore,
-      isTapActiveProvider: { [weak self] in self?.bridge?.isSendInterceptorActive ?? false },
       geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
       onBanner: bannerCallback,
       onChange: { [weak self] in self?.bridge?.preregisterChangedFromPanel() },

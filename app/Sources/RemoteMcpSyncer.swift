@@ -823,9 +823,6 @@ enum RemoteMcpSyncer {
       didExpandMore: &didExpandMore
     )
 
-    // New URL is confirmed live & saved — bump epoch for configured remote MCP so existing
-    // conversations lazily re-register the new connector ID on their next message.
-    _ = McpPreregisterStore.shared.bumpEpochIfConfigured(name: serverName)
 
     let msg = removedCount > 0 ? L10n.f("sync.synced_cleaned", serverName, removedCount) : L10n.f("sync.synced", serverName)
     return RemoteMcpSyncResult(
@@ -896,7 +893,6 @@ enum RemoteMcpSyncer {
 
     var foundNames: [String] = []
     var seenLower = Set<String>()
-    var remoteFingerprints: [String: String] = [:]
 
     func collectVisibleRemoteRows() -> Int {
       var added = 0
@@ -909,7 +905,6 @@ enum RemoteMcpSyncer {
         let key = lbl.lowercased()
         if seenLower.insert(key).inserted {
           foundNames.append(lbl)
-          remoteFingerprints[lbl] = "remote:\(suffix)"
           added += 1
         }
         return true
@@ -970,7 +965,6 @@ enum RemoteMcpSyncer {
 
     foundNames.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     McpPreregisterStore.shared.setDiscoveredRemoteMcps(foundNames)
-    McpPreregisterStore.shared.syncFingerprints(remoteFingerprints)
     return (true, foundNames, L10n.f("sync.discovered", foundNames.count))
     }
   }

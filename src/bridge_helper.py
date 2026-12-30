@@ -224,6 +224,25 @@ def ensure_reattach_script(tmp_root: Path | None = None) -> Path:
     return script_path
 
 
+def maybe_heal_reattach_script(tmp_root: Path | None = None) -> bool:
+    """Fast lstat check that recreates gsb-reattach if removed or tampered with while helper is running."""
+    root = tmp_root or config.MEDIA_TMP_ROOT
+    script_path = root / "gsb-reattach"
+    try:
+        st = os.lstat(script_path)
+        if (
+            stat.S_ISREG(st.st_mode)
+            and not stat.S_ISLNK(st.st_mode)
+            and st.st_uid == os.getuid()
+            and stat.S_IMODE(st.st_mode) == 0o700
+        ):
+            return False
+    except OSError:
+        pass
+    ensure_reattach_script(tmp_root=tmp_root)
+    return True
+
+
 def record_mcp_activity(op: str, tmp_root: Path | None = None) -> None:
     """Atomically record the latest successful MCP tool call timestamp for Swift circuit-breaker reset."""
     try:
@@ -823,11 +842,20 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    last_reattach_check = time.monotonic()
     try:
         while not stop_event.is_set():
             try:
                 conn, _ = srv.accept()
             except socket.timeout:
+                now_mono = time.monotonic()
+                if now_mono - last_reattach_check >= 30.0:
+                    last_reattach_check = now_mono
+                    try:
+                        if maybe_heal_reattach_script():
+                            log("healed missing gsb-reattach script in temp directory")
+                    except Exception as exc:
+                        log(f"warning: failed to heal gsb-reattach script: {exc}")
                 continue
             except OSError as e:
                 if not stop_event.is_set():

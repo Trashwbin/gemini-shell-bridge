@@ -152,7 +152,7 @@ struct SidebarAttentionSnapshot {
 }
 
 /// Cross-process + in-process FIFO UI automation lock so CLI `gsb agent`, `sync-remote-mcp`,
-/// menubar remote sync, remote discovery, SessionManager, ApproverEngine, and SendInterceptor
+/// menubar remote sync, remote discovery, SessionManager, and ApproverEngine
 /// queue cleanly in order and never fight over Gemini's UI.
 final class UiAutomationLock {
   static let shared = UiAutomationLock()
@@ -356,7 +356,7 @@ final class UiAutomationLock {
     }
   }
 
-  /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
+  /// Non-blocking check used by ApproverEngine to yield whenever another
   /// thread or external CLI process (`gsb agent`, `sync-remote-mcp`) currently owns Gemini UI automation.
   func isBusy() -> Bool {
     lock.lock()

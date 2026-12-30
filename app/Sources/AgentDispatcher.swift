@@ -628,8 +628,7 @@ enum AgentDispatcher {
       guard !clean.isEmpty else { return }
       let key = clean.lowercased()
       guard seen.insert(key).inserted else { return }
-      let epoch = snap.mcps.first(where: { $0.name.lowercased() == key })?.epoch ?? 1
-      desired.append(McpPreregisterEntry(name: clean, enabled: true, epoch: epoch))
+      desired.append(McpPreregisterEntry(name: clean, enabled: true))
     }
 
     // Always guarantee local Gemini Shell Bridge is included for unsandboxed host workspace access.
@@ -1022,6 +1021,7 @@ enum AgentDispatcher {
     }
 
     let defaultPrefix = McpPreregisterStore.shared.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+    let defaultSuffix = McpPreregisterStore.shared.activeDefaultSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
     let composer = AXSupport.waitFor(timeout: 3.5, pollMs: 80) { () -> AXUIElement? in
       let curView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
       if case .conversation = curView {
@@ -1031,7 +1031,9 @@ enum AgentDispatcher {
       guard let c = findComposer(in: window) else { return nil }
       let curVal = AXSupport.axValueStr(c).trimmingCharacters(in: .whitespacesAndNewlines)
       let desc = AXSupport.axDesc(c)
-      let emptyOrDefault = curVal.isEmpty || (!defaultPrefix.isEmpty && curVal == defaultPrefix)
+      let emptyOrDefault = curVal.isEmpty
+        || (!defaultPrefix.isEmpty && curVal == defaultPrefix)
+        || (!defaultSuffix.isEmpty && curVal == defaultSuffix)
       if isNewTaskComposerDescription(desc) || (emptyOrDefault && curView == .newChat) {
         return c
       }
@@ -1114,9 +1116,6 @@ enum AgentDispatcher {
       }
     }
 
-    if !capturedId.isEmpty && !accountedEntries.isEmpty {
-      McpPreregisterStore.shared.markInjected(conversationId: capturedId, entries: accountedEntries)
-    }
 
     let ok = !capturedId.isEmpty
     return AgentDispatchResult(
