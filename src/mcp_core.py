@@ -68,7 +68,7 @@ def calc_socket_timeout(yield_ms: object, default_yield_ms: int = 10_000) -> flo
         y = int(yield_ms) if yield_ms is not None else default_yield_ms
     except (TypeError, ValueError):
         y = default_yield_ms
-    y = max(0, min(y, 30_000))
+    y = max(0, min(y, 55_000))
     return (y / 1000.0) + 15.0
 
 
@@ -209,7 +209,13 @@ def execute_tool_call(
             })
     elif name == "shell.write":
         yield_ms = args.get("yieldMs")
-        default_y = 300 if args.get("chars") else 10_000
+        wait_for_exit = args.get("waitForExit")
+        if args.get("chars"):
+            default_y = 300
+        elif wait_for_exit is True:
+            default_y = 50_000
+        else:
+            default_y = 10_000
         sock_timeout = calc_socket_timeout(yield_ms, default_yield_ms=default_y)
         res = call_fn(
             {
@@ -223,6 +229,7 @@ def execute_tool_call(
                 "maxOutputChars": args.get("maxOutputChars"),
                 "signal": args.get("signal"),
                 "resize": args.get("resize"),
+                "waitForExit": wait_for_exit,
                 "_meta": wire_meta,
             },
             timeout=sock_timeout,

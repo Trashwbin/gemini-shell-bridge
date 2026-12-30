@@ -544,6 +544,10 @@ def handle_request(
             ):
                 return _audit_write({"id": rid, "ok": False, "error": "resize must be {cols: int, rows: int}"})
 
+        wait_for_exit = req.get("waitForExit")
+        if wait_for_exit is not None and not isinstance(wait_for_exit, bool):
+            return _audit_write({"id": rid, "ok": False, "error": "waitForExit must be boolean"})
+
         try:
             yield_ms = _parse_int(req.get("yieldMs"), None, "yieldMs")
             cursor = _parse_int(req.get("cursor"), None, "cursor")
@@ -561,6 +565,7 @@ def handle_request(
             max_output_chars=max_output_chars or DEFAULT_MAX_OUTPUT_CHARS,
             signal_action=signal_action,
             resize=resize,
+            wait_for_exit=bool(wait_for_exit),
         )
         res["id"] = rid
         if res.get("ok"):

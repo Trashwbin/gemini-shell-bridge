@@ -1,0 +1,191 @@
+"""Unit tests for Phase 2 output hygiene, waitForExit, MCP schema, and SKILL.md."""
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from src import bridge_helper, config, mcp_core, terminal_manager
+from src.terminal_vt import collapse_repeated_lines, truncate_head_tail
+
+
+class OutputHygieneTests(unittest.TestCase):
+    def test_collapse_repeated_lines_basic(self) -> None:
+        text = "start\nwarn: retry\nwarn: retry\nwarn: retry\nwarn: retry\nFAIL: test_foo\n"
+        out = collapse_repeated_lines(text)
+        self.assertEqual(
+            out,
+            "start\nwarn: retry\n[... repeated 3 more times ...]\nFAIL: test_foo\n",
+        )
+
+    def test_collapse_repeated_lines_preserves_pairs_and_blank_lines(self) -> None:
+        text = "a\na\n\n\n\nb\n"
+        self.assertEqual(collapse_repeated_lines(text), text)
+
+    def test_truncate_head_tail_short_untouched(self) -> None:
+        out, truncated = truncate_head_tail("hello\nworld\n", 100)
+        self.assertFalse(truncated)
+        self.assertEqual(out, "hello\nworld\n")
+
+    def test_truncate_head_tail_keeps_head_and_tail_with_logfile(self) -> None:
+        lines = [f"line-{i:04d}: " + ("x" * 40) for i in range(200)]
+        lines[-1] = "ERROR: final assertion failed in test_auth.py:42"
+        text = "\n".join(lines) + "\n"
+        log_path = "/tmp/gemini-shell-bridge-501/sessions/test.log"
+
+        out, truncated = truncate_head_tail(text, 1500, head_ratio=0.20, log_file=log_path)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(out), 1500)
+        self.assertIn("line-0000:", out)
+        self.assertIn("ERROR: final assertion failed in test_auth.py:42", out)
+        self.assertIn(log_path, out)
+        self.assertIn("read it instead of re-running", out)
+
+    def test_truncate_head_tail_tiny_limit(self) -> None:
+        text = "A" * 500 + "TAIL_MARKER"
+        out, truncated = truncate_head_tail(text, 64, log_file="/tmp/x.log")
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(out), 64)
+        self.assertTrue(out.endswith("TAIL_MARKER"))
+
+
+class WaitForExitAndMcpTests(unittest.TestCase):
+    def _make_stub_session(self) -> terminal_manager.TerminalSession:
+        sess = object.__new__(terminal_manager.TerminalSession)
+        sess.session_id = "ses_test"
+        sess.status = "running"
+        sess.exit_code = None
+        sess.signal_name = None
+        sess.started_at = time.monotonic()
+        sess.last_output_at = sess.started_at
+        sess.finished_at = None
+        sess.cond = threading.Condition(threading.Lock())
+        sess._ring = bytearray()
+        sess._ring_limit = 1024 * 1024
+        sess.ring_start_offset = 0
+        sess.total_bytes = 0
+        sess.delivered_cursor = 0
+        sess.log_path = Path("/tmp/test-session.log")
+        sess.log_capped = False
+        sess.emulator = None
+        sess.return_files = []
+        sess._stage_files_fn = None
+        sess._staged_done = False
+        sess._staged_files = []
+        sess._staged_images = []
+        sess._staged_errors = []
+        return sess
+
+    def test_wait_for_exit_ignores_incremental_output_and_wakes_on_exit(self) -> None:
+        sess = self._make_stub_session()
+
+        def _producer() -> None:
+            time.sleep(0.05)
+            with sess.cond:
+                chunk = b"progress 1\n"
+                sess._ring.extend(chunk)
+                sess.total_bytes += len(chunk)
+                sess.last_output_at = time.monotonic()
+                sess.cond.notify_all()
+            time.sleep(0.25)
+            with sess.cond:
+                chunk = b"DONE\n"
+                sess._ring.extend(chunk)
+                sess.total_bytes += len(chunk)
+                sess.status = "exited"
+                sess.exit_code = 0
+                sess.finished_at = time.monotonic()
+                sess.cond.notify_all()
+
+        t = threading.Thread(target=_producer, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        res = sess.wait_and_read(
+            yield_ms=5000,
+            cursor=0,
+            max_output_chars=20000,
+            coalesce_on_output=True,
+            wait_for_exit=True,
+        )
+        elapsed = time.monotonic() - t0
+        t.join(timeout=1.0)
+
+        self.assertEqual(res["status"], "exited")
+        self.assertEqual(res["exitCode"], 0)
+        self.assertIn("progress 1", res["output"])
+        self.assertIn("DONE", res["output"])
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertLess(elapsed, 2.0)
+
+    def test_non_interactive_default_env(self) -> None:
+        defaults = terminal_manager.NON_INTERACTIVE_DEFAULT_ENV
+        for key in (
+            "TERM",
+            "PAGER",
+            "GIT_PAGER",
+            "GH_PAGER",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_EDITOR",
+            "PIP_NO_INPUT",
+            "HOMEBREW_NO_AUTO_UPDATE",
+        ):
+            self.assertIn(key, defaults)
+
+    def test_calc_socket_timeout_and_wait_for_exit_forwarding(self) -> None:
+        self.assertEqual(mcp_core.calc_socket_timeout(55_000), 70.0)
+        self.assertEqual(mcp_core.calc_socket_timeout(999_999), 70.0)
+
+        captured: dict = {}
+
+        def _fake_call(payload: dict, timeout: float = 45.0) -> dict:
+            captured["payload"] = payload
+            captured["timeout"] = timeout
+            return {"ok": True, "sessionId": "ses_1", "status": "exited", "exitCode": 0, "output": ""}
+
+        mcp_core.execute_tool_call(
+            "m1",
+            {
+                "name": "shell.write",
+                "arguments": {"sessionId": "ses_1", "waitForExit": True},
+            },
+            call_fn=_fake_call,
+        )
+        self.assertTrue(captured["payload"]["waitForExit"])
+        self.assertEqual(captured["timeout"], 65.0)
+
+    def test_bridge_helper_rejects_non_bool_wait_for_exit(self) -> None:
+        mgr = mock.MagicMock()
+        mgr.get_session_meta.return_value = {}
+        res = bridge_helper.handle_request(
+            {
+                "id": "r1",
+                "bridgeProtocol": config.HELPER_PROTOCOL_VERSION,
+                "op": "write",
+                "sessionId": "ses_1",
+                "waitForExit": "yes",
+            },
+            manager=mgr,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("waitForExit must be boolean", res["error"])
+
+    def test_mcp_schema_and_skill_file(self) -> None:
+        tools = {t["name"]: t for t in config.get_tools()}
+        self.assertEqual(tools["shell.exec"]["inputSchema"]["properties"]["yieldMs"]["maximum"], 55000)
+        write_props = tools["shell.write"]["inputSchema"]["properties"]
+        self.assertEqual(write_props["yieldMs"]["maximum"], 55000)
+        self.assertEqual(write_props["waitForExit"]["type"], "boolean")
+
+        skill_path = config.REPO_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md"
+        self.assertTrue(skill_path.is_file())
+        content = skill_path.read_text(encoding="utf-8")
+        self.assertIn("name: gemini-shell-bridge", content)
+        self.assertIn("gsb-reattach", content)
+        self.assertIn("waitForExit=true", content)
+        self.assertLess(len(content.splitlines()), 150)
+
+
+if __name__ == "__main__":
+    unittest.main()

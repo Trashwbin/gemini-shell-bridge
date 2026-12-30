@@ -443,6 +443,111 @@ def render_clean_text(raw: bytes) -> str:
     return "\n".join(lines)
 
 
+def collapse_repeated_lines(text: str, *, min_repeats: int = 3) -> str:
+    """Collapse runs of identical consecutive non-empty lines into a single line plus a repeat marker."""
+    if not text or min_repeats < 2:
+        return text
+    has_trailing_nl = text.endswith("\n")
+    lines = text.splitlines()
+    if len(lines) < min_repeats:
+        return text
+
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        j = i + 1
+        if line:
+            while j < n and lines[j] == line:
+                j += 1
+        run_len = j - i
+        if line and run_len >= min_repeats:
+            out.append(line)
+            out.append(f"[... repeated {run_len - 1} more times ...]")
+        else:
+            out.extend(lines[i:j])
+        i = j
+
+    result = "\n".join(out)
+    if has_trailing_nl:
+        result += "\n"
+    return result
+
+
+def truncate_head_tail(
+    text: str,
+    max_chars: int,
+    *,
+    head_ratio: float = 0.20,
+    log_file: str | None = None,
+) -> tuple[str, bool]:
+    """Truncate text keeping head_ratio at the start and (1 - head_ratio) at the end, snapped to line boundaries.
+
+    Returns (truncated_text, was_truncated). Always guarantees len(truncated_text) <= max_chars.
+    """
+    if max_chars <= 0:
+        return ("", bool(text))
+    if len(text) <= max_chars:
+        return (text, False)
+
+    def _make_marker(omitted_chars: int, omitted_lines: int) -> str:
+        if log_file:
+            return (
+                f"\n[... truncated {omitted_chars} chars ({omitted_lines} lines); "
+                f"full output in {log_file} — read it instead of re-running ...]\n"
+            )
+        return f"\n[... truncated {omitted_chars} chars ({omitted_lines} lines) ...]\n"
+
+    est_marker = _make_marker(len(text), text.count("\n") + 1)
+    budget = max_chars - len(est_marker)
+    if budget < 40:
+        short_marker = "\n[... truncated ...]\n"
+        if max_chars <= len(short_marker) + 16:
+            return (text[-max_chars:], True)
+        tail_len = max_chars - len(short_marker)
+        return (short_marker + text[-tail_len:], True)
+
+    head_budget = max(0, int(budget * head_ratio))
+    tail_budget = max(0, budget - head_budget)
+
+    # Snap head end backward to a newline boundary within the last 25% of head_budget.
+    head_end = head_budget
+    if head_end > 0:
+        nl = text.rfind("\n", int(head_end * 0.75), head_end)
+        if nl > 0:
+            head_end = nl
+
+    # Snap tail start forward to a newline boundary within the first 25% of tail_budget.
+    tail_start = len(text) - tail_budget
+    if tail_budget > 0 and tail_start < len(text):
+        nl = text.find("\n", tail_start, min(len(text), tail_start + int(tail_budget * 0.25) + 1))
+        if nl != -1 and nl + 1 < len(text):
+            tail_start = nl + 1
+
+    if tail_start <= head_end:
+        return (text[:max_chars], True)
+
+    omitted_slice = text[head_end:tail_start]
+    omitted_chars = len(omitted_slice)
+    omitted_lines = omitted_slice.count("\n") + (1 if omitted_slice and not omitted_slice.endswith("\n") else 0)
+    marker = _make_marker(omitted_chars, omitted_lines)
+
+    head = text[:head_end]
+    tail = text[tail_start:]
+    combined = f"{head}{marker}{tail}"
+    if len(combined) > max_chars:
+        overflow = len(combined) - max_chars
+        if len(head) >= overflow:
+            head = head[:-overflow]
+        else:
+            rem = overflow - len(head)
+            head = ""
+            tail = tail[rem:]
+        combined = f"{head}{marker}{tail}"
+    return (combined[:max_chars], True)
+
+
 def find_safe_utf8_end(buf: bytes, max_bytes: int) -> int:
     """Return an end index <= max_bytes that does not split a UTF-8 sequence or CSI/OSC tail."""
     if len(buf) <= max_bytes:

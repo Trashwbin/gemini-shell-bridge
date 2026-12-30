@@ -27,7 +27,13 @@ from pathlib import Path
 from typing import Callable
 
 from src import audit_log, config
-from src.terminal_vt import TerminalEmulator, find_safe_utf8_end, render_clean_text
+from src.terminal_vt import (
+    TerminalEmulator,
+    collapse_repeated_lines,
+    find_safe_utf8_end,
+    render_clean_text,
+    truncate_head_tail,
+)
 
 DEFAULT_COLS = 120
 DEFAULT_ROWS = 36
@@ -37,10 +43,25 @@ MIN_ROWS, MAX_ROWS = 5, 200
 DEFAULT_EXEC_YIELD_MS = 10_000
 DEFAULT_WRITE_YIELD_MS = 300
 DEFAULT_POLL_YIELD_MS = 10_000
+DEFAULT_WAIT_FOR_EXIT_YIELD_MS = 50_000
 MIN_EXEC_YIELD_MS = 250
-MAX_YIELD_MS = 30_000
+MAX_YIELD_MS = 55_000
 MIN_TIMEOUT_MS = 1_000
 MAX_TIMEOUT_MS = 3_600_000
+
+NON_INTERACTIVE_DEFAULT_ENV: dict[str, str] = {
+    "TERM": "xterm-256color",
+    "PAGER": "cat",
+    "GIT_PAGER": "cat",
+    "GH_PAGER": "cat",
+    "MANPAGER": "cat",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_EDITOR": "false",
+    "PIP_NO_INPUT": "1",
+    "PIP_PROGRESS_BAR": "off",
+    "CARGO_TERM_PROGRESS_WHEN": "never",
+    "HOMEBREW_NO_AUTO_UPDATE": "1",
+}
 
 DEFAULT_MAX_OUTPUT_CHARS = 20_000
 MIN_MAX_OUTPUT_CHARS = 256
@@ -521,6 +542,7 @@ class TerminalSession:
         cursor: int | None,
         max_output_chars: int,
         coalesce_on_output: bool,
+        wait_for_exit: bool = False,
     ) -> dict:
         """Wait up to yield_ms for process exit or new output, then build response payload."""
         deadline = time.monotonic() + (yield_ms / 1000.0)
@@ -529,7 +551,15 @@ class TerminalSession:
             initial_total = self.total_bytes
 
             if self.status == "running" and yield_ms > 0:
-                if coalesce_on_output:
+                if wait_for_exit:
+                    # Event-driven sleep: block quietly until process exits or yield_ms elapses.
+                    # Background _reader_loop continuously drains the PTY into _ring and log_path.
+                    while self.status == "running":
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self.cond.wait(timeout=rem)
+                elif coalesce_on_output:
                     # Wait for either exit or new output; once output arrives, wait a short quiet window.
                     got_new = self.total_bytes > start_cursor
                     if not got_new:
@@ -607,34 +637,21 @@ class TerminalSession:
                 dropped_bytes = self.ring_start_offset - effective_start
                 effective_start = self.ring_start_offset
 
+            was_truncated = False
             if effective_start >= self.total_bytes:
-                raw_slice = b""
+                output_text = ""
                 delivered_end = self.total_bytes
             else:
                 rel_start = effective_start - self.ring_start_offset
                 raw_avail = bytes(self._ring[rel_start:])
-                # Bound raw slice by safe UTF-8 / escape boundary so nextCursor advances only to delivered data.
-                # Allow slight raw overhead over max_output_chars for ANSI codes, then tighten if rendered text exceeds limit.
-                max_raw = max_output_chars * 2
-                safe_len = find_safe_utf8_end(raw_avail, max_raw)
-                raw_slice = raw_avail[:safe_len]
-                rendered = render_clean_text(raw_slice)
-                while len(rendered) > max_output_chars and safe_len > 1:
-                    # Shrink proportionally along safe UTF-8/escape boundary.
-                    ratio = max_output_chars / max(len(rendered), 1)
-                    target = max(1, int(safe_len * ratio * 0.9))
-                    if target >= safe_len:
-                        target = safe_len - 1
-                    safe_len = find_safe_utf8_end(raw_avail, target)
-                    raw_slice = raw_avail[:safe_len]
-                    rendered = render_clean_text(raw_slice)
-                delivered_end = effective_start + len(raw_slice)
-                if len(rendered) > max_output_chars:
-                    rendered = rendered[:max_output_chars]
-
-            output_text = render_clean_text(raw_slice) if raw_slice else ""
-            if len(output_text) > max_output_chars:
-                output_text = output_text[:max_output_chars]
+                cleaned = collapse_repeated_lines(render_clean_text(raw_avail))
+                output_text, was_truncated = truncate_head_tail(
+                    cleaned,
+                    max_output_chars,
+                    head_ratio=0.20,
+                    log_file=str(self.log_path),
+                )
+                delivered_end = self.total_bytes
 
             res["output"] = output_text
             res["nextCursor"] = delivered_end
@@ -643,9 +660,8 @@ class TerminalSession:
                 res["droppedBytes"] = dropped_bytes
                 res["truncated"] = True
                 res["logFile"] = str(self.log_path)
-            elif delivered_end < self.total_bytes:
+            elif was_truncated:
                 res["truncated"] = True
-                res["hasMore"] = True
                 res["logFile"] = str(self.log_path)
             if self.log_capped:
                 res["logCapped"] = True
@@ -990,10 +1006,8 @@ class TerminalManager:
                 log_path, log_fd = self._open_session_log(session_id)
                 try:
                     launch_env = dict(env)
-                    launch_env.setdefault("TERM", "xterm-256color")
-                    launch_env.setdefault("PAGER", "cat")
-                    launch_env.setdefault("GIT_PAGER", "cat")
-                    launch_env.setdefault("MANPAGER", "cat")
+                    for env_key, env_val in NON_INTERACTIVE_DEFAULT_ENV.items():
+                        launch_env.setdefault(env_key, env_val)
 
                     # Use posix_spawn via Popen(pass_fds=(slave_fd,)) with no preexec_fn (safe in multithreaded helper).
                     proc = subprocess.Popen(
@@ -1104,6 +1118,7 @@ class TerminalManager:
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         signal_action: str | None = None,
         resize: dict | None = None,
+        wait_for_exit: bool = False,
     ) -> dict:
         with self._lock:
             self._evict_expired_sessions_locked()
@@ -1131,11 +1146,14 @@ class TerminalManager:
             if signal_action is not None:
                 sess.send_signal(signal_action)
 
+            effective_wait_for_exit = bool(wait_for_exit) and not has_chars and signal_action is None and resize is None
             if yield_ms is None:
                 if signal_action in ("terminate", "kill"):
                     effective_yield_ms = 500
                 elif has_chars or signal_action == "interrupt" or resize is not None:
                     effective_yield_ms = DEFAULT_WRITE_YIELD_MS
+                elif effective_wait_for_exit:
+                    effective_yield_ms = DEFAULT_WAIT_FOR_EXIT_YIELD_MS
                 else:
                     effective_yield_ms = DEFAULT_POLL_YIELD_MS
             else:
@@ -1146,6 +1164,7 @@ class TerminalManager:
                 cursor=cursor,
                 max_output_chars=max_output_chars,
                 coalesce_on_output=True,
+                wait_for_exit=effective_wait_for_exit,
             )
         except (ValueError, RuntimeError) as exc:
             return {"ok": False, "error": str(exc)}
