@@ -44,17 +44,20 @@ def backup_store(
     dest.mkdir(parents=True, exist_ok=True)
     backed_up_online = False
     if store.exists():
+        src_con: sqlite3.Connection | None = None
+        dst_con: sqlite3.Connection | None = None
         try:
             src_con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5.0)
             dst_con = sqlite3.connect(str(dest / store.name), timeout=5.0)
-            try:
-                src_con.backup(dst_con)
-                backed_up_online = True
-            finally:
-                dst_con.close()
-                src_con.close()
+            src_con.backup(dst_con)
+            backed_up_online = True
         except sqlite3.Error:
             backed_up_online = False
+        finally:
+            if dst_con is not None:
+                dst_con.close()
+            if src_con is not None:
+                src_con.close()
     if not backed_up_online:
         for suffix in ("", "-wal", "-shm"):
             src = Path(str(store) + suffix)

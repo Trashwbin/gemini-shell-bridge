@@ -728,9 +728,9 @@ def cmd_install(
     bootout_agent(config.HELPER_LABEL)
 
     reason = "forced --rebuild" if rebuild else app_update_reason()
-    if reason is not None and keep_approver and reason != "missing" and agent_running(config.APPROVER_LABEL):
+    if reason is not None and keep_approver and reason != "missing":
         print(
-            f"app      : update deferred while {config.APPROVER_LABEL} is running under --keep-approver ({reason}); "
+            f"app      : update deferred under --keep-approver ({reason}); "
             "run 'gsb install' from a terminal to upgrade safely"
         )
         reason = None

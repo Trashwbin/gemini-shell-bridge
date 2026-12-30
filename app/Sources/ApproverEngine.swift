@@ -407,17 +407,18 @@ final class ApproverEngine {
     // Never keep a `.defaultTap` or AX observers alive after the app bundle was replaced/deleted on disk:
     // stale TCC identity causes WindowServer to reject re-emitted events ("Sender is prohibited").
     if !sendInterceptor.isExecutableIdentityValid() {
-      if !executableInvalidLogged {
-        executableInvalidLogged = true
+      stateLock.lock()
+      let shouldLogInvalid = !executableInvalidLogged
+      executableInvalidLogged = true
+      let pids = Set(observers.keys).union(observerRetryState.keys).union(observerBrokenPids)
+      stateLock.unlock()
+      if shouldLogInvalid {
         fputs(
           "[\(ts())] [safety] executable replaced or removed on disk; disabled CGEventTap and detached AX observers (restart GeminiShellBridge to apply update)\n",
           stderr
         )
       }
       sendInterceptor.disablePermanently(reason: "executable_replaced")
-      stateLock.lock()
-      let pids = Array(observers.keys)
-      stateLock.unlock()
       for pid in pids {
         detachObserver(for: pid)
       }
@@ -448,10 +449,13 @@ final class ApproverEngine {
       }
     }
 
+    stateLock.lock()
+    let isExecInvalid = executableInvalidLogged
+    stateLock.unlock()
     let snap = preregisterStore.snapshot()
     if ((snap.enabled && snap.mode.usesSendInterceptor) || modelGuardEnabled),
        !sendInterceptor.isRunning,
-       !executableInvalidLogged {
+       !isExecInvalid {
       let now = Date()
       if now.timeIntervalSince(lastTapRetry) >= 5.0 {
         lastTapRetry = now
@@ -617,10 +621,12 @@ final class ApproverEngine {
     let liveList = findGeminiPIDs()
     let livePids = Set(liveList)
     stateLock.lock()
-    let existingPids = Array(observers.keys)
+    let trackedPids = Set(observers.keys)
+      .union(observerRetryState.keys)
+      .union(observerBrokenPids)
     stateLock.unlock()
 
-    for pid in existingPids where !livePids.contains(pid) {
+    for pid in trackedPids where !livePids.contains(pid) {
       detachObserver(for: pid)
     }
     for pid in liveList {
@@ -632,6 +638,31 @@ final class ApproverEngine {
       }
     }
     return liveList
+  }
+
+  private func recordObserverAttachFailure(pid: pid_t, errCode: Int32, stage: String, now: Date) {
+    // Do not poison observerBrokenPids or trip the circuit breaker if the target process already exited.
+    if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+      detachObserver(for: pid)
+      return
+    }
+    stateLock.lock()
+    let prev = observerRetryState[pid]
+    let failures = (prev?.failures ?? 0) + 1
+    let backoff = min(30.0, 2.0 * pow(2.0, Double(min(failures - 1, 4))))
+    observerRetryState[pid] = (failures: failures, nextRetryAt: now.addingTimeInterval(backoff), lastError: errCode)
+    let shouldLog = (failures == 1) || (prev?.lastError != errCode) || (failures % 5 == 0)
+    let shouldTripBreaker = (errCode == AXError.apiDisabled.rawValue) || (failures >= 3)
+    if shouldTripBreaker {
+      observerBrokenPids.insert(pid)
+    }
+    stateLock.unlock()
+    if shouldLog {
+      fputs("[\(ts())] [observer] \(stage) failed for pid=\(pid) err=\(errCode) failures=\(failures) nextRetry=\(Int(backoff))s\n", stderr)
+    }
+    if shouldTripBreaker {
+      sendInterceptor.setCircuitBroken(true, reason: "ax_observer_\(stage)_failed_pid_\(pid)_err_\(errCode)")
+    }
   }
 
   private func attachObserver(for pid: pid_t) {
@@ -650,7 +681,7 @@ final class ApproverEngine {
     var observer: AXObserver?
     let err = AXObserverCreate(pid, axObserverCallback, &observer)
     guard err == .success, let obs = observer else {
-      fputs("[\(ts())] [observer] attach failed pid=\(pid) err=\(err.rawValue)\n", stderr)
+      recordObserverAttachFailure(pid: pid, errCode: err.rawValue, stage: "create", now: now)
       return
     }
     let axApp = AXUIElementCreateApplication(pid)
@@ -674,23 +705,7 @@ final class ApproverEngine {
       }
     }
     guard addedCount > 0 else {
-      stateLock.lock()
-      let prev = observerRetryState[pid]
-      let failures = (prev?.failures ?? 0) + 1
-      let backoff = min(30.0, 2.0 * pow(2.0, Double(min(failures - 1, 4))))
-      observerRetryState[pid] = (failures: failures, nextRetryAt: now.addingTimeInterval(backoff), lastError: lastAddErr)
-      let shouldLog = (failures == 1) || (prev?.lastError != lastAddErr) || (failures % 5 == 0)
-      let shouldTripBreaker = (lastAddErr == AXError.apiDisabled.rawValue) || (failures >= 3)
-      if shouldTripBreaker {
-        observerBrokenPids.insert(pid)
-      }
-      stateLock.unlock()
-      if shouldLog {
-        fputs("[\(ts())] [observer] addNotification failed for pid=\(pid) err=\(lastAddErr) failures=\(failures) nextRetry=\(Int(backoff))s\n", stderr)
-      }
-      if shouldTripBreaker {
-        sendInterceptor.setCircuitBroken(true, reason: "ax_observer_failed_pid_\(pid)_err_\(lastAddErr)")
-      }
+      recordObserverAttachFailure(pid: pid, errCode: lastAddErr, stage: "addNotification", now: now)
       return
     }
 
@@ -709,12 +724,13 @@ final class ApproverEngine {
     observerRetryState.removeValue(forKey: pid)
     let wasBroken = observerBrokenPids.remove(pid) != nil
     let stillHasBroken = !observerBrokenPids.isEmpty
+    let isExecInvalid = executableInvalidLogged
     let total = observers.count
     stateLock.unlock()
 
     CFRunLoopWakeUp(CFRunLoopGetMain())
     fputs("[\(ts())] [observer] attached pid=\(pid) notifs=\(addedCount) total=\(total)\n", stderr)
-    if wasBroken && !stillHasBroken && AXIsProcessTrusted() {
+    if wasBroken && !stillHasBroken && !isExecInvalid && AXIsProcessTrusted() {
       sendInterceptor.setCircuitBroken(false, reason: "ax_observer_recovered")
     }
   }
@@ -727,6 +743,7 @@ final class ApproverEngine {
     let wasBroken = observerBrokenPids.remove(pid) != nil
     let stillHasBroken = !observerBrokenPids.isEmpty
     let isStopped = stopped
+    let isExecInvalid = executableInvalidLogged
     let obs = observers.removeValue(forKey: pid)
     let remaining = observers.count
     stateLock.unlock()
@@ -739,7 +756,7 @@ final class ApproverEngine {
       CFRunLoopWakeUp(CFRunLoopGetMain())
       fputs("[\(ts())] [observer] detached pid=\(pid) total=\(remaining)\n", stderr)
     }
-    if wasBroken && !stillHasBroken && !isStopped && !executableInvalidLogged && AXIsProcessTrusted() {
+    if wasBroken && !stillHasBroken && !isStopped && !isExecInvalid && AXIsProcessTrusted() {
       sendInterceptor.setCircuitBroken(false, reason: "ax_observer_pid_detached")
     }
   }
