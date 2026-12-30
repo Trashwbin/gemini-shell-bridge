@@ -313,8 +313,13 @@ final class CompactionReattachManager {
       "chat-input-mode-ask",
       "chat-input-mode-assign",
     ]
+    let nonAttachmentTerms = [
+      "folder", "文件夹", "workspace", "工作区",
+      "model", "模型", "mode", "connector", "mcp", "skill",
+      "gemini shell bridge", "keenable",
+    ]
     let attachKeywords = [
-      "remove", "移除", "删除附件", "delete attachment",
+      "remove attachment", "delete attachment", "移除附件", "删除附件",
       "attachment", "附件", "thumbnail", "preview", "预览",
       "uploaded", "已上传",
     ]
@@ -324,23 +329,29 @@ final class CompactionReattachManager {
       if ignoredIds.contains(id) { return true }
       if role == (kAXTextAreaRole as String) { return true }
       let lowerId = id.lowercased()
-      if lowerId.contains("attachment") || lowerId.contains("thumbnail") || lowerId.contains("preview") || lowerId.contains("chip") {
+      let combined = "\(AXSupport.axLabel(el)) \(AXSupport.axDesc(el)) \(AXSupport.axHelp(el))".lowercased()
+      if nonAttachmentTerms.contains(where: { lowerId.contains($0) || combined.contains($0) }) {
+        return true
+      }
+      if lowerId.contains("attachment") || lowerId.contains("thumbnail") || lowerId.contains("preview") {
+        fputs("[\(ts())] [reattach] attachment detected via id=[\(id)] role=\(role) label=[\(AXSupport.axLabel(el))]\n", stderr)
         foundAttachment = true
         return false
       }
       if role == (kAXImageRole as String) {
-        // Ignore tiny 16-24pt toolbar/button icons; attachment previews are larger thumbnails.
-        if let frame = AXSupport.axFrame(el), frame.width >= 32, frame.height >= 32 {
+        // Ignore toolbar/button/folder icons; attachment previews are larger thumbnails.
+        if let frame = AXSupport.axFrame(el), frame.width >= 40, frame.height >= 40 {
+          fputs("[\(ts())] [reattach] attachment detected via image id=[\(id)] frame=\(Int(frame.width))x\(Int(frame.height))\n", stderr)
           foundAttachment = true
           return false
         }
       }
       if role == (kAXButtonRole as String) {
-        let combined = "\(AXSupport.axLabel(el)) \(AXSupport.axDesc(el)) \(AXSupport.axHelp(el))".lowercased()
         if attachKeywords.contains(where: { combined.contains($0) }) {
           // Exclude the "Add files / 添加文件" button itself.
           let isAddButton = combined.contains("add ") || combined.contains("添加") || combined.contains("upload") || combined.contains("上传文件")
           if !isAddButton {
+            fputs("[\(ts())] [reattach] attachment detected via btn id=[\(id)] text=[\(combined)]\n", stderr)
             foundAttachment = true
             return false
           }
