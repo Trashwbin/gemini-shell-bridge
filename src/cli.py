@@ -1293,6 +1293,7 @@ def cmd_status(*, as_json: bool = False) -> int:
             },
             "preregister": {
                 "enabled": bool(prereg.get("enabled", True)),
+                "mode": prereg.get("mode", "smart"),
                 "mcps": prereg.get("mcps") or [],
             },
             "cli_link": cli_link,
@@ -2053,11 +2054,15 @@ def _clean_mcp_name(raw: str) -> str:
     return text
 
 
+PREREGISTER_MODES = ("smart", "always")
+
+
 def load_preregister_config(path: Path | None = None, *, strict: bool = False) -> dict:
     target = path or config.MCP_PREREGISTER_FILE
     default = {
         "version": 1,
         "enabled": True,
+        "mode": "smart",
         "mcps": [{"name": config.SERVER_NAME, "enabled": True}],
         "discovered_remote_mcps": [],
     }
@@ -2077,6 +2082,8 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
     for key in ("version", "enabled", "mcps", "discovered_remote_mcps"):
         if key in data:
             merged[key] = data[key]
+    raw_mode = str(data.get("mode") or "").strip().lower()
+    merged["mode"] = raw_mode if raw_mode in PREREGISTER_MODES else "smart"
     if not isinstance(merged.get("mcps"), list):
         merged["mcps"] = default["mcps"]
     else:
@@ -2109,6 +2116,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")
+        print(f"mode          : {cfg.get('mode', 'smart')}")
         print(f"config file   : {config.MCP_PREREGISTER_FILE}")
         mcps = cfg.get("mcps") or []
         if not mcps:
@@ -2118,6 +2126,22 @@ def cmd_preregister(args: argparse.Namespace) -> int:
             for item in mcps:
                 mark = "ON " if item.get("enabled", True) else "OFF"
                 print(f"  [{mark}] @{item.get('name', '')}")
+        return 0
+
+    if action == "mode":
+        if not name_arg:
+            print(f"preregister   : mode={cfg.get('mode', 'smart')}")
+            return 0
+        desired = name_arg.strip().lower()
+        if desired not in PREREGISTER_MODES:
+            print(
+                f"error: unknown mode {name_arg!r}; choose one of: {', '.join(PREREGISTER_MODES)}",
+                file=sys.stderr,
+            )
+            return 2
+        cfg["mode"] = desired
+        save_preregister_config(cfg)
+        print(f"preregister   : mode={desired}")
         return 0
 
     if action == "add":
@@ -2581,11 +2605,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument(
         "prereg_action",
         nargs="?",
-        choices=["status", "add", "remove", "toggle"],
+        choices=["status", "add", "remove", "toggle", "mode"],
         default="status",
-        help="Action: status, add <name>, remove <name>, or toggle [name].",
+        help="Action: status, add <name>, remove <name>, toggle [name], or mode [smart|always].",
     )
-    p_pre.add_argument("target", nargs="*", help="Target MCP name.")
+    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode (smart|always).")
 
     p_agent = sub.add_parser(
         "agent",

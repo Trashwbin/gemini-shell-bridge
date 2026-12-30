@@ -2,6 +2,13 @@ import Foundation
 
 // MARK: - MCP Pre-Registration Config Store
 
+enum McpPreregisterMode: String, Codable, Equatable {
+  /// Prefill @MCP only in new Task Mode chats; long conversations self-heal via compaction re-attach.
+  case smart = "smart"
+  /// Prefill @MCP in every empty composer (both new chats and existing conversations).
+  case always = "always"
+}
+
 struct McpPreregisterEntry: Codable, Equatable {
   var name: String
   var enabled: Bool
@@ -15,12 +22,14 @@ struct McpPreregisterEntry: Codable, Equatable {
 struct McpPreregisterConfig: Codable {
   var version: Int
   var enabled: Bool
+  var mode: McpPreregisterMode
   var mcps: [McpPreregisterEntry]
   var discoveredRemoteMcps: [String]
 
   enum CodingKeys: String, CodingKey {
     case version
     case enabled
+    case mode
     case mcps
     case discoveredRemoteMcps = "discovered_remote_mcps"
   }
@@ -28,11 +37,13 @@ struct McpPreregisterConfig: Codable {
   init(
     version: Int = 1,
     enabled: Bool = true,
+    mode: McpPreregisterMode = .smart,
     mcps: [McpPreregisterEntry] = [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)],
     discoveredRemoteMcps: [String] = []
   ) {
     self.version = version
     self.enabled = enabled
+    self.mode = mode
     self.mcps = mcps
     self.discoveredRemoteMcps = discoveredRemoteMcps
   }
@@ -41,6 +52,8 @@ struct McpPreregisterConfig: Codable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
     enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    let rawMode = try c.decodeIfPresent(String.self, forKey: .mode)
+    mode = rawMode.flatMap(McpPreregisterMode.init(rawValue:)) ?? .smart
     let rawMcps = try c.decodeIfPresent([McpPreregisterEntry].self, forKey: .mcps)
       ?? [McpPreregisterEntry(name: "Gemini Shell Bridge", enabled: true)]
     var seen = Set<String>()
@@ -178,6 +191,19 @@ final class McpPreregisterStore {
     lock.lock()
     reloadIfChangedLocked()
     config.enabled = enabled
+    saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
+  }
+
+  var mode: McpPreregisterMode {
+    snapshot().mode
+  }
+
+  func setMode(_ mode: McpPreregisterMode) {
+    lock.lock()
+    reloadIfChangedLocked()
+    config.mode = mode
     saveToDiskLocked()
     lock.unlock()
     notifyConfigChanged()

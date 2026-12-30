@@ -158,6 +158,11 @@
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "自动预注册";
 "prereg.prefill_tooltip" = "仅在新建「任务模式」会话的空输入框中预填 @MCP（光标位于最前）；长会话压缩后由技能触发自动重挂";
+"prereg.mode_label" = "预填模式";
+"prereg.mode.smart" = "智能模式";
+"prereg.mode.always" = "每轮预填";
+"prereg.mode.smart_desc" = "仅在新建「任务模式」会话预填 @MCP，长会话压缩后自动重挂（默认）";
+"prereg.mode.always_desc" = "每次空输入框（含已有会话）均预填 @MCP，适合每轮都需显式挂载的场景";
 "prereg.list_title" = "Gemini 自定义 MCP";
 "prereg.scan_remote" = "扫描远端";
 "prereg.scanning" = "扫描中…";

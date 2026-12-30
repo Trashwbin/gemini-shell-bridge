@@ -156,6 +156,8 @@ final class McpPreregisterTabView: NSView {
   private let onRequestBringToFront: () -> Void
 
   private var enabledSwitch: NSSwitch!
+  private var modeSegment: NSSegmentedControl!
+  private var modeDescLabel: NSTextField!
   private var scanRemoteButton: NSButton!
   private var listStack: NSStackView!
   private var customNameField: NSTextField!
@@ -186,7 +188,7 @@ final class McpPreregisterTabView: NSView {
   }
 
   private func buildUI() {
-    // Top card: enable switch
+    // Top card: enable switch + prefill mode selector
     let enableLabel = NSTextField(labelWithString: L10n.t("prereg.auto_enable"))
     enableLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
@@ -200,13 +202,54 @@ final class McpPreregisterTabView: NSView {
     topSpacer.translatesAutoresizingMaskIntoConstraints = false
     topSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
     topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    let topRow = NSStackView(views: [enableLabel, topSpacer, enabledSwitch])
-    topRow.orientation = .horizontal
-    topRow.alignment = .centerY
-    topRow.spacing = 8
-    topRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
-    topRow.translatesAutoresizingMaskIntoConstraints = false
-    let topCard = makeGlassCard(content: topRow)
+    let enableRow = NSStackView(views: [enableLabel, topSpacer, enabledSwitch])
+    enableRow.orientation = .horizontal
+    enableRow.alignment = .centerY
+    enableRow.spacing = 8
+    enableRow.translatesAutoresizingMaskIntoConstraints = false
+
+    let modeLabel = NSTextField(labelWithString: L10n.t("prereg.mode_label"))
+    modeLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    modeSegment = NSSegmentedControl(
+      labels: [L10n.t("prereg.mode.smart"), L10n.t("prereg.mode.always")],
+      trackingMode: .selectOne,
+      target: self,
+      action: #selector(modeSegmentChanged(_:))
+    )
+    modeSegment.controlSize = .small
+    modeSegment.selectedSegment = 0
+
+    let modeSpacer = NSView()
+    modeSpacer.translatesAutoresizingMaskIntoConstraints = false
+    modeSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    modeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let modeRow = NSStackView(views: [modeLabel, modeSpacer, modeSegment])
+    modeRow.orientation = .horizontal
+    modeRow.alignment = .centerY
+    modeRow.spacing = 8
+    modeRow.translatesAutoresizingMaskIntoConstraints = false
+
+    modeDescLabel = NSTextField(wrappingLabelWithString: L10n.t("prereg.mode.smart_desc"))
+    modeDescLabel.font = NSFont.systemFont(ofSize: 11)
+    modeDescLabel.textColor = .secondaryLabelColor
+    modeDescLabel.maximumNumberOfLines = 2
+    modeDescLabel.lineBreakMode = .byWordWrapping
+    modeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    modeDescLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    let modeSep = makeSeparator()
+    let topStack = NSStackView(views: [enableRow, modeSep, modeRow, modeDescLabel])
+    topStack.orientation = .vertical
+    topStack.alignment = .leading
+    topStack.spacing = 8
+    topStack.setCustomSpacing(4, after: modeRow)
+    topStack.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
+    topStack.translatesAutoresizingMaskIntoConstraints = false
+    for v in topStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: topStack.widthAnchor).isActive = true
+    }
+    let topCard = makeGlassCard(content: topStack)
 
     // Middle glass card: section header + single scan button + transparent scroll list
     let listTitle = NSTextField(labelWithString: L10n.t("prereg.list_title"))
@@ -353,6 +396,12 @@ final class McpPreregisterTabView: NSView {
   func reloadUI() {
     let snap = store.snapshot()
     enabledSwitch.state = snap.enabled ? .on : .off
+    modeSegment.selectedSegment = (snap.mode == .always) ? 1 : 0
+    modeSegment.isEnabled = snap.enabled
+    modeDescLabel.stringValue = (snap.mode == .always)
+      ? L10n.t("prereg.mode.always_desc")
+      : L10n.t("prereg.mode.smart_desc")
+    modeDescLabel.textColor = snap.enabled ? .secondaryLabelColor : .tertiaryLabelColor
 
     scanRemoteButton.isEnabled = !isScanningRemote
     scanRemoteButton.title = isScanningRemote ? L10n.t("prereg.scanning") : L10n.t("prereg.scan_remote")
@@ -475,6 +524,13 @@ final class McpPreregisterTabView: NSView {
 
   @objc private func toggleGlobalEnabled() {
     store.setEnabled(enabledSwitch.state == .on)
+    onChange()
+    reloadUI()
+  }
+
+  @objc private func modeSegmentChanged(_ sender: NSSegmentedControl) {
+    let mode: McpPreregisterMode = (sender.selectedSegment == 1) ? .always : .smart
+    store.setMode(mode)
     onChange()
     reloadUI()
   }

@@ -158,6 +158,11 @@
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "Auto Pre-register";
 "prereg.prefill_tooltip" = "Prefills @MCP in empty new Task Mode chats (caret at start); compaction self-heal re-attaches automatically when needed";
+"prereg.mode_label" = "Prefill Mode";
+"prereg.mode.smart" = "Smart";
+"prereg.mode.always" = "Every Turn";
+"prereg.mode.smart_desc" = "Prefill new Task Mode chats only; auto re-attach after compaction (default)";
+"prereg.mode.always_desc" = "Prefill @MCP in every empty composer, including existing chats";
 "prereg.list_title" = "Gemini Custom MCPs";
 "prereg.scan_remote" = "Scan Remote";
 "prereg.scanning" = "Scanning…";

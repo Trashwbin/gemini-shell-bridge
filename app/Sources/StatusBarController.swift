@@ -2048,6 +2048,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func preregisterChangedFromPanel() {
+    engine?.refreshPrefillState()
     refreshUI()
     if preregisterStore.isEnabled {
       engine?.scanAllNow()

@@ -831,16 +831,46 @@ final class ApproverEngine {
     guard !targetSuffix.isEmpty else { return }
     let trimmedTarget = targetSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
 
-    // Active Prefill applies ONLY to New Chat in Task Mode (existing chats stay 100% clean;
-    // long conversations self-heal after compaction via `gsb-reattach`).
-    guard isNewTaskComposerDescription(desc) else { return }
     let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     if case .connectors = activeView { return }
-    if case .conversation = activeView { return }
-    guard isTaskModeSelected(window: window, composer: composer) else { return }
+
+    let viewKey: String
+    switch snap.mode {
+    case .smart:
+      // Smart mode: prefill ONLY in New Chat (Task Mode); existing chats stay clean and
+      // long conversations self-heal after compaction via `gsb-reattach`.
+      guard isNewTaskComposerDescription(desc) else { return }
+      if case .conversation = activeView { return }
+      guard isTaskModeSelected(window: window, composer: composer) else { return }
+      viewKey = "new_chat"
+
+    case .always:
+      // Every-turn mode: prefill every empty composer (both new Task Mode chats and existing chats),
+      // while skipping Ask mode on new chats and never injecting into GSB subagent conversations.
+      guard isComposerDescription(desc) else { return }
+      switch activeView {
+      case .connectors:
+        return
+      case .newChat:
+        guard isTaskModeSelected(window: window, composer: composer) else { return }
+        viewKey = "new_chat"
+      case .conversation(let cid):
+        if AgentDispatcher.trackedActiveSubagentConvIds().contains(cid) {
+          return
+        }
+        viewKey = cid
+      case .unknown:
+        if isNewTaskComposerDescription(desc) {
+          guard isTaskModeSelected(window: window, composer: composer) else { return }
+          viewKey = "new_chat"
+        } else {
+          let title = attr(window, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+          viewKey = title.isEmpty ? "win_\(winIdx)" : "title:\(title)"
+        }
+      }
+    }
 
     let winKey = "\(pid)|\(winIdx)"
-    let viewKey = "new_chat"
 
     let currentVal = attr(composer, kAXValueAttribute)
     let trimmedVal = currentVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -892,7 +922,7 @@ final class ApproverEngine {
       let countNow = prefillCount
       stateLock.unlock()
       fputs(
-        "[\(ts())] [prefill #\(countNow)] pid=\(pid) win=\(winIdx) view=\(viewKey) caret=0 text=[\(targetSuffix)]\n",
+        "[\(ts())] [prefill #\(countNow)] pid=\(pid) win=\(winIdx) mode=\(snap.mode.rawValue) view=\(viewKey) caret=0 text=[\(targetSuffix)]\n",
         stderr
       )
     }

@@ -24,8 +24,8 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 # Default config
                 default = cli.load_preregister_config()
                 self.assertTrue(default["enabled"])
+                self.assertEqual(default["mode"], "smart")
                 self.assertEqual(default["mcps"], [{"name": config.SERVER_NAME, "enabled": True}])
-                self.assertNotIn("mode", default)
                 self.assertNotIn("conversations", default)
 
                 # Add a second MCP (strips leading '@')
@@ -35,13 +35,22 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 self.assertEqual(names, ["Gemini Shell Bridge", "Keenable Web Search"])
                 self.assertTrue(saved["mcps"][1]["enabled"])
 
+                # Mode command: view, switch to always, switch back to smart, reject invalid
+                self.assertEqual(cli.main(["preregister", "mode"]), 0)
+                self.assertEqual(cli.main(["preregister", "mode", "always"]), 0)
+                self.assertEqual(cli.load_preregister_config()["mode"], "always")
+                self.assertEqual(cli.main(["preregister", "mode", "smart"]), 0)
+                self.assertEqual(cli.load_preregister_config()["mode"], "smart")
+                self.assertEqual(cli.main(["preregister", "mode", "invalid_mode"]), 2)
+                self.assertEqual(cli.load_preregister_config()["mode"], "smart")
+
                 # Toggle specific MCP & global enabled
                 self.assertEqual(cli.main(["preregister", "toggle", "Keenable", "Web", "Search"]), 0)
                 self.assertFalse(cli.load_preregister_config()["mcps"][1]["enabled"])
                 self.assertEqual(cli.main(["preregister", "toggle"]), 0)
                 self.assertFalse(cli.load_preregister_config()["enabled"])
 
-                # Legacy keys on disk (mode/conversations/fingerprints/epoch) are ignored cleanly
+                # Legacy keys on disk (unknown mode/conversations/fingerprints/epoch) fall back cleanly
                 cfg_path.write_text(
                     json.dumps({
                         "version": 1,
@@ -55,7 +64,7 @@ class TestMcpPreregisterCli(unittest.TestCase):
                 )
                 migrated = cli.load_preregister_config()
                 self.assertEqual(migrated["mcps"], [{"name": "Gemini Shell Bridge", "enabled": True}])
-                self.assertNotIn("mode", migrated)
+                self.assertEqual(migrated["mode"], "smart")
                 self.assertNotIn("conversations", migrated)
 
                 # Remove MCP
