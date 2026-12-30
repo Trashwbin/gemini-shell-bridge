@@ -216,29 +216,89 @@ enum AgentDispatcher {
 
   // MARK: - Zero-Popup Model Selector (AXMenuBar "Next Model" Cycling)
 
-  private static func findModelSelectorButton(in window: AXUIElement) -> AXUIElement? {
-    if let byId = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: {
-      AXSupport.axId($0) == "tab_stop_model_selector"
-    }) {
-      return byId
+  /// Climb up to 3 ancestor containers from `composer` (stopping before window/split/scroll roots)
+  /// to isolate the compact composer bar (~15-30 nodes) without touching chat history.
+  static func composerContainer(for composer: AXUIElement) -> AXUIElement? {
+    var container: AXUIElement? = parentOf(composer)
+    for _ in 0..<2 {
+      guard let cur = container, let up = parentOf(cur) else { break }
+      let role = AXSupport.axRole(up)
+      if role == "AXWindow" || role == "AXSplitGroup" || role == "AXScrollArea" {
+        break
+      }
+      container = up
+    }
+    return container
+  }
+
+  static func isModelSelectorElement(_ el: AXUIElement) -> Bool {
+    let (role, id) = AXSupport.axRoleAndId(el)
+    return isModelSelectorElement(el, role: role, id: id)
+  }
+
+  static func isModelSelectorElement(_ el: AXUIElement, role: String, id: String) -> Bool {
+    if id == "tab_stop_model_selector" {
+      return true
+    }
+    guard role == (kAXButtonRole as String)
+      || role == (kAXPopUpButtonRole as String)
+      || role == (kAXMenuButtonRole as String) else {
+      return false
     }
     let lex = GeminiLexicon.shared.current
+    let desc = AXSupport.axDesc(el)
+    if GeminiLexicon.containsAny(desc, terms: lex.modelSelectorDescTerms) {
+      return true
+    }
+    let help = attr(el, kAXHelpAttribute)
+    if GeminiLexicon.containsAny(help, terms: lex.nextModelTooltipTerms) {
+      return true
+    }
+    return false
+  }
+
+  static func findModelSelectorButton(near composer: AXUIElement) -> AXUIElement? {
+    guard let container = composerContainer(for: composer) else { return nil }
+    return findModelSelectorButtonReverse(in: container, maxNodes: 60)
+  }
+
+  private static func findModelSelectorButtonReverse(in root: AXUIElement, maxNodes: Int = 180) -> AXUIElement? {
+    var visited = 0
+    func dfs(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+      if visited >= maxNodes || depth > 28 { return nil }
+      visited += 1
+      let (role, id) = AXSupport.axRoleAndId(el)
+      if depth > 0 {
+        if role == "AXOutline"
+          || role == "AXMenuBar"
+          || role == "AXToolbar"
+          || role == "AXScrollBar"
+          || role == "AXSplitter"
+          || id.hasPrefix("sidebar.") {
+          return nil
+        }
+        if isModelSelectorElement(el, role: role, id: id) {
+          return el
+        }
+        if role == "AXStaticText" || role == "AXImage" || role == "AXButton" || role == "AXTextField" || role == "AXCheckBox" {
+          return nil
+        }
+      }
+      for child in AXSupport.axChildren(el).reversed() {
+        if visited >= maxNodes { return nil }
+        if let hit = dfs(child, depth + 1) { return hit }
+      }
+      return nil
+    }
+    return dfs(root, 0)
+  }
+
+  private static func findModelSelectorButton(in window: AXUIElement) -> AXUIElement? {
+    if let hit = findModelSelectorButtonReverse(in: window, maxNodes: 180) {
+      return hit
+    }
     return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
-      let role = AXSupport.axRole(el)
-      guard role == (kAXButtonRole as String)
-        || role == (kAXPopUpButtonRole as String)
-        || role == (kAXMenuButtonRole as String) else {
-        return false
-      }
-      let desc = AXSupport.axDesc(el)
-      if GeminiLexicon.containsAny(desc, terms: lex.modelSelectorDescTerms) {
-        return true
-      }
-      let help = attr(el, kAXHelpAttribute)
-      if GeminiLexicon.containsAny(help, terms: lex.nextModelTooltipTerms) {
-        return true
-      }
-      return false
+      isModelSelectorElement(el)
     }
   }
 
@@ -282,6 +342,14 @@ enum AgentDispatcher {
       }
     }
     return text.trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—\t\n"))
+  }
+
+  static func readCurrentModelName(near composer: AXUIElement, in window: AXUIElement) -> String {
+    if let btn = findModelSelectorButton(near: composer) {
+      let name = extractModelName(from: btn)
+      if !name.isEmpty { return name }
+    }
+    return readCurrentModelName(in: window)
   }
 
   static func readCurrentModelName(in window: AXUIElement) -> String {
@@ -2182,6 +2250,7 @@ enum AgentDispatcher {
               }
               if res.ok && (res.status == "deleted" || res.status == "already_gone") {
                 cleanedIds.append(item.taskId)
+                TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.convId, clearDismissed: true)
                 fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
               } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
                 fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
@@ -2369,6 +2438,59 @@ enum AgentDispatcher {
       return
     }
     writePrivateAtomic(data: out, to: URL(fileURLWithPath: tasksPath), in: dataDir)
+  }
+
+  private static let failedTurnLock = NSLock()
+  private static var notifiedFailedTurnKeys: Set<String> = []
+
+  /// Write a task-scoped `failed_turn` marker file when `ApproverEngine` detects
+  /// `chat.failedTurnErrorView` inside a running `gsb agent` conversation so Python
+  /// `run_monitor()` can fast-fail the task without waiting for timeout.
+  static func markTaskFailedTurnIfTracked(convId: String) {
+    guard convId.hasPrefix("sidebar.conversation.") else { return }
+    let dataDir = resolveDataDir()
+    let tasksPath = dataDir + "/agent-tasks.json"
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tasks = root["tasks"] as? [String: [String: Any]] else {
+      return
+    }
+    let now = Date().timeIntervalSince1970
+    for (tid, entry) in tasks {
+      guard (entry["status"] as? String) == "running" else { continue }
+      guard (entry["conv_id"] as? String) == convId else { continue }
+      let turn = (entry["turn"] as? Int) ?? (entry["turn"] as? NSNumber)?.intValue ?? 1
+      let dedupeKey = "\(tid)|\(turn)"
+      failedTurnLock.lock()
+      let inserted = notifiedFailedTurnKeys.insert(dedupeKey).inserted
+      if notifiedFailedTurnKeys.count > 256 {
+        notifiedFailedTurnKeys.removeAll()
+        notifiedFailedTurnKeys.insert(dedupeKey)
+      }
+      failedTurnLock.unlock()
+      guard inserted else { continue }
+
+      let taskDir: String
+      if let rp = entry["result_path"] as? String, !rp.isEmpty {
+        taskDir = (rp as NSString).deletingLastPathComponent
+      } else {
+        taskDir = NSHomeDirectory() + "/.gsb/tasks/" + tid
+      }
+      guard FileManager.default.fileExists(atPath: taskDir) else { continue }
+      let markerPath = taskDir + "/failed_turn"
+      let payload: [String: Any] = [
+        "task_id": tid,
+        "conv_id": convId,
+        "turn": turn,
+        "reason": "failed_turn",
+        "ts": now,
+      ]
+      if let out = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+        if writePrivateAtomic(data: out, to: URL(fileURLWithPath: markerPath), in: taskDir, tmpPrefix: ".failed-turn") {
+          fputs("[\(ts())] [agent-failed-turn] marked task=\(tid) turn=\(turn) conv=\(convId)\n", stderr)
+        }
+      }
+    }
   }
 }
 

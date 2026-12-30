@@ -10,6 +10,7 @@ struct TapRuntimeState {
   var frontGeminiPid: pid_t = 0
   var frontBundleId: String? = nil
   var preregisterOnSendActive: Bool = false
+  var preregisterEverySendActive: Bool = false
   var modelGuardActive: Bool = false
   var uiAutomationBusy: Bool = false
   var isInjecting: Bool = false
@@ -30,9 +31,10 @@ struct SendButtonGeometryCache {
   let pid: pid_t
   let windowFrame: CGRect
   let sendButtonFrame: CGRect?
+  let sendButtonElement: AXUIElement?
   let sendButtonEnabled: Bool
   let modelSelectorFrame: CGRect?
-  let currentModelName: String?
+  let cachedModelName: String?
   let activeConvId: String?
   let needsInjectionForActiveConv: Bool
   let updatedAt: CFAbsoluteTime
@@ -51,6 +53,7 @@ struct SendButtonGeometryCache {
 /// - Uses `SendButtonGeometryCache` Hit-Rect + `needsInjectionForActiveConv` so 99%+ of clicks/keys inside
 ///   Gemini exit in < 0.1ms with 0 AX IPC.
 final class SendInterceptor {
+  private static let syntheticReturnTag: Int64 = 0x47534252 // "GSBR"
   private let store: McpPreregisterStore
   private let stateLock = NSLock()
   private let injectionQueue = DispatchQueue(label: "com.gemini-shell-bridge.send-inject", qos: .userInteractive)
@@ -281,8 +284,10 @@ final class SendInterceptor {
   func refreshConfigAndTapState() {
     let snap = store.snapshot()
     let onSendActive = snap.enabled && snap.mode.usesSendInterceptor
+    let everySendActive = snap.enabled && snap.mode == .everySend
     stateLock.lock()
     runtimeState.preregisterOnSendActive = onSendActive
+    runtimeState.preregisterEverySendActive = everySendActive
     let shouldEnable = runtimeState.shouldEnableTap
     if !shouldEnable {
       suppressNextLeftMouseUp = false
@@ -301,9 +306,10 @@ final class SendInterceptor {
           pid: g.pid,
           windowFrame: g.windowFrame,
           sendButtonFrame: g.sendButtonFrame,
+          sendButtonElement: g.sendButtonElement,
           sendButtonEnabled: g.sendButtonEnabled,
           modelSelectorFrame: g.modelSelectorFrame,
-          currentModelName: g.currentModelName,
+          cachedModelName: g.cachedModelName,
           activeConvId: g.activeConvId,
           needsInjectionForActiveConv: needsInj,
           updatedAt: g.updatedAt
@@ -347,6 +353,7 @@ final class SendInterceptor {
     runtimeState.geminiFrontmost = (initialFront.bundleId == "com.google.GeminiMacOS")
     runtimeState.frontGeminiPid = runtimeState.geminiFrontmost ? initialFront.pid : 0
     runtimeState.preregisterOnSendActive = snap.enabled && snap.mode.usesSendInterceptor
+    runtimeState.preregisterEverySendActive = snap.enabled && snap.mode == .everySend
     runtimeState.uiAutomationBusy = localBusy
     runtimeState.isInjecting = false
     stateLock.unlock()
@@ -698,6 +705,9 @@ final class SendInterceptor {
       guard keyCode == Int64(kVK_Return) || keyCode == Int64(kVK_ANSI_KeypadEnter) else {
         return Unmanaged.passUnretained(event)
       }
+      if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticReturnTag {
+        return Unmanaged.passUnretained(event)
+      }
       let disallowedModifiers: CGEventFlags = [.maskShift, .maskCommand, .maskAlternate, .maskControl]
       if !event.flags.intersection(disallowedModifiers).isEmpty {
         return Unmanaged.passUnretained(event)
@@ -722,27 +732,51 @@ final class SendInterceptor {
     let pid = state.frontGeminiPid
 
     if type == .keyDown {
-      if tryInterceptReturn(pid: pid, geo: geo, preregisterActive: state.preregisterOnSendActive) {
+      // Pure ModelGuard mode (prefill / preregister disabled): zero synchronous AX IPC on Return.
+      if !state.preregisterOnSendActive {
+        if onUserSentInConversation != nil || onUserSentMessage != nil {
+          handleModelGuardOnlyReturnAsync(pid: pid, geo: geo)
+        }
+        return Unmanaged.passUnretained(event)
+      }
+      if tryInterceptReturn(pid: pid, geo: geo, everySendActive: state.preregisterEverySendActive) {
         return nil
       }
       return Unmanaged.passUnretained(event)
     }
 
     if type == .leftMouseDown {
-      if let mf = geo?.modelSelectorFrame,
-         geo?.pid == pid,
+      let now = CFAbsoluteTimeGetCurrent()
+      let modelFrameUsable = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 10.0)
+      let hasKnownModelFrame = modelFrameUsable && geo?.modelSelectorFrame != nil
+      if hasKnownModelFrame, let mf = geo?.modelSelectorFrame,
          mf.insetBy(dx: -18, dy: -18).contains(event.location) {
         if let onClickModel = onUserClickedModelSelector {
           injectionQueue.async { onClickModel() }
         }
         return Unmanaged.passUnretained(event)
       }
-      if tryInterceptSendButtonClick(
+      if !state.preregisterOnSendActive {
+        if onUserSentInConversation != nil || onUserSentMessage != nil {
+          let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
+          let hitSendArea: Bool
+          if cacheFresh, let bf = geo?.sendButtonFrame {
+            hitSendArea = bf.insetBy(dx: -18, dy: -18).contains(event.location)
+          } else if let g = geo, g.pid == pid {
+            hitSendArea = isInBroadSubmitHotzone(location: event.location, windowFrame: g.windowFrame, lastSendFrame: lastSendFrame)
+          } else {
+            hitSendArea = true
+          }
+          if hitSendArea {
+            handleModelGuardOnlyClickAsync(pid: pid, location: event.location, geo: geo)
+          }
+        }
+      } else if tryInterceptSendButtonClick(
         pid: pid,
         location: event.location,
         geo: geo,
         lastSendFrame: lastSendFrame,
-        preregisterActive: state.preregisterOnSendActive
+        everySendActive: state.preregisterEverySendActive
       ) {
         stateLock.lock()
         suppressNextLeftMouseUp = true
@@ -750,28 +784,186 @@ final class SendInterceptor {
         stateLock.unlock()
         return nil
       }
+      if !hasKnownModelFrame,
+         state.modelGuardActive,
+         let onClickModel = onUserClickedModelSelector,
+         isClickInModelSelectorHotzone(pid: pid, location: event.location, geo: geo, lastSendFrame: lastSendFrame) {
+        let clickLoc = event.location
+        injectionQueue.async { [weak self] in
+          autoreleasepool {
+            guard let self = self else { return }
+            if self.isClickOnModelSelector(pid: pid, location: clickLoc) {
+              onClickModel()
+            }
+          }
+        }
+      }
       return Unmanaged.passUnretained(event)
     }
 
     return Unmanaged.passUnretained(event)
   }
 
+  private func isClickInModelSelectorHotzone(
+    pid: pid_t,
+    location: CGPoint,
+    geo: SendButtonGeometryCache?,
+    lastSendFrame: CGRect?
+  ) -> Bool {
+    if let lsf = lastSendFrame, lsf.insetBy(dx: -240, dy: -60).contains(location) {
+      return true
+    }
+    guard let g = geo, g.pid == pid else { return true }
+    let wf = g.windowFrame
+    return location.x >= wf.minX + wf.width * 0.25
+      && location.x <= wf.maxX
+      && location.y >= wf.minY + wf.height * 0.35
+      && location.y <= wf.maxY
+  }
+
+  private func isClickOnModelSelector(pid: pid_t, location: CGPoint) -> Bool {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.15)
+    var hitEl: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(axApp, Float(location.x), Float(location.y), &hitEl) == .success,
+          let startEl = hitEl else {
+      return false
+    }
+    var cur: AXUIElement? = startEl
+    for _ in 0..<4 {
+      guard let node = cur else { break }
+      AXUIElementSetMessagingTimeout(node, 0.15)
+      let (role, id) = AXSupport.axRoleAndId(node)
+      if AgentDispatcher.isModelSelectorElement(node, role: role, id: id) {
+        return true
+      }
+      // If Gemini already opened the model dropdown over the click point, treat menu/popover hits as selector clicks.
+      if role == (kAXMenuRole as String) || role == (kAXMenuItemRole as String) || role == "AXPopover" {
+        return true
+      }
+      cur = parentOf(node)
+    }
+    return false
+  }
+
   private func notifyUserSentMessage(
     pid: pid_t,
     window: AXUIElement,
+    composer: AXUIElement,
     convId: String?,
-    cachedModel: String?
+    cachedModelName: String? = nil,
+    resolveConvIdDeferred: Bool = false
   ) {
     guard let callback = onUserSentMessage else { return }
-    let existingIds: Set<String>? = convId == nil
+    let existingIds: Set<String>? = (!resolveConvIdDeferred && convId == nil)
       ? AXSupport.collectVisibleConversationIds(in: window)
       : nil
-    injectionQueue.async {
+    injectionQueue.async { [weak self] in
+      guard let self = self else { return }
       autoreleasepool {
         AXUIElementSetMessagingTimeout(window, 0.2)
-        let live = AgentDispatcher.readCurrentModelName(in: window)
-        let model = live.isEmpty ? cachedModel : live
-        callback(pid, window, convId, model, existingIds)
+        AXUIElementSetMessagingTimeout(composer, 0.2)
+        let effectiveConvId = convId ?? (resolveConvIdDeferred ? self.resolveLiveConvId(in: window) : nil)
+        let preModel: String?
+        if let cached = cachedModelName, !cached.isEmpty {
+          preModel = cached
+        } else {
+          let live = AgentDispatcher.readCurrentModelName(near: composer, in: window)
+          preModel = live.isEmpty ? nil : live
+        }
+        callback(pid, window, effectiveConvId, preModel, effectiveConvId == nil ? existingIds : nil)
+      }
+    }
+  }
+
+  /// Pure ModelGuard mode (`!preregisterOnSendActive`): Return passes through immediately with 0ms
+  /// synchronous AX IPC; composer check & ModelGuard notification run asynchronously on `injectionQueue`.
+  private func handleModelGuardOnlyReturnAsync(pid: pid_t, geo: SendButtonGeometryCache?) {
+    let now = CFAbsoluteTimeGetCurrent()
+    let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
+    let cachedConvId = cacheFresh ? geo?.activeConvId : nil
+    let cachedModel = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 10.0) ? geo?.cachedModelName : nil
+    injectionQueue.async { [weak self] in
+      guard let self = self else { return }
+      autoreleasepool {
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+        var focusedRaw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRaw) == .success,
+              let focusedObj = focusedRaw,
+              CFGetTypeID(focusedObj) == AXUIElementGetTypeID() else {
+          return
+        }
+        let focused = unsafeBitCast(focusedObj, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(focused, 0.12)
+        guard AXSupport.axRole(focused) == (kAXTextAreaRole as String) else { return }
+        let desc = attr(focused, kAXDescriptionAttribute)
+        guard self.shouldInterceptComposer(desc: desc), !self.hasActiveMarkedText(focused) else { return }
+        guard let window = self.enclosingWindow(of: focused, fallbackApp: axApp) else { return }
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        let draft = attr(focused, kAXValueAttribute)
+        if !draft.isEmpty && self.hasOpenAutocompletePopover(in: window, composer: focused, draft: draft) {
+          return
+        }
+        let isNewChat = isNewTaskComposerDescription(desc)
+        let convId: String? = isNewChat ? nil : (cachedConvId ?? self.resolveLiveConvId(in: window))
+        if let cid = convId {
+          self.onUserSentInConversation?(cid)
+        }
+        if let callback = self.onUserSentMessage {
+          let existingIds: Set<String>? = convId == nil ? AXSupport.collectVisibleConversationIds(in: window) : nil
+          let preModel: String?
+          if let cached = cachedModel, !cached.isEmpty {
+            preModel = cached
+          } else {
+            let live = AgentDispatcher.readCurrentModelName(near: focused, in: window)
+            preModel = live.isEmpty ? nil : live
+          }
+          callback(pid, window, convId, preModel, existingIds)
+        }
+      }
+    }
+  }
+
+  /// Pure ModelGuard mode (`!preregisterOnSendActive`): Submit click passes through immediately with 0ms
+  /// synchronous AX IPC; hit verification & ModelGuard notification run asynchronously on `injectionQueue`.
+  private func handleModelGuardOnlyClickAsync(pid: pid_t, location: CGPoint, geo: SendButtonGeometryCache?) {
+    let now = CFAbsoluteTimeGetCurrent()
+    let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
+    let cachedConvId = cacheFresh ? geo?.activeConvId : nil
+    let cachedModel = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 10.0) ? geo?.cachedModelName : nil
+    injectionQueue.async { [weak self] in
+      guard let self = self else { return }
+      autoreleasepool {
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+        var hitEl: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(axApp, Float(location.x), Float(location.y), &hitEl) == .success,
+              let startEl = hitEl,
+              let sendBtn = self.findEnclosingSendButton(from: startEl),
+              let window = self.enclosingWindow(of: sendBtn, fallbackApp: axApp) else {
+          return
+        }
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        let composerAndDesc = self.findActiveComposer(in: window)
+        let isNewChat = composerAndDesc.map { isNewTaskComposerDescription($0.1) } ?? false
+        let convId: String? = isNewChat ? nil : (cachedConvId ?? self.resolveLiveConvId(in: window))
+        if let cid = convId {
+          self.onUserSentInConversation?(cid)
+        }
+        if let callback = self.onUserSentMessage {
+          let existingIds: Set<String>? = convId == nil ? AXSupport.collectVisibleConversationIds(in: window) : nil
+          let preModel: String?
+          if let cached = cachedModel, !cached.isEmpty {
+            preModel = cached
+          } else if let composer = composerAndDesc?.0 {
+            let live = AgentDispatcher.readCurrentModelName(near: composer, in: window)
+            preModel = live.isEmpty ? nil : live
+          } else {
+            preModel = nil
+          }
+          callback(pid, window, convId, preModel, existingIds)
+        }
       }
     }
   }
@@ -781,10 +973,11 @@ final class SendInterceptor {
   private func tryInterceptReturn(
     pid: pid_t,
     geo: SendButtonGeometryCache?,
-    preregisterActive: Bool
+    everySendActive: Bool
   ) -> Bool {
     let now = CFAbsoluteTimeGetCurrent()
     let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
+    let cachedModel = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 10.0) ? geo?.cachedModelName : nil
 
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 0.06)
@@ -826,44 +1019,32 @@ final class SendInterceptor {
       return false
     }
 
-    // Confirm live conversation identity after verifying composer + IME + popover so a <3s switch
-    // from a registered conversation into a new chat or unregistered conversation never skips injection.
+    let isNewChat = isNewTaskComposerDescription(desc)
     let liveConvId: String?
-    if isNewTaskComposerDescription(desc) {
+    let resolveConvIdDeferred: Bool
+    if isNewChat {
       liveConvId = nil
+      resolveConvIdDeferred = false
+    } else if everySendActive {
+      // In `every_send` mode, injection depends only on the draft text, not per-conv epoch history.
+      // Skip the synchronous sidebar AX scan on the Return critical path; reuse fresh cache or resolve after send.
+      liveConvId = cacheFresh ? geo?.activeConvId : nil
+      resolveConvIdDeferred = (liveConvId == nil)
     } else {
-      let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-      switch view {
-      case .conversation(let id):
-        liveConvId = id
-      case .newChat, .connectors, .unknown:
-        liveConvId = nil
-      }
+      // In `on_send` mode, confirm live conversation identity so a <3s chat switch never skips injection.
+      liveConvId = resolveLiveConvId(in: window)
+      resolveConvIdDeferred = false
     }
 
-    if !preregisterActive {
-      let sendEnabled: Bool
-      if cacheFresh, let g = geo, g.sendButtonEnabled {
-        sendEnabled = true
-      } else if let btn = findSendButton(in: window, maxNodes: 140) {
-        sendEnabled = AXSupport.axEnabled(btn)
-      } else {
-        sendEnabled = false
-      }
-      if sendEnabled {
-        if let onSent = onUserSentInConversation, let cid = liveConvId {
-          injectionQueue.async { onSent(cid) }
-        }
-        notifyUserSentMessage(pid: pid, window: window, convId: liveConvId, cachedModel: geo?.currentModelName)
-      }
-      return false
-    }
-
-    // Fast path ONLY after confirming focused composer, no IME/popover, and unchanged live convId.
-    if cacheFresh, let g = geo, let cid = liveConvId, cid == g.activeConvId, !g.needsInjectionForActiveConv {
+    // Fast path for `on_send` ONLY after confirming focused composer, no IME/popover, and unchanged live convId.
+    if !everySendActive, cacheFresh, let g = geo, let cid = liveConvId, cid == g.activeConvId, !g.needsInjectionForActiveConv {
       if onUserSentInConversation != nil || onUserSentMessage != nil {
         let sendEnabled: Bool
         if g.sendButtonEnabled {
+          sendEnabled = true
+        } else if let cachedBtn = g.sendButtonElement, AXSupport.axEnabled(cachedBtn) {
+          sendEnabled = true
+        } else if let bf = g.sendButtonFrame, let ptBtn = findSendButtonAtPoint(pid: pid, frame: bf), AXSupport.axEnabled(ptBtn) {
           sendEnabled = true
         } else if let btn = findSendButton(in: window, maxNodes: 140) {
           sendEnabled = AXSupport.axEnabled(btn)
@@ -874,32 +1055,25 @@ final class SendInterceptor {
           if let onSent = onUserSentInConversation {
             injectionQueue.async { onSent(cid) }
           }
-          notifyUserSentMessage(pid: pid, window: window, convId: cid, cachedModel: g.currentModelName)
+          notifyUserSentMessage(pid: pid, window: window, composer: focused, convId: cid, cachedModelName: cachedModel)
         }
       }
       return false
     }
 
-    // Never skip based on cached `sendButtonEnabled == false` (user may have just typed/pasted).
-    // Only reuse cached enabled state when fresh AND cached as enabled with a known button frame.
-    var resolvedSendBtn: AXUIElement? = nil
-    let cachedEnabledAndLocated = cacheFresh && (geo?.sendButtonEnabled == true) && (geo?.sendButtonFrame != nil)
-    if !cachedEnabledAndLocated {
-      guard let btn = findSendButton(in: window, maxNodes: 140),
-            AXSupport.axEnabled(btn) else {
-        return false
-      }
-      resolvedSendBtn = btn
-    }
+    // Do NOT gate Return interception on `findSendButton` / `axEnabled`: rapid back-to-back sends
+    // or queuing a message while Gemini is replying have no enabled `send_button`, yet Return still sends.
+    let cachedBtn = (geo?.pid == pid) ? geo?.sendButtonElement : nil
 
     return dispatchSilentInjection(
       pid: pid,
       window: window,
       composer: focused,
-      sendButton: resolvedSendBtn,
+      sendButton: cachedBtn,
+      geo: geo,
       cachedConvId: liveConvId,
       useCachedConvId: true,
-      cachedModel: geo?.currentModelName,
+      resolveConvIdDeferred: resolveConvIdDeferred,
       draft: draft,
       trigger: "return"
     )
@@ -927,7 +1101,7 @@ final class SendInterceptor {
     location: CGPoint,
     geo: SendButtonGeometryCache?,
     lastSendFrame: CGRect?,
-    preregisterActive: Bool
+    everySendActive: Bool
   ) -> Bool {
     let now = CFAbsoluteTimeGetCurrent()
     let cacheFresh = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 3.0)
@@ -977,23 +1151,21 @@ final class SendInterceptor {
     }
 
     let isNewChat = isNewTaskComposerDescription(desc)
-    if !preregisterActive {
-      let convId: String?
-      if isNewChat {
-        convId = nil
-      } else {
-        switch AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
-        case .conversation(let id):
-          convId = id
-        case .newChat, .connectors, .unknown:
-          convId = nil
-        }
-      }
-      if let onSent = onUserSentInConversation, let cid = convId {
-        injectionQueue.async { onSent(cid) }
-      }
-      notifyUserSentMessage(pid: pid, window: window, convId: convId, cachedModel: geo?.currentModelName)
-      return false
+    let cachedConvId: String?
+    let useCachedConvId: Bool
+    let resolveConvIdDeferred: Bool
+    if isNewChat {
+      cachedConvId = nil
+      useCachedConvId = true
+      resolveConvIdDeferred = false
+    } else if everySendActive {
+      cachedConvId = cacheFresh ? geo?.activeConvId : nil
+      useCachedConvId = true
+      resolveConvIdDeferred = (cachedConvId == nil)
+    } else {
+      cachedConvId = nil
+      useCachedConvId = false
+      resolveConvIdDeferred = false
     }
 
     return dispatchSilentInjection(
@@ -1001,9 +1173,10 @@ final class SendInterceptor {
       window: window,
       composer: composer,
       sendButton: sendBtn,
-      cachedConvId: nil,
-      useCachedConvId: isNewChat,
-      cachedModel: geo?.currentModelName,
+      geo: geo,
+      cachedConvId: cachedConvId,
+      useCachedConvId: useCachedConvId,
+      resolveConvIdDeferred: resolveConvIdDeferred,
       draft: draft,
       trigger: "click"
     )
@@ -1016,9 +1189,10 @@ final class SendInterceptor {
     window: AXUIElement,
     composer: AXUIElement,
     sendButton: AXUIElement?,
+    geo: SendButtonGeometryCache?,
     cachedConvId: String?,
     useCachedConvId: Bool,
-    cachedModel: String?,
+    resolveConvIdDeferred: Bool,
     draft: String,
     trigger: String
   ) -> Bool {
@@ -1027,29 +1201,30 @@ final class SendInterceptor {
       return false
     }
 
-    let convId: String?
-    if useCachedConvId {
-      convId = cachedConvId
-    } else {
-      let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-      switch view {
-      case .conversation(let id):
-        convId = id
-      case .newChat, .connectors, .unknown:
-        convId = nil
-      }
-    }
-
+    let convId: String? = useCachedConvId ? cachedConvId : resolveLiveConvId(in: window)
     let eval = store.evaluate(conversationId: convId, draftText: draft)
 
+    let now = CFAbsoluteTimeGetCurrent()
+    let cachedModel = (geo != nil && geo!.pid == pid && (now - geo!.updatedAt) < 10.0) ? geo?.cachedModelName : nil
+    let geoSendFrame = (geo != nil && geo!.pid == pid) ? geo?.sendButtonFrame : nil
+    let geoSendElement = (geo != nil && geo!.pid == pid) ? geo?.sendButtonElement : nil
+
     if eval.missing.isEmpty {
-      notifyUserSentMessage(pid: pid, window: window, convId: convId, cachedModel: cachedModel)
-      if !eval.manualMatches.isEmpty || convId != nil {
+      notifyUserSentMessage(
+        pid: pid,
+        window: window,
+        composer: composer,
+        convId: convId,
+        cachedModelName: cachedModel,
+        resolveConvIdDeferred: resolveConvIdDeferred
+      )
+      if !eval.manualMatches.isEmpty || convId != nil || resolveConvIdDeferred {
         let manualMatches = eval.manualMatches
         injectionQueue.async { [weak self] in
           guard let self = self else { return }
           autoreleasepool {
-            if let cid = convId {
+            let effectiveConvId = convId ?? (resolveConvIdDeferred ? self.resolveLiveConvId(in: window) : nil)
+            if let cid = effectiveConvId {
               self.onUserSentInConversation?(cid)
               if !manualMatches.isEmpty {
                 self.store.markInjected(conversationId: cid, entries: manualMatches)
@@ -1074,7 +1249,9 @@ final class SendInterceptor {
       return false
     }
 
-    let updatedDraft = store.appendMentions(to: draft, entries: eval.missing)
+    // Prepend `@MCP ` at the start and place the caret at the end (behind the user's text)
+    // so Gemini's @mention autocomplete popover is never triggered.
+    let updatedDraft = store.formatPrefix(for: eval.missing) + draft
     let allEntriesToRecord = eval.missing + eval.manualMatches
 
     stateLock.lock()
@@ -1087,30 +1264,70 @@ final class SendInterceptor {
         AXUIElementSetMessagingTimeout(composer, 0.25)
         AXUIElementSetMessagingTimeout(window, 0.25)
 
-        let existingIdsBeforeSend: Set<String> = convId == nil
+        let existingIdsBeforeSend: Set<String> = (!resolveConvIdDeferred && convId == nil)
           ? AXSupport.collectVisibleConversationIds(in: window)
           : []
-        let initialBtn = sendButton ?? self.findSendButton(in: window, maxNodes: 200)
-        let livePreModel = AgentDispatcher.readCurrentModelName(in: window)
-        let preSendModel = livePreModel.isEmpty ? cachedModel : livePreModel
+        let preSendModel: String? = (cachedModel?.isEmpty == false) ? cachedModel : nil
 
         let setErr = AXUIElementSetAttributeValue(
           composer,
           kAXValueAttribute as CFString,
           updatedDraft as CFTypeRef
         )
-        guard setErr == .success else {
-          fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
-          if let btn = initialBtn {
-            let pressed = AXSupport.press(btn)
-            if pressed {
-              if let cid = convId {
-                self.onUserSentInConversation?(cid)
-              }
-              self.onUserSentMessage?(pid, window, convId, preSendModel, convId == nil ? existingIdsBeforeSend : nil)
-            }
+        if setErr == .success {
+          var endRange = CFRange(location: updatedDraft.utf16.count, length: 0)
+          if let endVal = AXValueCreate(.cfRange, &endRange) {
+            _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, endVal)
           }
+        } else {
+          fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
+        }
+
+        // Fast path for Return: post a tagged synthetic Return directly to Gemini's PID.
+        // Zero send_button AX BFS, zero -25202 stale handle retries, works even while queuing.
+        if trigger == "return" {
+          self.postSyntheticReturn(pid: pid)
           self.setInjecting(false)
+          let mcpSummary = eval.missing.map { "\($0.name):v\($0.epoch)" }.joined(separator: ", ")
+          fputs(
+            "[\(ts())] [preregister] trigger=return conv=\(convId ?? "<new-chat>") injected=[\(mcpSummary)] via=synthetic_return set_err=\(setErr.rawValue)\n",
+            stderr
+          )
+          if setErr == .success {
+            self.recordPostSendAsync(
+              pid: pid,
+              window: window,
+              composer: composer,
+              convId: convId,
+              resolveConvIdDeferred: resolveConvIdDeferred,
+              preSendModel: preSendModel,
+              existingIdsBeforeSend: existingIdsBeforeSend,
+              allEntriesToRecord: allEntriesToRecord
+            )
+          }
+          return
+        }
+
+        let initialBtn = sendButton
+          ?? geoSendElement
+          ?? geoSendFrame.flatMap { self.findSendButtonAtPoint(pid: pid, frame: $0) }
+          ?? self.findSendButton(in: window, maxNodes: 140)
+
+        guard setErr == .success else {
+          let sentOriginal = initialBtn.map { AXSupport.press($0) } ?? false
+          self.setInjecting(false)
+          if sentOriginal {
+            self.recordPostSendAsync(
+              pid: pid,
+              window: window,
+              composer: composer,
+              convId: convId,
+              resolveConvIdDeferred: resolveConvIdDeferred,
+              preSendModel: preSendModel,
+              existingIdsBeforeSend: existingIdsBeforeSend,
+              allEntriesToRecord: []
+            )
+          }
           return
         }
 
@@ -1119,7 +1336,9 @@ final class SendInterceptor {
           window: window,
           composer: composer,
           initialButton: initialBtn,
+          geoSendFrame: geoSendFrame,
           convId: convId,
+          resolveConvIdDeferred: resolveConvIdDeferred,
           preSendModel: preSendModel,
           existingIdsBeforeSend: existingIdsBeforeSend,
           missing: eval.missing,
@@ -1147,9 +1366,10 @@ final class SendInterceptor {
         pid: g.pid,
         windowFrame: g.windowFrame,
         sendButtonFrame: g.sendButtonFrame,
+        sendButtonElement: g.sendButtonElement,
         sendButtonEnabled: g.sendButtonEnabled,
         modelSelectorFrame: g.modelSelectorFrame,
-        currentModelName: g.currentModelName,
+        cachedModelName: g.cachedModelName,
         activeConvId: g.activeConvId,
         needsInjectionForActiveConv: stillNeeds,
         updatedAt: CFAbsoluteTimeGetCurrent()
@@ -1164,7 +1384,9 @@ final class SendInterceptor {
     window: AXUIElement,
     composer: AXUIElement,
     initialButton: AXUIElement?,
+    geoSendFrame: CGRect?,
     convId: String?,
+    resolveConvIdDeferred: Bool,
     preSendModel: String?,
     existingIdsBeforeSend: Set<String>,
     missing: [McpPreregisterEntry],
@@ -1176,7 +1398,9 @@ final class SendInterceptor {
     let readyBtn: AXUIElement?
     if let initBtn = initialButton, AXSupport.axEnabled(initBtn) {
       readyBtn = initBtn
-    } else if let fresh = findSendButton(in: window, maxNodes: 200), AXSupport.axEnabled(fresh) {
+    } else if let bf = geoSendFrame, let ptBtn = findSendButtonAtPoint(pid: pid, frame: bf), AXSupport.axEnabled(ptBtn) {
+      readyBtn = ptBtn
+    } else if let fresh = findSendButton(in: window, maxNodes: 140), AXSupport.axEnabled(fresh) {
       readyBtn = fresh
     } else {
       readyBtn = nil
@@ -1190,7 +1414,9 @@ final class SendInterceptor {
             window: window,
             composer: composer,
             initialButton: initialButton,
+            geoSendFrame: geoSendFrame,
             convId: convId,
+            resolveConvIdDeferred: resolveConvIdDeferred,
             preSendModel: preSendModel,
             existingIdsBeforeSend: existingIdsBeforeSend,
             missing: missing,
@@ -1203,51 +1429,120 @@ final class SendInterceptor {
       return
     }
 
-    guard let targetBtn = readyBtn ?? initialButton else {
-      setInjecting(false)
-      return
-    }
-    AXUIElementSetMessagingTimeout(targetBtn, 0.25)
-    let pressErr = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
-    setInjecting(false)
-
     let mcpSummary = missing.map { "\($0.name):v\($0.epoch)" }.joined(separator: ", ")
-    fputs(
-      "[\(ts())] [preregister] trigger=\(trigger) conv=\(convId ?? "<new-chat>") injected=[\(mcpSummary)] press_err=\(pressErr.rawValue)\n",
-      stderr
-    )
+    var pressErr: AXError = .failure
+    var usedSyntheticReturn = false
 
-    let hardFailure = pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205
-    if hardFailure {
-      return
-    }
+    if let targetBtn = readyBtn ?? initialButton {
+      AXUIElementSetMessagingTimeout(targetBtn, 0.25)
+      pressErr = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
 
-    let recordAfterVerify = { [weak self] in
-      guard let self = self else { return }
-      self.onUserSentMessage?(pid, window, convId, preSendModel, convId == nil ? existingIdsBeforeSend : nil)
-      if let cid = convId {
-        self.onUserSentInConversation?(cid)
-        self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)
-        self.markCacheSatisfiedIfMatching(pid: pid, convId: cid)
-      } else {
-        self.scheduleNewConversationAccounting(
-          pid: pid,
-          window: window,
-          existingIds: existingIdsBeforeSend,
-          entries: allEntriesToRecord
-        )
+      // Auto-recover from stale AXUIElement (-25202 kAXErrorInvalidUIElement / -25204 kAXErrorCannotComplete)
+      // caused by SwiftUI recreating the composer/send button after text insertion.
+      if pressErr.rawValue == -25202 || pressErr.rawValue == -25204 {
+        let relocated = geoSendFrame.flatMap { findSendButtonAtPoint(pid: pid, frame: $0) }
+          ?? findSendButton(in: window, maxNodes: 140)
+        if let fresh = relocated {
+          AXUIElementSetMessagingTimeout(fresh, 0.25)
+          let retryErr = AXUIElementPerformAction(fresh, kAXPressAction as CFString)
+          fputs(
+            "[\(ts())] [preregister] trigger=\(trigger) conv=\(convId ?? "<new-chat>") stale_btn_retry prev_err=\(pressErr.rawValue) retry_err=\(retryErr.rawValue)\n",
+            stderr
+          )
+          pressErr = retryErr
+        }
       }
     }
 
+    let hardFailure = pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205
+    if hardFailure && trigger == "return" {
+      postSyntheticReturn(pid: pid)
+      usedSyntheticReturn = true
+    }
+
+    setInjecting(false)
+
+    fputs(
+      "[\(ts())] [preregister] trigger=\(trigger) conv=\(convId ?? "<new-chat>") injected=[\(mcpSummary)] press_err=\(pressErr.rawValue)\(usedSyntheticReturn ? " fallback=synthetic_return" : "")\n",
+      stderr
+    )
+
+    if hardFailure && !usedSyntheticReturn {
+      return
+    }
+
     if pressErr == .success {
-      recordAfterVerify()
+      recordPostSendAsync(
+        pid: pid,
+        window: window,
+        composer: composer,
+        convId: convId,
+        resolveConvIdDeferred: resolveConvIdDeferred,
+        preSendModel: preSendModel,
+        existingIdsBeforeSend: existingIdsBeforeSend,
+        allEntriesToRecord: allEntriesToRecord
+      )
     } else {
-      injectionQueue.asyncAfter(deadline: .now() + 0.25) {
+      injectionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        guard let self = self else { return }
         autoreleasepool {
           let remaining = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
           if remaining.isEmpty {
-            recordAfterVerify()
+            self.recordPostSendAsync(
+              pid: pid,
+              window: window,
+              composer: composer,
+              convId: convId,
+              resolveConvIdDeferred: resolveConvIdDeferred,
+              preSendModel: preSendModel,
+              existingIdsBeforeSend: existingIdsBeforeSend,
+              allEntriesToRecord: allEntriesToRecord
+            )
           }
+        }
+      }
+    }
+  }
+
+  /// Offloads post-send model-guard & epoch accounting off `injectionQueue` so rapid back-to-back
+  /// sends are never blocked by `readCurrentModelName` (~1-2s AX scan).
+  private func recordPostSendAsync(
+    pid: pid_t,
+    window: AXUIElement,
+    composer: AXUIElement,
+    convId: String?,
+    resolveConvIdDeferred: Bool,
+    preSendModel: String?,
+    existingIdsBeforeSend: Set<String>,
+    allEntriesToRecord: [McpPreregisterEntry]
+  ) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      autoreleasepool {
+        AXUIElementSetMessagingTimeout(window, 0.25)
+        AXUIElementSetMessagingTimeout(composer, 0.25)
+        let effectiveConvId = convId ?? (resolveConvIdDeferred ? self.resolveLiveConvId(in: window) : nil)
+        let effectiveModel: String?
+        if let m = preSendModel, !m.isEmpty {
+          effectiveModel = m
+        } else {
+          let live = AgentDispatcher.readCurrentModelName(near: composer, in: window)
+          effectiveModel = live.isEmpty ? nil : live
+        }
+        self.onUserSentMessage?(pid, window, effectiveConvId, effectiveModel, effectiveConvId == nil ? existingIdsBeforeSend : nil)
+        if let cid = effectiveConvId {
+          self.onUserSentInConversation?(cid)
+          if !allEntriesToRecord.isEmpty {
+            self.store.markInjected(conversationId: cid, entries: allEntriesToRecord)
+            self.markCacheSatisfiedIfMatching(pid: pid, convId: cid)
+          }
+        } else if !allEntriesToRecord.isEmpty {
+          self.scheduleNewConversationAccounting(
+            pid: pid,
+            window: window,
+            existingIds: existingIdsBeforeSend,
+            entries: allEntriesToRecord
+          )
         }
       }
     }
@@ -1284,6 +1579,92 @@ final class SendInterceptor {
   }
 
   // MARK: - AX Helpers
+
+  private func resolveLiveConvId(in window: AXUIElement) -> String? {
+    switch AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+    case .conversation(let id):
+      return id
+    case .newChat, .connectors, .unknown:
+      return nil
+    }
+  }
+
+  /// Fast partial append using `kAXSelectedTextRangeAttribute` (end of text) + `kAXSelectedTextAttribute`
+  /// so Gemini's NSTextView does not redraw the entire buffer. Falls back to `kAXValueAttribute` if unsupported.
+  private func appendMentionsToComposer(
+    _ composer: AXUIElement,
+    draft: String,
+    suffix: String,
+    fullUpdatedDraft: String
+  ) -> Bool {
+    var charCountRaw: CFTypeRef?
+    let endLoc: Int
+    if AXUIElementCopyAttributeValue(composer, kAXNumberOfCharactersAttribute as CFString, &charCountRaw) == .success,
+       let num = charCountRaw as? NSNumber,
+       num.intValue >= 0 {
+      endLoc = num.intValue
+    } else {
+      endLoc = draft.utf16.count
+    }
+
+    var endRange = CFRange(location: endLoc, length: 0)
+    if let rangeVal = AXValueCreate(.cfRange, &endRange),
+       AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, rangeVal) == .success,
+       AXUIElementSetAttributeValue(composer, kAXSelectedTextAttribute as CFString, suffix as CFTypeRef) == .success {
+      // Immediately park caret at index 0 so Gemini's @mention autocomplete popover does not open.
+      var zeroRange = CFRange(location: 0, length: 0)
+      if let zeroVal = AXValueCreate(.cfRange, &zeroRange) {
+        _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, zeroVal)
+      }
+      var afterCountRaw: CFTypeRef?
+      if AXUIElementCopyAttributeValue(composer, kAXNumberOfCharactersAttribute as CFString, &afterCountRaw) == .success,
+         let afterNum = afterCountRaw as? NSNumber,
+         afterNum.intValue > endLoc {
+        return true
+      }
+    }
+
+    let setErr = AXUIElementSetAttributeValue(
+      composer,
+      kAXValueAttribute as CFString,
+      fullUpdatedDraft as CFTypeRef
+    )
+    if setErr != .success {
+      fputs("[\(ts())] [preregister] failed to set composer AXValue err=\(setErr.rawValue); sending original\n", stderr)
+      return false
+    }
+    var zeroRange = CFRange(location: 0, length: 0)
+    if let zeroVal = AXValueCreate(.cfRange, &zeroRange) {
+      _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, zeroVal)
+    }
+    return true
+  }
+
+  /// O(1) send button lookup using the last known screen rect instead of an AX tree BFS.
+  private func findSendButtonAtPoint(pid: pid_t, frame: CGRect) -> AXUIElement? {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.08)
+    var hitEl: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(axApp, Float(frame.midX), Float(frame.midY), &hitEl) == .success,
+          let startEl = hitEl else {
+      return nil
+    }
+    return findEnclosingSendButton(from: startEl)
+  }
+
+  /// Posts a tagged synthetic Return key press directly to Gemini's PID; `handleEvent` recognizes
+  /// `syntheticReturnTag` and passes it straight through without re-intercepting.
+  private func postSyntheticReturn(pid: pid_t) {
+    guard let src = CGEventSource(stateID: .hidSystemState),
+          let keyDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Return), keyDown: false) else {
+      return
+    }
+    keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticReturnTag)
+    keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticReturnTag)
+    keyDown.postToPid(pid)
+    keyUp.postToPid(pid)
+  }
 
   private func shouldInterceptComposer(desc: String) -> Bool {
     if isNewTaskComposerDescription(desc) { return true }
@@ -1337,7 +1718,7 @@ final class SendInterceptor {
 
     guard let lastAt = prefixBeforeCaret.lastIndex(of: "@") else { return false }
     let afterAt = prefixBeforeCaret[prefixBeforeCaret.index(after: lastAt)...]
-    guard !afterAt.contains("\n") else { return false }
+    guard !afterAt.contains("\n"), afterAt.count <= 28, !afterAt.contains("  ") else { return false }
 
     return AXSupport.findInChatAreaPruned(in: window, maxNodes: 80, matching: { el in
       let role = AXSupport.axRole(el)

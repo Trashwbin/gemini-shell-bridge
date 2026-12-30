@@ -1548,5 +1548,262 @@ class TestSubagentModelSelector(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertIn("available_models: Fast, Thinking, Pro", txt)
 
 
+class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def test_stuck_at_start_fast_fail(self) -> None:
+        now = time.time()
+        tid = "t_stuck_start"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_stuck1",
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 120,
+                    "started": False,
+                    "started_at": None,
+                    "reason": None,
+                    "created_at": now - 200,
+                    "last_active_at": now - 200,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        calls: list[str] = []
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            calls.append(subcmd)
+            return {"ok": True, "conv_id": "sidebar.conversation.c_stuck1", "status": "idle", "message": "idle"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            rc = agent_runner.run_monitor(tid)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["agent-stop"])
+        st = agent_runner.get_status(task_id=tid)
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["status"], "failed")
+        self.assertEqual(st["reason"], "stuck_at_start")
+        self.assertFalse(st["started"])
+
+    def test_started_marker_transitions_to_stage2_hard_timeout(self) -> None:
+        now = time.time()
+        tid = "t_stage2_to"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        (tdir / "started").write_text("", encoding="utf-8")
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_stage2",
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 2,
+                    "first_activity_timeout_sec": 60,
+                    "started": False,
+                    "started_at": None,
+                    "reason": None,
+                    "created_at": now - 200,
+                    "last_active_at": now - 200,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        calls: list[str] = []
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            calls.append(subcmd)
+            return {"ok": True, "conv_id": "sidebar.conversation.c_stage2", "status": "idle", "message": "idle"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            rc = agent_runner.run_monitor(tid)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["agent-stop"])
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "timed_out")
+        self.assertEqual(entry["reason"], "hard_timeout")
+        self.assertTrue(entry["started"])
+        self.assertIsNotNone(entry["started_at"])
+
+    def test_failed_turn_marker_fast_fail(self) -> None:
+        now = time.time()
+        tid = "t_failed_turn"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        (tdir / "failed_turn").write_text('{"reason":"failed_turn"}\n', encoding="utf-8")
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_ft1",
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 150,
+                    "started": False,
+                    "started_at": None,
+                    "reason": None,
+                    "created_at": now - 10,
+                    "last_active_at": now - 10,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        with mock.patch.object(agent_runner, "invoke_app_subcommand") as mock_ax, \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            rc = agent_runner.run_monitor(tid)
+        self.assertEqual(rc, 0)
+        mock_ax.assert_not_called()
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["reason"], "failed_turn")
+        self.assertFalse(entry["started"])
+
+    def test_send_followup_resets_started_and_failed_turn_markers(self) -> None:
+        now = time.time()
+        tid = "t_fu_reset"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        rpath.write_text("status: ok\nTurn 1\nDONE\n", encoding="utf-8")
+        (tdir / "started").write_text("", encoding="utf-8")
+        (tdir / "failed_turn").write_text("{}", encoding="utf-8")
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_fureset",
+                    "status": "failed",
+                    "reason": "stuck_at_start",
+                    "started": True,
+                    "started_at": now - 20,
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 150,
+                    "turn": 1,
+                    "created_at": now - 30,
+                    "last_active_at": now - 20,
+                    "finished_at": now - 10,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": None,
+                },
+            )
+        )
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={"ok": True, "status": "sent", "message": "sent"},
+        ):
+            res = agent_runner.send_followup(
+                task_id=tid,
+                message="Retry turn 2",
+                first_activity_timeout_sec=90,
+                start_monitor=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertFalse((tdir / "started").exists())
+        self.assertFalse((tdir / "failed_turn").exists())
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "running")
+        self.assertIsNone(entry["reason"])
+        self.assertFalse(entry["started"])
+        self.assertIsNone(entry["started_at"])
+        self.assertEqual(entry["first_activity_timeout_sec"], 90)
+
+    def test_mcp_notification_includes_reason_and_started(self) -> None:
+        buf = io.StringIO()
+        server = agent_mcp.AgentMcpServer(stdout_stream=buf, watcher_interval=0.05)
+        fake_dispatch = {
+            "ok": True,
+            "conv_id": "sidebar.conversation.c_mcp_stuck",
+            "title": "MCP stuck test",
+            "injected_mcps": ["Gemini Shell Bridge"],
+            "model_note": "",
+            "message": "dispatched",
+        }
+        server.start_watcher()
+        try:
+            with mock.patch.object(agent_runner, "invoke_app_subcommand", return_value=fake_dispatch), \
+                 mock.patch.object(agent_runner, "_spawn_monitor_process", return_value=None):
+                call_reply = server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 21,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "spawn",
+                            "arguments": {
+                                "dir": str(self.ws),
+                                "prompt": "Check stuck notification",
+                                "cleanup": "ttl:30m",
+                                "first_activity_timeout_sec": 90,
+                            },
+                        },
+                    }
+                )
+            assert call_reply is not None
+            self.assertFalse(call_reply["result"]["isError"])
+            payload = json.loads(call_reply["result"]["content"][0]["text"])
+            tid = payload["task_id"]
+            self.assertEqual(agent_runner.load_ledger()["tasks"][tid]["first_activity_timeout_sec"], 90)
+
+            tdir = agent_runner.ensure_task_dir(tid)
+            agent_runner._finalize_monitor_terminal(
+                task_id=tid,
+                conv_id="sidebar.conversation.c_mcp_stuck",
+                meta_path=tdir / "meta.json",
+                on_done_cmd="",
+                status="failed",
+                outcome="blocked",
+                reason="stuck_at_start",
+                started=False,
+                error="stuck at start",
+            )
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and "notifications/message" not in buf.getvalue():
+                time.sleep(0.05)
+
+            lines = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            notifs = [m for m in lines if m.get("method") == "notifications/message"]
+            self.assertEqual(len(notifs), 1)
+            data = notifs[0]["params"]["data"]
+            self.assertEqual(data["task_id"], tid)
+            self.assertEqual(data["status"], "failed")
+            self.assertEqual(data["reason"], "stuck_at_start")
+            self.assertFalse(data["started"])
+        finally:
+            server.stop_watcher()
+
+
 if __name__ == "__main__":
     unittest.main()

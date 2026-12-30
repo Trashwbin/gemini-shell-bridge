@@ -34,6 +34,7 @@ final class ApproverEngine {
     let sendButtonEnabled: Bool
     let modelSelectorButton: AXUIElement?
     let classification: AttentionPageClassification
+    let hasFailedTurnError: Bool
   }
 
   private let heartbeat: Heartbeat
@@ -91,8 +92,9 @@ final class ApproverEngine {
   private var bgAttentionState: [String: BgAttentionPhase] = [:]
   // Maps dedupeKey -> (lastClickTime, consecutiveRepeatCount) so inert history nodes back off for 60s (guarded by stateLock).
   private var recentClicks: [String: (date: Date, streak: Int)] = [:]
-  // Tracks windows already prefilled on their current new-chat visit (guarded by stateLock).
-  private var prefilledNewChatWindows: Set<String> = []
+  // Tracks per-window prefill state across new-chat & existing chats (guarded by stateLock).
+  // Prevents re-filling if the user manually clears the prefill, while re-filling after sends or chat switches.
+  private var prefillWindowState: [String: (viewKey: String, didPrefill: Bool, sawUserTextSincePrefill: Bool)] = [:]
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
@@ -135,6 +137,9 @@ final class ApproverEngine {
   private var modelGuardGeneration: UInt64 = 0
   private var modelGuardRestoresForGen: Int = 0
   private var modelGuardActiveConvId: String? = nil
+  private var modelGuardExistingIds: Set<String>? = nil
+  private var modelGuardPreSendWindowTitle: String? = nil
+  private var modelGuardSidebarVisibleAtSend: Bool = true
   private var modelGuardWorkItems: [DispatchWorkItem] = []
 
   var autoPrefillEnabled: Bool {
@@ -215,6 +220,9 @@ final class ApproverEngine {
 
   func refreshTapState() {
     sendInterceptor.refreshConfigAndTapState()
+    stateLock.lock()
+    prefillWindowState.removeAll()
+    stateLock.unlock()
   }
 
   func start() {
@@ -239,7 +247,13 @@ final class ApproverEngine {
     }
 
     sendInterceptor.onUserSentMessage = { [weak self] pid, window, convId, preSendModel, preSendExistingIds in
-      self?.handleUserSentMessageForModelGuard(
+      guard let self = self else { return }
+      self.resetPrefillState(for: pid)
+      let snap = self.preregisterStore.snapshot()
+      if snap.enabled && !snap.mode.usesSendInterceptor {
+        self.scheduleScan(pid: pid, delay: 0.18)
+      }
+      self.handleUserSentMessageForModelGuard(
         pid: pid,
         window: window,
         convId: convId,
@@ -316,6 +330,10 @@ final class ApproverEngine {
     pendingScans.removeAll()
     let guardItemsToCancel = modelGuardWorkItems
     modelGuardWorkItems.removeAll()
+    modelGuardActiveConvId = nil
+    modelGuardExistingIds = nil
+    modelGuardPreSendWindowTitle = nil
+    modelGuardSidebarVisibleAtSend = true
     modelGuardGeneration &+= 1
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
@@ -735,10 +753,17 @@ final class ApproverEngine {
     }
   }
 
+  private func resetPrefillState(for pid: pid_t) {
+    let prefix = "\(pid)|"
+    stateLock.lock()
+    prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix(prefix) }
+    stateLock.unlock()
+  }
+
   private func detachObserver(for pid: pid_t) {
     stateLock.lock()
     let pending = pendingScans.removeValue(forKey: pid)
-    prefilledNewChatWindows = prefilledNewChatWindows.filter { !$0.hasPrefix("\(pid)|") }
+    prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix("\(pid)|") }
     observerRetryState.removeValue(forKey: pid)
     let wasBroken = observerBrokenPids.remove(pid) != nil
     let stillHasBroken = !observerBrokenPids.isEmpty
@@ -785,58 +810,94 @@ final class ApproverEngine {
     axWorkQueue.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
-  private func maybePrefillComposer(pid: pid_t, winIdx: Int, composer: AXUIElement, desc: String) {
-    let winKey = "\(pid)|\(winIdx)"
-    if !isNewTaskComposerDescription(desc) {
-      stateLock.lock()
-      prefilledNewChatWindows.remove(winKey)
-      stateLock.unlock()
-      return
-    }
+  private func maybePrefillComposer(
+    pid: pid_t,
+    winIdx: Int,
+    window: AXUIElement,
+    composer: AXUIElement,
+    desc: String
+  ) {
     let snap = preregisterStore.snapshot()
     guard snap.enabled else { return }
     // In send-interception modes with an active CGEventTap, stay completely out of the user's way while typing.
     if snap.mode.usesSendInterceptor && sendInterceptor.isRunning {
       return
     }
-    let targetPrefix = preregisterStore.activeDefaultPrefix()
-    guard !targetPrefix.isEmpty else { return }
+    let targetSuffix = preregisterStore.activeDefaultSuffix()
+    guard !targetSuffix.isEmpty else { return }
+    let trimmedTarget = targetSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
 
-    stateLock.lock()
-    let alreadyPrefilled = prefilledNewChatWindows.contains(winKey)
-    stateLock.unlock()
-    if alreadyPrefilled { return }
+    let winKey = "\(pid)|\(winIdx)"
+    let viewKey: String
+    if isNewTaskComposerDescription(desc) {
+      viewKey = "new_chat"
+    } else {
+      switch AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+      case .conversation(let cid):
+        viewKey = cid
+      case .newChat:
+        viewKey = "new_chat"
+      case .connectors:
+        return
+      case .unknown:
+        let title = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+        viewKey = title.isEmpty ? "unknown" : "title:\(title)"
+      }
+    }
 
     let currentVal = attr(composer, kAXValueAttribute)
-    if currentVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      let setErr = AXUIElementSetAttributeValue(
-        composer,
-        kAXValueAttribute as CFString,
-        targetPrefix as CFTypeRef
-      )
-      if setErr == .success {
-        var endRange = CFRange(location: targetPrefix.utf16.count, length: 0)
-        if let rangeVal = AXValueCreate(.cfRange, &endRange) {
-          _ = AXUIElementSetAttributeValue(
-            composer,
-            kAXSelectedTextRangeAttribute as CFString,
-            rangeVal
-          )
-        }
-        stateLock.lock()
-        prefilledNewChatWindows.insert(winKey)
-        prefillCount += 1
-        let countNow = prefillCount
-        stateLock.unlock()
-        fputs(
-          "[\(ts())] [prefill #\(countNow)] pid=\(pid) win=\(winIdx) desc=[\(desc.prefix(40))] text=[\(targetPrefix)]\n",
-          stderr
+    let trimmedVal = currentVal.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    stateLock.lock()
+    var st = prefillWindowState[winKey]
+    if st?.viewKey != viewKey {
+      st = (viewKey: viewKey, didPrefill: false, sawUserTextSincePrefill: false)
+    }
+
+    if !trimmedVal.isEmpty {
+      if trimmedVal == trimmedTarget {
+        prefillWindowState[winKey] = (viewKey: viewKey, didPrefill: true, sawUserTextSincePrefill: st?.sawUserTextSincePrefill ?? false)
+      } else {
+        // User has typed real text; once the composer clears again (after send), allow re-prefill.
+        prefillWindowState[winKey] = (viewKey: viewKey, didPrefill: true, sawUserTextSincePrefill: true)
+      }
+      stateLock.unlock()
+      return
+    }
+
+    // Composer is empty: if we already prefilled this view and never saw user text, the user
+    // intentionally cleared it (e.g. Cmd+A Delete) — respect that until chat switch or next send.
+    if let existing = st, existing.didPrefill && !existing.sawUserTextSincePrefill {
+      stateLock.unlock()
+      return
+    }
+    stateLock.unlock()
+
+    // Prefill `" @MCP1 @MCP2"` and park the caret at index 0 so user text stays at the front
+    // (clean history previews) and the caret never triggers Gemini's `@` autocomplete popover.
+    let setErr = AXUIElementSetAttributeValue(
+      composer,
+      kAXValueAttribute as CFString,
+      targetSuffix as CFTypeRef
+    )
+    if setErr == .success {
+      var zeroRange = CFRange(location: 0, length: 0)
+      if let rangeVal = AXValueCreate(.cfRange, &zeroRange) {
+        _ = AXUIElementSetAttributeValue(
+          composer,
+          kAXSelectedTextRangeAttribute as CFString,
+          rangeVal
         )
       }
-    } else {
       stateLock.lock()
-      prefilledNewChatWindows.insert(winKey)
+      prefillWindowState[winKey] = (viewKey: viewKey, didPrefill: true, sawUserTextSincePrefill: false)
+      prefillCount += 1
+      let countNow = prefillCount
       stateLock.unlock()
+      fputs(
+        "[\(ts())] [prefill #\(countNow)] pid=\(pid) win=\(winIdx) view=\(viewKey) caret=0 text=[\(targetSuffix)]\n",
+        stderr
+      )
     }
   }
 
@@ -904,10 +965,44 @@ final class ApproverEngine {
         if outcome.clicked {
           anyWindowClicked = true
         }
-        if let comp = outcome.composer {
+        if outcome.hasFailedTurnError {
+          if case .conversation(let failedCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+            bgSweepQueue.async {
+              AgentDispatcher.markTaskFailedTurnIfTracked(convId: failedCid)
+            }
+          }
+        }
+        var resolvedComposer: AXUIElement? = outcome.composer
+        if resolvedComposer == nil && !AXSupport.isOnConnectorsOrDetailPage(window: window) {
+          // Long existing conversations can exhaust `nodeBudget = 120` before reaching the composer.
+          // Resolve via O(1) focused element first, then pruned chat-area lookup so prefill works reliably.
+          var focusedRaw: CFTypeRef?
+          if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRaw) == .success,
+             let focusedObj = focusedRaw,
+             CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+            let focused = unsafeBitCast(focusedObj, to: AXUIElement.self)
+            if AXSupport.axRole(focused) == (kAXTextAreaRole as String) {
+              let fDesc = attr(focused, kAXDescriptionAttribute)
+              if isComposerDescription(fDesc) {
+                resolvedComposer = focused
+                maybePrefillComposer(pid: pid, winIdx: winIdx, window: window, composer: focused, desc: fDesc)
+              }
+            }
+          }
+          if resolvedComposer == nil {
+            if let fallbackComp = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: { node in
+              AXSupport.axRole(node) == (kAXTextAreaRole as String) && isComposerDescription(AXSupport.axDesc(node))
+            }) {
+              resolvedComposer = fallbackComp
+              maybePrefillComposer(pid: pid, winIdx: winIdx, window: window, composer: fallbackComp, desc: AXSupport.axDesc(fallbackComp))
+            }
+          }
+        }
+        if let comp = resolvedComposer {
           primaryWindowForBgSweep = (window, comp)
-          if geometryCandidate == nil {
-            geometryCandidate = (window, outcome.sendButton, outcome.sendButtonEnabled, outcome.modelSelectorButton)
+          if isFrontGemini && geometryCandidate == nil {
+            let modelBtn = outcome.modelSelectorButton ?? (modelGuardEnabled ? AgentDispatcher.findModelSelectorButton(near: comp) : nil)
+            geometryCandidate = (window, outcome.sendButton, outcome.sendButtonEnabled, modelBtn)
           }
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
@@ -919,9 +1014,9 @@ final class ApproverEngine {
         if let wf = AXSupport.axFrame(geoWin.window) {
           let sendFrame = geoWin.sendButton.flatMap { AXSupport.axFrame($0) }
           let modelFrame = geoWin.modelSelectorButton.flatMap { AXSupport.axFrame($0) }
-          let modelName: String? = geoWin.modelSelectorButton.flatMap { btn in
-            let n = AgentDispatcher.extractModelName(from: btn)
-            return n.isEmpty ? nil : n
+          let cachedModel: String? = geoWin.modelSelectorButton.flatMap {
+            let name = AgentDispatcher.extractModelName(from: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? nil : name
           }
           let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: geoWin.window)
           let activeConvId: String?
@@ -937,9 +1032,10 @@ final class ApproverEngine {
               pid: pid,
               windowFrame: wf,
               sendButtonFrame: sendFrame,
+              sendButtonElement: geoWin.sendButton,
               sendButtonEnabled: geoWin.sendButtonEnabled,
               modelSelectorFrame: modelFrame,
-              currentModelName: modelName,
+              cachedModelName: cachedModel,
               activeConvId: activeConvId,
               needsInjectionForActiveConv: needsInj,
               updatedAt: CFAbsoluteTimeGetCurrent()
@@ -1003,6 +1099,7 @@ final class ApproverEngine {
     var choiceControlCount = 0
     var hasChoiceSkipButton = false
     var hasChoiceSubmitButton = false
+    var hasFailedTurnError = false
 
     struct FallbackCandidate {
       let btn: AXUIElement
@@ -1063,6 +1160,9 @@ final class ApproverEngine {
       }
       if foundModelButton == nil && node.identifier == "tab_stop_model_selector" {
         foundModelButton = el
+      }
+      if !hasFailedTurnError && node.identifier == "chat.failedTurnErrorView" {
+        hasFailedTurnError = true
       }
 
       if foundComposer == nil, node.role == (kAXTextAreaRole as String), isComposerDescription(node.description) {
@@ -1166,7 +1266,7 @@ final class ApproverEngine {
     scanWindow(window, 0)
 
     if allowPrefill, let comp = foundComposer {
-      maybePrefillComposer(pid: pid, winIdx: winIdx, composer: comp.el, desc: comp.desc)
+      maybePrefillComposer(pid: pid, winIdx: winIdx, window: window, composer: comp.el, desc: comp.desc)
     }
 
     if autoApproveEnabled, !clicked, let fb = fallback {
@@ -1227,20 +1327,27 @@ final class ApproverEngine {
       sendButton: foundSendButton,
       sendButtonEnabled: foundSendButtonEnabled,
       modelSelectorButton: foundModelButton,
-      classification: classification
+      classification: classification,
+      hasFailedTurnError: hasFailedTurnError
     )
   }
 
   // MARK: - Post-Send Model Guard (Log Pre/Post Model & Auto-Restore on Server Fallback)
 
-  private func cancelModelGuardCheckpoints(reason: String) {
+  private func cancelModelGuardCheckpoints(reason: String, expectedGen: UInt64? = nil) {
     stateLock.lock()
+    if let exp = expectedGen, modelGuardGeneration != exp {
+      stateLock.unlock()
+      return
+    }
     let items = modelGuardWorkItems
     modelGuardWorkItems.removeAll()
     let hadPending = !items.isEmpty
-    if hadPending {
-      modelGuardGeneration &+= 1
-    }
+    modelGuardActiveConvId = nil
+    modelGuardExistingIds = nil
+    modelGuardPreSendWindowTitle = nil
+    modelGuardSidebarVisibleAtSend = true
+    modelGuardGeneration &+= 1
     stateLock.unlock()
 
     for item in items {
@@ -1248,6 +1355,98 @@ final class ApproverEngine {
     }
     if hadPending {
       fputs("[\(ts())] [model-guard] canceled pending checkpoints reason=\(reason)\n", stderr)
+    }
+  }
+
+  private static func isGenericNewChatTitle(_ title: String) -> Bool {
+    var low = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if low.hasPrefix("gemini - ") {
+      low = String(low.dropFirst("gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return low.isEmpty || low == "gemini" || low == "new chat" || low == "新对话" || low == "新建对话"
+  }
+
+  private func verifyActiveConversationForModelGuard(
+    gen: UInt64,
+    window: AXUIElement,
+    resolvedSentConvId: String?,
+    existingIds: Set<String>?,
+    expectedModel: String
+  ) -> (allowed: Bool, boundConvId: String?) {
+    stateLock.lock()
+    let genValid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
+    let preSendTitle = modelGuardPreSendWindowTitle ?? ""
+    let sidebarVisibleAtSend = modelGuardSidebarVisibleAtSend
+    stateLock.unlock()
+    guard genValid else { return (false, nil) }
+
+    let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    switch view {
+    case .conversation(let curId):
+      if let sentId = resolvedSentConvId {
+        if curId != sentId {
+          cancelModelGuardCheckpoints(reason: "switched_conv_to_\(curId)", expectedGen: gen)
+          return (false, nil)
+        }
+      } else {
+        // Sidebar was collapsed at send time, so existingIds is unreliable; never bind an unknown chat.
+        guard sidebarVisibleAtSend, let existing = existingIds else {
+          cancelModelGuardCheckpoints(reason: "unbound_sidebar_was_hidden_\(curId)", expectedGen: gen)
+          return (false, nil)
+        }
+        // Unbound new chat: if user navigated into a conversation that already existed before send, abort immediately.
+        if existing.contains(curId) {
+          cancelModelGuardCheckpoints(reason: "new_chat_navigated_to_existing_\(curId)", expectedGen: gen)
+          return (false, nil)
+        }
+        stateLock.lock()
+        guard modelGuardGeneration == gen else {
+          stateLock.unlock()
+          return (false, nil)
+        }
+        var justBound = false
+        if modelGuardActiveConvId == nil {
+          modelGuardActiveConvId = curId
+          justBound = true
+        }
+        stateLock.unlock()
+        if justBound {
+          fputs("[\(ts())] [model-guard] bound new conv=\(curId) model=[\(expectedModel)]\n", stderr)
+        }
+      }
+      stateLock.lock()
+      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
+      stateLock.unlock()
+      return stillSameGen ? (true, curId) : (false, nil)
+    case .newChat:
+      if let sentId = resolvedSentConvId {
+        cancelModelGuardCheckpoints(reason: "switched_to_new_chat_from_\(sentId)", expectedGen: gen)
+        return (false, nil)
+      }
+      stateLock.lock()
+      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
+      stateLock.unlock()
+      return stillSameGen ? (true, nil) : (false, nil)
+    case .connectors:
+      cancelModelGuardCheckpoints(reason: "switched_to_connectors", expectedGen: gen)
+      return (false, nil)
+    case .unknown:
+      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+        cancelModelGuardCheckpoints(reason: "switched_to_connectors", expectedGen: gen)
+        return (false, nil)
+      }
+      let curTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !preSendTitle.isEmpty && !curTitle.isEmpty && curTitle != preSendTitle {
+        let allowedNewChatRename = (resolvedSentConvId == nil && Self.isGenericNewChatTitle(preSendTitle))
+        if !allowedNewChatRename {
+          cancelModelGuardCheckpoints(reason: "window_title_changed", expectedGen: gen)
+          return (false, nil)
+        }
+      }
+      stateLock.lock()
+      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
+      stateLock.unlock()
+      return stillSameGen ? (true, resolvedSentConvId) : (false, nil)
     }
   }
 
@@ -1263,6 +1462,7 @@ final class ApproverEngine {
     let guardOn = modelGuardEnabled
 
     guard !expected.isEmpty else {
+      cancelModelGuardCheckpoints(reason: "unknown_pre_send_model")
       fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=<unknown> guard=\(guardOn)\n", stderr)
       return
     }
@@ -1270,12 +1470,21 @@ final class ApproverEngine {
     fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=[\(expected)] guard=\(guardOn)\n", stderr)
     guard guardOn else { return }
 
+    let sidebarVisible = AXSupport.isSidebarVisible(in: window)
+    let preSendTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedExistingIds: Set<String>? = (convId == nil && sidebarVisible)
+      ? (preSendExistingIds ?? AXSupport.collectVisibleConversationIds(in: window))
+      : nil
+
     stateLock.lock()
     let prevItems = modelGuardWorkItems
     modelGuardWorkItems.removeAll()
     modelGuardGeneration &+= 1
     modelGuardRestoresForGen = 0
     modelGuardActiveConvId = convId
+    modelGuardExistingIds = resolvedExistingIds
+    modelGuardPreSendWindowTitle = preSendTitle
+    modelGuardSidebarVisibleAtSend = sidebarVisible
     let myGen = modelGuardGeneration
     stateLock.unlock()
 
@@ -1284,21 +1493,23 @@ final class ApproverEngine {
     }
 
     // For brand-new chats, resolve & bind the newly created sidebar conversation ID once it appears.
-    if convId == nil {
-      let existingIds = preSendExistingIds ?? AXSupport.collectVisibleConversationIds(in: window)
+    if convId == nil, sidebarVisible, let existingIds = resolvedExistingIds {
       for bindDelay in [1.5, 3.5] as [TimeInterval] {
         bgSweepQueue.asyncAfter(deadline: .now() + bindDelay) { [weak self] in
           guard let self = self else { return }
           autoreleasepool {
             self.stateLock.lock()
-            let needsBind = !self.stopped && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil
+            let needsBind = !self.stopped && self._modelGuardEnabled && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil
             self.stateLock.unlock()
             guard needsBind else { return }
             AXUIElementSetMessagingTimeout(window, 0.3)
-            if case .conversation(let newId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
-               !existingIds.contains(newId) {
+            if case .conversation(let newId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+              if existingIds.contains(newId) {
+                self.cancelModelGuardCheckpoints(reason: "new_chat_navigated_to_existing_\(newId)", expectedGen: myGen)
+                return
+              }
               self.stateLock.lock()
-              if self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
+              if !self.stopped && self._modelGuardEnabled && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
                 self.modelGuardActiveConvId = newId
                 self.stateLock.unlock()
                 fputs("[\(ts())] [model-guard] bound new conv=\(newId) model=[\(expected)]\n", stderr)
@@ -1333,7 +1544,7 @@ final class ApproverEngine {
     }
 
     stateLock.lock()
-    if !stopped && modelGuardGeneration == myGen {
+    if !stopped && _modelGuardEnabled && modelGuardGeneration == myGen {
       modelGuardWorkItems = scheduled
       stateLock.unlock()
       for (idx, item) in scheduled.enumerated() {
@@ -1357,19 +1568,29 @@ final class ApproverEngine {
     let valid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
     let restoresSoFar = modelGuardRestoresForGen
     let resolvedSentConvId = convId ?? modelGuardActiveConvId
+    let existingIds = modelGuardExistingIds
     stateLock.unlock()
     guard valid else { return }
 
-    let convLabel = resolvedSentConvId ?? "<new-chat>"
     let delayLabel = String(format: "+%.1fs", delaySec)
 
     // Never interfere with an active subagent dispatch, remote sync, or background sweep.
     if UiAutomationLock.shared.isBusy() {
-      fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) skipped=ui_lock_busy\n", stderr)
+      fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(resolvedSentConvId ?? "<new-chat>") skipped=ui_lock_busy\n", stderr)
       return
     }
 
     AXUIElementSetMessagingTimeout(window, 0.4)
+    let preCheck = verifyActiveConversationForModelGuard(
+      gen: gen,
+      window: window,
+      resolvedSentConvId: resolvedSentConvId,
+      existingIds: existingIds,
+      expectedModel: expectedModel
+    )
+    guard preCheck.allowed else { return }
+    let convLabel = preCheck.boundConvId ?? "<new-chat>"
+
     let current = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !current.isEmpty else {
       if isFinal {
@@ -1378,24 +1599,15 @@ final class ApproverEngine {
       return
     }
 
-    func currentConvSuffix() -> String {
-      if case .conversation(let curId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
-         curId != resolvedSentConvId {
-        return " cur_conv=\(curId)"
-      }
-      return ""
-    }
-
     if current.caseInsensitiveCompare(expectedModel) == .orderedSame {
       if isFinal && restoresSoFar == 0 {
-        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel)\(currentConvSuffix()) model=[\(current)] (unchanged)\n", stderr)
+        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) model=[\(current)] (unchanged)\n", stderr)
       }
       return
     }
 
-    let curSuffix = currentConvSuffix()
     fputs(
-      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel)\(curSuffix) before=[\(expectedModel)] after=[\(current)]\n",
+      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel) before=[\(expectedModel)] after=[\(current)]\n",
       stderr
     )
     guard restoresSoFar < 2 else {
@@ -1410,11 +1622,23 @@ final class ApproverEngine {
     }
     defer { UiAutomationLock.shared.release() }
 
-    // Re-verify generation and current model after acquiring the lock.
+    // Re-verify generation, active conversation, and current model after acquiring the lock.
     stateLock.lock()
     let stillValid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen && modelGuardRestoresForGen < 2
+    let latestSentConvId = convId ?? modelGuardActiveConvId
+    let latestExistingIds = modelGuardExistingIds
     stateLock.unlock()
     guard stillValid else { return }
+
+    let postCheck = verifyActiveConversationForModelGuard(
+      gen: gen,
+      window: window,
+      resolvedSentConvId: latestSentConvId,
+      existingIds: latestExistingIds,
+      expectedModel: expectedModel
+    )
+    guard postCheck.allowed else { return }
+    let liveConvLabel = postCheck.boundConvId ?? convLabel
 
     let liveCur = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
     if liveCur.isEmpty || liveCur.caseInsensitiveCompare(expectedModel) == .orderedSame {
@@ -1430,12 +1654,12 @@ final class ApproverEngine {
 
     if restored {
       fputs(
-        "[\(ts())] [model-guard] restored conv=\(convLabel) from=[\(liveCur)] to=[\(expectedModel)]\n",
+        "[\(ts())] [model-guard] restored conv=\(liveConvLabel) from=[\(liveCur)] to=[\(expectedModel)]\n",
         stderr
       )
     } else {
       fputs(
-        "[\(ts())] [model-guard] restore_failed conv=\(convLabel) target=[\(expectedModel)] current=[\(liveCur)]\n",
+        "[\(ts())] [model-guard] restore_failed conv=\(liveConvLabel) target=[\(expectedModel)] current=[\(liveCur)]\n",
         stderr
       )
     }
@@ -1987,6 +2211,9 @@ final class ApproverEngine {
               lastClassification = .approved
               usleep(120_000)
               break
+            }
+            if res.hasFailedTurnError {
+              AgentDispatcher.markTaskFailedTurnIfTracked(convId: item.id)
             }
 
             lastClassification = res.classification

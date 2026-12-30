@@ -740,8 +740,11 @@ final class TakeoverOverlayController {
   private var idleGraceUntil: CFTimeInterval = 0
   private var graceCapUntil: CFTimeInterval = 0
   private var lastWaiterCheckTime: CFTimeInterval = 0
+  private static let attentionRevealDebounce: CFTimeInterval = 0.25
+
   private var isCurrentlyVisible = false
   private var isAttentionModeVisible = false
+  private var attentionRevealCandidateSince: CFTimeInterval = 0
   private var humanAttentionItems: [HumanAttentionItem] = []
   private var dismissedAttentionIds: Set<String> = []
   private var isAttentionDrawerExpanded = false
@@ -1384,7 +1387,10 @@ final class TakeoverOverlayController {
     idleGraceUntil = 0
     graceCapUntil = 0
     lastWaiterCheckTime = 0
+    currentTargetFrame = .zero
     currentTargetWindowNumber = 0
+    lastFrameSyncTime = 0
+    attentionRevealCandidateSince = 0
     collapseAttentionDrawerOnMain()
     if isCurrentlyVisible || isAttentionModeVisible {
       isCurrentlyVisible = false
@@ -1441,13 +1447,22 @@ final class TakeoverOverlayController {
       }
       guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
       if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
-      if let ownerName = info[kCGWindowOwnerName as String] as? String,
-         ownerName == "WindowManager" || ownerName == "Dock" || ownerName == "SystemUIServer" {
-        continue
-      }
       guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
             let otherRect = CGRect(dictionaryRepresentation: boundsDict) else {
         continue
+      }
+      if let ownerName = info[kCGWindowOwnerName as String] as? String {
+        if ownerName == "WindowManager" {
+          // In Stage Manager, WindowManager places an identically-sized layer-0 frame over parked strip thumbnails.
+          if abs(otherRect.minX - qRect.minX) <= 4 && abs(otherRect.minY - qRect.minY) <= 4
+            && abs(otherRect.width - qRect.width) <= 4 && abs(otherRect.height - qRect.height) <= 4 {
+            return nil
+          }
+          continue
+        }
+        if ownerName == "Dock" || ownerName == "SystemUIServer" {
+          continue
+        }
       }
       let inter = qRect.intersection(otherRect)
       if !inter.isNull && (inter.width * inter.height) / bestArea > 0.35 {
@@ -1561,7 +1576,7 @@ final class TakeoverOverlayController {
         let syncInterval: CFTimeInterval = isAttentionDrawerExpanded ? 0.04 : 0.10
         setRenderTimerIntervalOnMain(syncInterval)
         var needsReorder = false
-        if (now - lastFrameSyncTime) >= syncInterval || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+        if (now - lastFrameSyncTime) >= syncInterval {
           lastFrameSyncTime = now
           if let found = currentGeminiMainWindowCocoaFrame() {
             if currentTargetFrame != found.frame {
@@ -1572,19 +1587,36 @@ final class TakeoverOverlayController {
               needsReorder = true
             }
           } else {
-            collapseAttentionDrawerOnMain()
-            capsulePanel?.orderOut(nil)
-            isAttentionModeVisible = false
+            currentTargetFrame = .zero
+            currentTargetWindowNumber = 0
+            attentionRevealCandidateSince = 0
+            if isAttentionModeVisible || isAttentionDrawerExpanded {
+              collapseAttentionDrawerOnMain()
+              capsulePanel?.orderOut(nil)
+              isAttentionModeVisible = false
+            }
             return
           }
         }
         guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
-          collapseAttentionDrawerOnMain()
-          capsulePanel?.orderOut(nil)
-          isAttentionModeVisible = false
+          attentionRevealCandidateSince = 0
+          if isAttentionModeVisible || isAttentionDrawerExpanded {
+            collapseAttentionDrawerOnMain()
+            capsulePanel?.orderOut(nil)
+            isAttentionModeVisible = false
+          }
           return
         }
         if !isAttentionModeVisible {
+          // Hysteresis on reveal (hiding stays immediate) so transient window/menu/Stage Manager
+          // frames never cause visible flickering.
+          if attentionRevealCandidateSince == 0 {
+            attentionRevealCandidateSince = now
+            return
+          }
+          if (now - attentionRevealCandidateSince) < Self.attentionRevealDebounce {
+            return
+          }
           isAttentionModeVisible = true
           needsReorder = true
         }
@@ -1597,6 +1629,7 @@ final class TakeoverOverlayController {
 
     // Takeover animation active: restore 60fps timer and collapse drawer so it never overlaps takeover.
     setRenderTimerIntervalOnMain(1.0 / 60.0)
+    attentionRevealCandidateSince = 0
     if isAttentionModeVisible || isAttentionDrawerExpanded {
       isAttentionModeVisible = false
       collapseAttentionDrawerOnMain()
@@ -1610,7 +1643,7 @@ final class TakeoverOverlayController {
     // Refresh Gemini window bounds & windowNumber at ~30Hz via zero-IPC CGWindowList.
     var backingScale: CGFloat = p.backingScaleFactor
     var needsReorder = false
-    if (now - lastFrameSyncTime) >= 0.032 || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+    if (now - lastFrameSyncTime) >= 0.032 {
       lastFrameSyncTime = now
       if let found = currentGeminiMainWindowCocoaFrame() {
         backingScale = found.scale
@@ -1623,6 +1656,8 @@ final class TakeoverOverlayController {
           needsReorder = true
         }
       } else {
+        currentTargetFrame = .zero
+        currentTargetWindowNumber = 0
         if isCurrentlyVisible {
           isCurrentlyVisible = false
           fputs("[\(ts())] [overlay] hidden (no on-screen Gemini window)\n", stderr)
@@ -1634,6 +1669,9 @@ final class TakeoverOverlayController {
     }
 
     guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
+      if isCurrentlyVisible {
+        isCurrentlyVisible = false
+      }
       capsulePanel?.orderOut(nil)
       p.orderOut(nil)
       return

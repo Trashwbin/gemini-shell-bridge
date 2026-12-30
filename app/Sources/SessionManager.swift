@@ -987,8 +987,11 @@ enum SessionManager {
       }
     }
 
-    // Sync GSB subagent ledger & global session cache AFTER releasing UiAutomationLock (strict lock ordering).
+    // Sync GSB subagent ledger, Dynamic Island attention list & global session cache AFTER releasing UiAutomationLock (strict lock ordering).
     if !deletedIds.isEmpty {
+      for cid in deletedIds {
+        TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+      }
       AgentDispatcher.markTasksCleanedByConvIds(deletedIds)
       if refreshedScan?.ok != true {
         SessionStore.shared.removeSessions(ids: deletedIds)

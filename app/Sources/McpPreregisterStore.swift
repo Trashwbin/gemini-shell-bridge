@@ -662,6 +662,16 @@ final class McpPreregisterStore {
     return formatPrefix(for: snap.mcps.filter(\.enabled))
   }
 
+  /// Leading-space suffix form (`" @MCP1 @MCP2"`) for prefill mode with caret placed at index 0,
+  /// so the user's message text naturally stays at the front and the caret never touches `@`.
+  func activeDefaultSuffix() -> String {
+    let snap = snapshot()
+    guard snap.enabled else { return "" }
+    let enabled = snap.mcps.filter(\.enabled)
+    guard !enabled.isEmpty else { return "" }
+    return " " + enabled.map { "@\(Self.cleanMcpName($0.name))" }.joined(separator: " ")
+  }
+
   func markInjected(conversationId: String, entries: [McpPreregisterEntry]) {
     guard !conversationId.isEmpty, !entries.isEmpty else { return }
     lock.lock()
