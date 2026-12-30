@@ -1634,7 +1634,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       app.terminate()
     }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let deadline = Date().addingTimeInterval(4.0)
+      let deadline = Date().addingTimeInterval(6.0)
       while Date() < deadline {
         if NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").isEmpty {
           break
@@ -1642,15 +1642,21 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         Thread.sleep(forTimeInterval: 0.15)
       }
       let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
-      for app in remaining {
-        app.forceTerminate()
-      }
-      if !remaining.isEmpty {
-        Thread.sleep(forTimeInterval: 0.3)
-      }
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
         self.isRestartingGemini = false
+        if !remaining.isEmpty {
+          // Never force-terminate Gemini: it may be showing an unsaved-work prompt or finishing shutdown.
+          // Bring Gemini to the front and keep restart pending so the user stays in control.
+          remaining.first?.activate(options: [.activateIgnoringOtherApps])
+          self.mcpNeedsGeminiRestart = true
+          self.preferencesPanel?.showBanner(
+            PanelBannerMessage(level: .warning, text: L10n.t("general.restart_gemini_blocked"), autoDismissSeconds: 8.0)
+          )
+          fputs("[\(ts())] [menu] graceful Gemini quit timed out; left restart pending to preserve unsaved work\n", stderr)
+          self.refreshUI()
+          return
+        }
         self.mcpNeedsGeminiRestart = false
         self.preferencesPanel?.clearTransientBanner()
         self.launchGeminiFromPanel()

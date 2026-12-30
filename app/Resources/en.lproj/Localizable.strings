@@ -84,6 +84,7 @@
 "general.mcp_restart_needed" = "Restart Needed";
 "general.restart_gemini" = "Restart Gemini";
 "general.restarting_gemini" = "Restarting Gemini Mac App…";
+"general.restart_gemini_blocked" = "Gemini did not quit yet (may have unsaved work). Please confirm or quit Gemini manually, then reopen it.";
 "general.mcp_unhealthy" = "Local Terminal MCP is not connected to Gemini — click Repair to register";
 "general.gemini" = "Gemini Mac App";
 "general.authorize" = "Grant";

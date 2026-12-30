@@ -84,6 +84,7 @@
 "general.mcp_restart_needed" = "需重启 Gemini";
 "general.restart_gemini" = "重启 Gemini";
 "general.restarting_gemini" = "正在重启 Gemini 桌面端…";
+"general.restart_gemini_blocked" = "Gemini 尚未退出（可能有未保存内容），请先手动确认退出后再重新打开。";
 "general.mcp_unhealthy" = "本地终端 MCP 尚未接入 Gemini，点击「立即修复」自动写入";
 "general.gemini" = "Gemini 桌面端";
 "general.authorize" = "去授权";
