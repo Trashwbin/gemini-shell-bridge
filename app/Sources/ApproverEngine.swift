@@ -104,8 +104,12 @@ final class ApproverEngine {
   // Tracks per-window prefill state for new Task Mode chats (guarded by stateLock).
   // Prevents re-filling if the user manually clears the prefill, while re-filling after sends or chat switches.
   private var prefillWindowState: [String: (viewKey: String, didPrefill: Bool, sawUserTextSincePrefill: Bool)] = [:]
-  // Read-only AX composer-transition & model-change tracker for Model Guard and conversation unparking (guarded by stateLock).
-  private var composerTrackState: [String: (viewKey: String, convId: String?, hadUserText: Bool, modelName: String, existingIds: Set<String>?)] = [:]
+  // Sidebar-driven two-phase Model Guard state (guarded by stateLock).
+  private var modelGuardPrevSidebarStatus: [String: String] = [:]
+  private var modelGuardRunningModel: [String: String] = [:]
+  private var modelGuardPendingRestore: [String: String] = [:]
+  private var modelGuardRestoreWorkItem: DispatchWorkItem? = nil
+  private var modelGuardRestoreTargetConvId: String? = nil
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
@@ -140,17 +144,10 @@ final class ApproverEngine {
       _modelGuardEnabled = newValue
       stateLock.unlock()
       if !newValue {
-        cancelModelGuardCheckpoints(reason: "disabled")
+        resetModelGuardState(reason: "disabled")
       }
     }
   }
-  private var modelGuardGeneration: UInt64 = 0
-  private var modelGuardRestoresForGen: Int = 0
-  private var modelGuardActiveConvId: String? = nil
-  private var modelGuardExistingIds: Set<String>? = nil
-  private var modelGuardPreSendWindowTitle: String? = nil
-  private var modelGuardSidebarVisibleAtSend: Bool = true
-  private var modelGuardWorkItems: [DispatchWorkItem] = []
 
   var autoPrefillEnabled: Bool {
     get { preregisterStore.isEnabled }
@@ -349,14 +346,12 @@ final class ApproverEngine {
     stopped = true
     let scansToCancel = Array(pendingScans.values)
     pendingScans.removeAll()
-    composerTrackState.removeAll()
-    let guardItemsToCancel = modelGuardWorkItems
-    modelGuardWorkItems.removeAll()
-    modelGuardActiveConvId = nil
-    modelGuardExistingIds = nil
-    modelGuardPreSendWindowTitle = nil
-    modelGuardSidebarVisibleAtSend = true
-    modelGuardGeneration &+= 1
+    let guardItemToCancel = modelGuardRestoreWorkItem
+    modelGuardRestoreWorkItem = nil
+    modelGuardRestoreTargetConvId = nil
+    modelGuardPrevSidebarStatus.removeAll()
+    modelGuardRunningModel.removeAll()
+    modelGuardPendingRestore.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
@@ -367,9 +362,7 @@ final class ApproverEngine {
     for item in scansToCancel {
       item.cancel()
     }
-    for item in guardItemsToCancel {
-      item.cancel()
-    }
+    guardItemToCancel?.cancel()
 
     if timerToInvalidate != nil || !tokensToRemove.isEmpty {
       let mainCleanup = {
@@ -750,7 +743,6 @@ final class ApproverEngine {
     stateLock.lock()
     let pending = pendingScans.removeValue(forKey: pid)
     prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix("\(pid)|") }
-    composerTrackState = composerTrackState.filter { !$0.key.hasPrefix("\(pid)|") }
     observerRetryState.removeValue(forKey: pid)
     observerBrokenPids.remove(pid)
     let obs = observers.removeValue(forKey: pid)
@@ -825,123 +817,6 @@ final class ApproverEngine {
     return true
   }
 
-  /// Read-only AX composer-transition & model-change tracker that replaces CGEventTap for
-  /// Model Guard checkpoints and user-sent conversation unparking without intercepting keys or clicks.
-  private func trackComposerAndModelState(
-    pid: pid_t,
-    winIdx: Int,
-    window: AXUIElement,
-    composer: AXUIElement,
-    modelButton: AXUIElement?
-  ) {
-    let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    if case .connectors = activeView {
-      return
-    }
-
-    let viewKey: String
-    let convId: String?
-    switch activeView {
-    case .conversation(let cid):
-      viewKey = cid
-      convId = cid
-    case .newChat:
-      viewKey = "new_chat"
-      convId = nil
-    case .connectors:
-      return
-    case .unknown:
-      let title = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
-      viewKey = title.isEmpty ? "unknown" : "title:\(title)"
-      convId = nil
-    }
-
-    let trimmedVal = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-    let nowJustPrefill = isJustPrefill(trimmedVal)
-    let currentModel = modelButton.map {
-      AgentDispatcher.extractModelName(from: $0).trimmingCharacters(in: .whitespacesAndNewlines)
-    } ?? ""
-
-    if let btn = modelButton, AXSupport.axBool(btn, kAXFocusedAttribute as String) {
-      stateLock.lock()
-      let hasPendingGuard = !modelGuardWorkItems.isEmpty
-      stateLock.unlock()
-      if hasPendingGuard {
-        cancelModelGuardCheckpoints(reason: "user_clicked_model_selector")
-      }
-    }
-
-    let winKey = "\(pid)|\(winIdx)"
-    var shouldCancelForModelChange = false
-    var detectedSend: (convId: String?, preSendModel: String?, preSendExistingIds: Set<String>?)? = nil
-
-    stateLock.lock()
-    let prev = composerTrackState[winKey]
-    if !currentModel.isEmpty,
-       let prevModel = prev?.modelName,
-       !prevModel.isEmpty,
-       prevModel != currentModel,
-       !modelGuardWorkItems.isEmpty {
-      shouldCancelForModelChange = true
-    }
-
-    if let prev = prev, prev.hadUserText && nowJustPrefill {
-      let sameViewSend = (prev.viewKey == viewKey)
-      let newChatCreatedSend = (prev.viewKey == "new_chat")
-        && (convId != nil)
-        && (prev.existingIds?.contains(convId!) != true)
-      if sameViewSend || newChatCreatedSend {
-        detectedSend = (
-          convId: convId,
-          preSendModel: prev.modelName.isEmpty ? nil : prev.modelName,
-          preSendExistingIds: prev.existingIds
-        )
-      }
-    }
-
-    let nextHadUserText = !nowJustPrefill
-    let nextModel = currentModel.isEmpty ? (prev?.modelName ?? "") : currentModel
-    var nextExistingIds: Set<String>? = nil
-    if nextHadUserText && convId == nil {
-      if prev?.viewKey == viewKey, let prevIds = prev?.existingIds {
-        nextExistingIds = prevIds
-      } else if AXSupport.isSidebarVisible(in: window) {
-        stateLock.unlock()
-        let collected = AXSupport.collectVisibleConversationIds(in: window)
-        stateLock.lock()
-        nextExistingIds = collected
-      }
-    }
-    composerTrackState[winKey] = (
-      viewKey: viewKey,
-      convId: convId,
-      hadUserText: nextHadUserText,
-      modelName: nextModel,
-      existingIds: nextExistingIds
-    )
-    stateLock.unlock()
-
-    if shouldCancelForModelChange {
-      cancelModelGuardCheckpoints(reason: "user_changed_model")
-    }
-
-    if let sent = detectedSend {
-      resetPrefillState(for: pid)
-      if let cid = sent.convId, !cid.isEmpty {
-        unparkConversationOnUserInteraction(cid, reason: "user_sent")
-        bgSweepQueue.async {
-          AgentDispatcher.adoptConversationIfTracked(convId: cid)
-        }
-      }
-      handleUserSentMessageForModelGuard(
-        pid: pid,
-        window: window,
-        convId: sent.convId,
-        preSendModel: sent.preSendModel,
-        preSendExistingIds: sent.preSendExistingIds
-      )
-    }
-  }
 
   private func maybePrefillComposer(
     pid: pid_t,
@@ -1121,16 +996,16 @@ final class ApproverEngine {
         }
         if let comp = resolvedComposer {
           primaryWindowForBgSweep = (window, comp)
-          let modelBtn = outcome.modelSelectorButton ?? (modelGuardEnabled ? AgentDispatcher.findModelSelectorButton(near: comp) : nil)
-          trackComposerAndModelState(
-            pid: pid,
-            winIdx: winIdx,
-            window: window,
-            composer: comp,
-            modelButton: modelBtn
-          )
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
+        }
+        if modelGuardEnabled && !AXSupport.isOnConnectorsOrDetailPage(window: window) {
+          observeSidebarForModelGuard(
+            pid: pid,
+            window: window,
+            composer: resolvedComposer,
+            modelButton: outcome.modelSelectorButton
+          )
         }
       }
 
@@ -1422,327 +1297,245 @@ final class ApproverEngine {
     )
   }
 
-  // MARK: - Post-Send Model Guard (Log Pre/Post Model & Auto-Restore on Server Fallback)
+  // MARK: - Sidebar-Driven Model Guard (Two-Phase, Consume-Once on View/Return)
 
-  private func cancelModelGuardCheckpoints(reason: String, expectedGen: UInt64? = nil) {
+  private func resetModelGuardState(reason: String) {
     stateLock.lock()
-    if let exp = expectedGen, modelGuardGeneration != exp {
-      stateLock.unlock()
-      return
-    }
-    let items = modelGuardWorkItems
-    modelGuardWorkItems.removeAll()
-    let hadPending = !items.isEmpty
-    modelGuardActiveConvId = nil
-    modelGuardExistingIds = nil
-    modelGuardPreSendWindowTitle = nil
-    modelGuardSidebarVisibleAtSend = true
-    modelGuardGeneration &+= 1
+    let workItem = modelGuardRestoreWorkItem
+    modelGuardRestoreWorkItem = nil
+    modelGuardRestoreTargetConvId = nil
+    let hadState = workItem != nil || !modelGuardRunningModel.isEmpty || !modelGuardPendingRestore.isEmpty
+    modelGuardPrevSidebarStatus.removeAll()
+    modelGuardRunningModel.removeAll()
+    modelGuardPendingRestore.removeAll()
     stateLock.unlock()
 
-    for item in items {
-      item.cancel()
-    }
-    if hadPending {
-      fputs("[\(ts())] [model-guard] canceled pending checkpoints reason=\(reason)\n", stderr)
+    workItem?.cancel()
+    if hadState {
+      fputs("[\(ts())] [model-guard] reset state reason=\(reason)\n", stderr)
     }
   }
 
-
-  private func verifyActiveConversationForModelGuard(
-    gen: UInt64,
-    window: AXUIElement,
-    resolvedSentConvId: String?,
-    existingIds: Set<String>?,
-    expectedModel: String
-  ) -> (allowed: Bool, boundConvId: String?) {
-    stateLock.lock()
-    let genValid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
-    let preSendTitle = modelGuardPreSendWindowTitle ?? ""
-    let sidebarVisibleAtSend = modelGuardSidebarVisibleAtSend
-    stateLock.unlock()
-    guard genValid else { return (false, nil) }
-
-    let view = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    switch view {
-    case .conversation(let curId):
-      if let sentId = resolvedSentConvId {
-        if curId != sentId {
-          cancelModelGuardCheckpoints(reason: "switched_conv_to_\(curId)", expectedGen: gen)
-          return (false, nil)
-        }
-      } else {
-        // Sidebar was collapsed at send time, so existingIds is unreliable; never bind an unknown chat.
-        guard sidebarVisibleAtSend, let existing = existingIds else {
-          cancelModelGuardCheckpoints(reason: "unbound_sidebar_was_hidden_\(curId)", expectedGen: gen)
-          return (false, nil)
-        }
-        // Unbound new chat: if user navigated into a conversation that already existed before send, abort immediately.
-        if existing.contains(curId) {
-          cancelModelGuardCheckpoints(reason: "new_chat_navigated_to_existing_\(curId)", expectedGen: gen)
-          return (false, nil)
-        }
-        stateLock.lock()
-        guard modelGuardGeneration == gen else {
-          stateLock.unlock()
-          return (false, nil)
-        }
-        var justBound = false
-        if modelGuardActiveConvId == nil {
-          modelGuardActiveConvId = curId
-          justBound = true
-        }
-        stateLock.unlock()
-        if justBound {
-          fputs("[\(ts())] [model-guard] bound new conv=\(curId) model=[\(expectedModel)]\n", stderr)
-        }
-      }
-      stateLock.lock()
-      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
-      stateLock.unlock()
-      return stillSameGen ? (true, curId) : (false, nil)
-    case .newChat:
-      if let sentId = resolvedSentConvId {
-        cancelModelGuardCheckpoints(reason: "switched_to_new_chat_from_\(sentId)", expectedGen: gen)
-        return (false, nil)
-      }
-      stateLock.lock()
-      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
-      stateLock.unlock()
-      return stillSameGen ? (true, nil) : (false, nil)
-    case .connectors:
-      cancelModelGuardCheckpoints(reason: "switched_to_connectors", expectedGen: gen)
-      return (false, nil)
-    case .unknown:
-      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
-        cancelModelGuardCheckpoints(reason: "switched_to_connectors", expectedGen: gen)
-        return (false, nil)
-      }
-      let curTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
-      if !preSendTitle.isEmpty && !curTitle.isEmpty && curTitle != preSendTitle {
-        let allowedNewChatRename = (resolvedSentConvId == nil && AXSupport.isGenericNewChatTitle(preSendTitle))
-        if !allowedNewChatRename {
-          cancelModelGuardCheckpoints(reason: "window_title_changed", expectedGen: gen)
-          return (false, nil)
-        }
-      }
-      stateLock.lock()
-      let stillSameGen = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
-      stateLock.unlock()
-      return stillSameGen ? (true, resolvedSentConvId) : (false, nil)
+  private func classifySidebarRowStatus(_ rawLabel: String) -> String {
+    if isNeedsAttentionSidebarLabel(rawLabel) {
+      return "attention"
     }
+    if isWorkingSidebarLabel(rawLabel) {
+      return "working"
+    }
+    return "idle"
   }
 
-  private func handleUserSentMessageForModelGuard(
+  /// Watches visible sidebar conversation rows to detect:
+  /// 1. A selected non-GSB conversation entering "working" -> reads model ONCE and records it.
+  /// 2. That conversation leaving "working" into "idle" -> queues a one-shot pending check.
+  /// 3. The user viewing/returning to a pending conversation -> schedules a single 0.25s check.
+  private func observeSidebarForModelGuard(
     pid: pid_t,
     window: AXUIElement,
-    convId: String?,
-    preSendModel: String?,
-    preSendExistingIds: Set<String>? = nil
+    composer: AXUIElement?,
+    modelButton: AXUIElement?
   ) {
-    let expected = (preSendModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let convLabel = convId ?? "<new-chat>"
-    let guardOn = modelGuardEnabled
+    guard modelGuardEnabled, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
+    guard AXSupport.isSidebarVisible(in: window) else { return }
 
-    guard !expected.isEmpty else {
-      cancelModelGuardCheckpoints(reason: "unknown_pre_send_model")
-      fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=<unknown> guard=\(guardOn)\n", stderr)
-      return
-    }
+    let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    guard !snap.visibleItems.isEmpty else { return }
 
-    fputs("[\(ts())] [model-guard] pre-send conv=\(convLabel) model=[\(expected)] guard=\(guardOn)\n", stderr)
-    guard guardOn else { return }
-
-    let sidebarVisible = AXSupport.isSidebarVisible(in: window)
-    let preSendTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
-    let resolvedExistingIds: Set<String>? = (convId == nil && sidebarVisible)
-      ? (preSendExistingIds ?? AXSupport.collectVisibleConversationIds(in: window))
-      : nil
+    let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
+    var newlyWorkingSelectedConvId: String? = nil
+    var completedTransitions: [(convId: String, expected: String)] = []
+    var workItemToCancel: DispatchWorkItem? = nil
+    var workItemToSchedule: DispatchWorkItem? = nil
 
     stateLock.lock()
-    let prevItems = modelGuardWorkItems
-    modelGuardWorkItems.removeAll()
-    modelGuardGeneration &+= 1
-    modelGuardRestoresForGen = 0
-    modelGuardActiveConvId = convId
-    modelGuardExistingIds = resolvedExistingIds
-    modelGuardPreSendWindowTitle = preSendTitle
-    modelGuardSidebarVisibleAtSend = sidebarVisible
-    let myGen = modelGuardGeneration
-    stateLock.unlock()
+    for item in snap.visibleItems {
+      let cid = item.id
+      let curStatus = classifySidebarRowStatus(item.rawLabel)
+      if activeSubagentIds.contains(cid) {
+        modelGuardPrevSidebarStatus[cid] = curStatus
+        modelGuardRunningModel.removeValue(forKey: cid)
+        modelGuardPendingRestore.removeValue(forKey: cid)
+        continue
+      }
 
-    for item in prevItems {
-      item.cancel()
-    }
+      let prevStatus = modelGuardPrevSidebarStatus[cid]
+      modelGuardPrevSidebarStatus[cid] = curStatus
 
-    // For brand-new chats, resolve & bind the newly created sidebar conversation ID once it appears.
-    if convId == nil, sidebarVisible, let existingIds = resolvedExistingIds {
-      for bindDelay in [1.5, 3.5] as [TimeInterval] {
-        bgSweepQueue.asyncAfter(deadline: .now() + bindDelay) { [weak self] in
-          guard let self = self else { return }
-          autoreleasepool {
-            self.stateLock.lock()
-            let needsBind = !self.stopped && self._modelGuardEnabled && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil
-            self.stateLock.unlock()
-            guard needsBind else { return }
-            AXUIElementSetMessagingTimeout(window, 0.3)
-            if case .conversation(let newId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
-              if existingIds.contains(newId) {
-                self.cancelModelGuardCheckpoints(reason: "new_chat_navigated_to_existing_\(newId)", expectedGen: myGen)
-                return
-              }
-              self.stateLock.lock()
-              if !self.stopped && self._modelGuardEnabled && self.modelGuardGeneration == myGen && self.modelGuardActiveConvId == nil {
-                self.modelGuardActiveConvId = newId
-                self.stateLock.unlock()
-                fputs("[\(ts())] [model-guard] bound new conv=\(newId) model=[\(expected)]\n", stderr)
-              } else {
-                self.stateLock.unlock()
-              }
-            }
+      if curStatus == "working" {
+        if prevStatus != "working" {
+          modelGuardPendingRestore.removeValue(forKey: cid)
+          if item.isSelected {
+            newlyWorkingSelectedConvId = cid
           }
         }
-      }
-    }
-
-    let delays: [TimeInterval] = [4.0, 10.0, 20.0, 35.0]
-    var scheduled: [DispatchWorkItem] = []
-    for (idx, delay) in delays.enumerated() {
-      let isFinal = (idx == delays.count - 1)
-      let item = DispatchWorkItem { [weak self] in
-        guard let self = self else { return }
-        autoreleasepool {
-          self.checkModelGuardCheckpoint(
-            gen: myGen,
-            pid: pid,
-            window: window,
-            convId: convId,
-            expectedModel: expected,
-            delaySec: delay,
-            isFinal: isFinal
-          )
+      } else if curStatus == "idle" {
+        if let expected = modelGuardRunningModel.removeValue(forKey: cid) {
+          modelGuardPendingRestore[cid] = expected
+          completedTransitions.append((cid, expected))
         }
       }
-      scheduled.append(item)
+      // "attention" keeps modelGuardRunningModel[cid] intact across tool-approval pauses.
     }
 
-    stateLock.lock()
-    if !stopped && _modelGuardEnabled && modelGuardGeneration == myGen {
-      modelGuardWorkItems = scheduled
-      stateLock.unlock()
-      for (idx, item) in scheduled.enumerated() {
-        bgSweepQueue.asyncAfter(deadline: .now() + delays[idx], execute: item)
+    // Phase 3: trigger a single 0.25s settle check when viewing/returning to a pending conversation.
+    if let selectedCid = snap.selectedId, modelGuardPendingRestore[selectedCid] != nil {
+      if modelGuardRestoreWorkItem == nil || modelGuardRestoreTargetConvId != selectedCid {
+        workItemToCancel = modelGuardRestoreWorkItem
+        let item = DispatchWorkItem { [weak self] in
+          guard let self = self else { return }
+          autoreleasepool {
+            self.runOneShotModelGuardRestore(pid: pid, window: window, convId: selectedCid)
+          }
+        }
+        modelGuardRestoreWorkItem = item
+        modelGuardRestoreTargetConvId = selectedCid
+        workItemToSchedule = item
       }
-    } else {
-      stateLock.unlock()
+    } else if modelGuardRestoreWorkItem != nil, snap.selectedId != modelGuardRestoreTargetConvId {
+      // User navigated away during settle: cancel timer but keep pending entry for when they return.
+      workItemToCancel = modelGuardRestoreWorkItem
+      modelGuardRestoreWorkItem = nil
+      modelGuardRestoreTargetConvId = nil
+    }
+    stateLock.unlock()
+
+    workItemToCancel?.cancel()
+
+    for done in completedTransitions {
+      fputs(
+        "[\(ts())] [model-guard] turn completed conv=\(done.convId) expected=[\(done.expected)] (pending one-shot check)\n",
+        stderr
+      )
+    }
+
+    if let workingCid = newlyWorkingSelectedConvId {
+      resetPrefillState(for: pid)
+      unparkConversationOnUserInteraction(workingCid, reason: "user_sent")
+      bgSweepQueue.async {
+        AgentDispatcher.adoptConversationIfTracked(convId: workingCid)
+      }
+
+      let currentModel: String
+      if let btn = modelButton {
+        currentModel = AgentDispatcher.extractModelName(from: btn).trimmingCharacters(in: .whitespacesAndNewlines)
+      } else if let comp = composer, let btn = AgentDispatcher.findModelSelectorButton(near: comp) {
+        currentModel = AgentDispatcher.extractModelName(from: btn).trimmingCharacters(in: .whitespacesAndNewlines)
+      } else {
+        currentModel = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+
+      if !currentModel.isEmpty {
+        stateLock.lock()
+        if !stopped && _modelGuardEnabled {
+          modelGuardRunningModel[workingCid] = currentModel
+        }
+        stateLock.unlock()
+        fputs(
+          "[\(ts())] [model-guard] tracking working conv=\(workingCid) model=[\(currentModel)]\n",
+          stderr
+        )
+      } else {
+        fputs(
+          "[\(ts())] [model-guard] working conv=\(workingCid) model=<unreadable>\n",
+          stderr
+        )
+      }
+    }
+
+    if let scheduled = workItemToSchedule {
+      bgSweepQueue.asyncAfter(deadline: .now() + 0.25, execute: scheduled)
     }
   }
 
-  private func checkModelGuardCheckpoint(
-    gen: UInt64,
-    pid: pid_t,
-    window: AXUIElement,
-    convId: String?,
-    expectedModel: String,
-    delaySec: TimeInterval,
-    isFinal: Bool
-  ) {
+  private func runOneShotModelGuardRestore(pid: pid_t, window: AXUIElement, convId: String) {
     stateLock.lock()
-    let valid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen
-    let restoresSoFar = modelGuardRestoresForGen
-    let resolvedSentConvId = convId ?? modelGuardActiveConvId
-    let existingIds = modelGuardExistingIds
+    if modelGuardRestoreTargetConvId == convId {
+      modelGuardRestoreWorkItem = nil
+      modelGuardRestoreTargetConvId = nil
+    }
+    let activeGuard = !stopped && _modelGuardEnabled && modelGuardPendingRestore[convId] != nil
     stateLock.unlock()
-    guard valid else { return }
+    guard activeGuard else { return }
 
-    let delayLabel = String(format: "+%.1fs", delaySec)
-
-    // Never interfere with an active subagent dispatch, remote sync, or background sweep.
-    if UiAutomationLock.shared.isBusy() {
-      fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(resolvedSentConvId ?? "<new-chat>") skipped=ui_lock_busy\n", stderr)
+    AXUIElementSetMessagingTimeout(window, 0.4)
+    // If user navigated away during the 0.25s settle, keep the pending entry for when they return.
+    guard case .conversation(let activeCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+          activeCid == convId else {
       return
     }
 
-    AXUIElementSetMessagingTimeout(window, 0.4)
-    let preCheck = verifyActiveConversationForModelGuard(
-      gen: gen,
-      window: window,
-      resolvedSentConvId: resolvedSentConvId,
-      existingIds: existingIds,
-      expectedModel: expectedModel
-    )
-    guard preCheck.allowed else { return }
-    let convLabel = preCheck.boundConvId ?? "<new-chat>"
+    // Strictly consume once per completed turn so we never loop or fight manual changes.
+    stateLock.lock()
+    let expectedModel = modelGuardPendingRestore.removeValue(forKey: convId)
+    stateLock.unlock()
+    guard let expected = expectedModel, !expected.isEmpty else { return }
+
+    if UiAutomationLock.shared.isBusy() {
+      fputs("[\(ts())] [model-guard] one-shot check conv=\(convId) skipped=ui_lock_busy\n", stderr)
+      return
+    }
+
+    let axApp = AXUIElementCreateApplication(pid)
+    var focusedRaw: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRaw) == .success,
+       let focusedObj = focusedRaw,
+       CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+      let focused = unsafeBitCast(focusedObj, to: AXUIElement.self)
+      if AXSupport.axId(focused) == "tab_stop_model_selector" {
+        fputs("[\(ts())] [model-guard] one-shot check conv=\(convId) skipped=user_focused_model_selector\n", stderr)
+        return
+      }
+    }
 
     let current = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !current.isEmpty else {
-      if isFinal {
-        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) model=<unreadable>\n", stderr)
-      }
+      fputs("[\(ts())] [model-guard] one-shot check conv=\(convId) model=<unreadable>\n", stderr)
       return
     }
 
-    if current.caseInsensitiveCompare(expectedModel) == .orderedSame {
-      if isFinal && restoresSoFar == 0 {
-        fputs("[\(ts())] [model-guard] post-send (\(delayLabel)) conv=\(convLabel) model=[\(current)] (unchanged)\n", stderr)
-      }
+    if current.caseInsensitiveCompare(expected) == .orderedSame {
+      fputs("[\(ts())] [model-guard] one-shot check conv=\(convId) model=[\(current)] (unchanged)\n", stderr)
       return
     }
 
     fputs(
-      "[\(ts())] [model-guard] drift detected (\(delayLabel)) conv=\(convLabel) before=[\(expectedModel)] after=[\(current)]\n",
+      "[\(ts())] [model-guard] drift detected conv=\(convId) expected=[\(expected)] current=[\(current)]\n",
       stderr
     )
-    guard restoresSoFar < 2 else {
-      fputs("[\(ts())] [model-guard] restore cap reached for conv=\(convLabel); skipping\n", stderr)
-      return
-    }
 
     let acquired = UiAutomationLock.shared.acquire(timeout: 2.0, reason: "model_guard", enqueue: false)
     guard acquired else {
-      fputs("[\(ts())] [model-guard] skipped restore (lock busy) conv=\(convLabel)\n", stderr)
+      fputs("[\(ts())] [model-guard] skipped restore (lock busy) conv=\(convId)\n", stderr)
       return
     }
     defer { UiAutomationLock.shared.release() }
 
-    // Re-verify generation, active conversation, and current model after acquiring the lock.
     stateLock.lock()
-    let stillValid = !stopped && _modelGuardEnabled && modelGuardGeneration == gen && modelGuardRestoresForGen < 2
-    let latestSentConvId = convId ?? modelGuardActiveConvId
-    let latestExistingIds = modelGuardExistingIds
+    let stillEnabled = !stopped && _modelGuardEnabled
     stateLock.unlock()
-    guard stillValid else { return }
+    guard stillEnabled else { return }
 
-    let postCheck = verifyActiveConversationForModelGuard(
-      gen: gen,
-      window: window,
-      resolvedSentConvId: latestSentConvId,
-      existingIds: latestExistingIds,
-      expectedModel: expectedModel
-    )
-    guard postCheck.allowed else { return }
-    let liveConvLabel = postCheck.boundConvId ?? convLabel
-
-    let liveCur = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
-    if liveCur.isEmpty || liveCur.caseInsensitiveCompare(expectedModel) == .orderedSame {
+    guard case .conversation(let liveCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window),
+          liveCid == convId else {
+      fputs("[\(ts())] [model-guard] aborted restore (switched away) conv=\(convId)\n", stderr)
       return
     }
 
-    let restored = AgentDispatcher.restoreModel(expectedModel, in: window, pid: pid)
-    stateLock.lock()
-    if modelGuardGeneration == gen {
-      modelGuardRestoresForGen += 1
+    let liveCur = AgentDispatcher.readCurrentModelName(in: window).trimmingCharacters(in: .whitespacesAndNewlines)
+    if liveCur.isEmpty || liveCur.caseInsensitiveCompare(expected) == .orderedSame {
+      return
     }
-    stateLock.unlock()
 
+    let restored = AgentDispatcher.restoreModel(expected, in: window, pid: pid)
     if restored {
       fputs(
-        "[\(ts())] [model-guard] restored conv=\(liveConvLabel) from=[\(liveCur)] to=[\(expectedModel)]\n",
+        "[\(ts())] [model-guard] restored conv=\(convId) from=[\(liveCur)] to=[\(expected)]\n",
         stderr
       )
     } else {
       fputs(
-        "[\(ts())] [model-guard] restore_failed conv=\(liveConvLabel) target=[\(expectedModel)] current=[\(liveCur)]\n",
+        "[\(ts())] [model-guard] restore_failed conv=\(convId) target=[\(expected)] current=[\(liveCur)]\n",
         stderr
       )
     }

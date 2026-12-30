@@ -205,6 +205,17 @@ func isNeedsAttentionSidebarLabel(_ text: String) -> Bool {
   return GeminiLexicon.containsAny(text, terms: GeminiLexicon.shared.current.needsAttentionTerms)
 }
 
+func isWorkingSidebarLabel(_ text: String) -> Bool {
+  if text.isEmpty { return false }
+  let lower = text.lowercased()
+  return lower.contains("进行中")
+    || lower.contains("in progress")
+    || lower.contains("working")
+    || lower.contains("generating")
+    || lower.contains("思考中")
+    || lower.contains("thinking")
+}
+
 func matchesAllowLabel(_ text: String) -> Bool {
   if text.isEmpty || text.count > 80 { return false }
   return GeminiLexicon.matchesButtonLabel(text, in: GeminiLexicon.shared.current.allowLabels)

@@ -414,7 +414,7 @@ enum AgentDispatcher {
     guard err == .success || err.rawValue == -25200 || err.rawValue == -25205 else {
       return nil
     }
-    return AXSupport.waitFor(timeout: 1.5, pollMs: 40) { () -> String? in
+    return AXSupport.waitFor(timeout: 0.9, pollMs: 20) { () -> String? in
       let now = readCurrentModelName(in: window)
       return (!now.isEmpty && now != prevModel) ? now : nil
     }
@@ -1454,6 +1454,56 @@ enum AgentDispatcher {
       }
       _ = prev.activate()
     }
+  }
+
+  private static let trackedTasksCacheLock = NSLock()
+  private static var trackedTasksCacheMtime: (sec: Int, nsec: Int, size: Int64)? = nil
+  private static var trackedTasksCacheIds: Set<String> = []
+
+  /// Fast mtime-cached set of active, non-adopted GSB subagent conversation IDs (`sidebar.conversation.c_...`).
+  static func trackedActiveSubagentConvIds() -> Set<String> {
+    let tasksPath = resolveDataDir() + "/agent-tasks.json"
+    let fd = Darwin.open(tasksPath, O_RDONLY | O_CLOEXEC)
+    guard fd >= 0 else {
+      trackedTasksCacheLock.lock()
+      trackedTasksCacheMtime = nil
+      trackedTasksCacheIds = []
+      trackedTasksCacheLock.unlock()
+      return []
+    }
+    var st = Darwin.stat()
+    let statOk = (Darwin.fstat(fd, &st) == 0)
+    Darwin.close(fd)
+    guard statOk else { return [] }
+    let sig = (sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: Int64(st.st_size))
+
+    trackedTasksCacheLock.lock()
+    if let prev = trackedTasksCacheMtime, prev == sig {
+      let cached = trackedTasksCacheIds
+      trackedTasksCacheLock.unlock()
+      return cached
+    }
+    trackedTasksCacheLock.unlock()
+
+    var activeIds = Set<String>()
+    if let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+       let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+       let tasks = root["tasks"] as? [String: [String: Any]] {
+      for (_, entry) in tasks {
+        let status = (entry["status"] as? String) ?? ""
+        if status == "cleaned" { continue }
+        if (entry["human_adopted"] as? Bool) == true { continue }
+        if let cid = entry["conv_id"] as? String, cid.hasPrefix("sidebar.conversation.") {
+          activeIds.insert(cid)
+        }
+      }
+    }
+
+    trackedTasksCacheLock.lock()
+    trackedTasksCacheMtime = sig
+    trackedTasksCacheIds = activeIds
+    trackedTasksCacheLock.unlock()
+    return activeIds
   }
 
   private static func isConversationHumanAdopted(convId: String) -> Bool {
