@@ -903,7 +903,10 @@ enum AXSupport {
   static func isOnConnectorsOrDetailPage(window: AXUIElement) -> Bool {
     findInChatAreaPruned(in: window, maxNodes: 150, matching: { el in
       let id = axId(el)
-      if id == "customize_tab_connectors" || id == "customize_connectors_reset_mcp_button" {
+      if id == "customize_tab_connectors"
+          || id == "customize_tab_skills"
+          || id == "customize_connectors_reset_mcp_button"
+          || id == "skill_editor.save_button" {
         return true
       }
       if id.hasPrefix("tab_stop_back_header_") && axRole(el) == "AXButton" {

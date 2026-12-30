@@ -246,8 +246,9 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "additionalProperties": {"type": "string"},
                         "propertyNames": {"type": "string"},
                         "description": (
-                            "Extra environment variables merged onto host env (overrides non-interactive defaults like PAGER=cat); "
-                            "values support `{{GSB_URL.<id>}}` (prefer `GSB_*` names)."
+                            "Extra environment variables merged onto host env (overrides non-interactive defaults: "
+                            "PAGER=cat, GIT_PAGER=cat, GH_PAGER=cat, GIT_TERMINAL_PROMPT=0, GIT_EDITOR=false, "
+                            "PIP_NO_INPUT=1, HOMEBREW_NO_AUTO_UPDATE=1); values support `{{GSB_URL.<id>}}` (prefer `GSB_*` names)."
                         ),
                     },
                     "stdin": {
@@ -302,7 +303,8 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "description": (
                 "Continue a running session from `shell.exec`: wait for completion, send input, resize, or signal.\n"
                 "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 50000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
-                "Repeat until `status != 'running'`—do NOT end your turn asking the user to wait, and do NOT run `sleep` in `shell.exec`.\n"
+                "Repeat until `status != 'running'`—do NOT end your turn asking the user to wait, and do NOT run `sleep` in `shell.exec`. "
+                "If several polls stay `running` with growing `idleMs` and no new output, inspect recent output for an interactive prompt before sending input or `signal='interrupt'`.\n"
                 "- Streaming / interactive input: leave `waitForExit=false` to return shortly after new output arrives; pass `chars` to type (`\\r`/`\\n` Enter, `\\u0003` Ctrl-C, `\\u0004` Ctrl-D), "
                 "`signal` ('interrupt', 'terminate', 'kill'), or `resize` ({cols, rows})."
             ),

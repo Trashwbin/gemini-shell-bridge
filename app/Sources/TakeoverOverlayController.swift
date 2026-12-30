@@ -765,6 +765,7 @@ final class TakeoverOverlayController {
     switch reason {
     case "discover_remote": return L10n.t("takeover.discover_remote")
     case "sync_remote": return L10n.t("takeover.sync_remote")
+    case "sync_gemini_skill": return L10n.t("takeover.sync_gemini_skill")
     case "auto_approve": return L10n.t("takeover.auto_approve")
     case "bg_reload": return L10n.t("takeover.bg_reload")
     case "bg_sweep": return L10n.t("takeover.bg_sweep")

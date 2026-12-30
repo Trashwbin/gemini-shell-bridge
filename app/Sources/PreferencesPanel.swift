@@ -23,7 +23,7 @@ struct PreferencesGeneralAsyncStatus {
   let cliInstalled: Bool
   let cliPath: String
   let shellSkillInstalled: Bool
-  let shellSkillPath: String
+  let shellSkillUpToDate: Bool
 }
 
 enum PanelBannerLevel {
@@ -91,7 +91,7 @@ protocol PreferencesPanelBridge: AnyObject {
   func setTakeoverOverlayFromPanel(_ enabled: Bool)
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void)
   func setCliInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
-  func setShellSkillInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void)
+  func syncShellSkillToGeminiFromPanel(completion: @escaping (Bool, String) -> Void)
   func resolveShellSkillFileURL() -> URL?
   func startRemoteFromPanel(
     fixed: Bool,
@@ -239,11 +239,13 @@ private final class GeneralTabView: NSView {
   private var takeoverOverlaySwitch: NSSwitch!
   private var languagePopup: NSPopUpButton!
 
-  private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
-  private var cliActionBtn: NSButton!
+  private let shellSkillDot = makeStatusDot()
   private let shellSkillStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
   private var shellSkillMenuBtn: NSButton!
   private var shellSkillActionBtn: NSButton!
+
+  private let cliStatusLabel = NSTextField(labelWithString: L10n.t("common.checking"))
+  private var cliActionBtn: NSButton!
   private var checkUpdateBtn: NSButton!
 
   private var asyncStatus: PreferencesGeneralAsyncStatus?
@@ -291,12 +293,37 @@ private final class GeneralTabView: NSView {
     geminiActionBtn.bezelStyle = .rounded
     geminiActionBtn.controlSize = .small
 
+    shellSkillMenuBtn = NSButton(title: L10n.t("general.skill_menu"), target: self, action: #selector(onShowShellSkillMenu(_:)))
+    shellSkillMenuBtn.bezelStyle = .rounded
+    shellSkillMenuBtn.controlSize = .small
+    let skillIconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+    shellSkillMenuBtn.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+      .withSymbolConfiguration(skillIconCfg)
+    shellSkillMenuBtn.imagePosition = .imageLeading
+    shellSkillMenuBtn.toolTip = L10n.t("general.skill_menu_tooltip")
+
+    shellSkillActionBtn = NSButton(title: L10n.t("general.skill_sync_btn"), target: self, action: #selector(onSyncShellSkill))
+    shellSkillActionBtn.bezelStyle = .rounded
+    shellSkillActionBtn.controlSize = .small
+
+    let skillTitleLbl = NSTextField(labelWithString: L10n.t("general.skill_title"))
+    skillTitleLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    shellSkillStatusLabel.font = NSFont.systemFont(ofSize: 12)
+    shellSkillStatusLabel.textColor = .secondaryLabelColor
+    let skillRow = NSStackView(views: [shellSkillDot, skillTitleLbl, makeFlexSpacer(), shellSkillStatusLabel, shellSkillMenuBtn, shellSkillActionBtn])
+    skillRow.orientation = .horizontal
+    skillRow.alignment = .centerY
+    skillRow.spacing = 6
+    skillRow.translatesAutoresizingMaskIntoConstraints = false
+
     let permStack = NSStackView(views: [
       makeServiceRow(title: L10n.t("general.ax"), dot: axDot, status: axStatusLabel, button: axActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.fda"), dot: fdaDot, status: fdaStatusLabel, button: fdaActionBtn),
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.local_mcp"), dot: localMcpDot, status: localMcpStatusLabel, button: localMcpActionBtn),
+      makeRowSeparator(),
+      skillRow,
       makeRowSeparator(),
       makeServiceRow(title: L10n.t("general.gemini"), dot: geminiDot, status: geminiStatusLabel, button: geminiActionBtn),
     ])
@@ -436,47 +463,7 @@ private final class GeneralTabView: NSView {
     cliRow.orientation = .horizontal
     cliRow.alignment = .centerY
 
-    let skillTitle = NSTextField(labelWithString: L10n.t("general.skill_title"))
-    skillTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-    shellSkillStatusLabel.font = NSFont.systemFont(ofSize: 11)
-    shellSkillStatusLabel.textColor = .secondaryLabelColor
-    shellSkillStatusLabel.lineBreakMode = .byTruncatingMiddle
-
-    let skillTextStack = NSStackView(views: [skillTitle, shellSkillStatusLabel])
-    skillTextStack.orientation = .vertical
-    skillTextStack.alignment = .leading
-    skillTextStack.spacing = 2
-
-    shellSkillMenuBtn = NSButton(title: L10n.t("general.skill_menu"), target: self, action: #selector(onShowShellSkillMenu(_:)))
-    shellSkillMenuBtn.bezelStyle = .rounded
-    shellSkillMenuBtn.controlSize = .small
-    let skillIconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-    shellSkillMenuBtn.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
-      .withSymbolConfiguration(skillIconCfg)
-    shellSkillMenuBtn.imagePosition = .imageLeading
-    shellSkillMenuBtn.toolTip = L10n.t("general.skill_menu_tooltip")
-
-    shellSkillActionBtn = NSButton(title: L10n.t("common.install"), target: self, action: #selector(onToggleShellSkill))
-    shellSkillActionBtn.bezelStyle = .rounded
-    shellSkillActionBtn.controlSize = .small
-
-    let skillRow = NSStackView(views: [skillTextStack, makeFlexSpacer(), shellSkillMenuBtn, shellSkillActionBtn])
-    skillRow.orientation = .horizontal
-    skillRow.alignment = .centerY
-    skillRow.spacing = 6
-
-    let toolsStack = NSStackView(views: [
-      cliRow,
-      makeRowSeparator(),
-      skillRow,
-    ])
-    toolsStack.orientation = .vertical
-    toolsStack.alignment = .leading
-    toolsStack.spacing = 10
-    for v in toolsStack.arrangedSubviews {
-      v.widthAnchor.constraint(equalTo: toolsStack.widthAnchor).isActive = true
-    }
-    let cliCard = makeGlassCard(content: toolsStack)
+    let cliCard = makeGlassCard(content: cliRow)
 
     // Footer
     let versionLbl = NSTextField(labelWithString: "v\(bridge?.appVersionString ?? "dev")")
@@ -645,18 +632,24 @@ private final class GeneralTabView: NSView {
       }
       cliActionBtn.isEnabled = !isWorking && !repairBusy
 
-      if st.shellSkillInstalled {
-        let shortSkillPath = st.shellSkillPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        shellSkillStatusLabel.stringValue = L10n.f("general.skill_installed", shortSkillPath)
-        shellSkillActionBtn.title = L10n.t("common.remove")
+      if st.shellSkillInstalled && st.shellSkillUpToDate {
+        shellSkillDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        shellSkillStatusLabel.stringValue = L10n.t("general.skill_synced")
+        shellSkillActionBtn.title = L10n.t("general.skill_resync_btn")
+      } else if st.shellSkillInstalled {
+        shellSkillDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        shellSkillStatusLabel.stringValue = L10n.t("general.skill_update_needed")
+        shellSkillActionBtn.title = L10n.t("general.skill_update_btn")
       } else {
+        shellSkillDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
         shellSkillStatusLabel.stringValue = L10n.t("general.skill_not_installed")
-        shellSkillActionBtn.title = L10n.t("common.install")
+        shellSkillActionBtn.title = L10n.t("general.skill_sync_btn")
       }
       shellSkillActionBtn.isEnabled = !isWorking && !repairBusy
       shellSkillMenuBtn.isEnabled = !isWorking && !repairBusy
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+      shellSkillDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       cliActionBtn.isEnabled = false
       shellSkillActionBtn.isEnabled = false
     }
@@ -746,17 +739,29 @@ private final class GeneralTabView: NSView {
     }
   }
 
-  @objc private func onToggleShellSkill() {
-    guard !isWorking else { return }
-    let shouldInstall = !(asyncStatus?.shellSkillInstalled ?? false)
+  @objc private func onSyncShellSkill() {
+    guard !isWorking, let bridge = bridge else { return }
+    guard bridge.axTrusted else {
+      onBanner(PanelBannerMessage(level: .warning, text: L10n.t("skill.err.need_ax"), action: .requestAccessibility))
+      return
+    }
+    let gState = bridge.geminiAppState
+    if !gState.isReady {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: gState.blockingMessage ?? L10n.t("ax.block.not_running"),
+        action: gState.actionTitle != nil ? .openGemini : nil
+      ))
+      return
+    }
     isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: shouldInstall ? L10n.t("general.skill_installing") : L10n.t("general.skill_removing")))
+    onBanner(PanelBannerMessage(level: .info, text: L10n.t("general.skill_installing")))
     reloadUI(refreshAsync: false)
-    bridge?.setShellSkillInstalledFromPanel(shouldInstall) { [weak self] ok, msg in
+    bridge.syncShellSkillToGeminiFromPanel { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
-        self.onBanner(PanelBannerMessage(level: .success, text: shouldInstall ? L10n.t("general.skill_installed_ok") : L10n.t("general.skill_removed_ok"), autoDismissSeconds: 3.5))
+        self.onBanner(PanelBannerMessage(level: .success, text: msg.isEmpty ? L10n.t("general.skill_installed_ok") : msg, autoDismissSeconds: 4.0))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))
       }

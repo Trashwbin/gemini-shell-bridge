@@ -158,7 +158,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
       self?.ensureHelperRunningAndCurrent()
-      self?.autoSyncShellSkillIfNeeded()
     }
     reloadRemoteStateFast()
     refreshUI()
@@ -1687,8 +1686,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
     }
-    let skillURL = shellSkillTargetURL
-    let skillInstalled = FileManager.default.fileExists(atPath: skillURL.path)
+    let skillState = GeminiSkillSyncer.readLocalState()
     return PreferencesGeneralAsyncStatus(
       helperRunning: helperRunning,
       fullDiskAccess: fda,
@@ -1696,8 +1694,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       connectorReady: connectorReady,
       cliInstalled: cliInstalled,
       cliPath: cliPath,
-      shellSkillInstalled: skillInstalled,
-      shellSkillPath: skillURL.path
+      shellSkillInstalled: skillState.installed,
+      shellSkillUpToDate: skillState.upToDate
     )
   }
 
@@ -1719,16 +1717,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
       var result = (code == 0)
         ? self.parseGeneralStatusJson(output)
-        : PreferencesGeneralAsyncStatus(
-            helperRunning: false,
-            fullDiskAccess: nil,
-            geminiStoreExists: false,
-            connectorReady: false,
-            cliInstalled: false,
-            cliPath: NSHomeDirectory() + "/.local/bin/gsb",
-            shellSkillInstalled: FileManager.default.fileExists(atPath: self.shellSkillTargetURL.path),
-            shellSkillPath: self.shellSkillTargetURL.path
-          )
+        : {
+            let skillState = GeminiSkillSyncer.readLocalState()
+            return PreferencesGeneralAsyncStatus(
+              helperRunning: false,
+              fullDiskAccess: nil,
+              geminiStoreExists: false,
+              connectorReady: false,
+              cliInstalled: false,
+              cliPath: NSHomeDirectory() + "/.local/bin/gsb",
+              shellSkillInstalled: skillState.installed,
+              shellSkillUpToDate: skillState.upToDate
+            )
+          }()
       var fdaBecameGranted = false
 
       // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
@@ -1853,107 +1854,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  private static let shellSkillOptOutKey = "GSBShellSkillAutoInstallDisabled"
-
-  private var shellSkillTargetURL: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".agents/skills/gemini-shell-bridge/SKILL.md")
-  }
-
-  private func resolveShellSkillSourceURL() -> URL? {
-    let fm = FileManager.default
-    var candidates: [URL] = []
-    if let res = Bundle.main.resourceURL {
-      candidates.append(res.appendingPathComponent("runtime/skills/gemini-shell-bridge/SKILL.md"))
-    }
-    if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
-      candidates.append(URL(fileURLWithPath: custom).appendingPathComponent("skills/gemini-shell-bridge/SKILL.md"))
-    }
-    candidates.append(
-      Bundle.main.bundleURL
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("skills/gemini-shell-bridge/SKILL.md")
-    )
-    return candidates.first { fm.fileExists(atPath: $0.path) }
-  }
-
   func resolveShellSkillFileURL() -> URL? {
-    let target = shellSkillTargetURL
-    if FileManager.default.fileExists(atPath: target.path) {
-      return target
-    }
-    return resolveShellSkillSourceURL()
+    GeminiSkillSyncer.resolveSkillFileURL()
   }
 
-  @discardableResult
-  private func installShellSkillSync() -> (Bool, String) {
-    guard let srcURL = resolveShellSkillSourceURL(),
-          let srcData = try? Data(contentsOf: srcURL),
-          !srcData.isEmpty else {
-      return (false, L10n.t("general.skill_missing"))
-    }
-    let dstURL = shellSkillTargetURL
-    let fm = FileManager.default
-    if let existing = try? Data(contentsOf: dstURL), existing == srcData {
-      return (true, dstURL.path)
-    }
-    do {
-      let dir = dstURL.deletingLastPathComponent()
-      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-      let tmpURL = dir.appendingPathComponent(".SKILL.md.\(getpid()).\(UUID().uuidString).tmp")
-      try srcData.write(to: tmpURL, options: .atomic)
-      if fm.fileExists(atPath: dstURL.path) {
-        _ = try fm.replaceItemAt(dstURL, withItemAt: tmpURL)
-      } else {
-        try fm.moveItem(at: tmpURL, to: dstURL)
-      }
-      fputs("[\(ts())] [skill] synced gemini-shell-bridge SKILL.md -> \(dstURL.path)\n", stderr)
-      return (true, dstURL.path)
-    } catch {
-      return (false, error.localizedDescription)
-    }
-  }
-
-  private func autoSyncShellSkillIfNeeded() {
-    if UserDefaults.standard.bool(forKey: Self.shellSkillOptOutKey) {
-      return
-    }
-    let (ok, msg) = installShellSkillSync()
-    if !ok {
-      fputs("[\(ts())] [skill] auto-sync skipped: \(msg)\n", stderr)
-    }
-  }
-
-  func setShellSkillInstalledFromPanel(_ install: Bool, completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self else { return }
-      if install {
-        UserDefaults.standard.set(false, forKey: Self.shellSkillOptOutKey)
-        let (ok, msg) = self.installShellSkillSync()
-        DispatchQueue.main.async {
-          completion(ok, msg)
-        }
-      } else {
-        UserDefaults.standard.set(true, forKey: Self.shellSkillOptOutKey)
-        let dstURL = self.shellSkillTargetURL
-        let fm = FileManager.default
-        do {
-          if fm.fileExists(atPath: dstURL.path) {
-            try fm.removeItem(at: dstURL)
-          }
-          let dir = dstURL.deletingLastPathComponent()
-          if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
-            try? fm.removeItem(at: dir)
-          }
-          DispatchQueue.main.async {
-            completion(true, "")
-          }
-        } catch {
-          DispatchQueue.main.async {
-            completion(false, error.localizedDescription)
-          }
-        }
+  func syncShellSkillToGeminiFromPanel(completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let res = GeminiSkillSyncer.syncToGeminiApp(timeoutSeconds: 40.0)
+      DispatchQueue.main.async {
+        completion(res.ok, res.message)
       }
     }
   }
