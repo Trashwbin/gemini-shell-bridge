@@ -21,6 +21,14 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private(set) var modelGuardEnabled: Bool
   private(set) var axTrusted: Bool
   private(set) var geminiAppState: GeminiAppState = .notRunning
+  private(set) var mcpNeedsGeminiRestart: Bool = false
+  private(set) var isRestartingGemini: Bool = false
+  private let selfCheckQueue = DispatchQueue(label: "com.gemini-shell-bridge.selfcheck", qos: .utility)
+  private let selfCheckLock = NSLock()
+  private var selfCheckInFlight = false
+  private var selfCheckPending = false
+  private var lastKnownConnectorReady = false
+  private var geminiLaunchRetryWorkItems: [DispatchWorkItem] = []
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
@@ -183,9 +191,16 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     ) { [weak self] note in
       guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
             app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
-      self?.syncGeminiAppStateAndRefresh()
+      guard let self = self else { return }
+      if self.mcpNeedsGeminiRestart {
+        self.mcpNeedsGeminiRestart = false
+      }
+      self.syncGeminiAppStateAndRefresh()
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
         self?.syncGeminiAppStateAndRefresh()
+      }
+      if !self.lastKnownConnectorReady {
+        self.scheduleGeminiLaunchSelfCheckRetries()
       }
     }
     let termObs = wsCenter.addObserver(
@@ -195,7 +210,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     ) { [weak self] note in
       guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
             app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
-      self?.syncGeminiAppStateAndRefresh()
+      guard let self = self else { return }
+      self.cancelGeminiLaunchSelfCheckRetries()
+      if self.mcpNeedsGeminiRestart {
+        self.mcpNeedsGeminiRestart = false
+      }
+      self.syncGeminiAppStateAndRefresh()
     }
     workspaceObservers = [launchObs, termObs]
 
@@ -1306,81 +1326,178 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  /// On app launch (including after Stop Assistant or a DMG drag-and-replace upgrade),
-  /// automatically bootstrap `com.gemini-shell-bridge.helper` if stopped, or restart it
-  /// if a previously recorded bundle stamp differs from the newly launched app.
-  private func ensureHelperRunningAndCurrent() {
-    let helperPlistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.gemini-shell-bridge.helper.plist"
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: helperPlistPath) else { return }
-
-    let currentExec = Bundle.main.executablePath ?? ""
-    let currentVersion = appVersionString
-    let currentRuntimeSha = (Bundle.main.object(forInfoDictionaryKey: "GSBRuntimeSHA256") as? String) ?? ""
-
-    var plistExec = ""
-    if let dict = NSDictionary(contentsOfFile: helperPlistPath) as? [String: Any],
-       let progArgs = dict["ProgramArguments"] as? [String],
-       let first = progArgs.first {
-      plistExec = first
+  private func cancelGeminiLaunchSelfCheckRetries() {
+    for item in geminiLaunchRetryWorkItems {
+      item.cancel()
     }
+    geminiLaunchRetryWorkItems.removeAll()
+  }
 
-    let stampURL = dataDirURL().appendingPathComponent("helper-runtime.json")
-    var prevVersion: String? = nil
-    var prevRuntimeSha: String? = nil
-    var prevExec: String? = nil
-    if let data = try? Data(contentsOf: stampURL),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-      prevVersion = obj["version"] as? String
-      prevRuntimeSha = obj["runtime_sha"] as? String
-      prevExec = obj["exec_path"] as? String
-    }
-
-    func saveStamp() {
-      let payload: [String: Any] = [
-        "version": currentVersion,
-        "runtime_sha": currentRuntimeSha,
-        "exec_path": currentExec,
-      ]
-      guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
-      let dir = stampURL.deletingLastPathComponent()
-      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-      let tmpURL = dir.appendingPathComponent(".helper-runtime.\(getpid()).\(UUID().uuidString).tmp")
-      let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      guard fd >= 0 else { return }
-      var ok = false
-      defer {
-        Darwin.close(fd)
-        if !ok { try? fm.removeItem(at: tmpURL) }
-      }
-      let wrote: Bool = data.withUnsafeBytes { buf in
-        guard let base = buf.baseAddress else { return false }
-        var off = 0
-        while off < data.count {
-          let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
-          if n <= 0 { return false }
-          off += n
+  private func scheduleGeminiLaunchSelfCheckRetries() {
+    cancelGeminiLaunchSelfCheckRetries()
+    let delays: [TimeInterval] = [2.0, 6.0, 15.0]
+    for delay in delays {
+      let item = DispatchWorkItem { [weak self] in
+        guard let self = self else { return }
+        if self.lastKnownConnectorReady || findGeminiPIDs().isEmpty {
+          self.cancelGeminiLaunchSelfCheckRetries()
+          return
         }
-        return true
+        self.ensureHelperRunningAndCurrent()
       }
-      if wrote, Darwin.rename(tmpURL.path, stampURL.path) == 0 { ok = true }
+      geminiLaunchRetryWorkItems.append(item)
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
+  }
 
-    let (rc, out) = runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
-    let status = (rc == 0) ? parseGeneralStatusJson(out) : nil
-    let helperRunning = status?.helperRunning ?? false
+  private func setLastKnownConnectorReadyOnMain(_ ready: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.lastKnownConnectorReady = ready
+      if ready {
+        self.cancelGeminiLaunchSelfCheckRetries()
+      }
+    }
+  }
 
-    let plistMatchesCurrent = !currentExec.isEmpty && plistExec == currentExec
-    let stampChanged = (prevVersion != nil && prevVersion != currentVersion)
-      || (prevRuntimeSha != nil && !currentRuntimeSha.isEmpty && prevRuntimeSha != currentRuntimeSha)
-      || (prevExec != nil && !currentExec.isEmpty && prevExec != currentExec)
+  /// Startup & lifecycle self-check:
+  /// Ensures LaunchAgents are installed (including on fresh DMG drag-to-Applications launches),
+  /// the background helper is running and matches the current bundle, and Gemini's local MCP
+  /// connector (including tool schema ops_sha256) is registered and up to date.
+  private func ensureHelperRunningAndCurrent() {
+    selfCheckLock.lock()
+    if selfCheckInFlight {
+      selfCheckPending = true
+      selfCheckLock.unlock()
+      return
+    }
+    selfCheckInFlight = true
+    selfCheckPending = false
+    selfCheckLock.unlock()
 
-    if !helperRunning {
-      if plistMatchesCurrent {
+    selfCheckQueue.async { [weak self] in
+      guard let self = self else { return }
+      defer {
+        self.selfCheckLock.lock()
+        let shouldRetry = self.selfCheckPending
+        self.selfCheckInFlight = false
+        self.selfCheckPending = false
+        self.selfCheckLock.unlock()
+        if shouldRetry {
+          self.ensureHelperRunningAndCurrent()
+        }
+      }
+
+      let helperPlistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.gemini-shell-bridge.helper.plist"
+      let fm = FileManager.default
+      let helperPlistExists = fm.fileExists(atPath: helperPlistPath)
+
+      let currentExec = Bundle.main.executablePath ?? ""
+      let currentVersion = self.appVersionString
+      let currentRuntimeSha = (Bundle.main.object(forInfoDictionaryKey: "GSBRuntimeSHA256") as? String) ?? ""
+
+      var plistExec = ""
+      if helperPlistExists,
+         let dict = NSDictionary(contentsOfFile: helperPlistPath) as? [String: Any],
+         let progArgs = dict["ProgramArguments"] as? [String],
+         let first = progArgs.first {
+        plistExec = first
+      }
+
+      let stampURL = self.dataDirURL().appendingPathComponent("helper-runtime.json")
+      var prevVersion: String? = nil
+      var prevRuntimeSha: String? = nil
+      var prevExec: String? = nil
+      if let data = try? Data(contentsOf: stampURL),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        prevVersion = obj["version"] as? String
+        prevRuntimeSha = obj["runtime_sha"] as? String
+        prevExec = obj["exec_path"] as? String
+      }
+
+      func saveStamp() {
+        let payload: [String: Any] = [
+          "version": currentVersion,
+          "runtime_sha": currentRuntimeSha,
+          "exec_path": currentExec,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
+        let dir = stampURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmpURL = dir.appendingPathComponent(".helper-runtime.\(getpid()).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        var ok = false
+        defer {
+          Darwin.close(fd)
+          if !ok { try? fm.removeItem(at: tmpURL) }
+        }
+        let wrote: Bool = data.withUnsafeBytes { buf in
+          guard let base = buf.baseAddress else { return false }
+          var off = 0
+          while off < data.count {
+            let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+            if n <= 0 { return false }
+            off += n
+          }
+          return true
+        }
+        if wrote, Darwin.rename(tmpURL.path, stampURL.path) == 0 { ok = true }
+      }
+
+      let (rc, out) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+      let status = (rc == 0) ? self.parseGeneralStatusJson(out) : nil
+      let helperRunning = status?.helperRunning ?? false
+      let geminiStoreExists = status?.geminiStoreExists ?? false
+      let connectorReady = status?.connectorReady ?? false
+      self.setLastKnownConnectorReadyOnMain(connectorReady)
+
+      let plistMatchesCurrent = helperPlistExists && !currentExec.isEmpty && plistExec == currentExec
+      let stampChanged = (prevVersion != nil && prevVersion != currentVersion)
+        || (prevRuntimeSha != nil && !currentRuntimeSha.isEmpty && prevRuntimeSha != currentRuntimeSha)
+        || (prevExec != nil && !currentExec.isEmpty && prevExec != currentExec)
+      let mcpNeedsSync = geminiStoreExists && !connectorReady
+
+      if !helperPlistExists || !plistMatchesCurrent || mcpNeedsSync || stampChanged {
+        var reasons: [String] = []
+        if !helperPlistExists { reasons.append("fresh_install") }
+        else if !plistMatchesCurrent { reasons.append("plist_path_changed") }
+        if stampChanged { reasons.append("app_upgraded") }
+        if !helperRunning { reasons.append("helper_stopped") }
+        if mcpNeedsSync { reasons.append("mcp_unregistered_or_stale") }
+        fputs("[\(ts())] [startup] self-check syncing via gsb install --skip-fda --keep-approver (\(reasons.joined(separator: ",")))\n", stderr)
+        let (installRc, installOut) = self.runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 30.0)
+        if installRc == 0 {
+          saveStamp()
+          let (rc2, out2) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+          let afterStatus = (rc2 == 0) ? self.parseGeneralStatusJson(out2) : nil
+          let nowReady = afterStatus?.connectorReady ?? false
+          self.setLastKnownConnectorReadyOnMain(nowReady)
+          let geminiActive = !findGeminiPIDs().isEmpty
+          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (stampChanged && geminiStoreExists))
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if shouldPromptRestart {
+              self.mcpNeedsGeminiRestart = true
+            }
+            self.refreshUI()
+            self.preferencesPanel?.refreshAll(refreshAsync: true)
+          }
+        } else {
+          let tail = installOut.split(separator: "\n").last.map(String.init) ?? "rc=\(installRc)"
+          fputs("[\(ts())] [startup] self-check install failed rc=\(installRc): \(tail)\n", stderr)
+          DispatchQueue.main.async { [weak self] in
+            self?.preferencesPanel?.refreshAll(refreshAsync: true)
+          }
+        }
+        return
+      }
+
+      if !helperRunning {
         fputs("[\(ts())] [startup] helper not running; bootstrapping com.gemini-shell-bridge.helper\n", stderr)
-        var okRc = runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
+        var okRc = self.runLaunchctlSync(["bootstrap", "gui/\(getuid())", helperPlistPath])
         if okRc != 0 {
-          okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
+          okRc = self.runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
         }
         if okRc == 0 {
           saveStamp()
@@ -1388,32 +1505,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         DispatchQueue.main.async { [weak self] in
           self?.preferencesPanel?.refreshAll(refreshAsync: true)
         }
-      } else {
-        fputs("[\(ts())] [startup] helper not running and plist points elsewhere; syncing via gsb install --skip-fda --keep-approver\n", stderr)
-        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
-        if installRc == 0 {
-          saveStamp()
-        }
+        return
       }
-      return
+      saveStamp()
     }
-
-    if stampChanged {
-      let okRc: Int32
-      if plistMatchesCurrent {
-        fputs("[\(ts())] [startup] detected upgraded app bundle; kickstarting com.gemini-shell-bridge.helper\n", stderr)
-        okRc = runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
-      } else {
-        fputs("[\(ts())] [startup] detected moved/upgraded app bundle; re-syncing LaunchAgents\n", stderr)
-        let (installRc, _) = runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 25.0)
-        okRc = installRc
-      }
-      if okRc == 0 {
-        saveStamp()
-      }
-      return
-    }
-    saveStamp()
   }
 
   @objc private func stopAssistant() {
@@ -1529,9 +1624,51 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  func restartGeminiFromPanel() {
+    guard !isRestartingGemini else { return }
+    isRestartingGemini = true
+    preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.restarting_gemini")))
+    refreshUI()
+    let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+    for app in runningApps {
+      app.terminate()
+    }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let deadline = Date().addingTimeInterval(6.0)
+      while Date() < deadline {
+        if NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").isEmpty {
+          break
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+      }
+      let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.isRestartingGemini = false
+        if !remaining.isEmpty {
+          // Never force-terminate Gemini: it may be showing an unsaved-work prompt or finishing shutdown.
+          // Bring Gemini to the front and keep restart pending so the user stays in control.
+          remaining.first?.activate(options: [.activateIgnoringOtherApps])
+          self.mcpNeedsGeminiRestart = true
+          self.preferencesPanel?.showBanner(
+            PanelBannerMessage(level: .warning, text: L10n.t("general.restart_gemini_blocked"), autoDismissSeconds: 8.0)
+          )
+          fputs("[\(ts())] [menu] graceful Gemini quit timed out; left restart pending to preserve unsaved work\n", stderr)
+          self.refreshUI()
+          return
+        }
+        self.mcpNeedsGeminiRestart = false
+        self.preferencesPanel?.clearTransientBanner()
+        self.launchGeminiFromPanel()
+      }
+    }
+  }
+
   private func parseGeneralStatusJson(_ output: String) -> PreferencesGeneralAsyncStatus {
     var helperRunning = false
     var fda: Bool? = nil
+    var geminiStoreExists = false
+    var connectorReady = false
     var cliInstalled = false
     var cliPath = NSHomeDirectory() + "/.local/bin/gsb"
     if let data = output.data(using: .utf8),
@@ -1540,6 +1677,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       if let f = obj["full_disk_access"] as? Bool {
         fda = f
       }
+      geminiStoreExists = (obj["gemini_store_exists"] as? Bool) ?? false
+      connectorReady = (obj["connector_ready"] as? Bool) ?? false
       if let cliObj = obj["cli_link"] as? [String: Any] {
         cliInstalled = (cliObj["installed"] as? Bool) ?? false
         if let p = cliObj["path"] as? String, !p.isEmpty {
@@ -1550,6 +1689,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     return PreferencesGeneralAsyncStatus(
       helperRunning: helperRunning,
       fullDiskAccess: fda,
+      geminiStoreExists: geminiStoreExists,
+      connectorReady: connectorReady,
       cliInstalled: cliInstalled,
       cliPath: cliPath
     )
@@ -1573,7 +1714,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
       var result = (code == 0)
         ? self.parseGeneralStatusJson(output)
-        : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
+        : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, geminiStoreExists: false, connectorReady: false, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
       var fdaBecameGranted = false
 
       // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
@@ -1601,10 +1742,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         PermissionAuthState.recordAuthorized(kind: .fullDiskAccess)
       }
       DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.lastKnownConnectorReady = result.connectorReady
+        if result.connectorReady {
+          self.cancelGeminiLaunchSelfCheckRetries()
+        }
         if result.fullDiskAccess == true {
-          self?.fdaWatchDeadline = nil
+          self.fdaWatchDeadline = nil
           if fdaBecameGranted {
-            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("banner.fda_active"), autoDismissSeconds: 3.5))
+            self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("banner.fda_active"), autoDismissSeconds: 3.5))
           }
         }
         completion(result)
@@ -1643,11 +1789,32 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    let fallbackConnectorReady = lastKnownConnectorReady
+    selfCheckQueue.async { [weak self] in
       guard let self = self else { return }
+      let (preRc, preOut) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+      let preStatus = (preRc == 0) ? self.parseGeneralStatusJson(preOut) : nil
+      let wasConnectorReady = preStatus?.connectorReady ?? fallbackConnectorReady
+
       let (code, output) = self.runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 30.0)
+      var needsRestart = false
+      var nowReady = wasConnectorReady
+      if code == 0 {
+        let (postRc, postOut) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
+        let postStatus = (postRc == 0) ? self.parseGeneralStatusJson(postOut) : nil
+        nowReady = postStatus?.connectorReady ?? false
+        needsRestart = !wasConnectorReady && nowReady && !findGeminiPIDs().isEmpty
+      }
       let tail = output.split(separator: "\n").last.map(String.init) ?? ""
-      DispatchQueue.main.async {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.lastKnownConnectorReady = nowReady
+        if nowReady {
+          self.cancelGeminiLaunchSelfCheckRetries()
+        }
+        if needsRestart {
+          self.mcpNeedsGeminiRestart = true
+        }
         completion(code == 0, code == 0 ? "ok" : (tail.isEmpty ? L10n.f("menu.err.start_failed", code) : tail))
       }
     }

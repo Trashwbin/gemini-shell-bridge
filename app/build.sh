@@ -282,3 +282,6 @@ if ! mv "$STAGE_APP" "$APP"; then
 fi
 rm -rf "$OLD_APP"
 echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12}, signed=$SIGN_DESC)"
+if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/com.gemini-shell-bridge.approver" 2>/dev/null | grep -q "state = running"; then
+  echo "note: com.gemini-shell-bridge.approver is running with the old bundle; restart it to avoid stale TCC / CGEventTap lockout: launchctl kickstart -k gui/$(id -u)/com.gemini-shell-bridge.approver" >&2
+fi

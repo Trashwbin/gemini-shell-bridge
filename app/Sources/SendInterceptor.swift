@@ -13,10 +13,17 @@ struct TapRuntimeState {
   var modelGuardActive: Bool = false
   var uiAutomationBusy: Bool = false
   var isInjecting: Bool = false
+  var tapCircuitBroken: Bool = false
 
   var shouldEnableTap: Bool {
-    geminiFrontmost && (preregisterOnSendActive || modelGuardActive)
+    !tapCircuitBroken && geminiFrontmost && (preregisterOnSendActive || modelGuardActive)
   }
+}
+
+private struct ExecutableIdentity: Equatable {
+  let path: String
+  let dev: dev_t
+  let ino: ino_t
 }
 
 struct SendButtonGeometryCache {
@@ -49,6 +56,9 @@ final class SendInterceptor {
   private let injectionQueue = DispatchQueue(label: "com.gemini-shell-bridge.send-inject", qos: .userInteractive)
 
   private var runtimeState = TapRuntimeState()
+  private let initialExecutableIdentity: ExecutableIdentity? = SendInterceptor.captureExecutableIdentity()
+  private var identityPermanentlyInvalid = false
+  private var circuitBreakReason: String? = nil
   private var geometryCache: SendButtonGeometryCache?
   private var lastKnownSendButtonFrame: (pid: pid_t, frame: CGRect)?
   private var suppressNextLeftMouseUp = false
@@ -135,6 +145,99 @@ final class SendInterceptor {
     self.store = store
   }
 
+  private static func currentProcPidPath() -> String? {
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let len = Darwin.proc_pidpath(getpid(), &buf, UInt32(buf.count))
+    guard len > 0 else { return nil }
+    return String(cString: buf)
+  }
+
+  private static func fileStat(_ path: String) -> Darwin.stat? {
+    var st = Darwin.stat()
+    guard path.withCString({ stat($0, &st) }) == 0 else { return nil }
+    return st
+  }
+
+  private static func captureExecutableIdentity() -> ExecutableIdentity? {
+    guard let path = currentProcPidPath() ?? Bundle.main.executablePath,
+          let st = fileStat(path) else {
+      return nil
+    }
+    return ExecutableIdentity(path: path, dev: st.st_dev, ino: st.st_ino)
+  }
+
+  /// Verifies the on-disk executable backing this process has not been replaced or unlinked.
+  /// Never call from `handleEvent`; intended for startup, activation, and periodic health ticks.
+  func isExecutableIdentityValid() -> Bool {
+    stateLock.lock()
+    if identityPermanentlyInvalid {
+      stateLock.unlock()
+      return false
+    }
+    let initId = initialExecutableIdentity
+    stateLock.unlock()
+    guard let expected = initId else { return true }
+    guard let livePath = Self.currentProcPidPath(),
+          let liveSt = Self.fileStat(livePath),
+          liveSt.st_dev == expected.dev,
+          liveSt.st_ino == expected.ino,
+          let origSt = Self.fileStat(expected.path),
+          origSt.st_dev == expected.dev,
+          origSt.st_ino == expected.ino else {
+      return false
+    }
+    return true
+  }
+
+  /// Temporarily disable (or re-enable) the `.defaultTap` when AX health changes.
+  /// Ignored for recovery once `disablePermanently` has fired.
+  func setCircuitBroken(_ broken: Bool, reason: String) {
+    stateLock.lock()
+    if !broken && identityPermanentlyInvalid {
+      stateLock.unlock()
+      return
+    }
+    let changed = (runtimeState.tapCircuitBroken != broken) || (broken && circuitBreakReason != reason)
+    runtimeState.tapCircuitBroken = broken
+    circuitBreakReason = broken ? reason : nil
+    if broken {
+      suppressNextLeftMouseUp = false
+      suppressLeftMouseUpDeadline = 0
+    }
+    let shouldEnable = runtimeState.shouldEnableTap
+    let tap = eventTap
+    stateLock.unlock()
+
+    if let tap = tap {
+      CGEvent.tapEnable(tap: tap, enable: shouldEnable)
+    }
+    if changed {
+      if broken {
+        fputs("[\(ts())] [preregister] circuit breaker OPEN — disabled CGEventTap (reason=\(reason))\n", stderr)
+      } else {
+        fputs("[\(ts())] [preregister] circuit breaker CLOSED — CGEventTap eligible (reason=\(reason), enabled=\(shouldEnable))\n", stderr)
+      }
+    }
+  }
+
+  /// Permanently tear down the `.defaultTap` when the running binary was replaced/deleted on disk.
+  /// Leaving a `.defaultTap` alive with a stale TCC identity makes WindowServer drop input events globally.
+  func disablePermanently(reason: String) {
+    stateLock.lock()
+    let firstTrip = !identityPermanentlyInvalid
+    identityPermanentlyInvalid = true
+    runtimeState.tapCircuitBroken = true
+    circuitBreakReason = reason
+    suppressNextLeftMouseUp = false
+    suppressLeftMouseUpDeadline = 0
+    stateLock.unlock()
+
+    if firstTrip {
+      fputs("[\(ts())] [preregister] permanently disabled CGEventTap (reason=\(reason))\n", stderr)
+    }
+    stop()
+  }
+
   /// Snapshot of cached frontmost state safe to read from any background queue without touching AppKit.
   func cachedFrontmostState() -> (geminiFrontmost: Bool, frontGeminiPid: pid_t, frontBundleId: String?) {
     stateLock.lock()
@@ -216,10 +319,18 @@ final class SendInterceptor {
 
   @discardableResult
   func start() -> Bool {
+    if !isExecutableIdentityValid() {
+      disablePermanently(reason: "executable_replaced")
+      return false
+    }
     stateLock.lock()
     if active {
       stateLock.unlock()
       return true
+    }
+    if identityPermanentlyInvalid {
+      stateLock.unlock()
+      return false
     }
     stateLock.unlock()
 
@@ -522,6 +633,10 @@ final class SendInterceptor {
 
   private func handleFrontmostChange(bundleId: String?, pid: pid_t) {
     let isGemini = (bundleId == "com.google.GeminiMacOS" && pid > 0)
+    if isGemini && !isExecutableIdentityValid() {
+      disablePermanently(reason: "executable_replaced")
+      return
+    }
     stateLock.lock()
     runtimeState.frontBundleId = bundleId
     runtimeState.geminiFrontmost = isGemini
