@@ -629,18 +629,26 @@ def inspect_connector_health(
     if reg is None and store_exists:
         reg = registrar.inspect_registration(store_path=store)
     expected_command = str(config.BRIDGE_ENTRYPOINT)
-    expected_tools = [t["name"] for t in config.get_tools()]
+    readonly_mode = bool(reg.get("readonly_auto_allow")) if reg else False
+    expected_tools = [t["name"] for t in config.get_tools(readonly_auto_allow=readonly_mode)]
+    expected_ops_sha = hashlib.sha256(
+        config.encode_supported_ops(readonly_auto_allow=readonly_mode)
+    ).hexdigest()
     tools = list(reg.get("tools") or []) if reg else []
     ready = bool(
         store_exists
         and reg
+        and reg.get("id") == config.SERVER_ID
         and reg.get("full_access") is True
         and reg.get("command") == expected_command
-        and all(t in tools for t in expected_tools)
+        and tools == expected_tools
+        and reg.get("ops_sha256") == expected_ops_sha
+        and reg.get("args_valid", True) is True
     )
     return {
         "gemini_store_exists": store_exists,
         "expected_command": expected_command,
+        "expected_ops_sha256": expected_ops_sha,
         "connector_ready": ready,
         "connector": reg,
     }
@@ -767,21 +775,24 @@ def cmd_install(
             return 1
     print(f"helper   : installed & running ({config.HELPER_LABEL})")
     print(f"assistant: installed ({config.APPROVER_LABEL})")
+    mcp_error: Exception | None = None
+    mcp_sync: dict | None = None
     try:
         mcp_sync = ensure_local_mcp_registered()
     except Exception as exc:
+        mcp_error = exc
         print(f"error: failed to register local MCP in Gemini store: {exc}", file=sys.stderr)
-        return 1
-    if mcp_sync["status"] == "store_missing":
-        print(f"mcp      : skipped (Gemini Mac App store not found at {config.GEMINI_STORE}; open Gemini once to initialize)")
-    elif mcp_sync["status"] == "up_to_date":
-        print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.BRIDGE_ENTRYPOINT})")
-    else:
-        res = mcp_sync["result"]
-        mode_tag = "readonly-auto-allow" if res.get("readonly_auto_allow") else "manual-approve"
-        print(f"mcp      : {res['name']} ({res['action']}, full access, {mode_tag})")
-        if mcp_sync.get("needs_gemini_restart"):
-            print("note     : Gemini Mac App is running; restart Gemini for local MCP changes to take effect")
+    if mcp_sync is not None:
+        if mcp_sync["status"] == "store_missing":
+            print(f"mcp      : skipped (Gemini Mac App store not found at {config.GEMINI_STORE}; open Gemini once to initialize)")
+        elif mcp_sync["status"] == "up_to_date":
+            print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.BRIDGE_ENTRYPOINT})")
+        else:
+            res = mcp_sync["result"]
+            mode_tag = "readonly-auto-allow" if res.get("readonly_auto_allow") else "manual-approve"
+            print(f"mcp      : {res['name']} ({res['action']}, full access, {mode_tag})")
+            if mcp_sync.get("needs_gemini_restart"):
+                print("note     : Gemini Mac App is running; restart Gemini for local MCP changes to take effect")
     _restore_remote_after_install(prev_remote)
     cli_link = config.DEFAULT_CLI_LINK_DIR / "gsb"
     if cli_link.exists() and not cli_link.is_symlink():
@@ -791,6 +802,8 @@ def cmd_install(
         )
     else:
         cmd_install_cli(as_json=False)
+    if mcp_error is not None:
+        return 1
     print("\nNext:")
     print("  gsb                                       # auto-update, menubar assistant + safe mode")
     print("  gsb --dangerously-skip-permissions        # full-access mode (auto-approve all MCP tools)")

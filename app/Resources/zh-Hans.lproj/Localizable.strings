@@ -124,7 +124,7 @@
 "banner.ax_missing" = "未授权辅助功能，自动审批与远端同步暂不可用";
 "banner.open_gemini_failed" = "未能打开 Gemini 桌面端，请确认已安装";
 "banner.fda_active" = "完全磁盘访问权限已生效";
-"banner.mcp_restart_gemini" = "本地终端 MCP 已自动接入，重启 Gemini 后即可生效";
+"banner.mcp_restart_gemini" = "本地终端 MCP 已更新，重启 Gemini 后生效";
 
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "自动预注册";

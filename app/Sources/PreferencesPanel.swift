@@ -61,6 +61,7 @@ protocol PreferencesPanelBridge: AnyObject {
   var axTrusted: Bool { get }
   var geminiAppState: GeminiAppState { get }
   var mcpNeedsGeminiRestart: Bool { get }
+  var isRestartingGemini: Bool { get }
   var autoApproveEnabled: Bool { get }
   var modelGuardEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
@@ -208,6 +209,8 @@ private final class GeneralTabView: NSView {
   private let onBanner: (PanelBannerMessage) -> Void
   private let onClearBanner: () -> Void
   private let onServiceHealthChanged: (Bool, Bool) -> Void
+  private let onRepairService: () -> Void
+  private let isRepairingProvider: () -> Bool
 
   private let axDot = makeStatusDot()
   private let axStatusLabel = NSTextField(labelWithString: "")
@@ -245,12 +248,16 @@ private final class GeneralTabView: NSView {
     bridge: PreferencesPanelBridge,
     onBanner: @escaping (PanelBannerMessage) -> Void,
     onClearBanner: @escaping () -> Void,
-    onServiceHealthChanged: @escaping (Bool, Bool) -> Void
+    onServiceHealthChanged: @escaping (Bool, Bool) -> Void,
+    onRepairService: @escaping () -> Void,
+    isRepairingProvider: @escaping () -> Bool
   ) {
     self.bridge = bridge
     self.onBanner = onBanner
     self.onClearBanner = onClearBanner
     self.onServiceHealthChanged = onServiceHealthChanged
+    self.onRepairService = onRepairService
+    self.isRepairingProvider = isRepairingProvider
     super.init(frame: .zero)
     buildUI()
   }
@@ -536,6 +543,39 @@ private final class GeneralTabView: NSView {
       languagePopup.selectItem(at: idx)
     }
 
+    let repairBusy = isRepairingProvider()
+    let busyAction = repairBusy || isWorking || bridge.isRestartingGemini
+
+    if bridge.mcpNeedsGeminiRestart {
+      localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+      localMcpStatusLabel.stringValue = L10n.t("general.mcp_restart_needed")
+      localMcpActionBtn.title = L10n.t("general.restart_gemini")
+      localMcpActionBtn.isHidden = false
+      localMcpActionBtn.isEnabled = !busyAction
+    } else if let st = asyncStatus {
+      if st.connectorReady {
+        localMcpDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        localMcpStatusLabel.stringValue = L10n.t("general.mcp_connected")
+        localMcpActionBtn.isHidden = true
+      } else if !st.geminiStoreExists {
+        localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        localMcpStatusLabel.stringValue = L10n.t("general.mcp_store_missing")
+        localMcpActionBtn.title = L10n.t("ax.action.open_gemini")
+        localMcpActionBtn.isHidden = false
+        localMcpActionBtn.isEnabled = !busyAction
+      } else {
+        localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        localMcpStatusLabel.stringValue = L10n.t("general.mcp_not_connected")
+        localMcpActionBtn.title = L10n.t("general.service_repair")
+        localMcpActionBtn.isHidden = false
+        localMcpActionBtn.isEnabled = !busyAction
+      }
+    } else {
+      localMcpDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+      localMcpStatusLabel.stringValue = L10n.t("common.checking")
+      localMcpActionBtn.isHidden = true
+    }
+
     if let st = asyncStatus {
       if let fda = st.fullDiskAccess {
         fdaDot.layer?.backgroundColor = (fda ? NSColor.systemGreen : NSColor.systemOrange).cgColor
@@ -547,30 +587,6 @@ private final class GeneralTabView: NSView {
         fdaActionBtn.isHidden = false
       }
 
-      if bridge.mcpNeedsGeminiRestart {
-        localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-        localMcpStatusLabel.stringValue = L10n.t("general.mcp_restart_needed")
-        localMcpActionBtn.title = L10n.t("general.restart_gemini")
-        localMcpActionBtn.isHidden = false
-        localMcpActionBtn.isEnabled = !isWorking
-      } else if st.connectorReady {
-        localMcpDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-        localMcpStatusLabel.stringValue = L10n.t("general.mcp_connected")
-        localMcpActionBtn.isHidden = true
-      } else if !st.geminiStoreExists {
-        localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-        localMcpStatusLabel.stringValue = L10n.t("general.mcp_store_missing")
-        localMcpActionBtn.title = L10n.t("ax.action.open_gemini")
-        localMcpActionBtn.isHidden = false
-        localMcpActionBtn.isEnabled = !isWorking
-      } else {
-        localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-        localMcpStatusLabel.stringValue = L10n.t("general.mcp_not_connected")
-        localMcpActionBtn.title = L10n.t("general.service_repair")
-        localMcpActionBtn.isHidden = false
-        localMcpActionBtn.isEnabled = !isWorking
-      }
-
       if st.cliInstalled {
         let shortPath = st.cliPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         cliStatusLabel.stringValue = L10n.f("general.cli_installed", shortPath)
@@ -579,12 +595,9 @@ private final class GeneralTabView: NSView {
         cliStatusLabel.stringValue = L10n.t("general.cli_not_installed")
         cliActionBtn.title = L10n.t("common.install")
       }
-      cliActionBtn.isEnabled = !isWorking
+      cliActionBtn.isEnabled = !isWorking && !repairBusy
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      localMcpDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      localMcpStatusLabel.stringValue = L10n.t("common.checking")
-      localMcpActionBtn.isHidden = true
       cliActionBtn.isEnabled = false
     }
 
@@ -622,24 +635,7 @@ private final class GeneralTabView: NSView {
       bridge.launchGeminiFromPanel()
       return
     }
-    guard !isWorking else { return }
-    isWorking = true
-    onBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
-    reloadUI(refreshAsync: false)
-    bridge.startHelperFromPanel { [weak self] ok, msg in
-      guard let self = self else { return }
-      self.isWorking = false
-      if ok {
-        if self.bridge?.mcpNeedsGeminiRestart == true {
-          self.onClearBanner()
-        } else {
-          self.onBanner(PanelBannerMessage(level: .success, text: L10n.t("general.helper_ready"), autoDismissSeconds: 3.5))
-        }
-      } else {
-        self.onBanner(PanelBannerMessage(level: .error, text: msg))
-      }
-      self.reloadUI(refreshAsync: true)
-    }
+    onRepairService()
   }
 
   @objc private func onLaunchGemini() {
@@ -1783,6 +1779,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       guard !isRepairingService else { return }
       isRepairingService = true
       showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.starting_helper")))
+      generalTab?.reloadUI(refreshAsync: false)
       bridge.startHelperFromPanel { [weak self] ok, msg in
         guard let self = self else { return }
         self.isRepairingService = false
@@ -1945,7 +1942,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 544, height: 664),
+      contentRect: NSRect(x: 0, y: 0, width: 544, height: 676),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -1955,7 +1952,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 516, height: 620)
+    win.minSize = NSSize(width: 516, height: 636)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -2006,7 +2003,9 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
           self.isMcpHealthy = mcpHealthy
           self.updateSharedBanner()
         }
-      }
+      },
+      onRepairService: { [weak self] in self?.handleBannerAction(.repairService) },
+      isRepairingProvider: { [weak self] in self?.isRepairingService ?? false }
     )
     preregisterTab = McpPreregisterTabView(
       store: preregisterStore,

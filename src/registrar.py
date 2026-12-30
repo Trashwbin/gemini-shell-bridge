@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -37,11 +39,27 @@ def backup_store(
     bdir = backup_dir or config.BACKUP_DIR
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = bdir / stamp
+    if dest.exists():
+        dest = bdir / f"{stamp}-{secrets.token_hex(2)}"
     dest.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        src = Path(str(store) + suffix)
-        if src.exists():
-            shutil.copy2(src, dest / src.name)
+    backed_up_online = False
+    if store.exists():
+        try:
+            src_con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5.0)
+            dst_con = sqlite3.connect(str(dest / store.name), timeout=5.0)
+            try:
+                src_con.backup(dst_con)
+                backed_up_online = True
+            finally:
+                dst_con.close()
+                src_con.close()
+        except sqlite3.Error:
+            backed_up_online = False
+    if not backed_up_online:
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(store) + suffix)
+            if src.exists():
+                shutil.copy2(src, dest / src.name)
     # Prune old backups so disk usage stays bounded.
     try:
         entries = sorted(p for p in bdir.iterdir() if p.is_dir())
@@ -61,7 +79,7 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
         try:
             row = con.execute(
                 """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
-                          ZENVIRONMENTVARIABLES
+                          ZENVIRONMENTVARIABLES, ZARGUMENTS
                      from ZPERSISTENTCUSTOMLOCALMCPSERVER
                     where ZID=? or ZNAME=?
                  order by case when ZID=? then 0 else 1 end
@@ -101,14 +119,20 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
         shell_readonly_flags.get(name, False) for name in config.SHELL_TOOL_NAMES
     )
     env_readonly = False
+    env_python: str | None = None
     if row[5]:
         try:
             env_parsed = json.loads(row[5].decode("utf-8"))
             if isinstance(env_parsed, dict):
                 env_readonly = env_parsed.get("GSB_READONLY_AUTO_ALLOW") == "1"
+                raw_py = env_parsed.get("GSB_PYTHON")
+                if isinstance(raw_py, str) and raw_py:
+                    env_python = raw_py
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
     readonly_auto_allow = ops_readonly or env_readonly
+    args_raw = row[6] or b""
+    expected_args = config.encode_ns_string_array([])
     return {
         "id": row[0],
         "name": row[1],
@@ -116,6 +140,9 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
         "sandbox": sandbox,
         "full_access": all(sandbox.get(k) for k in config.FULL_ACCESS_SANDBOX),
         "ops_bytes": len(ops_raw),
+        "ops_sha256": hashlib.sha256(ops_raw).hexdigest() if ops_raw else "",
+        "args_valid": args_raw == expected_args,
+        "env_python": env_python,
         "tools": ops_tools,
         "readonly_auto_allow": readonly_auto_allow,
     }
@@ -162,7 +189,15 @@ def register(
     con = sqlite3.connect(str(store), timeout=10.0, isolation_level=None)
     try:
         cur = con.cursor()
-        cur.execute("BEGIN IMMEDIATE")
+        for attempt in range(3):
+            try:
+                cur.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if attempt < 2 and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                    time.sleep(0.35 * (attempt + 1))
+                    continue
+                raise
         rows = cur.execute(
             """select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER
                 where ZID=? or ZNAME=?

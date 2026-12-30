@@ -64,13 +64,15 @@ class TestStandaloneAppAndCli(unittest.TestCase):
 
     def test_status_json_output_schema(self) -> None:
         buf = io.StringIO()
-        with mock.patch.object(cli.registrar, "inspect_registration", return_value=None), \
-             mock.patch.object(cli, "agent_running", return_value=False), \
-             mock.patch.object(cli, "ping_helper", return_value=None), \
-             mock.patch.object(cli, "latest_approver_log_trust", return_value=None), \
-             mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None), \
-             redirect_stdout(buf):
-            rc = cli.main(["status", "--json"])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(config, "GEMINI_STORE", Path(td) / "missing.store"), \
+                 mock.patch.object(cli.registrar, "inspect_registration", return_value=None), \
+                 mock.patch.object(cli, "agent_running", return_value=False), \
+                 mock.patch.object(cli, "ping_helper", return_value=None), \
+                 mock.patch.object(cli, "latest_approver_log_trust", return_value=None), \
+                 mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None), \
+                 redirect_stdout(buf):
+                rc = cli.main(["status", "--json"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
         for key in (
@@ -468,6 +470,133 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertEqual(health["connector"]["command"], str(fake_mcp))
             self.assertIn("mcp      : Gemini Shell Bridge", out.getvalue())
             self.assertIn("restart Gemini", out.getvalue())
+
+    def test_inspect_connector_health_detects_stale_ops_sha_and_zid_on_inplace_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "Applications" / "GeminiShellBridge.app" / "gemini-shell-bridge-mcp"
+            self._create_empty_gemini_store(store)
+
+            with mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry):
+                cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+                # Simulate in-place upgrade where command and tool names match, but tool schema bytes changed
+                stale_ops = json.dumps([
+                    {"name": t["name"], "description": "old schema"}
+                    for t in config.get_tools()
+                ]).encode("utf-8")
+                con = sqlite3.connect(str(store))
+                try:
+                    con.execute(
+                        "update ZPERSISTENTCUSTOMLOCALMCPSERVER set ZSUPPORTEDOPERATIONSDATA=? where ZID=?",
+                        (stale_ops, config.SERVER_ID),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+
+                health_stale_ops = cli.inspect_connector_health(store_path=store)
+                self.assertFalse(health_stale_ops["connector_ready"])
+                res_fix = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_fix["status"], "registered")
+                self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+                # Simulate mismatched ZID with matching ZNAME
+                con = sqlite3.connect(str(store))
+                try:
+                    con.execute(
+                        "update ZPERSISTENTCUSTOMLOCALMCPSERVER set ZID='legacy-id' where ZNAME=?",
+                        (config.SERVER_NAME,),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+                self.assertFalse(cli.inspect_connector_health(store_path=store)["connector_ready"])
+                res_fix_id = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_fix_id["status"], "registered")
+                self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+    def test_cmd_install_restores_remote_even_if_sqlite_registration_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            log_dir = data_dir / "logs"
+            launch_dir = root / "LaunchAgents"
+            link_dir = root / "local" / "bin"
+            fake_gsb = root / "bin" / "gsb"
+            fake_gsb.parent.mkdir(parents=True, exist_ok=True)
+            fake_gsb.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(fake_gsb, 0o755)
+            prev_remote = {"mode": "fixed", "url": "https://example.com"}
+            out = io.StringIO()
+            err = io.StringIO()
+            with ExitStack() as stack:
+                for attr, val in (
+                    ("IS_BUNDLED_APP", False),
+                    ("DATA_DIR", data_dir),
+                    ("LOG_DIR", log_dir),
+                    ("LAUNCH_AGENTS_DIR", launch_dir),
+                    ("HELPER_PLIST", launch_dir / "helper.plist"),
+                    ("APPROVER_PLIST", launch_dir / "approver.plist"),
+                    ("LEGACY_APPROVER_PLIST", launch_dir / "legacy.plist"),
+                    ("DEFAULT_CLI_LINK_DIR", link_dir),
+                    ("DEFAULT_CLI_LINK", link_dir / "gsb"),
+                    ("BRIDGE_ENTRYPOINT", fake_gsb),
+                ):
+                    stack.enter_context(mock.patch.object(config, attr, val))
+                stack.enter_context(mock.patch.object(cli, "resolve_cli_link_target", return_value=fake_gsb))
+                stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=prev_remote))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "stop_remote_daemon"))
+                stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "render_template"))
+                stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                stack.enter_context(
+                    mock.patch.object(cli, "ensure_local_mcp_registered", side_effect=sqlite3.OperationalError("database is locked"))
+                )
+                m_restore = stack.enter_context(mock.patch.object(cli, "_restore_remote_after_install"))
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(redirect_stderr(err))
+                rc = cli.cmd_install(skip_fda=True, keep_approver=True)
+            self.assertEqual(rc, 1)
+            m_restore.assert_called_once_with(prev_remote)
+            self.assertTrue((link_dir / "gsb").is_symlink())
+            self.assertIn("database is locked", err.getvalue())
+
+    def test_status_json_transitions_with_temp_store(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "bin" / "gemini-shell-bridge-mcp"
+            self._create_empty_gemini_store(store)
+            with mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "BACKUP_DIR", backups), \
+                 mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry), \
+                 mock.patch.object(cli, "agent_running", return_value=False), \
+                 mock.patch.object(cli, "ping_helper", return_value=None), \
+                 mock.patch.object(cli, "latest_approver_log_trust", return_value=None), \
+                 mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    self.assertEqual(cli.cmd_status(as_json=True), 0)
+                d1 = json.loads(buf1.getvalue())
+                self.assertTrue(d1["gemini_store_exists"])
+                self.assertFalse(d1["connector_ready"])
+
+                cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    self.assertEqual(cli.cmd_status(as_json=True), 0)
+                d2 = json.loads(buf2.getvalue())
+                self.assertTrue(d2["gemini_store_exists"])
+                self.assertTrue(d2["connector_ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

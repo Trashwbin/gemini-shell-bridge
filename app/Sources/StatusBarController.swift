@@ -22,9 +22,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private(set) var axTrusted: Bool
   private(set) var geminiAppState: GeminiAppState = .notRunning
   private(set) var mcpNeedsGeminiRestart: Bool = false
+  private(set) var isRestartingGemini: Bool = false
   private let selfCheckQueue = DispatchQueue(label: "com.gemini-shell-bridge.selfcheck", qos: .utility)
-  private var isSelfChecking = false
+  private let selfCheckLock = NSLock()
+  private var selfCheckInFlight = false
+  private var selfCheckPending = false
   private var lastKnownConnectorReady = false
+  private var geminiLaunchRetryWorkItems: [DispatchWorkItem] = []
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
@@ -196,9 +200,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self?.syncGeminiAppStateAndRefresh()
       }
       if !self.lastKnownConnectorReady {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
-          self?.ensureHelperRunningAndCurrent()
-        }
+        self.scheduleGeminiLaunchSelfCheckRetries()
       }
     }
     let termObs = wsCenter.addObserver(
@@ -209,6 +211,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
             app.bundleIdentifier == "com.google.GeminiMacOS" else { return }
       guard let self = self else { return }
+      self.cancelGeminiLaunchSelfCheckRetries()
       if self.mcpNeedsGeminiRestart {
         self.mcpNeedsGeminiRestart = false
       }
@@ -1323,16 +1326,67 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
+  private func cancelGeminiLaunchSelfCheckRetries() {
+    for item in geminiLaunchRetryWorkItems {
+      item.cancel()
+    }
+    geminiLaunchRetryWorkItems.removeAll()
+  }
+
+  private func scheduleGeminiLaunchSelfCheckRetries() {
+    cancelGeminiLaunchSelfCheckRetries()
+    let delays: [TimeInterval] = [2.0, 6.0, 15.0]
+    for delay in delays {
+      let item = DispatchWorkItem { [weak self] in
+        guard let self = self else { return }
+        if self.lastKnownConnectorReady || findGeminiPIDs().isEmpty {
+          self.cancelGeminiLaunchSelfCheckRetries()
+          return
+        }
+        self.ensureHelperRunningAndCurrent()
+      }
+      geminiLaunchRetryWorkItems.append(item)
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+  }
+
+  private func setLastKnownConnectorReadyOnMain(_ ready: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.lastKnownConnectorReady = ready
+      if ready {
+        self.cancelGeminiLaunchSelfCheckRetries()
+      }
+    }
+  }
+
   /// Startup & lifecycle self-check:
   /// Ensures LaunchAgents are installed (including on fresh DMG drag-to-Applications launches),
   /// the background helper is running and matches the current bundle, and Gemini's local MCP
-  /// connector is registered and up to date.
+  /// connector (including tool schema ops_sha256) is registered and up to date.
   private func ensureHelperRunningAndCurrent() {
+    selfCheckLock.lock()
+    if selfCheckInFlight {
+      selfCheckPending = true
+      selfCheckLock.unlock()
+      return
+    }
+    selfCheckInFlight = true
+    selfCheckPending = false
+    selfCheckLock.unlock()
+
     selfCheckQueue.async { [weak self] in
       guard let self = self else { return }
-      if self.isSelfChecking { return }
-      self.isSelfChecking = true
-      defer { self.isSelfChecking = false }
+      defer {
+        self.selfCheckLock.lock()
+        let shouldRetry = self.selfCheckPending
+        self.selfCheckInFlight = false
+        self.selfCheckPending = false
+        self.selfCheckLock.unlock()
+        if shouldRetry {
+          self.ensureHelperRunningAndCurrent()
+        }
+      }
 
       let helperPlistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.gemini-shell-bridge.helper.plist"
       let fm = FileManager.default
@@ -1396,7 +1450,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let helperRunning = status?.helperRunning ?? false
       let geminiStoreExists = status?.geminiStoreExists ?? false
       let connectorReady = status?.connectorReady ?? false
-      self.lastKnownConnectorReady = connectorReady
+      self.setLastKnownConnectorReadyOnMain(connectorReady)
 
       let plistMatchesCurrent = helperPlistExists && !currentExec.isEmpty && plistExec == currentExec
       let stampChanged = (prevVersion != nil && prevVersion != currentVersion)
@@ -1404,10 +1458,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         || (prevExec != nil && !currentExec.isEmpty && prevExec != currentExec)
       let mcpNeedsSync = geminiStoreExists && !connectorReady
 
-      if !helperPlistExists || !plistMatchesCurrent || mcpNeedsSync {
+      if !helperPlistExists || !plistMatchesCurrent || mcpNeedsSync || stampChanged {
         var reasons: [String] = []
         if !helperPlistExists { reasons.append("fresh_install") }
         else if !plistMatchesCurrent { reasons.append("plist_path_changed") }
+        if stampChanged { reasons.append("app_upgraded") }
         if !helperRunning { reasons.append("helper_stopped") }
         if mcpNeedsSync { reasons.append("mcp_unregistered_or_stale") }
         fputs("[\(ts())] [startup] self-check syncing via gsb install --skip-fda --keep-approver (\(reasons.joined(separator: ",")))\n", stderr)
@@ -1417,11 +1472,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           let (rc2, out2) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
           let afterStatus = (rc2 == 0) ? self.parseGeneralStatusJson(out2) : nil
           let nowReady = afterStatus?.connectorReady ?? false
-          self.lastKnownConnectorReady = nowReady
-          let updatedMcpWhileGeminiRunning = mcpNeedsSync && nowReady && !findGeminiPIDs().isEmpty
+          self.setLastKnownConnectorReadyOnMain(nowReady)
+          let geminiActive = !findGeminiPIDs().isEmpty
+          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (stampChanged && geminiStoreExists))
           DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if updatedMcpWhileGeminiRunning {
+            if shouldPromptRestart {
               self.mcpNeedsGeminiRestart = true
             }
             self.refreshUI()
@@ -1448,15 +1504,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         DispatchQueue.main.async { [weak self] in
           self?.preferencesPanel?.refreshAll(refreshAsync: true)
-        }
-        return
-      }
-
-      if stampChanged {
-        fputs("[\(ts())] [startup] detected upgraded app bundle; kickstarting com.gemini-shell-bridge.helper\n", stderr)
-        let okRc = self.runLaunchctlSync(["kickstart", "-k", "gui/\(getuid())/com.gemini-shell-bridge.helper"])
-        if okRc == 0 {
-          saveStamp()
         }
         return
       }
@@ -1578,7 +1625,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func restartGeminiFromPanel() {
+    guard !isRestartingGemini else { return }
+    isRestartingGemini = true
     preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.restarting_gemini")))
+    refreshUI()
     let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
     for app in runningApps {
       app.terminate()
@@ -1600,6 +1650,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
+        self.isRestartingGemini = false
         self.mcpNeedsGeminiRestart = false
         self.preferencesPanel?.clearTransientBanner()
         self.launchGeminiFromPanel()
@@ -1658,7 +1709,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       var result = (code == 0)
         ? self.parseGeneralStatusJson(output)
         : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, geminiStoreExists: false, connectorReady: false, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
-      self.lastKnownConnectorReady = result.connectorReady
       var fdaBecameGranted = false
 
       // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
@@ -1686,10 +1736,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         PermissionAuthState.recordAuthorized(kind: .fullDiskAccess)
       }
       DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.lastKnownConnectorReady = result.connectorReady
+        if result.connectorReady {
+          self.cancelGeminiLaunchSelfCheckRetries()
+        }
         if result.fullDiskAccess == true {
-          self?.fdaWatchDeadline = nil
+          self.fdaWatchDeadline = nil
           if fdaBecameGranted {
-            self?.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("banner.fda_active"), autoDismissSeconds: 3.5))
+            self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: L10n.t("banner.fda_active"), autoDismissSeconds: 3.5))
           }
         }
         completion(result)
@@ -1728,23 +1783,29 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func startHelperFromPanel(completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    let fallbackConnectorReady = lastKnownConnectorReady
+    selfCheckQueue.async { [weak self] in
       guard let self = self else { return }
       let (preRc, preOut) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
       let preStatus = (preRc == 0) ? self.parseGeneralStatusJson(preOut) : nil
-      let wasConnectorReady = preStatus?.connectorReady ?? self.lastKnownConnectorReady
+      let wasConnectorReady = preStatus?.connectorReady ?? fallbackConnectorReady
 
       let (code, output) = self.runCliCapture(args: ["install", "--skip-fda", "--keep-approver"], timeoutSeconds: 30.0)
       var needsRestart = false
+      var nowReady = wasConnectorReady
       if code == 0 {
         let (postRc, postOut) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
         let postStatus = (postRc == 0) ? self.parseGeneralStatusJson(postOut) : nil
-        let nowReady = postStatus?.connectorReady ?? false
-        self.lastKnownConnectorReady = nowReady
+        nowReady = postStatus?.connectorReady ?? false
         needsRestart = !wasConnectorReady && nowReady && !findGeminiPIDs().isEmpty
       }
       let tail = output.split(separator: "\n").last.map(String.init) ?? ""
-      DispatchQueue.main.async {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.lastKnownConnectorReady = nowReady
+        if nowReady {
+          self.cancelGeminiLaunchSelfCheckRetries()
+        }
         if needsRestart {
           self.mcpNeedsGeminiRestart = true
         }

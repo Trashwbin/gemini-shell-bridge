@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -158,22 +159,30 @@ class TestMcpPreregisterCli(unittest.TestCase):
                     run_calls.append(list(cmd))
                     return mock.Mock(returncode=0, stdout="", stderr="")
 
-                with mock.patch.object(config, "DATA_DIR", td_path / "data"), \
-                     mock.patch.object(config, "LOG_DIR", td_path / "logs"), \
-                     mock.patch.object(config, "LAUNCH_AGENTS_DIR", td_path / "agents"), \
-                     mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry), \
-                     mock.patch.object(config, "APPROVER_LOG", td_path / "logs" / "approver.log"), \
-                     mock.patch.object(config, "LEGACY_APPROVER_PLIST", td_path / "agents" / "legacy.plist"), \
-                     mock.patch.object(cli, "agent_running", return_value=False), \
-                     mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None), \
-                     mock.patch.object(cli, "bootout_agent"), \
-                     mock.patch.object(cli, "app_update_reason", return_value="version changed"), \
-                     mock.patch.object(cli, "_read_designated_requirement", side_effect=reqs), \
-                     mock.patch.object(cli, "run", side_effect=fake_run), \
-                     mock.patch.object(cli, "render_template"), \
-                     mock.patch.object(cli, "bootstrap_agent"), \
-                     mock.patch.object(cli, "wait_for_helper_socket", return_value=True), \
-                     mock.patch.object(cli, "_restore_remote_after_install"):
+                with ExitStack() as stack:
+                    for attr, val in (
+                        ("DATA_DIR", td_path / "data"),
+                        ("BACKUP_DIR", td_path / "backups"),
+                        ("LOG_DIR", td_path / "logs"),
+                        ("LAUNCH_AGENTS_DIR", td_path / "agents"),
+                        ("DEFAULT_CLI_LINK_DIR", td_path / "bin"),
+                        ("DEFAULT_CLI_LINK", td_path / "bin" / "gsb"),
+                        ("GEMINI_STORE", td_path / "missing.store"),
+                        ("BRIDGE_ENTRYPOINT", fake_entry),
+                        ("APPROVER_LOG", td_path / "logs" / "approver.log"),
+                        ("LEGACY_APPROVER_PLIST", td_path / "agents" / "legacy.plist"),
+                    ):
+                        stack.enter_context(mock.patch.object(config, attr, val))
+                    stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
+                    stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None))
+                    stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                    stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value="version changed"))
+                    stack.enter_context(mock.patch.object(cli, "_read_designated_requirement", side_effect=reqs))
+                    stack.enter_context(mock.patch.object(cli, "run", side_effect=fake_run))
+                    stack.enter_context(mock.patch.object(cli, "render_template"))
+                    stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                    stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                    stack.enter_context(mock.patch.object(cli, "_restore_remote_after_install"))
                     rc = cli.cmd_install(rebuild=False, skip_fda=True)
                     self.assertEqual(rc, 0, msg=label)
                     tcc_cmds = [c for c in run_calls if c and c[0] == "tccutil"]
