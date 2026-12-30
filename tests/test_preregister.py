@@ -192,6 +192,49 @@ class TestMcpPreregisterCli(unittest.TestCase):
                     else:
                         self.assertEqual(tcc_cmds, [], msg=label)
 
+    def test_keep_approver_defers_app_rebuild_while_running(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_entry = td_path / "gemini-shell-bridge-mcp"
+            fake_entry.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_entry.chmod(0o755)
+            run_calls: list[list[str]] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                run_calls.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_agent_running(label: str) -> bool:
+                return label == config.APPROVER_LABEL
+
+            with ExitStack() as stack:
+                for attr, val in (
+                    ("DATA_DIR", td_path / "data"),
+                    ("BACKUP_DIR", td_path / "backups"),
+                    ("LOG_DIR", td_path / "logs"),
+                    ("LAUNCH_AGENTS_DIR", td_path / "agents"),
+                    ("DEFAULT_CLI_LINK_DIR", td_path / "bin"),
+                    ("DEFAULT_CLI_LINK", td_path / "bin" / "gsb"),
+                    ("GEMINI_STORE", td_path / "missing.store"),
+                    ("BRIDGE_ENTRYPOINT", fake_entry),
+                    ("APPROVER_LOG", td_path / "logs" / "approver.log"),
+                    ("LEGACY_APPROVER_PLIST", td_path / "agents" / "legacy.plist"),
+                ):
+                    stack.enter_context(mock.patch.object(config, attr, val))
+                stack.enter_context(mock.patch.object(cli, "agent_running", side_effect=fake_agent_running))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value="version changed"))
+                stack.enter_context(mock.patch.object(cli, "run", side_effect=fake_run))
+                stack.enter_context(mock.patch.object(cli, "render_template"))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                stack.enter_context(mock.patch.object(cli, "_restore_remote_after_install"))
+                rc = cli.cmd_install(rebuild=False, skip_fda=True, keep_approver=True)
+                self.assertEqual(rc, 0)
+                self.assertFalse(any(str(config.APP_BUILD_SCRIPT) in c for c in run_calls))
+                self.assertFalse(any(c and c[0] == "tccutil" for c in run_calls))
+
 
 if __name__ == "__main__":
     unittest.main()
