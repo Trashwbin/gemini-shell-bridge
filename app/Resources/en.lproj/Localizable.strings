@@ -31,6 +31,7 @@
 /* Human Attention Notch & Drawer */
 "attention.reason.question" = "Question";
 "attention.reason.confirm" = "Confirm";
+"attention.reason.reattach_draft" = "Re-attach MCP";
 "attention.dismiss" = "Dismiss";
 "attention.dismiss_tooltip" = "Dismiss this reminder";
 "attention.tooltip_single" = "%@: %@";
@@ -52,6 +53,7 @@
 "takeover.session_open" = "Opening chat…";
 "takeover.preregister" = "MCP attached";
 "takeover.model_guard" = "Restoring selected model…";
+"takeover.compaction_reattach" = "Re-attaching MCP…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — Full Disk Access";

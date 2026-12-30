@@ -485,6 +485,12 @@ final class ApproverEngine {
 
     McpDiscoveryScanner.syncLocalFingerprintsIfChanged(store: preregisterStore)
     let livePids = syncObservers()
+    CompactionReattachManager.shared.pollAndHandleIfNeeded(
+      livePids: livePids,
+      preregisterStore: preregisterStore,
+      geminiFrontmost: sendInterceptor.cachedFrontmostState().geminiFrontmost,
+      queue: bgSweepQueue
+    )
     maybeTriggerBackgroundCloudReload(livePids: livePids)
     maybeRunAgentGc(livePids: livePids)
     for pid in livePids {

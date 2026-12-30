@@ -692,4 +692,25 @@ final class McpPreregisterStore {
       saveToDiskLocked()
     }
   }
+
+  /// Clear recorded MCP registration epochs for a single conversation (e.g. after context compaction)
+  /// so the next message in this conversation re-attaches all enabled MCPs.
+  @discardableResult
+  func invalidateConversation(_ conversationId: String) -> Bool {
+    guard !conversationId.isEmpty else { return false }
+    lock.lock()
+    reloadIfChangedLocked()
+    let removedConv = config.conversations.removeValue(forKey: conversationId) != nil
+    let removedTs = config.conversationUpdatedAt.removeValue(forKey: conversationId) != nil
+    let changed = removedConv || removedTs
+    if changed {
+      saveToDiskLocked()
+    }
+    lock.unlock()
+    if changed {
+      fputs("[\(ts())] [preregister] invalidated conv=\(conversationId)\n", stderr)
+      notifyConfigChanged()
+    }
+    return changed
+  }
 }

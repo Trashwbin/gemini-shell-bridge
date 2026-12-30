@@ -31,6 +31,7 @@
 /* Human Attention Notch & Drawer */
 "attention.reason.question" = "提问";
 "attention.reason.confirm" = "需确认";
+"attention.reason.reattach_draft" = "待重挂 MCP";
 "attention.dismiss" = "忽略";
 "attention.dismiss_tooltip" = "忽略此提醒";
 "attention.tooltip_single" = "%@：%@";
@@ -52,6 +53,7 @@
 "takeover.session_open" = "正在打开会话…";
 "takeover.preregister" = "已挂载 MCP";
 "takeover.model_guard" = "正在恢复原模型…";
+"takeover.compaction_reattach" = "正在重挂 MCP…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — 完全磁盘访问";

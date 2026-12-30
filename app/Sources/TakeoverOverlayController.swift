@@ -776,6 +776,7 @@ final class TakeoverOverlayController {
     case "session_open": return L10n.t("takeover.session_open")
     case "preregister": return L10n.t("takeover.preregister")
     case "model_guard": return L10n.t("takeover.model_guard")
+    case "compaction_reattach": return L10n.t("takeover.compaction_reattach")
     default: return L10n.t("takeover.default")
     }
   }

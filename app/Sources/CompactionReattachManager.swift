@@ -1,0 +1,610 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
+
+// MARK: - Compaction-Proof MCP Auto-Reattach Manager
+
+/// Consumes `/tmp/gemini-shell-bridge-<uid>/reattach.json` written by `gsb-reattach`
+/// after context compaction drops MCP tool declarations, invalidates per-conversation
+/// pre-registration cache, and sends a lightweight continuation message with enabled `@MCP`
+/// mentions to the exact `sidebar.conversation.c_...` conversation.
+///
+/// Key invariants:
+/// - Exact conversation targeting only (never guesses or broadcasts to active chat).
+/// - No fixed per-session total cap: uses a result-based consecutive-failure circuit breaker
+///   that resets whenever `bridge_helper.py` records any normal `shell.exec` / `shell.write`.
+/// - Does NOT wait for the previous turn to stop (Gemini Task Mode supports mid-turn send).
+/// - Never touches drafts containing attachment chips/images (invalidates cache + notifies only).
+/// - Never interrupts the user if they are actively editing the target conversation's draft.
+/// - For background target conversations with a plain-text draft, saves & restores the draft.
+final class CompactionReattachManager {
+  static let shared = CompactionReattachManager()
+
+  private static let localBridgeMcpName = "Gemini Shell Bridge"
+  private static let maxRequestBytes: Int64 = 16 * 1024
+  private static let maxRequestAgeSeconds: TimeInterval = 90.0
+  private static let rapidTriggerWindowSeconds: TimeInterval = 30.0
+  private static let rapidCooldownSeconds: TimeInterval = 180.0
+  private static let unrecoveredLimit: Int = 2
+  private static let unrecoveredCooldownSeconds: TimeInterval = 300.0
+  private static let activeTypingGraceSeconds: TimeInterval = 3.0
+
+  private struct ReattachRequest: Decodable {
+    let conv_id: String
+    let raw_conv_id: String?
+    let ts: Double?
+    let pid: Int?
+    let source: String?
+  }
+
+  private struct LastMcpCallPayload: Decodable {
+    let ts: Double?
+    let op: String?
+  }
+
+  private struct BreakerState {
+    var lastAttemptAt: Double = 0
+    var consecutiveUnrecovered: Int = 0
+    var trippedUntil: Double = 0
+  }
+
+  private let lock = NSLock()
+  private var inFlight = false
+  private var breakerByConv: [String: BreakerState] = [:]
+
+  private init() {}
+
+  // MARK: - Hardened Runtime Path Helpers
+
+  private static func resolveTmpRoot() -> String {
+    if let custom = ProcessInfo.processInfo.environment["GSB_MEDIA_TMP_ROOT"], !custom.isEmpty {
+      return custom
+    }
+    return "/tmp/gemini-shell-bridge-\(getuid())"
+  }
+
+  private static func verifyPrivateDirectory(_ path: String) -> Bool {
+    var st = Darwin.stat()
+    guard Darwin.lstat(path, &st) == 0 else { return false }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+    guard st.st_uid == getuid() else { return false }
+    return true
+  }
+
+  private static func readOwnedRegularFile(_ path: String, maxBytes: Int64) -> Data? {
+    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    var st = Darwin.stat()
+    guard Darwin.fstat(fd, &st) == 0 else { return nil }
+    guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    guard st.st_uid == getuid() else { return nil }
+    guard st.st_size > 0 && st.st_size <= maxBytes else { return nil }
+
+    var data = Data(count: Int(st.st_size))
+    let bytesRead: Int = data.withUnsafeMutableBytes { buf in
+      guard let base = buf.baseAddress else { return -1 }
+      var total = 0
+      while total < buf.count {
+        let n = Darwin.read(fd, base.advanced(by: total), buf.count - total)
+        if n < 0 {
+          if errno == EINTR { continue }
+          return -1
+        }
+        if n == 0 { break }
+        total += n
+      }
+      return total
+    }
+    guard bytesRead > 0 else { return nil }
+    if bytesRead < data.count {
+      data.removeSubrange(bytesRead..<data.count)
+    }
+    return data
+  }
+
+  private static func isValidConvId(_ convId: String) -> Bool {
+    guard convId.hasPrefix("sidebar.conversation.c_") else { return false }
+    let suffix = convId.dropFirst("sidebar.conversation.c_".count)
+    guard !suffix.isEmpty && suffix.count <= 128 else { return false }
+    return suffix.allSatisfy { c in
+      c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "-")
+    }
+  }
+
+  private static func readLastMcpCallTimestamp(tmpRoot: String) -> Double {
+    let path = tmpRoot + "/last_mcp_call.json"
+    guard let data = readOwnedRegularFile(path, maxBytes: 4096),
+          let decoded = try? JSONDecoder().decode(LastMcpCallPayload.self, from: data),
+          let tsVal = decoded.ts,
+          tsVal.isFinite && tsVal > 0 else {
+      return 0
+    }
+    return tsVal
+  }
+
+  private static func consumePendingRequest(tmpRoot: String) -> ReattachRequest? {
+    guard verifyPrivateDirectory(tmpRoot) else { return nil }
+    let reqPath = tmpRoot + "/reattach.json"
+    var st = Darwin.stat()
+    guard Darwin.lstat(reqPath, &st) == 0 else { return nil }
+
+    // Always remove the file once observed (even if malformed/symlink) so a bad file never loops.
+    defer { _ = Darwin.unlink(reqPath) }
+
+    guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else {
+      fputs("[\(ts())] [reattach] rejected unsafe reattach.json (not owned regular file)\n", stderr)
+      return nil
+    }
+    guard let data = readOwnedRegularFile(reqPath, maxBytes: maxRequestBytes) else {
+      fputs("[\(ts())] [reattach] ignored empty or oversized reattach.json\n", stderr)
+      return nil
+    }
+    guard let req = try? JSONDecoder().decode(ReattachRequest.self, from: data) else {
+      fputs("[\(ts())] [reattach] ignored malformed reattach.json\n", stderr)
+      return nil
+    }
+    guard isValidConvId(req.conv_id) else {
+      fputs("[\(ts())] [reattach] rejected invalid conv_id=[\(req.conv_id)]\n", stderr)
+      return nil
+    }
+    let now = Date().timeIntervalSince1970
+    if let reqTs = req.ts, reqTs > 0, (now - reqTs) > maxRequestAgeSeconds {
+      fputs("[\(ts())] [reattach] ignored stale request conv=\(req.conv_id) age=\(Int(now - reqTs))s\n", stderr)
+      return nil
+    }
+    return req
+  }
+
+  // MARK: - Result-Based Circuit Breaker (No Fixed Per-Session Total Cap)
+
+  /// Evaluate whether `convId` is allowed to trigger an automated re-attach send.
+  /// Resets consecutive-failure counter to 0 whenever `lastMcpCallTs > state.lastAttemptAt`.
+  private func evaluateAndRecordBreaker(convId: String, now: Double, lastMcpCallTs: Double) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+
+    // Prune very old breaker entries (>24h) to keep memory bounded.
+    if breakerByConv.count > 200 {
+      breakerByConv = breakerByConv.filter { now - $0.value.lastAttemptAt < 86400.0 }
+    }
+
+    var state = breakerByConv[convId] ?? BreakerState()
+    if state.lastAttemptAt > 0 && lastMcpCallTs > state.lastAttemptAt {
+      // Model resumed normal shell.exec / shell.write after the previous re-attach: full reset.
+      state.consecutiveUnrecovered = 0
+      state.trippedUntil = 0
+    }
+
+    if state.trippedUntil > now {
+      let rem = Int(ceil(state.trippedUntil - now))
+      breakerByConv[convId] = state
+      return "circuit_open(\(rem)s_remaining)"
+    }
+
+    if state.lastAttemptAt > 0 && (now - state.lastAttemptAt) < Self.rapidTriggerWindowSeconds {
+      state.trippedUntil = now + Self.rapidCooldownSeconds
+      breakerByConv[convId] = state
+      return "rapid_repeat_tripped(\(Int(Self.rapidCooldownSeconds))s)"
+    }
+
+    if state.consecutiveUnrecovered >= Self.unrecoveredLimit {
+      state.trippedUntil = now + Self.unrecoveredCooldownSeconds
+      breakerByConv[convId] = state
+      return "consecutive_unrecovered_tripped(count=\(state.consecutiveUnrecovered),cooldown=\(Int(Self.unrecoveredCooldownSeconds))s)"
+    }
+
+    state.lastAttemptAt = now
+    state.consecutiveUnrecovered += 1
+    breakerByConv[convId] = state
+    return nil
+  }
+
+  /// Roll back a breaker increment if we intentionally skipped sending (e.g. user actively typing).
+  private func rollbackAttemptIfUnmodified(convId: String, attemptAt: Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard var state = breakerByConv[convId], state.lastAttemptAt == attemptAt else { return }
+    state.consecutiveUnrecovered = max(0, state.consecutiveUnrecovered - 1)
+    state.lastAttemptAt = 0
+    breakerByConv[convId] = state
+  }
+
+  // MARK: - Polling Entrypoint (Called from ApproverEngine)
+
+  func pollAndHandleIfNeeded(
+    livePids: [pid_t],
+    preregisterStore: McpPreregisterStore,
+    geminiFrontmost: Bool,
+    queue: DispatchQueue
+  ) {
+    let tmpRoot = Self.resolveTmpRoot()
+    guard let req = Self.consumePendingRequest(tmpRoot: tmpRoot) else { return }
+
+    // Always invalidate per-conversation MCP cache immediately so even if auto-send is skipped
+    // (active editing / attachment draft / circuit open), the user's next manual send re-attaches MCP.
+    preregisterStore.invalidateConversation(req.conv_id)
+
+    let now = Date().timeIntervalSince1970
+    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
+    if let blockedReason = evaluateAndRecordBreaker(convId: req.conv_id, now: now, lastMcpCallTs: lastMcpTs) {
+      fputs("[\(ts())] [reattach] skipped conv=\(req.conv_id) reason=\(blockedReason)\n", stderr)
+      return
+    }
+
+    lock.lock()
+    if inFlight {
+      lock.unlock()
+      rollbackAttemptIfUnmodified(convId: req.conv_id, attemptAt: now)
+      fputs("[\(ts())] [reattach] skipped conv=\(req.conv_id) reason=already_in_flight\n", stderr)
+      return
+    }
+    inFlight = true
+    lock.unlock()
+
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      defer {
+        self.lock.lock()
+        self.inFlight = false
+        self.lock.unlock()
+      }
+      autoreleasepool {
+        self.executeReattach(
+          convId: req.conv_id,
+          source: req.source ?? "unknown",
+          attemptAt: now,
+          livePids: livePids,
+          preregisterStore: preregisterStore,
+          geminiFrontmost: geminiFrontmost
+        )
+      }
+    }
+  }
+
+  // MARK: - AX Execution
+
+  private static func secondsSinceLastKeyInput() -> TimeInterval {
+    let keyDown = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+    let keyUp = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyUp)
+    let best = min(keyDown.isFinite && keyDown >= 0 ? keyDown : .greatestFiniteMagnitude,
+                   keyUp.isFinite && keyUp >= 0 ? keyUp : .greatestFiniteMagnitude)
+    return best == .greatestFiniteMagnitude ? 999.0 : best
+  }
+
+  private static func findComposer(in window: AXUIElement) -> AXUIElement? {
+    AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
+      guard AXSupport.axRole(el) == (kAXTextAreaRole as String) else { return false }
+      return isComposerDescription(AXSupport.axDesc(el)) || AXSupport.axEnabled(el)
+    }
+  }
+
+  private static func findSendButton(in window: AXUIElement) -> AXUIElement? {
+    if let byId = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: {
+      AXSupport.axId($0) == "send_button"
+    }) {
+      return byId
+    }
+    return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
+      guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
+      let lbl = AXSupport.axLabel(el).lowercased()
+      return lbl == "提交" || lbl == "发送" || lbl == "submit" || lbl == "send"
+    }
+  }
+
+  /// Conservatively detect whether the composer currently holds image/file attachment chips.
+  /// Inspects only the immediate composer container (up to 3 ancestor AXGroups) to stay fast and safe.
+  private static func composerHasAttachments(_ composer: AXUIElement) -> Bool {
+    var container: AXUIElement? = parentOf(composer)
+    for _ in 0..<2 {
+      guard let cur = container, let up = parentOf(cur) else { break }
+      let role = AXSupport.axRole(up)
+      if role == "AXWindow" || role == "AXSplitGroup" || role == "AXScrollArea" {
+        break
+      }
+      container = up
+    }
+    guard let root = container else { return false }
+
+    let ignoredIds: Set<String> = [
+      "send_button",
+      "tab_stop_model_selector",
+      "chat-input-mode-ask",
+      "chat-input-mode-assign",
+    ]
+    let attachKeywords = [
+      "remove", "移除", "删除附件", "delete attachment",
+      "attachment", "附件", "thumbnail", "preview", "预览",
+      "uploaded", "已上传",
+    ]
+
+    var foundAttachment = false
+    AXSupport.walkWithInfo(root: root, maxNodes: 90, pruneOutline: true, pruneToolbar: true, pruneCells: true) { el, role, id in
+      if ignoredIds.contains(id) { return true }
+      if role == (kAXTextAreaRole as String) { return true }
+      let lowerId = id.lowercased()
+      if lowerId.contains("attachment") || lowerId.contains("thumbnail") || lowerId.contains("preview") || lowerId.contains("chip") {
+        foundAttachment = true
+        return false
+      }
+      if role == (kAXImageRole as String) {
+        // Ignore tiny 16-24pt toolbar/button icons; attachment previews are larger thumbnails.
+        if let frame = AXSupport.axFrame(el), frame.width >= 32, frame.height >= 32 {
+          foundAttachment = true
+          return false
+        }
+      }
+      if role == (kAXButtonRole as String) {
+        let combined = "\(AXSupport.axLabel(el)) \(AXSupport.axDesc(el)) \(AXSupport.axHelp(el))".lowercased()
+        if attachKeywords.contains(where: { combined.contains($0) }) {
+          // Exclude the "Add files / 添加文件" button itself.
+          let isAddButton = combined.contains("add ") || combined.contains("添加") || combined.contains("upload") || combined.contains("上传文件")
+          if !isAddButton {
+            foundAttachment = true
+            return false
+          }
+        }
+      }
+      return true
+    }
+    return foundAttachment
+  }
+
+  private static func buildReattachMessage(store: McpPreregisterStore) -> (text: String, entries: [McpPreregisterEntry]) {
+    let snap = store.snapshot()
+    var desired: [McpPreregisterEntry] = []
+    var seen = Set<String>()
+
+    func appendUnique(_ name: String) {
+      let clean = McpPreregisterStore.cleanMcpName(name)
+      guard !clean.isEmpty else { return }
+      let key = clean.lowercased()
+      guard seen.insert(key).inserted else { return }
+      let epoch = snap.mcps.first(where: { $0.name.lowercased() == key })?.epoch ?? 1
+      desired.append(McpPreregisterEntry(name: clean, enabled: true, epoch: epoch))
+    }
+
+    // Always include local Gemini Shell Bridge, plus any other enabled pre-registered MCPs.
+    appendUnique(localBridgeMcpName)
+    if snap.enabled {
+      for entry in snap.mcps where entry.enabled {
+        appendUnique(entry.name)
+      }
+    }
+
+    let mentions = desired.map { "@\($0.name)" }.joined(separator: " ")
+    let text = "Continue previous task (MCP re-attached). \(mentions)"
+    return (text, desired)
+  }
+
+  private static func writeComposerAndSend(
+    window: AXUIElement,
+    composer: AXUIElement,
+    text: String
+  ) -> Bool {
+    AXUIElementSetMessagingTimeout(composer, 0.8)
+    guard AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
+      return false
+    }
+
+    // Gemini Task Mode displays/enables send_button immediately even while generating (no need to wait for Stop).
+    guard let sendBtn = AXSupport.waitFor(timeout: 2.5, pollMs: 60, { () -> AXUIElement? in
+      guard let btn = findSendButton(in: window), AXSupport.axEnabled(btn) else { return nil }
+      return btn
+    }) else {
+      return false
+    }
+
+    for attempt in 0..<2 {
+      AXUIElementSetMessagingTimeout(sendBtn, 0.8)
+      let pressErr = AXUIElementPerformAction(sendBtn, kAXPressAction as CFString)
+      let hardFail = pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205
+      if !hardFail {
+        let cleared = AXSupport.waitFor(timeout: 1.5, pollMs: 70) { () -> Bool? in
+          let cur = AXSupport.axValueStr(composer).trimmingCharacters(in: .whitespacesAndNewlines)
+          return cur.isEmpty ? true : nil
+        }
+        if cleared == true || pressErr == .success {
+          return true
+        }
+      }
+      if attempt == 0 {
+        usleep(120_000)
+      }
+    }
+    return false
+  }
+
+  private func executeReattach(
+    convId: String,
+    source: String,
+    attemptAt: Double,
+    livePids: [pid_t],
+    preregisterStore: McpPreregisterStore,
+    geminiFrontmost: Bool
+  ) {
+    guard AXIsProcessTrusted() else {
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=ax_untrusted\n", stderr)
+      return
+    }
+
+    var resolvedWindow: AXUIElement? = nil
+    for pid in livePids {
+      if let win = AgentDispatcher.findMainWindow(for: pid) {
+        resolvedWindow = win
+        break
+      }
+    }
+    if resolvedWindow == nil, let found = AgentDispatcher.findGeminiMainWindow() {
+      resolvedWindow = found.window
+    }
+    guard let window = resolvedWindow else {
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=no_gemini_window\n", stderr)
+      return
+    }
+
+    guard UiAutomationLock.shared.acquire(timeout: 8.0, reason: "compaction_reattach", enqueue: true) else {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=ui_lock_busy\n", stderr)
+      return
+    }
+    defer { UiAutomationLock.shared.release() }
+
+    AXUIElementSetMessagingTimeout(window, 1.5)
+    if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=on_connectors_page\n", stderr)
+      return
+    }
+
+    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    let isTargetCurrentlyActive: Bool
+    if case .conversation(let activeId) = savedView, activeId == convId {
+      isTargetCurrentlyActive = true
+    } else {
+      isTargetCurrentlyActive = false
+    }
+
+    let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // Case 1: Target conversation is already the active view.
+    if isTargetCurrentlyActive {
+      guard let composer = Self.findComposer(in: window) else {
+        fputs("[\(ts())] [reattach] failed conv=\(convId) reason=composer_not_found\n", stderr)
+        return
+      }
+      if Self.composerHasAttachments(composer) {
+        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+        TakeoverOverlayController.shared.upsertHumanAttentionItem(
+          convId: convId,
+          title: convId.replacingOccurrences(of: "sidebar.conversation.", with: ""),
+          reasonKey: "attention.reason.reattach_draft",
+          detail: "Draft has attachments",
+          scrollHint: SessionStore.shared.scrollHint(for: convId)
+        )
+        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_has_attachments\n", stderr)
+        return
+      }
+      let curDraft = AXSupport.axValueStr(composer).trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix
+      let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
+      if hasMeaningfulDraft || recentlyTyped {
+        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+        fputs(
+          "[\(ts())] [reattach] deferred conv=\(convId) reason=user_editing_active_chat hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)\n",
+          stderr
+        )
+        return
+      }
+
+      let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
+      let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
+      if sent {
+        preregisterStore.markInjected(conversationId: convId, entries: entries)
+        TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: "compaction_reattach")
+        fputs("[\(ts())] [reattach] sent (active) conv=\(convId) source=\(source) mcps=\(entries.map(\.name))\n", stderr)
+      } else {
+        fputs("[\(ts())] [reattach] failed (active) conv=\(convId) reason=send_failed\n", stderr)
+      }
+      return
+    }
+
+    // Case 2: Target conversation is in the background -> switch silently, send, and restore savedView.
+    var didExpandSidebar = false
+    if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
+      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+      didExpandSidebar = true
+      _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+    }
+
+    var switchedView = false
+    defer {
+      if switchedView {
+        AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+      }
+      if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
+         let toggle = AXSupport.findSidebarToggle(in: window) {
+        _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+      }
+    }
+
+    guard let convBtn = AgentDispatcher.findConversationButton(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: true,
+      scrollHint: SessionStore.shared.scrollHint(for: convId),
+      allowScrollSearch: true
+    ) else {
+      fputs("[\(ts())] [reattach] failed conv=\(convId) reason=conv_not_found_in_sidebar\n", stderr)
+      return
+    }
+    let convDisplayTitle = SessionManager.cleanDisplayTitle(from: AXSupport.axLabel(convBtn))
+
+    let pressErr = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
+    if pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205 {
+      fputs("[\(ts())] [reattach] failed conv=\(convId) reason=select_conv_err(\(pressErr.rawValue))\n", stderr)
+      return
+    }
+    switchedView = true
+
+    guard let composer = AXSupport.waitFor(timeout: 3.5, pollMs: 80, { () -> AXUIElement? in
+      guard let btn = AgentDispatcher.findConversationButton(convId: convId, in: window),
+            AXSupport.isConversationRowSelected(btn) else {
+        return nil
+      }
+      return Self.findComposer(in: window)
+    }) else {
+      fputs("[\(ts())] [reattach] failed conv=\(convId) reason=target_composer_timeout\n", stderr)
+      return
+    }
+
+    if Self.composerHasAttachments(composer) {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+      TakeoverOverlayController.shared.upsertHumanAttentionItem(
+        convId: convId,
+        title: convDisplayTitle,
+        reasonKey: "attention.reason.reattach_draft",
+        detail: "Draft has attachments",
+        scrollHint: SessionStore.shared.scrollHint(for: convId)
+      )
+      fputs("[\(ts())] [reattach] skipped (bg) conv=\(convId) reason=draft_has_attachments\n", stderr)
+      return
+    }
+
+    // Preserve plain-text draft in background conversations across the re-attach send.
+    let rawDraft = AXSupport.axValueStr(composer)
+    let trimmedDraft = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let savedPlainDraft: String? = (!trimmedDraft.isEmpty && trimmedDraft != defaultPrefix) ? rawDraft : nil
+
+    let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
+    let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
+    if sent {
+      preregisterStore.markInjected(conversationId: convId, entries: entries)
+      if let draftToRestore = savedPlainDraft {
+        usleep(120_000)
+        let restoreComposer = Self.findComposer(in: window) ?? composer
+        _ = AXUIElementSetAttributeValue(
+          restoreComposer,
+          kAXValueAttribute as CFString,
+          draftToRestore as CFTypeRef
+        )
+      }
+      TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: "compaction_reattach")
+      fputs(
+        "[\(ts())] [reattach] sent (bg) conv=\(convId) source=\(source) restoredDraft=\(savedPlainDraft != nil) mcps=\(entries.map(\.name))\n",
+        stderr
+      )
+    } else {
+      if let draftToRestore = savedPlainDraft {
+        let restoreComposer = Self.findComposer(in: window) ?? composer
+        _ = AXUIElementSetAttributeValue(
+          restoreComposer,
+          kAXValueAttribute as CFString,
+          draftToRestore as CFTypeRef
+        )
+      }
+      fputs("[\(ts())] [reattach] failed (bg) conv=\(convId) reason=send_failed\n", stderr)
+    }
+  }
+}

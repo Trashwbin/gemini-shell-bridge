@@ -75,6 +75,9 @@ REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
 MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
 SESSION_LOG_DIR = MEDIA_TMP_ROOT / "sessions"
+REATTACH_SCRIPT_PATH = MEDIA_TMP_ROOT / "gsb-reattach"
+REATTACH_REQUEST_FILE = MEDIA_TMP_ROOT / "reattach.json"
+LAST_MCP_CALL_FILE = MEDIA_TMP_ROOT / "last_mcp_call.json"
 
 LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / APP_NAME))
 HELPER_LOG = LOG_DIR / "helper.log"

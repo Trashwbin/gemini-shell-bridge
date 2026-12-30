@@ -1,0 +1,138 @@
+"""Tests for compaction-proof MCP auto-reattach helper script and activity tracking."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from src import bridge_helper, config
+from src.terminal_manager import TerminalManager
+
+
+class CompactionReattachTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gsb-reattach-test-")
+        self.tmp_root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_ensure_reattach_script_creates_executable_0700_file(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        self.assertEqual(script, self.tmp_root / "gsb-reattach")
+        st = os.lstat(script)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertFalse(stat.S_ISLNK(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        self.assertEqual(st.st_uid, os.getuid())
+
+        # Second call should be idempotent and keep the same inode.
+        script2 = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        self.assertEqual(os.lstat(script2).st_ino, st.st_ino)
+
+    def test_script_extracts_conv_id_from_gemini_workspace_dir(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "GSB_MEDIA_TMP_ROOT": str(self.tmp_root),
+            "GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_3497dda78c1fc00a/workspace",
+        }
+        proc = subprocess.run([str(script)], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("sidebar.conversation.c_3497dda78c1fc00a", proc.stdout)
+
+        req_path = self.tmp_root / "reattach.json"
+        self.assertTrue(req_path.is_file())
+        data = json.loads(req_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["conv_id"], "sidebar.conversation.c_3497dda78c1fc00a")
+        self.assertEqual(data["raw_conv_id"], "c_3497dda78c1fc00a")
+        self.assertEqual(data["source"], "env:GEMINI_WORKSPACE_DIR")
+        self.assertIsInstance(data["ts"], int)
+        self.assertGreater(data["ts"], 1700000000)
+
+    def test_script_accepts_explicit_raw_or_prefixed_arg(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        base_env = {"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)}
+
+        proc1 = subprocess.run([str(script), "c_deadbeef1234"], env=base_env, capture_output=True, text=True)
+        self.assertEqual(proc1.returncode, 0, msg=proc1.stderr)
+        data1 = json.loads((self.tmp_root / "reattach.json").read_text(encoding="utf-8"))
+        self.assertEqual(data1["conv_id"], "sidebar.conversation.c_deadbeef1234")
+        self.assertEqual(data1["source"], "arg")
+
+        proc2 = subprocess.run(
+            [str(script), "--conv", "sidebar.conversation.c_cafebabe9999"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+        data2 = json.loads((self.tmp_root / "reattach.json").read_text(encoding="utf-8"))
+        self.assertEqual(data2["conv_id"], "sidebar.conversation.c_cafebabe9999")
+
+    def test_script_refuses_to_guess_when_missing_or_invalid_id(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        base_env = {"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)}
+
+        proc_missing = subprocess.run([str(script)], env=base_env, capture_output=True, text=True)
+        self.assertNotEqual(proc_missing.returncode, 0)
+        self.assertFalse((self.tmp_root / "reattach.json").exists())
+
+        proc_bad_prefix = subprocess.run([str(script), "not_a_conv_id"], env=base_env, capture_output=True, text=True)
+        self.assertNotEqual(proc_bad_prefix.returncode, 0)
+        self.assertFalse((self.tmp_root / "reattach.json").exists())
+
+        proc_injection = subprocess.run([str(script), "c_abc;rm -rf /"], env=base_env, capture_output=True, text=True)
+        self.assertNotEqual(proc_injection.returncode, 0)
+        self.assertFalse((self.tmp_root / "reattach.json").exists())
+
+    def test_script_rejects_symlink_runtime_root(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        real_dir = self.tmp_root / "real"
+        real_dir.mkdir(mode=0o700)
+        link_dir = self.tmp_root / "link"
+        link_dir.symlink_to(real_dir)
+
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "GSB_MEDIA_TMP_ROOT": str(link_dir),
+        }
+        proc = subprocess.run([str(script), "c_1234abcd"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((real_dir / "reattach.json").exists())
+
+    def test_record_mcp_activity_on_exec_updates_timestamp_file(self) -> None:
+        mgr = TerminalManager(stage_files_fn=lambda paths, cwd=None: ([], [], []), log_fn=lambda _m: None)
+        try:
+            with mock.patch.object(config, "MEDIA_TMP_ROOT", self.tmp_root), \
+                 mock.patch.object(config, "LAST_MCP_CALL_FILE", self.tmp_root / "last_mcp_call.json"):
+                res = bridge_helper.handle_request(
+                    {
+                        "id": "r1",
+                        "op": "exec",
+                        "bridgeProtocol": config.HELPER_PROTOCOL_VERSION,
+                        "command": "/bin/echo",
+                        "args": ["ok"],
+                        "cwd": str(self.tmp_root),
+                        "yieldMs": 5000,
+                    },
+                    manager=mgr,
+                )
+                self.assertTrue(res.get("ok"), msg=res)
+                activity_path = self.tmp_root / "last_mcp_call.json"
+                self.assertTrue(activity_path.is_file())
+                payload = json.loads(activity_path.read_text(encoding="utf-8"))
+                self.assertEqual(payload["op"], "shell.exec")
+                self.assertIsInstance(payload["ts"], (int, float))
+                self.assertGreater(payload["ts"], 1700000000)
+        finally:
+            mgr.shutdown_all()
+
+
+if __name__ == "__main__":
+    unittest.main()
