@@ -1364,13 +1364,6 @@ final class ApproverEngine {
     }
   }
 
-  private static func isGenericNewChatTitle(_ title: String) -> Bool {
-    var low = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if low.hasPrefix("gemini - ") {
-      low = String(low.dropFirst("gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    return low.isEmpty || low == "gemini" || low == "new chat" || low == "新对话" || low == "新建对话"
-  }
 
   private func verifyActiveConversationForModelGuard(
     gen: UInt64,
@@ -1443,7 +1436,7 @@ final class ApproverEngine {
       }
       let curTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
       if !preSendTitle.isEmpty && !curTitle.isEmpty && curTitle != preSendTitle {
-        let allowedNewChatRename = (resolvedSentConvId == nil && Self.isGenericNewChatTitle(preSendTitle))
+        let allowedNewChatRename = (resolvedSentConvId == nil && AXSupport.isGenericNewChatTitle(preSendTitle))
         if !allowedNewChatRename {
           cancelModelGuardCheckpoints(reason: "window_title_changed", expectedGen: gen)
           return (false, nil)

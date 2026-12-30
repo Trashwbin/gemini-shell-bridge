@@ -26,8 +26,16 @@ gsb uninstall                                 # 卸载后台服务并清理配�
 MCP 对外提供三个工具：
 
 - `system.info`：返回宿主环境信息与活跃会话摘要。
-- `shell.exec`：启动新终端会话，支持 `command`、`args`、`cwd`、`env`、`stdin`、`returnFiles`、`yieldMs`（单次等待上限，默认 10s，最大 30s）与 `timeoutMs`（可选硬超时）。
-- `shell.write`：继续已有会话（`sessionId` 必填），传入非空 `chars` 发送输入（Ctrl-C 为 `\u0003`），留空仅等待新输出；支持 `signal`（`interrupt` / `terminate` / `kill`）和 `resize`（`{cols, rows}`）。
+- `shell.exec`：启动新终端会话，支持 `command`、`args`、`cwd`、`env`、`stdin`、`returnFiles`、`yieldMs`（单次等待上限，默认 10s，最大 30s）与 `timeoutMs`（可选硬超时）。默认注入非交互环境变量（`PAGER=cat`、`GIT_PAGER=cat`、`GH_PAGER=cat`、`GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=false`、`PIP_NO_INPUT=1`、`HOMEBREW_NO_AUTO_UPDATE=1`），避免分页器或交互提示卡死。
+- `shell.write`：继续已有会话（`sessionId` 必填），传入非空 `chars` 发送输入（Ctrl-C 为 `\u0003`），留空仅等待新输出；支持 `waitForExit`（布尔值，默认 `false`，设为 `true` 时最长可单次长轮询等待 50s 直到进程退出或产生输出，减少编译/测试期间的空轮询）、`signal`（`interrupt` / `terminate` / `kill`）和 `resize`（`{cols, rows}`）。
+
+超出 `maxOutputChars` 的大输出会自动折叠连续重复行并采用 20% 头部 + 80% 尾部的截断策略，同时返回 `logFile` 路径便于按需查阅完整日志。
+
+## 宿主终端 Skill 与防压缩自动重挂载
+
+- **终端 Skill（Terminal Skill）**：仓库内置 `skills/gemini-shell-bridge/SKILL.md`，可在菜单栏偏好设置的「通用」页一键安装到 Gemini 本地技能目录，并在版本更新时自动同步，教模型高效使用 `shell.exec` / `shell.write(waitForExit=true)` 与防压缩重挂载。
+- **输入框预填（`prefill` 模式）**：通过 `gsb preregister mode prefill` 或面板切换后，会自动在新建及已有对话的空输入框内预填带前导空格的 `@MCP` 后缀并将光标停在开头（位置 0），既不触发 `@` 联想弹窗也不污染侧边栏历史预览；手动清空后尊重用户意图，下次发送或切换对话后自动恢复。
+- **防压缩自动重挂载（`gsb-reattach`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach` 向菜单栏助手发出定向重挂载信号（携带精确 `conversation_id`）。助手会基于 `last_mcp_call.json` 与结果熔断器，仅在确需恢复且不打断用户草稿的前提下，自动向目标对话补发重挂载指令。
 
 ## URL 编码引用
 

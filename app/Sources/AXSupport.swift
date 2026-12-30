@@ -1404,6 +1404,14 @@ enum AXSupport {
     return nil
   }
 
+  static func isGenericNewChatTitle(_ title: String) -> Bool {
+    var low = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if low.hasPrefix("gemini - ") {
+      low = String(low.dropFirst("gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return low.isEmpty || low == "gemini" || low == "new chat" || low == "新对话" || low == "新建对话"
+  }
+
   /// Pure-background restore after millisecond background approval sweep (never steals focus).
   /// Verifies the target conversation actually switched back (tolerating SwiftUI's spurious -25200/-25205 AXPress codes).
   static func restoreActiveViewInBackground(window: AXUIElement, saved: SavedGeminiView) {
