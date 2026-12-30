@@ -77,6 +77,14 @@
 "general.ax" = "Accessibility";
 "general.fda" = "Full Disk Access";
 "general.helper" = "Local Shell Service";
+"general.local_mcp" = "Local Terminal MCP";
+"general.mcp_connected" = "Connected";
+"general.mcp_not_connected" = "Not Connected";
+"general.mcp_store_missing" = "Open Gemini First";
+"general.mcp_restart_needed" = "Restart Gemini";
+"general.restart_gemini" = "Restart Gemini";
+"general.restarting_gemini" = "Restarting Gemini Mac App…";
+"general.mcp_unhealthy" = "Local Terminal MCP is not connected to Gemini — click Repair to register";
 "general.gemini" = "Gemini Mac App";
 "general.authorize" = "Grant";
 "general.authorized" = "Granted";
@@ -116,6 +124,7 @@
 "banner.ax_missing" = "Accessibility not granted — auto-approval and remote sync unavailable";
 "banner.open_gemini_failed" = "Could not open Gemini Mac App. Make sure it is installed.";
 "banner.fda_active" = "Full Disk Access is now active";
+"banner.mcp_restart_gemini" = "Local Terminal MCP updated — restart Gemini to take effect";
 
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "Auto Pre-register";

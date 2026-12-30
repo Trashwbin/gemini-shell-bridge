@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,9 @@ class TestStandaloneAppAndCli(unittest.TestCase):
             "helper_running",
             "socket_reachable",
             "approver_running",
+            "gemini_store_exists",
+            "expected_command",
+            "connector_ready",
             "remote",
             "preregister",
             "cli_link",
@@ -171,6 +175,7 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                     ("DEFAULT_CLI_LINK_DIR", link_dir),
                     ("DEFAULT_CLI_LINK", link_dir / "gsb"),
                     ("BRIDGE_ENTRYPOINT", fake_gsb),
+                    ("GEMINI_STORE", Path(td) / "missing.store"),
                 ):
                     stack.enter_context(mock.patch.object(config, attr, val))
                 stack.enter_context(mock.patch.object(cli, "resolve_cli_link_target", return_value=fake_gsb))
@@ -215,6 +220,7 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                     ("DEFAULT_CLI_LINK_DIR", link_dir),
                     ("DEFAULT_CLI_LINK", regular),
                     ("BRIDGE_ENTRYPOINT", regular),
+                    ("GEMINI_STORE", Path(td) / "missing.store"),
                 ):
                     stack.enter_context(mock.patch.object(config, attr, val))
                 stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
@@ -330,6 +336,138 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         self.assertIn("--no-tunnel", rem_help)
         self.assertIn("--fg", rem_help)
         self.assertIn("--foreground", rem_help)
+
+    @staticmethod
+    def _create_empty_gemini_store(store_path: Path) -> None:
+        con = sqlite3.connect(str(store_path))
+        try:
+            con.executescript(
+                """
+                CREATE TABLE Z_PRIMARYKEY (
+                    Z_ENT INTEGER PRIMARY KEY,
+                    Z_NAME VARCHAR,
+                    Z_SUPER INTEGER,
+                    Z_MAX INTEGER
+                );
+                INSERT INTO Z_PRIMARYKEY (Z_ENT, Z_NAME, Z_SUPER, Z_MAX)
+                VALUES (1, 'PersistentCustomLocalMcpServer', 0, 0);
+                CREATE TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER (
+                    Z_PK INTEGER PRIMARY KEY,
+                    Z_ENT INTEGER,
+                    Z_OPT INTEGER,
+                    ZISBUNDLED INTEGER,
+                    ZID VARCHAR UNIQUE,
+                    ZNAME VARCHAR,
+                    ZCOMMAND VARCHAR,
+                    ZARGUMENTS BLOB,
+                    ZENVIRONMENTVARIABLES BLOB,
+                    ZSANDBOXCONFIGDATA BLOB,
+                    ZSUPPORTEDOPERATIONSDATA BLOB
+                );
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_ensure_local_mcp_registered_fresh_stale_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry_v1 = root / "v1" / "gemini-shell-bridge-mcp"
+            fake_entry_v2 = root / "v2" / "gemini-shell-bridge-mcp"
+
+            # Missing store -> skipped without error
+            res_missing = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+            self.assertEqual(res_missing["status"], "store_missing")
+            self.assertFalse(res_missing["changed"])
+
+            # Fresh empty store -> inserts full-access connector
+            self._create_empty_gemini_store(store)
+            with mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry_v1):
+                res_fresh = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_fresh["status"], "registered")
+                self.assertTrue(res_fresh["changed"])
+                health = cli.inspect_connector_health(store_path=store)
+                self.assertTrue(health["gemini_store_exists"])
+                self.assertTrue(health["connector_ready"])
+                self.assertEqual(health["connector"]["command"], str(fake_entry_v1))
+                self.assertFalse(health["connector"]["readonly_auto_allow"])
+
+                # Second run with same path -> up_to_date no-op
+                res_noop = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_noop["status"], "up_to_date")
+                self.assertFalse(res_noop["changed"])
+
+                # Switch existing registration to readonly_auto_allow=True, then move entrypoint -> preserves mode
+                cli.registrar.register(force=True, readonly_auto_allow=True, store_path=store, backup_dir=backups)
+
+            with mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry_v2):
+                stale_health = cli.inspect_connector_health(store_path=store)
+                self.assertFalse(stale_health["connector_ready"])
+                res_updated = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_updated["status"], "registered")
+                self.assertTrue(res_updated["changed"])
+                fixed_health = cli.inspect_connector_health(store_path=store)
+                self.assertTrue(fixed_health["connector_ready"])
+                self.assertEqual(fixed_health["connector"]["command"], str(fake_entry_v2))
+                self.assertTrue(fixed_health["connector"]["readonly_auto_allow"])
+
+    def test_cmd_install_auto_registers_local_mcp_in_gemini_store(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            log_dir = data_dir / "logs"
+            backup_dir = data_dir / "backups"
+            launch_dir = root / "LaunchAgents"
+            link_dir = root / "local" / "bin"
+            store = root / "custom-local-mcp-servers.store"
+            self._create_empty_gemini_store(store)
+            fake_gsb = root / "GeminiShellBridge.app" / "Contents" / "Resources" / "runtime" / "bin" / "gsb"
+            fake_gsb.parent.mkdir(parents=True, exist_ok=True)
+            fake_gsb.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(fake_gsb, 0o755)
+            fake_mcp = fake_gsb.parent / "gemini-shell-bridge-mcp"
+            fake_mcp.write_text("#!/bin/sh\necho mcp\n", encoding="utf-8")
+            os.chmod(fake_mcp, 0o755)
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with ExitStack() as stack:
+                for attr, val in (
+                    ("IS_BUNDLED_APP", False),
+                    ("DATA_DIR", data_dir),
+                    ("BACKUP_DIR", backup_dir),
+                    ("LOG_DIR", log_dir),
+                    ("LAUNCH_AGENTS_DIR", launch_dir),
+                    ("HELPER_PLIST", launch_dir / "helper.plist"),
+                    ("APPROVER_PLIST", launch_dir / "approver.plist"),
+                    ("LEGACY_APPROVER_PLIST", launch_dir / "legacy.plist"),
+                    ("DEFAULT_CLI_LINK_DIR", link_dir),
+                    ("DEFAULT_CLI_LINK", link_dir / "gsb"),
+                    ("BRIDGE_ENTRYPOINT", fake_mcp),
+                    ("GEMINI_STORE", store),
+                ):
+                    stack.enter_context(mock.patch.object(config, attr, val))
+                stack.enter_context(mock.patch.object(cli, "resolve_cli_link_target", return_value=fake_gsb))
+                stack.enter_context(mock.patch.object(cli, "agent_running", return_value=False))
+                stack.enter_context(mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "bootout_agent"))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "render_template"))
+                stack.enter_context(mock.patch.object(cli, "app_update_reason", return_value=None))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value=True))
+                stack.enter_context(mock.patch.object(cli.registrar, "gemini_running", return_value=True))
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(redirect_stderr(err))
+                rc = cli.cmd_install(skip_fda=True, keep_approver=True)
+                self.assertEqual(rc, 0, msg=err.getvalue())
+                health = cli.inspect_connector_health(store_path=store)
+                self.assertTrue(health["connector_ready"])
+                self.assertEqual(health["connector"]["command"], str(fake_mcp))
+            self.assertIn("mcp      : Gemini Shell Bridge", out.getvalue())
+            self.assertIn("restart Gemini", out.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

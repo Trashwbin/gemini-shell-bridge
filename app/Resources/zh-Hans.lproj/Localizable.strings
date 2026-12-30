@@ -77,6 +77,14 @@
 "general.ax" = "辅助功能";
 "general.fda" = "完全磁盘访问";
 "general.helper" = "本地终端服务";
+"general.local_mcp" = "本地终端 MCP";
+"general.mcp_connected" = "已接入";
+"general.mcp_not_connected" = "未接入";
+"general.mcp_store_missing" = "请先打开 Gemini";
+"general.mcp_restart_needed" = "需重启 Gemini";
+"general.restart_gemini" = "重启 Gemini";
+"general.restarting_gemini" = "正在重启 Gemini 桌面端…";
+"general.mcp_unhealthy" = "本地终端 MCP 尚未接入 Gemini，点击「立即修复」自动写入";
 "general.gemini" = "Gemini 桌面端";
 "general.authorize" = "去授权";
 "general.authorized" = "已授权";
@@ -116,6 +124,7 @@
 "banner.ax_missing" = "未授权辅助功能，自动审批与远端同步暂不可用";
 "banner.open_gemini_failed" = "未能打开 Gemini 桌面端，请确认已安装";
 "banner.fda_active" = "完全磁盘访问权限已生效";
+"banner.mcp_restart_gemini" = "本地终端 MCP 已自动接入，重启 Gemini 后即可生效";
 
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "自动预注册";
