@@ -707,6 +707,24 @@ private final class TakeoverCapsuleView: NSView {
       needsLayout = true
     }
   }
+
+  /// Compute natural single-line width so `.defaultLow` compression resistance on `statusLabel`
+  /// never collapses the notch to the 164pt floor before reaching `maxWidth`.
+  func preferredWidth(maxWidth: CGFloat) -> CGFloat {
+    let sidePad = (Self.shoulderRadius + 12.0) * 2.0
+    let textWidth = ceil(statusLabel.attributedStringValue.size().width) + 2.0
+    let contentWidth: CGFloat
+    if isInteractive {
+      let countW = max(16.0, ceil(countLabel.attributedStringValue.size().width) + 9.0)
+      // iconBadge(20) + 6 + countPill + 5 + statusLabel + 4 + chevron(12)
+      contentWidth = 20.0 + 6.0 + countW + 5.0 + textWidth + 4.0 + 12.0
+    } else {
+      let brandW = ceil(brandLabel.attributedStringValue.size().width) + 1.0
+      // iconBadge(20) + 6 + brandLabel + 5 + statusLabel
+      contentWidth = 20.0 + 6.0 + brandW + 5.0 + textWidth
+    }
+    return min(max(164.0, ceil(sidePad + contentWidth)), maxWidth)
+  }
 }
 
 final class TakeoverOverlayController {
@@ -981,14 +999,22 @@ final class TakeoverOverlayController {
   }
 
   /// Remove a conversation from the top-edge amber notch (e.g. user opened/replied or badge cleared).
-  func removeHumanAttentionItem(convId: String, clearDismissed: Bool = false) {
+  /// Pass `excludingReasonKeys` when passive view detection (`user_viewed`) should clear background
+  /// reminders without wiping an active conversation's `attention.reason.reattach_draft` reminder.
+  func removeHumanAttentionItem(
+    convId: String,
+    clearDismissed: Bool = false,
+    excludingReasonKeys: Set<String> = []
+  ) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       if clearDismissed {
         self.dismissedAttentionIds.remove(convId)
       }
       let before = self.humanAttentionItems.count
-      self.humanAttentionItems.removeAll { $0.convId == convId }
+      self.humanAttentionItems.removeAll { item in
+        item.convId == convId && !excludingReasonKeys.contains(item.reasonKey)
+      }
       guard self.humanAttentionItems.count != before else { return }
       if self.humanAttentionItems.isEmpty {
         self.collapseAttentionDrawerOnMain()
@@ -1371,9 +1397,8 @@ final class TakeoverOverlayController {
     cv.setTakeoverMode(statusText: currentStatusText)
     cv.layoutSubtreeIfNeeded()
 
-    let fitSize = cv.fittingSize
     let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
-    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let w = cv.preferredWidth(maxWidth: maxW)
     let targetRect = computeCapsuleFrame(width: w)
     if cp.frame != targetRect {
       cp.setFrame(targetRect, display: true)
@@ -1390,9 +1415,8 @@ final class TakeoverOverlayController {
     cv.setAttentionMode(items: humanAttentionItems, expanded: isAttentionDrawerExpanded)
     cv.layoutSubtreeIfNeeded()
 
-    let fitSize = cv.fittingSize
     let maxW = min(TakeoverCapsuleView.attentionMaxWidth, max(164.0, floor(currentTargetFrame.width - 32.0)))
-    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let w = cv.preferredWidth(maxWidth: maxW)
     let targetRect = computeCapsuleFrame(width: w)
     if cp.frame != targetRect {
       cp.setFrame(targetRect, display: true)

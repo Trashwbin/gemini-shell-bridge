@@ -191,6 +191,25 @@ class CompactionReattachTests(unittest.TestCase):
         finally:
             mgr.shutdown_all()
 
+    def test_reattach_draft_attention_preserved_on_user_viewed_and_uses_readable_title(self) -> None:
+        sources = Path(__file__).resolve().parent.parent / "app" / "Sources"
+        approver_src = (sources / "ApproverEngine.swift").read_text(encoding="utf-8")
+        overlay_src = (sources / "TakeoverOverlayController.swift").read_text(encoding="utf-8")
+        reattach_src = (sources / "CompactionReattachManager.swift").read_text(encoding="utf-8")
+        session_src = (sources / "SessionManager.swift").read_text(encoding="utf-8")
+
+        self.assertIn("excludingReasonKeys: Set<String> = []", overlay_src)
+        self.assertIn("func preferredWidth(maxWidth: CGFloat) -> CGFloat", overlay_src)
+        self.assertIn('reason == "user_viewed"', approver_src)
+        self.assertIn('"attention.reason.reattach_draft"', approver_src)
+        self.assertIn("applyFallbackPrefillIfNeeded(", approver_src)
+        self.assertIn("clearFallbackPrefill(convId: cid)", approver_src)
+        self.assertIn("resolveDisplayTitle(for: convId, in: window)", reattach_src)
+        self.assertIn("SessionStore.shared.title(for: convId)", reattach_src)
+        self.assertIn("func applyFallbackPrefillIfNeeded(", reattach_src)
+        self.assertIn("reason=active_draft_appended", reattach_src)
+        self.assertIn('"已固定，"', session_src)
+
 
 if __name__ == "__main__":
     unittest.main()

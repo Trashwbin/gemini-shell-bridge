@@ -616,7 +616,15 @@ final class ApproverEngine {
       unparked = true
     }
     stateLock.unlock()
-    TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: false)
+    if reason == "user_sent" {
+      CompactionReattachManager.shared.clearFallbackPrefill(convId: cid)
+    }
+    let excludeKeys: Set<String> = (reason == "user_viewed") ? ["attention.reason.reattach_draft"] : []
+    TakeoverOverlayController.shared.removeHumanAttentionItem(
+      convId: cid,
+      clearDismissed: reason == "user_sent",
+      excludingReasonKeys: excludeKeys
+    )
     if unparked {
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=\(reason)\n", stderr)
     }
@@ -826,14 +834,25 @@ final class ApproverEngine {
     composer: AXUIElement,
     desc: String
   ) {
+    let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    if case .connectors = activeView { return }
+
+    // One-shot fallback prefill / idle-safe `@MCP` append when compaction re-attach could not auto-send.
+    if case .conversation(let cid) = activeView,
+       CompactionReattachManager.shared.applyFallbackPrefillIfNeeded(
+         convId: cid,
+         composer: composer,
+         preregisterStore: preregisterStore,
+         geminiFrontmost: cachedFrontmostState().geminiFrontmost
+       ) {
+      return
+    }
+
     let snap = preregisterStore.snapshot()
     guard snap.enabled else { return }
     let targetSuffix = preregisterStore.activeDefaultSuffix()
     guard !targetSuffix.isEmpty else { return }
     let trimmedTarget = targetSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
-
-    let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    if case .connectors = activeView { return }
 
     let viewKey: String
     switch snap.mode {
@@ -1836,7 +1855,11 @@ final class ApproverEngine {
     }
     stateLock.unlock()
     for cid in unparkedIds {
-      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+      TakeoverOverlayController.shared.removeHumanAttentionItem(
+        convId: cid,
+        clearDismissed: true,
+        excludingReasonKeys: ["attention.reason.reattach_draft"]
+      )
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=badge_cleared\n", stderr)
     }
     if let selectedCid = sidebarSnap.selectedId {
