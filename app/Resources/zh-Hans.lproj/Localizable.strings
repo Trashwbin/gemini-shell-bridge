@@ -71,10 +71,46 @@
 
 /* Preferences Panel Tabs */
 "tab.general" = "通用";
+"tab.hooks" = "Hooks";
 "tab.preregister" = "MCP 预注册";
 "tab.sessions" = "会话管理";
 "tab.remote" = "远程终端";
 "tab.subagents" = "子代理";
+
+/* Hooks Tab */
+"hooks.seg.preregister" = "MCP 预注册";
+"hooks.seg.automation" = "防压缩与唤醒";
+"hooks.section.general" = "通用";
+"hooks.section.reattach" = "防压缩";
+"hooks.section.wake" = "后台唤醒";
+"hooks.master_enable" = "自动续接与唤醒";
+"hooks.master_enable.subtitle" = "允许在对话空闲时自动重连 MCP 或唤醒后台任务，不影响 MCP 预注册";
+"hooks.reattach_enable" = "防压缩自动重连";
+"hooks.reattach_enable.subtitle" = "长会话触发上下文压缩后，自动补挂已启用的 MCP 并继续任务";
+"hooks.wake_enable" = "后台任务完成唤醒";
+"hooks.wake_enable.subtitle" = "耗时命令或子代理结束后，自动发送续接消息";
+"hooks.wake_mid_turn" = "生成中立即发送唤醒";
+"hooks.wake_mid_turn.subtitle" = "开启后，后台唤醒不再等待当前回复结束（可能打断正在进行的回答）";
+"hooks.max_auto_turns" = "连续唤醒次数上限";
+"hooks.max_auto_turns.subtitle" = "单会话未收到新回复前，最多连续自动唤醒的次数";
+"hooks.turns_count" = "%d 次";
+"hooks.logs.title" = "最近记录";
+"hooks.logs.open_approver" = "查看日志";
+"hooks.logs.empty" = "暂无记录";
+"hooks.action.clear_queue" = "清空队列 (%d)";
+"hooks.action.reset_breakers" = "重置上限 (%d)";
+"hooks.banner.cleared_queue" = "已清空 %d 条待发送任务";
+"hooks.banner.reset_breakers" = "已重置 %d 个会话的唤醒限制";
+"hooks.kind.reattach" = "防压缩重连";
+"hooks.kind.wake" = "后台唤醒";
+"hooks.status.sent" = "已发送";
+"hooks.status.queued" = "等待空闲";
+"hooks.status.manual" = "已预填待确认";
+"hooks.status.disabled" = "已关闭";
+"hooks.status.tripped" = "已达上限";
+"hooks.status.expired" = "已过期";
+"hooks.status.cancelled" = "已取消";
+"hooks.status.failed" = "未发送";
 
 /* General Tab */
 "general.ax" = "辅助功能";

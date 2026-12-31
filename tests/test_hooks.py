@@ -291,7 +291,7 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(arg_obj["schema_version"], 1)
         self.assertEqual(arg_obj["kind"], "wake")
         self.assertEqual(arg_obj["source"], "arg")
-        self.assertEqual(arg_obj["ttl_seconds"], 90)
+        self.assertEqual(arg_obj["ttl_seconds"], 600)
         self.assertEqual(arg_obj["message"], tricky_msg)
         self.assertEqual(arg_obj["delivery"]["ensure_mcp_mentions"], [])
         self.assertTrue(arg_obj["delivery"]["allow_background_switch"])
@@ -422,10 +422,22 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(config.HOOKS_PENDING_DIR.name, "pending")
         self.assertEqual(config.HOOKS_RESULTS_DIR.name, "results")
 
-        # Skill doc hygiene
+        # Skill doc & yieldMs hygiene
+        agent_skill_src = (repo / "skills" / "gsb-agent" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach", skill_src)
+        self.assertIn("gsb-hook wake", skill_src)
+        self.assertIn("yieldMs=15000", skill_src)
+        self.assertNotIn("yieldMs=50000", skill_src)
         self.assertNotIn("gsb-reattach", skill_src)
         self.assertNotIn("$(", skill_src)
+        self.assertIn("gsb-hook wake", agent_skill_src)
+        self.assertNotIn("$(", agent_skill_src)
+
+        from src import terminal_manager
+
+        self.assertEqual(terminal_manager.DEFAULT_WAIT_FOR_EXIT_YIELD_MS, 15_000)
+        self.assertIn("yieldMs=15000", config.MCP_SERVER_INSTRUCTIONS)
+        self.assertNotIn("yieldMs=50000", config.MCP_SERVER_INSTRUCTIONS)
 
 
 if __name__ == "__main__":

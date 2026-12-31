@@ -20,6 +20,7 @@ final class SafeTurnDispatcher {
 
   static let localBridgeMcpName = "Gemini Shell Bridge"
   static let activeTypingGraceSeconds: TimeInterval = 3.0
+  static let connectorsIdleGraceSeconds: TimeInterval = 10.0
   static let retryBackoffSeconds: TimeInterval = 1.5
   static let turnInFlightRetryBackoffSeconds: TimeInterval = 0.5
   static let backgroundTurnInFlightRetryBackoffSeconds: TimeInterval = 2.5
@@ -45,6 +46,7 @@ final class SafeTurnDispatcher {
     let attentionDetailPrefix: String
     let ackedQueued: Bool
     let lastReason: String
+    var allowMidTurnDelivery: Bool = false
   }
 
   enum DeliveryOutcome {
@@ -360,6 +362,30 @@ final class SafeTurnDispatcher {
     return best == .greatestFiniteMagnitude ? 999.0 : best
   }
 
+  private static func secondsSinceLastUserInput() -> TimeInterval {
+    let types: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .scrollWheel]
+    var best = TimeInterval.greatestFiniteMagnitude
+    for t in types {
+      let dt = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t)
+      if dt.isFinite && dt >= 0 && dt < best {
+        best = dt
+      }
+    }
+    return best == .greatestFiniteMagnitude ? 999.0 : best
+  }
+
+  private static func shouldDeferOnConnectorsPage(
+    window: AXUIElement,
+    geminiFrontmost: Bool,
+    allowBackgroundSwitch: Bool
+  ) -> Bool {
+    guard AXSupport.isOnConnectorsOrDetailPage(window: window) else { return false }
+    if !allowBackgroundSwitch { return true }
+    if AXSupport.isOnSkillEditorPage(window: window) { return true }
+    if geminiFrontmost && secondsSinceLastUserInput() < connectorsIdleGraceSeconds { return true }
+    return false
+  }
+
   private static func hasActiveMarkedText(_ composer: AXUIElement) -> Bool {
     var rawMarked: CFTypeRef?
     guard AXUIElementCopyAttributeValue(composer, "AXMarkedTextRange" as CFString, &rawMarked) == .success,
@@ -602,7 +628,7 @@ final class SafeTurnDispatcher {
     // Lockless read-only pre-check BEFORE acquiring UiAutomationLock so deferred/skipped
     // deliveries never flash the Takeover Overlay.
     if !UiAutomationLock.shared.isBusy() {
-      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+      if Self.shouldDeferOnConnectorsPage(window: window, geminiFrontmost: geminiFrontmost, allowBackgroundSwitch: request.allowBackgroundSwitch) {
         return .deferred(reason: "on_connectors_page", detail: "", backoffSeconds: Self.retryBackoffSeconds, isTurnInFlight: false)
       }
       let preSavedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
@@ -613,18 +639,8 @@ final class SafeTurnDispatcher {
         preIsActive = false
       }
       var preComposer = preIsActive ? Self.findComposer(in: window) : nil
-      if Self.isConversationGenerating(convId: convId, in: window, isActive: preIsActive, composer: preComposer) {
-        return .deferred(
-          reason: "turn_in_flight",
-          detail: "",
-          backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
-          isTurnInFlight: true
-        )
-      }
-      if preIsActive && (request.ackedQueued || request.lastReason == "turn_in_flight") {
-        usleep(Self.turnIdleSettleUsec)
-        preComposer = Self.findComposer(in: window)
-        if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: preComposer) {
+      if !request.allowMidTurnDelivery {
+        if Self.isConversationGenerating(convId: convId, in: window, isActive: preIsActive, composer: preComposer) {
           return .deferred(
             reason: "turn_in_flight",
             detail: "",
@@ -632,7 +648,19 @@ final class SafeTurnDispatcher {
             isTurnInFlight: true
           )
         }
-        didSettleActiveInPreCheck = true
+        if preIsActive && (request.ackedQueued || request.lastReason == "turn_in_flight") {
+          usleep(Self.turnIdleSettleUsec)
+          preComposer = Self.findComposer(in: window)
+          if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: preComposer) {
+            return .deferred(
+              reason: "turn_in_flight",
+              detail: "",
+              backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
+              isTurnInFlight: true
+            )
+          }
+          didSettleActiveInPreCheck = true
+        }
       }
       if preIsActive, let preComposer = preComposer {
         if let guardOutcome = checkActiveComposerGuards(
@@ -656,7 +684,7 @@ final class SafeTurnDispatcher {
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
-    if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+    if Self.shouldDeferOnConnectorsPage(window: window, geminiFrontmost: geminiFrontmost, allowBackgroundSwitch: request.allowBackgroundSwitch) {
       return .deferred(reason: "on_connectors_page", detail: "", backoffSeconds: Self.retryBackoffSeconds, isTurnInFlight: false)
     }
 
@@ -682,7 +710,12 @@ final class SafeTurnDispatcher {
       )
     }
 
-    // Path 2: Background target (or collapsed sidebar where savedView == .unknown).
+    // Path 2: Background target (or collapsed sidebar / idle Connectors page where savedView == .unknown).
+    if AXSupport.isOnConnectorsOrDetailPage(window: window),
+       let backBtn = AXSupport.findBackButton(in: window) {
+      _ = AXSupport.press(backBtn)
+      _ = AXSupport.waitFor(timeout: 1.8, pollMs: 60) { AXSupport.findBackButton(in: window) == nil ? true : nil }
+    }
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
@@ -712,7 +745,7 @@ final class SafeTurnDispatcher {
       return .failed(reason: "conv_not_found_in_sidebar", title: nil)
     }
     let convRawLabel = AXSupport.axLabel(convBtn)
-    if isWorkingSidebarLabel(convRawLabel) {
+    if !request.allowMidTurnDelivery && isWorkingSidebarLabel(convRawLabel) {
       return .deferred(
         reason: "turn_in_flight",
         detail: "",
@@ -763,16 +796,7 @@ final class SafeTurnDispatcher {
       return .failed(reason: "target_composer_timeout", title: convDisplayTitle)
     }
 
-    if Self.findStopButton(in: window, composer: composer) != nil {
-      return .deferred(
-        reason: "turn_in_flight",
-        detail: "",
-        backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
-        isTurnInFlight: true
-      )
-    }
-    if request.ackedQueued || request.lastReason == "turn_in_flight" {
-      usleep(Self.turnIdleSettleUsec)
+    if !request.allowMidTurnDelivery {
       if Self.findStopButton(in: window, composer: composer) != nil {
         return .deferred(
           reason: "turn_in_flight",
@@ -780,6 +804,17 @@ final class SafeTurnDispatcher {
           backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
           isTurnInFlight: true
         )
+      }
+      if request.ackedQueued || request.lastReason == "turn_in_flight" {
+        usleep(Self.turnIdleSettleUsec)
+        if Self.findStopButton(in: window, composer: composer) != nil {
+          return .deferred(
+            reason: "turn_in_flight",
+            detail: "",
+            backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
+            isTurnInFlight: true
+          )
+        }
       }
     }
 
@@ -951,25 +986,27 @@ final class SafeTurnDispatcher {
     onBeforeUnlockSent: ((String) -> Void)? = nil
   ) -> DeliveryOutcome {
     let convId = request.convId
-    let initialComposer = Self.findComposer(in: window)
-    if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: initialComposer) {
-      return .deferred(
-        reason: "turn_in_flight",
-        detail: "",
-        backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
-        isTurnInFlight: true
-      )
-    }
-    if !didSettleInPreCheck && (request.ackedQueued || request.lastReason == "turn_in_flight") {
-      usleep(Self.turnIdleSettleUsec)
-      let settledComposer = Self.findComposer(in: window)
-      if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: settledComposer) {
+    if !request.allowMidTurnDelivery {
+      let initialComposer = Self.findComposer(in: window)
+      if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: initialComposer) {
         return .deferred(
           reason: "turn_in_flight",
           detail: "",
           backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
           isTurnInFlight: true
         )
+      }
+      if !didSettleInPreCheck && (request.ackedQueued || request.lastReason == "turn_in_flight") {
+        usleep(Self.turnIdleSettleUsec)
+        let settledComposer = Self.findComposer(in: window)
+        if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: settledComposer) {
+          return .deferred(
+            reason: "turn_in_flight",
+            detail: "",
+            backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
+            isTurnInFlight: true
+          )
+        }
       }
     }
     guard let composer = Self.findComposer(in: window) else {

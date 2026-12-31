@@ -1,9 +1,9 @@
 # 统一会话钩子与唤醒总线（Hooks Architecture）技术设计文档
 
-> **状态**：设计定稿（PR 1 已落地于 `feat/hook-bus-foundation`）  
+> **状态**：底座已合并（PR #14 `main`）；PR #15 已完成 Skills 双层等待优化，并落地统一 `Tab.hooks` UI 面板与 4 项生产级安全加固  
 > **前置基础**：`docs/compaction-reattach-and-terminal-ux.md`（PR #13 防压缩引擎）、`docs/gsb-agent-design.md`（GSB Subagent 设计）  
 > **核心定位**：**专为 Gemini Mac App 补齐会话级 Hook 与安全唤醒能力**。不向 `gsb-agent` 注入 Gemini 专属参数，避免误导 Claude Code、Codex、OpenCode 等其他调用方；项目尚未发版，**不做任何历史向后兼容**（直接删除 `gsb-reattach`、`reattach.json`、`last_mcp_call.json` 与 `CompactionReattachManager.swift`）。  
-> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gemini-shell-bridge/SKILL.md`
+> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`、`app/Sources/HooksConfigStore.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gemini-shell-bridge/SKILL.md`、`skills/gsb-agent/SKILL.md`
 
 ---
 
@@ -154,8 +154,94 @@
 
 ---
 
-## 6. 演进路线（克制分步，零冗余）
+## 6. 统一 Hooks 面板（`Tab.hooks` 收口 `Tab.preregister`）
 
-1. **PR 1（当前分支 `feat/hook-bus-foundation`）**：统一底座 `SafeTurnDispatcher` + `HookEventBus` + `CompactionReattachHook` + 极简 `gsb-hook`（`reattach` / `wake` / `status`）+ `terminal_manager` 短路优化 + 全量单测与真机验证。
-2. **PR 2（后续 UI）**：在 `PreferencesPanel.swift` 将 `Tab.preregister` 收口为 `Tab.hooks`（内置 `MCP 预注册` / `防压缩` / `唤醒记录` 子视图），提供按会话可视化冷却状态、最近回执日志与一键清除冷却。
-3. **PR 3（按需扩展）**：若后续需要“Gemini 派发耗时后台任务后先结束回合、等条件或定时满足后自动唤醒”，直接在沙盒侧 `gsb-hook` 扩展通用异步等待原语（自动读取 `GEMINI_WORKSPACE_DIR`，不修改 `gsb-agent` 对外参数）。
+### 6.1 统一入口、独立开关（保持 5 Tab 结构）
+
+- **概念统一**：**MCP 预注册**本质上属于「会话/输入预填钩子（Pre-fill Hook）」，与 **防压缩重连（`compaction_reattach`）**、**后台任务唤醒（`wake`）** 同属面向 Gemini Mac App 输入框与会话生命周期的 Hook 能力。
+- **收口而不捆绑**：在 `PreferencesPanelController.Tab` 中将原 `Tab.preregister` 收口升级为统一的 **`Tab.hooks`**（中英文顶栏标题均保留为 `Hooks`），顶栏继续保持克制的 5 个 Tab（`general` / `hooks` / `sessions` / `remote` / `subagents`）；面板内部采用子视图分段切换，同时**每一类 Hook 各自独立开关**，用户关闭自动唤醒或防压缩重连时完全不影响 MCP 预注册。
+
+### 6.2 分级开关与配置持久化（`HooksConfigStore.swift`）
+
+`McpPreregisterStore` 继续管理预填 MCP 列表及其启用态；动态派发 Hook 策略原子写入（`0600`）至 `dataDirPath/hooks-config.json`：
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `hooks_enabled` | `Bool` | `true` | 自动派发类 Hook 总开关（控制 `reattach` 与 `wake`，不影响 MCP 预注册） |
+| `reattach_enabled` | `Bool` | `true` | 防压缩自动重连（`compaction_reattach`）独立开关 |
+| `wake_enabled` | `Bool` | `true` | 后台任务 / 子代理完工自动唤醒（`wake`）独立开关 |
+| `wake_allow_mid_turn` | `Bool` | `true` | 开启后 `wake` 在对话生成中直接发送（不等回复结束，仅对 `wake` 生效，不影响 `reattach`） |
+| `max_consecutive_auto_turns` | `Int` | `5` | 单会话无人类新输入时的连续自动派发硬上限（可调范围 `1...20`） |
+| `wake_ttl_seconds` | `Int` | `600` | 排队等待的 `wake` 默认最大存活时长（10 分钟，上限 `1800s`） |
+
+### 6.3 运行时拒收契约（绝不动态改写 `SKILL.md`）
+
+- 当用户在 UI 关闭自动派发总开关或某项子开关时，**绝不动态改写或重新同步 `SKILL.md`**，保持技能指令静态稳定。
+- `HookEventBus` 在消费 `hooks/pending/*.json` 时第一时间读取 `HooksConfigStore` 并短路拒收，写入标准终态回执：
+
+```json
+{
+  "req_id": "37910-1798731228",
+  "conv_id": "sidebar.conversation.c_3497dda78c1fc00a",
+  "kind": "wake",
+  "status": "failed",
+  "reason": "hook_disabled_by_user",
+  "ts": 1798731228
+}
+```
+
+- `gsb-hook` 收到 `status == "failed"` 后以退出码 `1` 返回完整 JSON；Agent 识别到 `reason == "hook_disabled_by_user"` 即明确知晓这是用户主动关闭，直接按普通流程向用户汇报，不重试。
+
+### 6.4 `HooksPanel.swift` 子视图布局（沿用 Liquid Glass 风格）
+
+面板顶部提供 2 组分段切换（`NSSegmentedControl`）：
+
+1. **MCP 预注册**：直接承接现有 `McpPreregisterTabView` 能力，管理自动预填的 `@MCP` 列表与启停状态。
+2. **防压缩与唤醒**：
+   - **开关与上限卡片**：包含自动续接与唤醒总开关、`防压缩自动重连` 开关、`后台任务完成唤醒` 开关以及 `连续唤醒次数上限`（默认 `5`）；总开关关闭即刻拦截新事件，无需额外“急停”面板。
+   - **最近记录卡片**：单栏简洁列表展示最近 20 条派发与拦截记录（状态点 + 本地化类型与结果 + 时间，鼠标悬停查看完整会话与原因），附带 `查看日志` 入口打开 `approver.log`；仅当存在待派发队列或触发上限限制的会话时，才在右上角按需展示 `清空队列 (N)` / `重置限制 (N)` 操作按钮。
+
+---
+
+## 7. 生产级安全加固（对标头部 Harness 经验的 4 项硬约束）
+
+结合 Claude Code、Codex CLI、Cursor、OpenCode、Amp 与 Cline 在生产中暴露的高频事故（静默丢单、重启清零死循环烧 token、陈旧回调诈尸唤醒、黑盒失控），在 `HookEventBus` 与 `HooksPanel` 中补齐以下 4 项硬约束：
+
+### 7.1 加固点 1：持久化「连续自动唤醒上限」硬熔断（防重启清零）
+
+- **风险背景**：若连续派发计数仅存内存，当进程崩溃重启或休眠恢复时计数器被清零，无人值守的循环唤醒会持续消耗额度。
+- **实现规范**：
+  - `HookEventBus` 按 `conv_id` 维护 `consecutiveAutoDispatches`（同时覆盖 `compaction_reattach` 与 `wake`），原子落盘（`0600`）至 `dataDirPath/hooks-breaker-state.json`（自动清理超过 24h 未活跃会话）。
+  - 每次成功自动派发计数 `+1`；达到 `max_consecutive_auto_turns`（默认 `5`）后立即熔断拒收，返回 `{"status":"failed","reason":"circuit_breaker_tripped"}`，并在 `Tab.hooks` 与提醒抽屉中标出受阻会话。
+  - **严格复位条件**：仅当该 `conv_id` 收到**新的人类手动消息**，或用户在 `Tab.hooks` 点击 **「重置熔断」** 时清零；进程重启后从磁盘恢复计数，绝不自动清零。
+
+### 7.2 加固点 2：显式区分「用户关闭」与「系统失败」的回执语义
+
+- **风险背景**：盲推丢弃（fire-and-forget）或笼统报错会让调用方反复重试，且用户无法判断是策略拦截还是系统故障。
+- **实现规范**：统一规范 `hooks/results/<req_id>.json` 的终态 `reason` 分类，调用方与 UI 日志按类别区分处理：
+  - **用户策略拒绝（不可重试）**：`hook_disabled_by_user`、`paused_by_user`、`cancelled_by_user`。
+  - **熔断与限流（需等待人工介入或冷却结束）**：`circuit_breaker_tripped`、`rapid_repeat_tripped(...)`、`consecutive_unrecovered_tripped(...)`、`rate_limited(...)`。
+  - **时效与覆盖淘汰（丢弃即可）**：`expired`、`stale_event`、`superseded_by_newer`。
+  - **系统/UI 异常（可诊断或降级预填）**：`invalid_conv_id`、`empty_wake_message`、`evicted_queue_capacity` 及各类 AX 投递错误。
+
+### 7.3 加固点 3：UI 可观测性与一键急停（Kill Switch）
+
+- **风险背景**：后台自动向聊天框发消息若缺少透明日志和紧急刹车，极易引发用户不信任。
+- **实现规范**：
+  - `HookEventBus` 提供线程安全快照接口 `runtimeSnapshot() -> HooksRuntimeSnapshot`（待派发数、是否暂停、熔断会话列表、最近 20 条环形审计记录 `HookAuditEntry`），供 `HooksPanel` 实时渲染。
+  - 用户点击 **「暂停派发」** 后，新事件直接返回 `paused_by_user`（或按配置挂起）；点击 **「清空待派发队列」** 时，立即清空 `deferredByKey`，并对所有已 `ackedQueued` 的条目调用 `SafeTurnDispatcher.notifyQueuedTerminalFailure(..., reason: "cancelled_by_user")`，确保无悬空等待。
+
+### 7.4 加固点 4：防递归唤醒守卫与严格 TTL 过期丢弃
+
+- **风险背景**：自动唤醒触发的新 turn 若被误判为“人类新输入”，会清零熔断计数造成链式递归；此外，Mac 休眠或用户长时间离开后，陈旧的 `wake` 若延迟补发会突然打断当前上下文。
+- **实现规范**：
+  - **自动派发溯源守卫**：`HookEventBus` 按 `conv_id` 记录 `lastAutoDispatchAt[convId]`，并与 `ApproverEngine` 会话状态变更联动——在 `ownSendGraceSeconds`（`10s`）宽限期内由本总线触发的 `working` 跃迁**绝不**视作人类新输入，不复位 `consecutiveAutoDispatches`；避免“自动唤醒 → 再次挂钩 → 清零计数”的递归绕过。
+  - **严格 TTL 过期丢弃 + 休眠唤醒清理**：在入队消费、每次 deferred 重试前，以及监听到 `NSWorkspace.didWakeNotification` 系统唤醒时，统一校验 `now - requestedAt > ttlSeconds`（默认 `600s` / 10 分钟，上限 `1800s`），超期立即以 `{"status":"failed","reason":"expired(<lastReason>)"}` 终结丢弃，绝不补发跨时段陈旧唤醒；若停留在 Connectors/Skills 页且非技能编辑态、超过 `10s` 无键鼠操作，自动返回目标对话完成投递。
+
+---
+
+## 8. 演进路线（克制分步，零冗余）
+
+1. **PR #14（已合并 `main`）**：统一底座 `SafeTurnDispatcher` + `HookEventBus` + `CompactionReattachHook` + 极简 `gsb-hook`（`reattach` / `wake` / `status`）+ `terminal_manager` 短路优化 + 全量单测与真机验证。
+2. **PR #15（当前分支 `feat/skill-hooks-and-yield-defaults`）**：优化 `gemini-shell-bridge` / `gsb-agent` Skills 双层等待策略与默认 `yieldMs=15000`，并落地统一 `Tab.hooks` UI 面板（`HooksConfigStore.swift` + `HooksPanel.swift`，收口 `Tab.preregister`）与 4 项生产级安全加固（持久化连续唤醒熔断、`hook_disabled_by_user` 短路回执、环形日志与一键急停、防递归守卫与休眠 TTL 清理）。
+3. **后续按需扩展**：若未来需要“Gemini 派发耗时后台任务后先结束回合、等条件或定时满足后自动唤醒”，直接在沙盒侧 `gsb-hook` 扩展通用异步等待原语（自动读取 `GEMINI_WORKSPACE_DIR`，不修改 `gsb-agent` 对外参数）。

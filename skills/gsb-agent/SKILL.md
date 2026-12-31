@@ -1,6 +1,6 @@
 ---
 name: gsb-agent
-description: Delegate independent coding, code review, test authoring, debugging, or research to the local Gemini Mac App via `gsb-agent` MCP or `gsb agent` CLI. Trigger when offloading high-volume exploration or quota-heavy work to keep the main context clean, or fanning out independent modules and review perspectives in parallel.
+description: Delegate independent coding, code review, test authoring, debugging, or research to the local Gemini Mac App via `gsb-agent` MCP or `gsb agent` CLI. Trigger when offloading high-volume exploration or quota-heavy work to keep the main context clean, fanning out independent modules and review perspectives in parallel, or pairing long-running subagents with `gsb-hook wake` callbacks.
 ---
 
 # `gsb-agent` Subagent Orchestration Guide
@@ -23,11 +23,14 @@ Every subagent starts fresh with zero parent history. Each `spawn` prompt must b
 - **Verification**: exact test, lint, or build commands the subagent must run and report.
 - **Artifact handoff**: reference workspace files or prior `~/.gsb/tasks/<task_id>/result.md` paths instead of pasting long transcripts into prompts.
 
-## 4. Lifecycle & Fresh vs. Follow-Up Semantics
+## 4. Lifecycle, Hook Wakeups & Cleanup
 - **Iterate (`send`) vs. fresh (`spawn`)**:
   - Call `send(task_id, message)` to iterate in the same uncleaned conversation when prior exploration context helps (e.g., fixing review findings on the same slice).
   - Call a fresh `spawn` when an unbiased perspective or black-box verification is required (e.g., independent review of another agent's edits).
-- **Pure async—never spin-poll**: `spawn` and `send` return `status: "running"` in ~3s with `task_id`, `conv_id`, and `result_path`. Continue other work or wait ~60s before calling `status(task_id)`. Never re-spawn an already-running task.
+- **Avoid spin-polling—use `gsb-hook wake` for multi-minute waits**:
+  - `spawn` and `send` return `status: "running"` in ~3s with `task_id`, `conv_id`, and `result_path`. Never re-spawn an already-running task.
+  - If you have other local work to do right away, continue working and check `status(task_id)` afterwards.
+  - If you are only waiting for subagents to finish (typically 2–5 minutes), avoid repeated in-turn polling loops. Instead, attach a completion wakeup to `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv <parent_conv_id> --message "<summary>"` (via `gsb agent run --on-done` on CLI, or a lightweight host watcher started in `shell.exec` that checks `gsb agent status` and calls `gsb-hook wake` once all tasks leave `running`), then **end the current turn cleanly**—the host waits at zero token cost and `HookEventBus` wakes this conversation automatically when `result.md` is ready. Get `<parent_conv_id>` (`c_...`) directly from your sandbox workspace path (`/working_dir/c_...`).
 - **Cleanup discipline**:
   - One-shot review, research, or verification -> `cleanup: "after_done"` (auto-deletes sidebar chat right after `result.md` completes).
   - Multi-turn dev work that may need `send` -> omit `cleanup` (defaults to `ttl:30m`).
@@ -43,6 +46,6 @@ Every subagent starts fresh with zero parent history. Each `spawn` prompt must b
 |---|---|---|
 | `spawn` | Start isolated subagent (~3s async) | Parallel fan-out; disjoint write scopes; `after_done` vs default `ttl:30m` |
 | `send` | Async follow-up in same chat (~3s) | Iterate on same slice; refreshes TTL; use fresh `spawn` for unbiased review |
-| `status` | Non-blocking poll / task list | Check every ~60s; returns inline `result` (<=24 KB) or preview + `result_path` |
+| `status` | Non-blocking poll / task list | Avoid spin-polling; for multi-minute waits, pair with `gsb-hook wake` and yield the turn |
 | `close` | Stop & delete one sidebar chat | Call once reviewed; keeps `result.md` on disk unless `purge_files=true` |
 | `cleanup` | Batch-remove finished sidebar chats | Strictly ledger-whitelisted; use `all_done=true` after parallel batches |

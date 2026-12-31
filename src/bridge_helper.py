@@ -367,7 +367,7 @@ case "$SUBCMD" in
     SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
     umask 077
     set -C
-    printf '{{"schema_version":1,"req_id":"%s","kind":"compaction_reattach","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":90,"delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":true}}}}\n' \
+    printf '{{"schema_version":1,"req_id":"%s","kind":"compaction_reattach","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":600,"delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":true}}}}\n' \
       "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$TS" > "$TMP_FILE"
     set +C
     /bin/mv -f "$TMP_FILE" "$DST_FILE"
@@ -450,7 +450,7 @@ case "$SUBCMD" in
     SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
     umask 077
     set -C
-    printf '{{"schema_version":1,"req_id":"%s","kind":"wake","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":90,"message":"%s","delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":false}}}}\n' \
+    printf '{{"schema_version":1,"req_id":"%s","kind":"wake","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":600,"message":"%s","delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":false}}}}\n' \
       "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$TS" "$MSG_ESC" > "$TMP_FILE"
     set +C
     /bin/mv -f "$TMP_FILE" "$DST_FILE"

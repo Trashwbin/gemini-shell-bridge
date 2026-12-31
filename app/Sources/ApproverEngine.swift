@@ -316,8 +316,17 @@ final class ApproverEngine {
         self.scheduleScan(pid: pid, delay: 0.05)
       }
     }
+    let wakeToken = nc.addObserver(
+      forName: NSWorkspace.didWakeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.hookQueue.async {
+        HookEventBus.shared.pruneExpiredOnSystemWake()
+      }
+    }
     stateLock.lock()
-    workspaceTokens = [launchToken, termToken, activateToken]
+    workspaceTokens = [launchToken, termToken, activateToken, wakeToken]
     stateLock.unlock()
 
     // Initial observer sync & scan off main thread.
