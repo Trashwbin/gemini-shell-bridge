@@ -352,7 +352,8 @@ class CompactionReattachTests(unittest.TestCase):
         skill_src = (Path(__file__).resolve().parent.parent / "skills" / "gemini-shell-bridge" / "SKILL.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("/tmp/gemini-shell-bridge-$(id -u)/gsb-reattach", skill_src)
+        self.assertIn("/tmp/gemini-shell-bridge-<uid>/gsb-reattach", skill_src)
+        self.assertNotIn("$(id -u)", skill_src)
 
     def test_script_returns_manual_pending_when_consumed_without_receipt(self) -> None:
         import threading
