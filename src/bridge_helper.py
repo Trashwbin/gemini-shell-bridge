@@ -443,6 +443,10 @@ case "$SUBCMD" in
     trap '/bin/rm -f "$TMP_FILE"' EXIT
 
     MSG_ESC="$(json_escape "$MSG_TEXT")"
+    if [ "${{#MSG_ESC}}" -gt 15360 ]; then
+      echo "gsb-hook: escaped wake message exceeds 15360 bytes" >&2
+      exit 2
+    fi
     SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
     umask 077
     set -C

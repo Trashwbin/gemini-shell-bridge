@@ -534,7 +534,7 @@ final class HookEventBus {
         entry,
         reason: "deferred_timeout(\(reason))",
         tmpRoot: tmpRoot,
-        statusWhenUnacked: entry.fallbackPrefill ? "manual" : "failed"
+        statusWhenUnacked: (entry.kind == CompactionReattachHook.kind && entry.fallbackPrefill) ? "manual" : "failed"
       )
       return
     }
@@ -693,7 +693,7 @@ final class HookEventBus {
         item,
         reason: "deferred_timeout(\(reason))",
         tmpRoot: tmpRoot,
-        statusWhenUnacked: item.fallbackPrefill ? "manual" : "failed"
+        statusWhenUnacked: (item.kind == CompactionReattachHook.kind && item.fallbackPrefill) ? "manual" : "failed"
       )
     }
 

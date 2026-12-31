@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import tempfile
@@ -230,15 +231,29 @@ class TestHookBusAndCli(unittest.TestCase):
     def test_wake_slim_cli_env_auto_bind_and_json_escaping(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
 
+        # Missing or empty --message must fail fast with rc=2.
+        r_no_msg = self._run_hook(script, ["wake", "--conv", "c_parent99", "--wait", "0"])
+        self.assertEqual(r_no_msg.returncode, 2)
+        self.assertIn("wake requires --message", r_no_msg.stderr)
+
+        r_empty_msg = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "", "--wait", "0"])
+        self.assertEqual(r_empty_msg.returncode, 2)
+        self.assertIn("wake requires --message", r_empty_msg.stderr)
+
         # Missing both --conv and GEMINI_WORKSPACE_DIR must fail without guessing.
         r_no_conv = self._run_hook(script, ["wake", "--message", "hello", "--wait", "0"])
         self.assertEqual(r_no_conv.returncode, 1)
         self.assertIn("refusing to guess", r_no_conv.stderr)
 
-        # Oversized wake message (>15 KiB) rejected early with rc=2.
+        # Oversized wake message (>15 KiB raw) rejected early with rc=2.
         r_huge = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "x" * 16000, "--wait", "0"])
         self.assertEqual(r_huge.returncode, 2)
         self.assertIn("exceeds 15360 bytes", r_huge.stderr)
+
+        # Dense control-char message (<15 KiB raw, >15 KiB after JSON escaping) rejected with rc=2.
+        r_huge_esc = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "\x01" * 3000, "--wait", "0"])
+        self.assertEqual(r_huge_esc.returncode, 2)
+        self.assertIn("escaped wake message exceeds 15360 bytes", r_huge_esc.stderr)
 
         # In Gemini sandbox, wake automatically extracts conv_id from GEMINI_WORKSPACE_DIR.
         r_env = self._run_hook(
@@ -324,6 +339,42 @@ class TestHookBusAndCli(unittest.TestCase):
         r_nf = self._run_hook(script, ["status", "99999-0"])
         self.assertEqual(r_nf.returncode, 1)
         self.assertEqual(json.loads(r_nf.stdout)["status"], "not_found")
+
+    def test_wait_for_receipt_signal_exit_codes(self) -> None:
+        script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.tmp_root),
+            "GSB_MEDIA_TMP_ROOT": str(self.tmp_root),
+        }
+        for sig, expected_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            proc = subprocess.Popen(
+                [str(script), "reattach", "c_sigtest1", "--wait", "10"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # Wait until the pending file appears so we know wait_for_receipt is active.
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    if list((self.tmp_root / "hooks" / "pending").glob("*.json")):
+                        break
+                    time.sleep(0.05)
+                time.sleep(0.1)
+                proc.send_signal(sig)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, expected_rc, msg=f"expected rc={expected_rc} for {sig.name}, got {rc}")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                for p in (self.tmp_root / "hooks" / "pending").glob("*.json"):
+                    p.unlink(missing_ok=True)
 
     def test_swift_and_skill_architecture_contracts(self) -> None:
         repo = Path(__file__).resolve().parent.parent
