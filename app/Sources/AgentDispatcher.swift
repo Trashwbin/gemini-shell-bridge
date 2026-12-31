@@ -2170,6 +2170,11 @@ enum AgentDispatcher {
 
   private static let cleanedLedgerRetentionDays: Double = 7.0
   private static let maxCleanedLedgerEntries: Int = 200
+  private static let gcStateLock = NSLock()
+  private static var gcNextRetryAt: [String: Date] = [:]
+  private static var gcFailureStreak: [String: Int] = [:]
+  private static var lastGcDeferredLogAt: Date = .distantPast
+  private static var lastGcDeferredStatus: String = ""
 
   static func runScheduledGcPass() {
     autoreleasepool {
@@ -2239,76 +2244,143 @@ enum AgentDispatcher {
 
       let snap = snapshotDueAndPrunable()
       let dueTasks = snap.due
+      let nowDate = Date()
+
+      // Filter out tasks currently in exponential backoff and prune stale backoff entries.
+      let dueTaskIdSet = Set(dueTasks.map(\.taskId))
+      gcStateLock.lock()
+      gcNextRetryAt = gcNextRetryAt.filter { dueTaskIdSet.contains($0.key) }
+      gcFailureStreak = gcFailureStreak.filter { dueTaskIdSet.contains($0.key) }
+      let actionableDue = dueTasks.filter { item in
+        guard let nextAt = gcNextRetryAt[item.taskId] else { return true }
+        return nowDate >= nextAt
+      }
+      gcStateLock.unlock()
 
       // Keep UiAutomationLock strictly scoped to UI deletion — release it BEFORE acquiring agent-tasks.lock.
       var cleanedIds: [String] = []
-      if !dueTasks.isEmpty {
+      if !actionableDue.isEmpty {
         if let blocked = checkBackgroundDeleteAllowed() {
-          fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status))\n", stderr)
-        } else if UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_gc") {
-          defer { UiAutomationLock.shared.release() }
-          let batchWindow = findGeminiMainWindow()?.window
-          let batchSavedView: SavedGeminiView? = batchWindow.map {
-            AXSupport.captureActiveViewWithoutTogglingSidebar(window: $0)
+          gcStateLock.lock()
+          let shouldLog = (blocked.status != lastGcDeferredStatus) || (nowDate.timeIntervalSince(lastGcDeferredLogAt) >= 600.0)
+          if shouldLog {
+            lastGcDeferredStatus = blocked.status
+            lastGcDeferredLogAt = nowDate
           }
-          let batchPrevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
-            guard let app = NSWorkspace.shared.frontmostApplication,
-                  app.bundleIdentifier != "com.google.GeminiMacOS" else {
-              return nil
-            }
-            return app
+          gcStateLock.unlock()
+          if shouldLog {
+            fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status), pending=\(actionableDue.count))\n", stderr)
           }
-          var attemptedUiDelete = false
-          var deletedConvIds: Set<String> = []
-          defer {
-            if attemptedUiDelete,
-               let win = batchWindow,
-               let saved = batchSavedView,
-               case .conversation(let origId) = saved,
-               !deletedConvIds.contains(origId) {
-              AXSupport.restoreActiveViewInBackground(window: win, saved: saved)
+        } else if let (_, _, preWin) = findGeminiMainWindow() {
+          // Read-only pre-check BEFORE acquiring UiAutomationLock so we never flash the Takeover
+          // Overlay when all due conversations are currently selected or unavailable.
+          AXUIElementSetMessagingTimeout(preWin, 0.8)
+          let sidebarVisible = AXSupport.isSidebarVisible(in: preWin)
+          let preSnap: SidebarAttentionSnapshot = sidebarVisible
+            ? AXSupport.inspectVisibleSidebarConversations(in: preWin)
+            : SidebarAttentionSnapshot(visibleIds: [], visibleItems: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
+
+          var readyTasks: [(taskId: String, convId: String, needsScrollSearch: Bool)] = []
+          for item in actionableDue {
+            if preSnap.selectedId == item.convId {
+              continue
             }
-            restorePreviousFrontAppIfStolen(batchPrevFrontApp)
+            let inVisible = preSnap.visibleIds.contains(item.convId)
+            readyTasks.append((item.taskId, item.convId, needsScrollSearch: !inVisible))
           }
-          for item in dueTasks.prefix(5) {
-            var shouldStop = false
-            autoreleasepool {
-              // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
-              let freshDue = snapshotDueAndPrunable().due
-              guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
-                return
-              }
-              let res = deleteConversation(
-                convId: item.convId,
-                allowSelected: false,
-                allowForeground: false,
-                acquireLock: false,
-                respectIdle: true,
-                restoreViewAfterDelete: false,
-                restoreFrontAppAfterDelete: false
-              )
-              if res.status != "skipped_selected"
-                  && res.status != "skipped_adopted"
-                  && !res.status.hasPrefix("skipped_")
-                  && res.status != "already_gone"
-                  && res.status != "not_visible" {
-                attemptedUiDelete = true
-              }
-              if res.ok && res.status == "deleted" {
-                deletedConvIds.insert(item.convId)
-              }
-              if res.ok && (res.status == "deleted" || res.status == "already_gone") {
-                cleanedIds.append(item.taskId)
-                TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.convId, clearDismissed: true)
-                fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
-              } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
-                fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
-                shouldStop = true
-              } else if res.status == "skipped_selected" || res.status == "skipped_adopted" {
-                fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (\(res.status))\n", stderr)
-              }
+
+          if !readyTasks.isEmpty, UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_gc") {
+            defer { UiAutomationLock.shared.release() }
+            let batchWindow = findGeminiMainWindow()?.window
+            let batchSavedView: SavedGeminiView? = batchWindow.map {
+              AXSupport.captureActiveViewWithoutTogglingSidebar(window: $0)
             }
-            if shouldStop { break }
+            let origSidebarScroll: Double? = batchWindow.flatMap {
+              AXSupport.sidebarVerticalScrollValue(in: $0)
+            }
+            let batchPrevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
+              guard let app = NSWorkspace.shared.frontmostApplication,
+                    app.bundleIdentifier != "com.google.GeminiMacOS" else {
+                return nil
+              }
+              return app
+            }
+            var attemptedUiDelete = false
+            var usedScrollSearch = false
+            var deletedConvIds: Set<String> = []
+            defer {
+              if usedScrollSearch, let win = batchWindow, let origScroll = origSidebarScroll {
+                _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: win)
+              }
+              if attemptedUiDelete,
+                 let win = batchWindow,
+                 let saved = batchSavedView,
+                 case .conversation(let origId) = saved,
+                 !deletedConvIds.contains(origId) {
+                AXSupport.restoreActiveViewInBackground(window: win, saved: saved)
+              }
+              restorePreviousFrontAppIfStolen(batchPrevFrontApp)
+            }
+            for item in readyTasks.prefix(5) {
+              var shouldStop = false
+              autoreleasepool {
+                // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
+                let freshDue = snapshotDueAndPrunable().due
+                guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
+                  return
+                }
+                if item.needsScrollSearch {
+                  usedScrollSearch = true
+                }
+                let res = deleteConversation(
+                  convId: item.convId,
+                  allowSelected: false,
+                  allowForeground: false,
+                  acquireLock: false,
+                  respectIdle: true,
+                  restoreViewAfterDelete: false,
+                  restoreFrontAppAfterDelete: false,
+                  scrollHint: SessionStore.shared.scrollHint(for: item.convId),
+                  allowScrollSearch: item.needsScrollSearch
+                )
+                if res.status != "skipped_selected"
+                    && res.status != "skipped_adopted"
+                    && !res.status.hasPrefix("skipped_")
+                    && res.status != "already_gone"
+                    && res.status != "not_visible" {
+                  attemptedUiDelete = true
+                }
+                if res.ok && res.status == "deleted" {
+                  deletedConvIds.insert(item.convId)
+                }
+                if res.ok && (res.status == "deleted" || res.status == "already_gone") {
+                  gcStateLock.lock()
+                  gcNextRetryAt.removeValue(forKey: item.taskId)
+                  gcFailureStreak.removeValue(forKey: item.taskId)
+                  gcStateLock.unlock()
+                  cleanedIds.append(item.taskId)
+                  TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.convId, clearDismissed: true)
+                  fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
+                } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
+                  fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
+                  shouldStop = true
+                } else if res.status == "skipped_selected" || res.status == "skipped_adopted" {
+                  gcStateLock.lock()
+                  gcNextRetryAt[item.taskId] = Date().addingTimeInterval(120.0)
+                  gcStateLock.unlock()
+                  fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (\(res.status))\n", stderr)
+                } else {
+                  gcStateLock.lock()
+                  let streak = (gcFailureStreak[item.taskId] ?? 0) + 1
+                  gcFailureStreak[item.taskId] = streak
+                  let backoffSec: TimeInterval = streak == 1 ? 300.0 : (streak == 2 ? 900.0 : 3600.0)
+                  gcNextRetryAt[item.taskId] = Date().addingTimeInterval(backoffSec)
+                  gcStateLock.unlock()
+                  fputs("[\(ts())] [agent-gc] backoff task=\(item.taskId) conv=\(item.convId) status=\(res.status) nextRetry=\(Int(backoffSec))s\n", stderr)
+                }
+              }
+              if shouldStop { break }
+            }
           }
         }
       }

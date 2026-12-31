@@ -736,11 +736,14 @@ final class TakeoverOverlayController {
   private var cachedHasOtherWaiters = false
 
   private var sustainedActive = false
+  private var sustainedRevealWorkItem: DispatchWorkItem?
+  private var pendingSustainedReason: String = ""
   private var pulseUntil: CFTimeInterval = 0
   private var idleGraceUntil: CFTimeInterval = 0
   private var graceCapUntil: CFTimeInterval = 0
   private var lastWaiterCheckTime: CFTimeInterval = 0
   private static let attentionRevealDebounce: CFTimeInterval = 0.25
+  private static let sustainedRevealDebounce: TimeInterval = 0.12
 
   private var isCurrentlyVisible = false
   private var isAttentionModeVisible = false
@@ -844,33 +847,72 @@ final class TakeoverOverlayController {
       let now = CACurrentMediaTime()
       let wasSustained = self.sustainedActive
       let isStillVisibleOnScreen = self.isCurrentlyVisible && self.masterAlpha >= 0.08
-      self.sustainedActive = active
       if active {
-        self.idleGraceUntil = 0
-        self.graceCapUntil = 0
-        if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
-          self.currentReason = reason
-          self.currentStatusText = Self.displayLabel(for: reason)
-        } else if !isStillVisibleOnScreen {
-          self.currentReason = reason
-          self.currentStatusText = Self.displayLabel(for: reason)
+        let isSpecificReason = !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock"
+        if wasSustained || isStillVisibleOnScreen || now < self.idleGraceUntil || now < self.pulseUntil {
+          self.sustainedRevealWorkItem?.cancel()
+          self.sustainedRevealWorkItem = nil
+          self.pendingSustainedReason = ""
+          self.activateSustainedOnMain(reason: reason)
+        } else {
+          // Debounce initial reveal from hidden so sub-120ms no-op lock acquisitions
+          // never flash the Metal border or notch.
+          if isSpecificReason || self.pendingSustainedReason.isEmpty {
+            self.pendingSustainedReason = reason
+          }
+          if self.sustainedRevealWorkItem == nil {
+            let work = DispatchWorkItem { [weak self] in
+              guard let self = self else { return }
+              self.sustainedRevealWorkItem = nil
+              guard self.isEnabled else {
+                self.pendingSustainedReason = ""
+                return
+              }
+              let pending = self.pendingSustainedReason
+              self.pendingSustainedReason = ""
+              self.activateSustainedOnMain(reason: pending)
+            }
+            self.sustainedRevealWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.sustainedRevealDebounce, execute: work)
+          }
         }
-        self.capsuleView?.setStatusText(self.currentStatusText)
-        self.lastLockPollTime = now
-        // Only play the bottom-up rising sweep when appearing from hidden;
-        // queued handoffs keep the glowing border continuous and only update the notch title.
-        if !isStillVisibleOnScreen {
-          self.beginFreshSweepOnMain()
+      } else {
+        self.sustainedRevealWorkItem?.cancel()
+        self.sustainedRevealWorkItem = nil
+        self.pendingSustainedReason = ""
+        self.sustainedActive = false
+        if wasSustained || isStillVisibleOnScreen {
+          // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
+          // queued task takes over smoothly by updating only the notch title without blinking.
+          self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
+          self.graceCapUntil = max(self.graceCapUntil, now + 1.2)
+          self.lastWaiterCheckTime = 0
         }
-        self.ensureRenderLoopOnMain()
-      } else if wasSustained || isStillVisibleOnScreen {
-        // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
-        // queued task takes over smoothly by updating only the notch title without blinking.
-        self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
-        self.graceCapUntil = max(self.graceCapUntil, now + 1.2)
-        self.lastWaiterCheckTime = 0
       }
     }
+  }
+
+  private func activateSustainedOnMain(reason: String) {
+    let now = CACurrentMediaTime()
+    let isStillVisibleOnScreen = self.isCurrentlyVisible && self.masterAlpha >= 0.08
+    self.sustainedActive = true
+    self.idleGraceUntil = 0
+    self.graceCapUntil = 0
+    if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+      self.currentReason = reason
+      self.currentStatusText = Self.displayLabel(for: reason)
+    } else if !isStillVisibleOnScreen {
+      self.currentReason = reason
+      self.currentStatusText = Self.displayLabel(for: reason)
+    }
+    self.capsuleView?.setStatusText(self.currentStatusText)
+    self.lastLockPollTime = now
+    // Only play the bottom-up rising sweep when appearing from hidden;
+    // queued handoffs keep the glowing border continuous and only update the notch title.
+    if !isStillVisibleOnScreen {
+      self.beginFreshSweepOnMain()
+    }
+    self.ensureRenderLoopOnMain()
   }
 
   /// Update the live status label inside the top-center notch while a sustained takeover is active.
@@ -1378,6 +1420,9 @@ final class TakeoverOverlayController {
   }
 
   private func stopRenderAndHide() {
+    sustainedRevealWorkItem?.cancel()
+    sustainedRevealWorkItem = nil
+    pendingSustainedReason = ""
     renderTimer?.invalidate()
     renderTimer = nil
     renderTimerInterval = 0

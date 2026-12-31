@@ -425,8 +425,9 @@ final class ApproverEngine {
     heartbeat.beat()
     if isSweepingBg { return }
 
-    let lockBusy = UiAutomationLock.shared.isBusy()
-    if lockBusy {
+    // Local locks already notify TakeoverOverlayController via onLocalLockChange with exact reason;
+    // only use lock_poll as a fallback for cross-process CLI locks.
+    if !UiAutomationLock.shared.isLocallyHeld && UiAutomationLock.shared.isBusy() {
       TakeoverOverlayController.shared.setSustainedTakeover(true, reason: "lock_poll")
     }
 
@@ -2031,6 +2032,17 @@ final class ApproverEngine {
         return
       }
       autoreleasepool {
+        // Pre-check before acquiring UiAutomationLock so an immediate bailout never triggers the overlay.
+        if !self.autoApproveEnabled
+            || UiAutomationLock.shared.hasOtherWaiters()
+            || (geminiInForeground && Self.secondsSinceLastUserInput() < Self.foregroundSweepIdleThreshold) {
+          restoreScrollAndSidebar(" (precheck skipped)")
+          self.stateLock.lock()
+          self.lastBgSweep = Date()
+          self._isSweepingBg = false
+          self.stateLock.unlock()
+          return
+        }
         let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
           restoreScrollAndSidebar(" (lock busy)")
