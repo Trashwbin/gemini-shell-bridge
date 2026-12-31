@@ -114,6 +114,7 @@ set -eu
 
 ROOT="${{GSB_MEDIA_TMP_ROOT:-{root_expr}}}"
 RAW_ARG=""
+WAIT_SECS="${{GSB_REATTACH_WAIT_SECS:-12}}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -125,8 +126,19 @@ while [ "$#" -gt 0 ]; do
     --conv=*)
       RAW_ARG="${{1#--conv=}}"
       ;;
+    --wait)
+      shift
+      [ "$#" -gt 0 ] || {{ echo "gsb-reattach: missing value for --wait" >&2; exit 2; }}
+      WAIT_SECS="$1"
+      ;;
+    --wait=*)
+      WAIT_SECS="${{1#--wait=}}"
+      ;;
+    --no-wait)
+      WAIT_SECS="0"
+      ;;
     -h|--help)
-      echo "usage: gsb-reattach [c_<id> | sidebar.conversation.c_<id> | --conv <id>]"
+      echo "usage: gsb-reattach [c_<id> | sidebar.conversation.c_<id> | --conv <id>] [--wait <secs> | --no-wait]"
       exit 0
       ;;
     -*)
@@ -144,6 +156,16 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+case "$WAIT_SECS" in
+  ''|*[!0-9]*)
+    echo "gsb-reattach: invalid wait seconds: $WAIT_SECS" >&2
+    exit 2
+    ;;
+esac
+if [ "$WAIT_SECS" -gt 60 ]; then
+  WAIT_SECS=60
+fi
 
 SOURCE=""
 RAW_CONV=""
@@ -189,6 +211,9 @@ printf '{{"conv_id":"%s","raw_conv_id":"%s","ts":%s,"pid":%s,"source":"%s"}}\\n'
 /bin/mv -f "$TMP_FILE" "$DST_FILE"
 
 echo "gsb-reattach: queued MCP re-attach for $CONV_ID"
+if [ "$WAIT_SECS" -gt 0 ]; then
+  /bin/sleep "$WAIT_SECS"
+fi
 """
 
 

@@ -52,6 +52,7 @@ class CompactionReattachTests(unittest.TestCase):
         env = {
             "PATH": "/usr/bin:/bin",
             "GSB_MEDIA_TMP_ROOT": str(self.tmp_root),
+            "GSB_REATTACH_WAIT_SECS": "0",
             "GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_3497dda78c1fc00a/workspace",
         }
         proc = subprocess.run([str(script)], env=env, capture_output=True, text=True, check=False)
@@ -69,7 +70,11 @@ class CompactionReattachTests(unittest.TestCase):
 
     def test_script_accepts_explicit_raw_or_prefixed_arg(self) -> None:
         script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
-        base_env = {"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)}
+        base_env = {
+            "PATH": "/usr/bin:/bin",
+            "GSB_MEDIA_TMP_ROOT": str(self.tmp_root),
+            "GSB_REATTACH_WAIT_SECS": "0",
+        }
 
         proc1 = subprocess.run([str(script), "c_deadbeef1234"], env=base_env, capture_output=True, text=True)
         self.assertEqual(proc1.returncode, 0, msg=proc1.stderr)
@@ -87,9 +92,49 @@ class CompactionReattachTests(unittest.TestCase):
         data2 = json.loads((self.tmp_root / "reattach.json").read_text(encoding="utf-8"))
         self.assertEqual(data2["conv_id"], "sidebar.conversation.c_cafebabe9999")
 
-    def test_script_refuses_to_guess_when_missing_or_invalid_id(self) -> None:
+    def test_script_wait_options_and_validation(self) -> None:
+        import time
+
         script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
         base_env = {"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)}
+
+        t0 = time.monotonic()
+        proc_nowait = subprocess.run(
+            [str(script), "c_nowait123", "--no-wait"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        elapsed_nowait = time.monotonic() - t0
+        self.assertEqual(proc_nowait.returncode, 0, msg=proc_nowait.stderr)
+        self.assertLess(elapsed_nowait, 2.0)
+
+        t1 = time.monotonic()
+        proc_wait1 = subprocess.run(
+            [str(script), "c_wait123", "--wait", "1"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        elapsed_wait1 = time.monotonic() - t1
+        self.assertEqual(proc_wait1.returncode, 0, msg=proc_wait1.stderr)
+        self.assertGreaterEqual(elapsed_wait1, 0.8)
+
+        proc_bad_wait = subprocess.run(
+            [str(script), "c_badwait", "--wait", "abc"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_bad_wait.returncode, 2)
+
+    def test_script_refuses_to_guess_when_missing_or_invalid_id(self) -> None:
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        base_env = {
+            "PATH": "/usr/bin:/bin",
+            "GSB_MEDIA_TMP_ROOT": str(self.tmp_root),
+            "GSB_REATTACH_WAIT_SECS": "0",
+        }
 
         proc_missing = subprocess.run([str(script)], env=base_env, capture_output=True, text=True)
         self.assertNotEqual(proc_missing.returncode, 0)
@@ -113,6 +158,7 @@ class CompactionReattachTests(unittest.TestCase):
         env = {
             "PATH": "/usr/bin:/bin",
             "GSB_MEDIA_TMP_ROOT": str(link_dir),
+            "GSB_REATTACH_WAIT_SECS": "0",
         }
         proc = subprocess.run([str(script), "c_1234abcd"], env=env, capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)

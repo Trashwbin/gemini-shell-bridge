@@ -29,6 +29,8 @@ final class CompactionReattachManager {
   private static let unrecoveredLimit: Int = 2
   private static let unrecoveredCooldownSeconds: TimeInterval = 300.0
   private static let activeTypingGraceSeconds: TimeInterval = 3.0
+  private static let deferredLogThrottleSeconds: TimeInterval = 15.0
+  private static let maxDeferredRequests: Int = 8
 
   private struct ReattachRequest: Decodable {
     let conv_id: String
@@ -36,6 +38,14 @@ final class CompactionReattachManager {
     let ts: Double?
     let pid: Int?
     let source: String?
+  }
+
+  private struct DeferredRequest {
+    let convId: String
+    let source: String
+    let requestedAt: Double
+    var lastLogAt: Double
+    var lastReason: String
   }
 
   private struct LastMcpCallPayload: Decodable {
@@ -52,6 +62,7 @@ final class CompactionReattachManager {
   private let lock = NSLock()
   private var inFlight = false
   private var breakerByConv: [String: BreakerState] = [:]
+  private var deferredByConv: [String: DeferredRequest] = [:]
 
   private init() {}
 
@@ -161,7 +172,11 @@ final class CompactionReattachManager {
 
   /// Evaluate whether `convId` is allowed to trigger an automated re-attach send.
   /// Resets consecutive-failure counter to 0 whenever `lastMcpCallTs > state.lastAttemptAt`.
-  private func evaluateAndRecordBreaker(convId: String, now: Double, lastMcpCallTs: Double) -> String? {
+  private func evaluateAndRecordBreaker(
+    convId: String,
+    now: Double,
+    lastMcpCallTs: Double
+  ) -> (blockedReason: String?, previousLastAttemptAt: Double) {
     lock.lock()
     defer { lock.unlock() }
 
@@ -180,35 +195,95 @@ final class CompactionReattachManager {
     if state.trippedUntil > now {
       let rem = Int(ceil(state.trippedUntil - now))
       breakerByConv[convId] = state
-      return "circuit_open(\(rem)s_remaining)"
+      return ("circuit_open(\(rem)s_remaining)", state.lastAttemptAt)
     }
 
     if state.lastAttemptAt > 0 && (now - state.lastAttemptAt) < Self.rapidTriggerWindowSeconds {
       state.trippedUntil = now + Self.rapidCooldownSeconds
       breakerByConv[convId] = state
-      return "rapid_repeat_tripped(\(Int(Self.rapidCooldownSeconds))s)"
+      return ("rapid_repeat_tripped(\(Int(Self.rapidCooldownSeconds))s)", state.lastAttemptAt)
     }
 
     if state.consecutiveUnrecovered >= Self.unrecoveredLimit {
       state.trippedUntil = now + Self.unrecoveredCooldownSeconds
       breakerByConv[convId] = state
-      return "consecutive_unrecovered_tripped(count=\(state.consecutiveUnrecovered),cooldown=\(Int(Self.unrecoveredCooldownSeconds))s)"
+      return (
+        "consecutive_unrecovered_tripped(count=\(state.consecutiveUnrecovered),cooldown=\(Int(Self.unrecoveredCooldownSeconds))s)",
+        state.lastAttemptAt
+      )
     }
 
+    let previousLastAttemptAt = state.lastAttemptAt
     state.lastAttemptAt = now
     state.consecutiveUnrecovered += 1
     breakerByConv[convId] = state
-    return nil
+    return (nil, previousLastAttemptAt)
   }
 
-  /// Roll back a breaker increment if we intentionally skipped sending (e.g. user actively typing).
-  private func rollbackAttemptIfUnmodified(convId: String, attemptAt: Double) {
+  /// Roll back a breaker increment if we intentionally skipped/deferred sending (e.g. user actively typing).
+  private func rollbackAttemptIfUnmodified(
+    convId: String,
+    attemptAt: Double,
+    previousLastAttemptAt: Double
+  ) {
     lock.lock()
     defer { lock.unlock() }
     guard var state = breakerByConv[convId], state.lastAttemptAt == attemptAt else { return }
     state.consecutiveUnrecovered = max(0, state.consecutiveUnrecovered - 1)
-    state.lastAttemptAt = 0
+    state.lastAttemptAt = previousLastAttemptAt
     breakerByConv[convId] = state
+  }
+
+  /// Re-queue a temporarily blocked re-attach request in memory so it auto-sends once the user stops
+  /// editing, leaves Connectors, or the UI lock frees up (bounded by `maxRequestAgeSeconds`).
+  private func deferForRetry(
+    _ entry: DeferredRequest,
+    reason: String,
+    detail: String = "",
+    tmpRoot: String
+  ) {
+    let now = Date().timeIntervalSince1970
+    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
+    if lastMcpTs > entry.requestedAt {
+      fputs("[\(ts())] [reattach] cancelled conv=\(entry.convId) reason=recovered_while_deferred\n", stderr)
+      return
+    }
+    let remaining = Self.maxRequestAgeSeconds - (now - entry.requestedAt)
+    if remaining <= 0 {
+      fputs("[\(ts())] [reattach] dropped conv=\(entry.convId) reason=deferred_timeout(\(reason))\n", stderr)
+      return
+    }
+
+    let shouldLog = entry.lastLogAt == 0
+      || entry.lastReason != reason
+      || (now - entry.lastLogAt) >= Self.deferredLogThrottleSeconds
+    let updated = DeferredRequest(
+      convId: entry.convId,
+      source: entry.source,
+      requestedAt: entry.requestedAt,
+      lastLogAt: shouldLog ? now : entry.lastLogAt,
+      lastReason: reason
+    )
+
+    lock.lock()
+    if let existing = deferredByConv[entry.convId], existing.requestedAt > entry.requestedAt {
+      // A newer reattach.json for this conversation arrived while we were running; keep the newer one.
+    } else {
+      deferredByConv[entry.convId] = updated
+      if deferredByConv.count > Self.maxDeferredRequests,
+         let oldestKey = deferredByConv.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key {
+        deferredByConv.removeValue(forKey: oldestKey)
+      }
+    }
+    lock.unlock()
+
+    if shouldLog {
+      let suffix = detail.isEmpty ? "" : " \(detail)"
+      fputs(
+        "[\(ts())] [reattach] deferred conv=\(entry.convId) reason=\(reason)\(suffix) retryWindowRemaining=\(Int(ceil(remaining)))s\n",
+        stderr
+      )
+    }
   }
 
   // MARK: - Polling Entrypoint (Called from ApproverEngine)
@@ -220,24 +295,75 @@ final class CompactionReattachManager {
     queue: DispatchQueue
   ) {
     let tmpRoot = Self.resolveTmpRoot()
-    guard let req = Self.consumePendingRequest(tmpRoot: tmpRoot) else { return }
-
     let now = Date().timeIntervalSince1970
+    let freshReq = Self.consumePendingRequest(tmpRoot: tmpRoot)
+
+    var recoveredIds: [String] = []
+    var expiredEntries: [(String, String)] = []
+    var candidate: DeferredRequest? = nil
     let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
-    if let blockedReason = evaluateAndRecordBreaker(convId: req.conv_id, now: now, lastMcpCallTs: lastMcpTs) {
-      fputs("[\(ts())] [reattach] skipped conv=\(req.conv_id) reason=\(blockedReason)\n", stderr)
-      return
-    }
 
     lock.lock()
-    if inFlight {
+    if let req = freshReq {
+      let reqAt: Double
+      if let tsVal = req.ts, tsVal.isFinite && tsVal > 0 && tsVal <= now + 5.0 {
+        reqAt = tsVal
+      } else {
+        reqAt = now
+      }
+      deferredByConv[req.conv_id] = DeferredRequest(
+        convId: req.conv_id,
+        source: req.source ?? "unknown",
+        requestedAt: reqAt,
+        lastLogAt: 0,
+        lastReason: ""
+      )
+      if deferredByConv.count > Self.maxDeferredRequests,
+         let oldestKey = deferredByConv.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key {
+        deferredByConv.removeValue(forKey: oldestKey)
+      }
+    }
+
+    if !deferredByConv.isEmpty {
+      for (cid, entry) in deferredByConv {
+        if lastMcpTs > entry.requestedAt {
+          deferredByConv.removeValue(forKey: cid)
+          recoveredIds.append(cid)
+        } else if (now - entry.requestedAt) > Self.maxRequestAgeSeconds {
+          deferredByConv.removeValue(forKey: cid)
+          expiredEntries.append((cid, entry.lastReason.isEmpty ? "expired" : entry.lastReason))
+        }
+      }
+    }
+
+    if !inFlight, let oldest = deferredByConv.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.value {
+      deferredByConv.removeValue(forKey: oldest.convId)
+      inFlight = true
+      candidate = oldest
+    }
+    lock.unlock()
+
+    for cid in recoveredIds {
+      fputs("[\(ts())] [reattach] cancelled conv=\(cid) reason=recovered_while_deferred\n", stderr)
+    }
+    for (cid, reason) in expiredEntries {
+      fputs("[\(ts())] [reattach] dropped conv=\(cid) reason=deferred_timeout(\(reason))\n", stderr)
+    }
+
+    guard let entry = candidate else { return }
+
+    let (blockedReason, previousLastAttemptAt) = evaluateAndRecordBreaker(
+      convId: entry.convId,
+      now: now,
+      lastMcpCallTs: lastMcpTs
+    )
+    if let blockedReason = blockedReason {
+      lock.lock()
+      inFlight = false
       lock.unlock()
-      rollbackAttemptIfUnmodified(convId: req.conv_id, attemptAt: now)
-      fputs("[\(ts())] [reattach] skipped conv=\(req.conv_id) reason=already_in_flight\n", stderr)
+      fputs("[\(ts())] [reattach] skipped conv=\(entry.convId) reason=\(blockedReason)\n", stderr)
       return
     }
-    inFlight = true
-    lock.unlock()
 
     queue.async { [weak self] in
       guard let self = self else { return }
@@ -248,9 +374,10 @@ final class CompactionReattachManager {
       }
       autoreleasepool {
         self.executeReattach(
-          convId: req.conv_id,
-          source: req.source ?? "unknown",
+          entry: entry,
           attemptAt: now,
+          previousLastAttemptAt: previousLastAttemptAt,
+          tmpRoot: tmpRoot,
           livePids: livePids,
           preregisterStore: preregisterStore,
           geminiFrontmost: geminiFrontmost
@@ -426,13 +553,16 @@ final class CompactionReattachManager {
   }
 
   private func executeReattach(
-    convId: String,
-    source: String,
+    entry: DeferredRequest,
     attemptAt: Double,
+    previousLastAttemptAt: Double,
+    tmpRoot: String,
     livePids: [pid_t],
     preregisterStore: McpPreregisterStore,
     geminiFrontmost: Bool
   ) {
+    let convId = entry.convId
+    let source = entry.source
     guard AXIsProcessTrusted() else {
       fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=ax_untrusted\n", stderr)
       return
@@ -463,15 +593,15 @@ final class CompactionReattachManager {
     // automation holds the lock so we don't observe its transient UI state and drop the request.
     if !UiAutomationLock.shared.isBusy() {
       if AXSupport.isOnConnectorsOrDetailPage(window: window) {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=on_connectors_page\n", stderr)
+        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+        deferForRetry(entry, reason: "on_connectors_page", tmpRoot: tmpRoot)
         return
       }
       let preSavedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
       if case .conversation(let preActiveId) = preSavedView, preActiveId == convId,
          let preComposer = Self.findComposer(in: window) {
         if Self.composerHasAttachments(preComposer) {
-          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           TakeoverOverlayController.shared.upsertHumanAttentionItem(
             convId: convId,
             title: convId.replacingOccurrences(of: "sidebar.conversation.", with: ""),
@@ -486,10 +616,12 @@ final class CompactionReattachManager {
         let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
         let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
         if hasMeaningfulDraft || recentlyTyped {
-          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-          fputs(
-            "[\(ts())] [reattach] deferred conv=\(convId) reason=user_editing_active_chat hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)\n",
-            stderr
+          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+          deferForRetry(
+            entry,
+            reason: "user_editing_active_chat",
+            detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)",
+            tmpRoot: tmpRoot
           )
           return
         }
@@ -497,16 +629,16 @@ final class CompactionReattachManager {
     }
 
     guard UiAutomationLock.shared.acquire(timeout: 8.0, reason: "compaction_reattach", enqueue: true) else {
-      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=ui_lock_busy\n", stderr)
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+      deferForRetry(entry, reason: "ui_lock_busy", tmpRoot: tmpRoot)
       return
     }
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
     if AXSupport.isOnConnectorsOrDetailPage(window: window) {
-      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=on_connectors_page\n", stderr)
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+      deferForRetry(entry, reason: "on_connectors_page", tmpRoot: tmpRoot)
       return
     }
 
@@ -525,7 +657,7 @@ final class CompactionReattachManager {
         return
       }
       if Self.composerHasAttachments(composer) {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
         TakeoverOverlayController.shared.upsertHumanAttentionItem(
           convId: convId,
           title: convId.replacingOccurrences(of: "sidebar.conversation.", with: ""),
@@ -540,10 +672,12 @@ final class CompactionReattachManager {
       let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
       let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
       if hasMeaningfulDraft || recentlyTyped {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-        fputs(
-          "[\(ts())] [reattach] deferred conv=\(convId) reason=user_editing_active_chat hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)\n",
-          stderr
+        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+        deferForRetry(
+          entry,
+          reason: "user_editing_active_chat",
+          detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)",
+          tmpRoot: tmpRoot
         )
         return
       }
@@ -609,7 +743,7 @@ final class CompactionReattachManager {
     }
 
     if Self.composerHasAttachments(composer) {
-      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
       TakeoverOverlayController.shared.upsertHumanAttentionItem(
         convId: convId,
         title: convDisplayTitle,
