@@ -2010,7 +2010,10 @@ final class ApproverEngine {
     handedOffToBgQueue = true
 
     bgSweepQueue.async { [weak self] in
-      let restoreScrollAndSidebar = { (reasonSuffix: String) in
+      let restoreScrollAndSidebar = { (reasonSuffix: String, holdingLock: Bool) in
+        if !holdingLock && (UiAutomationLock.shared.isBusy() || UiAutomationLock.shared.hasOtherWaiters()) {
+          return
+        }
         if let origScroll = savedScrollToRestore {
           _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: window)
           usleep(45_000)
@@ -2028,7 +2031,7 @@ final class ApproverEngine {
         }
       }
       guard let self = self else {
-        restoreScrollAndSidebar(" (engine released)")
+        restoreScrollAndSidebar(" (engine released)", false)
         return
       }
       autoreleasepool {
@@ -2036,7 +2039,7 @@ final class ApproverEngine {
         if !self.autoApproveEnabled
             || UiAutomationLock.shared.hasOtherWaiters()
             || (geminiInForeground && Self.secondsSinceLastUserInput() < Self.foregroundSweepIdleThreshold) {
-          restoreScrollAndSidebar(" (precheck skipped)")
+          restoreScrollAndSidebar(" (precheck skipped)", false)
           self.stateLock.lock()
           self.lastBgSweep = Date()
           self._isSweepingBg = false
@@ -2045,7 +2048,7 @@ final class ApproverEngine {
         }
         let acquiredLock = UiAutomationLock.shared.acquire(timeout: 0.25, reason: "bg_sweep", enqueue: false)
         if !acquiredLock {
-          restoreScrollAndSidebar(" (lock busy)")
+          restoreScrollAndSidebar(" (lock busy)", false)
           self.stateLock.lock()
           self.lastBgSweep = Date()
           self._isSweepingBg = false
@@ -2063,7 +2066,7 @@ final class ApproverEngine {
             AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
             fputs("[\(ts())] [bg-restore] restored view=\(savedView)\n", stderr)
           }
-          restoreScrollAndSidebar("")
+          restoreScrollAndSidebar("", true)
           UiAutomationLock.shared.release()
           let doneAt = Date()
           self.stateLock.lock()

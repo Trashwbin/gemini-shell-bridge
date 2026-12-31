@@ -455,40 +455,44 @@ final class CompactionReattachManager {
 
     AXUIElementSetMessagingTimeout(window, 1.5)
 
-    // Pre-check read-only conditions BEFORE acquiring UiAutomationLock so deferred/skipped
-    // re-attach attempts never flash the Takeover Overlay.
-    if AXSupport.isOnConnectorsOrDetailPage(window: window) {
-      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=on_connectors_page\n", stderr)
-      return
-    }
     let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
     let defaultSuffix = preregisterStore.activeDefaultSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
-    let preSavedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
-    if case .conversation(let preActiveId) = preSavedView, preActiveId == convId,
-       let preComposer = Self.findComposer(in: window) {
-      if Self.composerHasAttachments(preComposer) {
+
+    // Pre-check read-only conditions BEFORE acquiring UiAutomationLock so deferred/skipped
+    // re-attach attempts never flash the Takeover Overlay. Skip pre-check when another
+    // automation holds the lock so we don't observe its transient UI state and drop the request.
+    if !UiAutomationLock.shared.isBusy() {
+      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
         rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-        TakeoverOverlayController.shared.upsertHumanAttentionItem(
-          convId: convId,
-          title: convId.replacingOccurrences(of: "sidebar.conversation.", with: ""),
-          reasonKey: "attention.reason.reattach_draft",
-          detail: "Draft has attachments",
-          scrollHint: SessionStore.shared.scrollHint(for: convId)
-        )
-        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_has_attachments\n", stderr)
+        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=on_connectors_page\n", stderr)
         return
       }
-      let curDraft = AXSupport.axValueStr(preComposer).trimmingCharacters(in: .whitespacesAndNewlines)
-      let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
-      let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
-      if hasMeaningfulDraft || recentlyTyped {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
-        fputs(
-          "[\(ts())] [reattach] deferred conv=\(convId) reason=user_editing_active_chat hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)\n",
-          stderr
-        )
-        return
+      let preSavedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+      if case .conversation(let preActiveId) = preSavedView, preActiveId == convId,
+         let preComposer = Self.findComposer(in: window) {
+        if Self.composerHasAttachments(preComposer) {
+          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+          TakeoverOverlayController.shared.upsertHumanAttentionItem(
+            convId: convId,
+            title: convId.replacingOccurrences(of: "sidebar.conversation.", with: ""),
+            reasonKey: "attention.reason.reattach_draft",
+            detail: "Draft has attachments",
+            scrollHint: SessionStore.shared.scrollHint(for: convId)
+          )
+          fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_has_attachments\n", stderr)
+          return
+        }
+        let curDraft = AXSupport.axValueStr(preComposer).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
+        let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
+        if hasMeaningfulDraft || recentlyTyped {
+          rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt)
+          fputs(
+            "[\(ts())] [reattach] deferred conv=\(convId) reason=user_editing_active_chat hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)\n",
+            stderr
+          )
+          return
+        }
       }
     }
 

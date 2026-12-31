@@ -89,21 +89,55 @@ enum AgentDispatcher {
     scrollHint: Double? = nil,
     allowScrollSearch: Bool = false
   ) -> AXUIElement? {
-    guard convId.hasPrefix("sidebar.conversation.") else { return nil }
-    func scanVisible() -> AXUIElement? {
-      guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
+    switch findConversationButtonDetailed(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: allowScrollTopRetry,
+      scrollHint: scrollHint,
+      allowScrollSearch: allowScrollSearch
+    ) {
+    case .found(let btn): return btn
+    case .notFoundExhaustive, .notFoundIncomplete: return nil
+    }
+  }
+
+  private enum ConversationButtonLookup {
+    case found(AXUIElement)
+    case notFoundExhaustive
+    case notFoundIncomplete
+  }
+
+  private static func findConversationButtonDetailed(
+    convId: String,
+    in window: AXUIElement,
+    allowScrollTopRetry: Bool = false,
+    scrollHint: Double? = nil,
+    allowScrollSearch: Bool = false
+  ) -> ConversationButtonLookup {
+    guard convId.hasPrefix("sidebar.conversation.") else { return .notFoundIncomplete }
+    func scanVisible() -> (outlinePresent: Bool, button: AXUIElement?) {
+      guard let outline = AXSupport.findOutlineShallow(in: window) else { return (false, nil) }
       for row in AXSupport.axVisibleRows(outline) {
         if let btn = AXSupport.findFirst(in: row, maxNodes: 16, matching: {
           AXSupport.axRole($0) == (kAXButtonRole as String) && AXSupport.axId($0) == convId
         }) {
-          return btn
+          return (true, btn)
         }
       }
-      return nil
+      return (true, nil)
     }
-    if let hit = scanVisible() { return hit }
+    let initialScan = scanVisible()
+    if let hit = initialScan.button { return .found(hit) }
+    guard initialScan.outlinePresent else { return .notFoundIncomplete }
 
     if allowScrollSearch {
+      guard let outline = AXSupport.findOutlineShallow(in: window) else { return .notFoundIncomplete }
+      let visCount = max(1, AXSupport.axVisibleRows(outline).count)
+      let knownTotalRows = AXSupport.sidebarOutlineRowCount(in: window)
+      if let total = knownTotalRows, total <= visCount {
+        return .notFoundExhaustive
+      }
+
       let currentScroll = AXSupport.sidebarVerticalScrollValue(in: window)
       var triedPositions: [Double] = []
       if let cur = currentScroll {
@@ -120,15 +154,14 @@ enum AgentDispatcher {
           triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
             usleep(45_000)
-            if let hit = scanVisible() { return hit }
+            let s = scanVisible()
+            if let hit = s.button { return .found(hit) }
           }
         }
       }
       // Fallback sweep across the sidebar vertical scrollbar in overlapping steps.
       // When hint was in the lower half, sweep bottom-up (1.0 -> 0.0) so shifted bottom rows are found immediately.
-      guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
-      let visCount = max(1, AXSupport.axVisibleRows(outline).count)
-      let totalRows = AXSupport.sidebarOutlineRowCount(in: window) ?? (visCount * 4)
+      let totalRows = knownTotalRows ?? (visCount * 4)
       let step: Double
       if totalRows > visCount {
         step = max(0.04, min(0.18, Double(max(1, visCount - 2)) / Double(max(1, totalRows - visCount))))
@@ -138,32 +171,53 @@ enum AgentDispatcher {
       let sweepBottomUp = (scrollHint ?? currentScroll ?? 0.0) >= 0.5
       var pos = sweepBottomUp ? 1.0 : 0.0
       var iterations = 0
+      var sweepAllScrollsOk = true
+      var scrollSucceededCount = 0
+      var reachedOppositeEnd = false
       while iterations < 48 {
         iterations += 1
         if shouldTry(pos) {
           triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
+            scrollSucceededCount += 1
             usleep(45_000)
-            if let hit = scanVisible() { return hit }
+            let s = scanVisible()
+            if let hit = s.button { return .found(hit) }
+            if !s.outlinePresent {
+              sweepAllScrollsOk = false
+              break
+            }
+          } else {
+            sweepAllScrollsOk = false
           }
         }
         if sweepBottomUp {
-          if pos <= 0.0 { break }
+          if pos <= 0.0 {
+            reachedOppositeEnd = true
+            break
+          }
           pos = max(0.0, pos - step)
         } else {
-          if pos >= 1.0 { break }
+          if pos >= 1.0 {
+            reachedOppositeEnd = true
+            break
+          }
           pos = min(1.0, pos + step)
         }
       }
-      return nil
+      return (sweepAllScrollsOk && reachedOppositeEnd && scrollSucceededCount > 0)
+        ? .notFoundExhaustive
+        : .notFoundIncomplete
     }
 
     if allowScrollTopRetry {
       AXSupport.scrollSidebarOutlineToTopSilently(window: window)
       usleep(120_000)
-      if let hit = scanVisible() { return hit }
+      let s = scanVisible()
+      if let hit = s.button { return .found(hit) }
+      if !s.outlinePresent { return .notFoundIncomplete }
     }
-    return nil
+    return isSidebarFullyVisible(in: window) ? .notFoundExhaustive : .notFoundIncomplete
   }
 
   private static func findComposer(in window: AXUIElement) -> AXUIElement? {
@@ -1674,22 +1728,26 @@ enum AgentDispatcher {
     }
 
     let effectiveScrollHint = scrollHint ?? SessionStore.shared.scrollHint(for: convId)
-    guard let convBtn = findConversationButton(
+    let lookup = findConversationButtonDetailed(
       convId: convId,
       in: window,
       allowScrollTopRetry: !allowScrollSearch,
       scrollHint: effectiveScrollHint,
       allowScrollSearch: allowScrollSearch
-    ) else {
-      if isSidebarFullyVisible(in: window) || allowScrollSearch {
-        if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
-        return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
-      }
+    )
+    let convBtn: AXUIElement
+    switch lookup {
+    case .found(let btn):
+      convBtn = btn
+    case .notFoundExhaustive:
+      if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
+      return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
+    case .notFoundIncomplete:
       return AgentActionResult(
         ok: false,
         conv_id: convId,
         status: "not_visible",
-        message: "Conversation not found in top visible sidebar rows (may be scrolled below viewport)"
+        message: "Conversation not found in visible sidebar rows (sidebar unavailable or scroll scan incomplete)"
       )
     }
 
@@ -2279,10 +2337,19 @@ enum AgentDispatcher {
           let preSnap: SidebarAttentionSnapshot = sidebarVisible
             ? AXSupport.inspectVisibleSidebarConversations(in: preWin)
             : SidebarAttentionSnapshot(visibleIds: [], visibleItems: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
+          let preSelectedId: String?
+          if let sid = preSnap.selectedId {
+            preSelectedId = sid
+          } else if !sidebarVisible,
+                    case .conversation(let activeId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: preWin) {
+            preSelectedId = activeId
+          } else {
+            preSelectedId = nil
+          }
 
           var readyTasks: [(taskId: String, convId: String, needsScrollSearch: Bool)] = []
           for item in actionableDue {
-            if preSnap.selectedId == item.convId {
+            if preSelectedId == item.convId {
               continue
             }
             let inVisible = preSnap.visibleIds.contains(item.convId)
@@ -2306,10 +2373,11 @@ enum AgentDispatcher {
               return app
             }
             var attemptedUiDelete = false
-            var usedScrollSearch = false
             var deletedConvIds: Set<String> = []
             defer {
-              if usedScrollSearch, let win = batchWindow, let origScroll = origSidebarScroll {
+              if let win = batchWindow, let origScroll = origSidebarScroll,
+                 let curScroll = AXSupport.sidebarVerticalScrollValue(in: win),
+                 abs(curScroll - origScroll) > 0.005 {
                 _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: win)
               }
               if attemptedUiDelete,
@@ -2328,9 +2396,6 @@ enum AgentDispatcher {
                 let freshDue = snapshotDueAndPrunable().due
                 guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
                   return
-                }
-                if item.needsScrollSearch {
-                  usedScrollSearch = true
                 }
                 let res = deleteConversation(
                   convId: item.convId,

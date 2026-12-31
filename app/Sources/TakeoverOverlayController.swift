@@ -738,6 +738,7 @@ final class TakeoverOverlayController {
   private var sustainedActive = false
   private var sustainedRevealWorkItem: DispatchWorkItem?
   private var pendingSustainedReason: String = ""
+  private var pendingCustomStatusText: String? = nil
   private var pulseUntil: CFTimeInterval = 0
   private var idleGraceUntil: CFTimeInterval = 0
   private var graceCapUntil: CFTimeInterval = 0
@@ -864,8 +865,10 @@ final class TakeoverOverlayController {
             let work = DispatchWorkItem { [weak self] in
               guard let self = self else { return }
               self.sustainedRevealWorkItem = nil
-              guard self.isEnabled else {
+              guard self.isEnabled,
+                    UiAutomationLock.shared.isLocallyHeld || UiAutomationLock.shared.isBusy() else {
                 self.pendingSustainedReason = ""
+                self.pendingCustomStatusText = nil
                 return
               }
               let pending = self.pendingSustainedReason
@@ -880,8 +883,9 @@ final class TakeoverOverlayController {
         self.sustainedRevealWorkItem?.cancel()
         self.sustainedRevealWorkItem = nil
         self.pendingSustainedReason = ""
+        self.pendingCustomStatusText = nil
         self.sustainedActive = false
-        if wasSustained || isStillVisibleOnScreen {
+        if wasSustained || (isStillVisibleOnScreen && now < self.idleGraceUntil) {
           // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
           // queued task takes over smoothly by updating only the notch title without blinking.
           self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
@@ -898,7 +902,11 @@ final class TakeoverOverlayController {
     self.sustainedActive = true
     self.idleGraceUntil = 0
     self.graceCapUntil = 0
-    if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+    if let custom = self.pendingCustomStatusText {
+      self.pendingCustomStatusText = nil
+      self.currentReason = ""
+      self.currentStatusText = custom
+    } else if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
       self.currentReason = reason
       self.currentStatusText = Self.displayLabel(for: reason)
     } else if !isStillVisibleOnScreen {
@@ -920,6 +928,9 @@ final class TakeoverOverlayController {
     guard isEnabled else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      if self.sustainedRevealWorkItem != nil {
+        self.pendingCustomStatusText = text
+      }
       self.currentReason = ""
       self.currentStatusText = text
       self.capsuleView?.setStatusText(text)
@@ -1419,10 +1430,13 @@ final class TakeoverOverlayController {
     renderTickOnMain()
   }
 
-  private func stopRenderAndHide() {
-    sustainedRevealWorkItem?.cancel()
-    sustainedRevealWorkItem = nil
-    pendingSustainedReason = ""
+  private func stopRenderAndHide(cancelPendingReveal: Bool = true) {
+    if cancelPendingReveal {
+      sustainedRevealWorkItem?.cancel()
+      sustainedRevealWorkItem = nil
+      pendingSustainedReason = ""
+      pendingCustomStatusText = nil
+    }
     renderTimer?.invalidate()
     renderTimer = nil
     renderTimerInterval = 0
@@ -1670,7 +1684,7 @@ final class TakeoverOverlayController {
         updateAttentionNotchOnMain(needsReorder: needsReorder)
         return
       }
-      stopRenderAndHide()
+      stopRenderAndHide(cancelPendingReveal: false)
       return
     }
 
