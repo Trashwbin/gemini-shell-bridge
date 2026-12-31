@@ -91,10 +91,11 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "description": "Hard timeout in minutes before marking timed_out (default 15).",
                     },
                     "first_activity_timeout_sec": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 1800,
-                        "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 0 disables).",
+                        "anyOf": [
+                            {"type": "integer", "const": 0},
+                            {"type": "integer", "minimum": 30, "maximum": 1800},
+                        ],
+                        "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 30-1800, or 0 to disable).",
                     },
                 },
                 "required": ["dir", "prompt"],
@@ -128,10 +129,11 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "description": "Optional timeout override in minutes for this turn.",
                     },
                     "first_activity_timeout_sec": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 1800,
-                        "description": "Optional first-activity timeout override in seconds for this turn (0 disables).",
+                        "anyOf": [
+                            {"type": "integer", "const": 0},
+                            {"type": "integer", "minimum": 30, "maximum": 1800},
+                        ],
+                        "description": "Optional first-activity timeout override in seconds for this turn (30-1800, or 0 to disable).",
                     },
                 },
                 "required": ["task_id", "message"],

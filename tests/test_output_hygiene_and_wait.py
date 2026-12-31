@@ -153,7 +153,28 @@ class WaitForExitAndMcpTests(unittest.TestCase):
             call_fn=_fake_call,
         )
         self.assertTrue(captured["payload"]["waitForExit"])
-        self.assertEqual(captured["timeout"], 65.0)
+        self.assertEqual(captured["timeout"], 30.0)
+
+    def test_mcp_core_wait_for_exit_overrides_for_signal_resize_chars(self) -> None:
+        cases = [
+            ({"sessionId": "ses_1", "waitForExit": True, "signal": "terminate"}, 15.5),
+            ({"sessionId": "ses_1", "waitForExit": True, "signal": "interrupt"}, 15.3),
+            ({"sessionId": "ses_1", "waitForExit": True, "resize": {"cols": 80, "rows": 24}}, 15.3),
+            ({"sessionId": "ses_1", "waitForExit": True, "chars": "y\n"}, 15.3),
+        ]
+        for arguments, expected_timeout in cases:
+            captured: dict[str, object] = {}
+
+            def _fake_call(payload, timeout=45.0, **_kwargs):
+                captured["timeout"] = timeout
+                return {"ok": True, "sessionId": "ses_1", "status": "running", "output": ""}
+
+            mcp_core.execute_tool_call(
+                "m2",
+                {"name": "shell.write", "arguments": arguments},
+                call_fn=_fake_call,
+            )
+            self.assertEqual(captured["timeout"], expected_timeout, f"failed for {arguments}")
 
     def test_bridge_helper_rejects_non_bool_wait_for_exit(self) -> None:
         mgr = mock.MagicMock()
