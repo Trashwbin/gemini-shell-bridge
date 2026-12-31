@@ -184,37 +184,41 @@ final class HooksTabView: NSView {
     override var isFlipped: Bool { true }
   }
 
+  private func makeSectionCard(title: String, rows: [NSView]) -> NSView {
+    let headerLbl = NSTextField(labelWithString: title)
+    headerLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    headerLbl.textColor = .secondaryLabelColor
+
+    var arranged: [NSView] = [headerLbl]
+    for (idx, row) in rows.enumerated() {
+      if idx > 0 {
+        arranged.append(Self.makeSeparator())
+      }
+      arranged.append(row)
+    }
+    let stack = NSStackView(views: arranged)
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 8
+    for v in stack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+    let card = makeGlassCard(content: stack)
+    card.setContentHuggingPriority(.required, for: .vertical)
+    card.setContentCompressionResistancePriority(.required, for: .vertical)
+    return card
+  }
+
   private func buildAutomationView() -> NSView {
     let container = NSView()
 
-    // Card 1: Toggles & consecutive wake limit
+    // Section 1: General (master switch + consecutive wake limit)
     let (masterRow, mSw) = makeSwitchRow(
       title: L10n.t("hooks.master_enable"),
       subtitle: L10n.t("hooks.master_enable.subtitle"),
       action: #selector(onToggleMaster)
     )
     masterSwitch = mSw
-
-    let (reattachRow, rSw) = makeSwitchRow(
-      title: L10n.t("hooks.reattach_enable"),
-      subtitle: L10n.t("hooks.reattach_enable.subtitle"),
-      action: #selector(onToggleReattach)
-    )
-    reattachSwitch = rSw
-
-    let (wakeRow, wSw) = makeSwitchRow(
-      title: L10n.t("hooks.wake_enable"),
-      subtitle: L10n.t("hooks.wake_enable.subtitle"),
-      action: #selector(onToggleWake)
-    )
-    wakeSwitch = wSw
-
-    let (wakeMidTurnRow, wmSw) = makeSwitchRow(
-      title: L10n.t("hooks.wake_mid_turn"),
-      subtitle: L10n.t("hooks.wake_mid_turn.subtitle"),
-      action: #selector(onToggleWakeMidTurn)
-    )
-    wakeMidTurnSwitch = wmSw
 
     let maxTitle = NSTextField(labelWithString: L10n.t("hooks.max_auto_turns"))
     maxTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -244,26 +248,45 @@ final class HooksTabView: NSView {
     maxRow.alignment = .centerY
     maxRow.spacing = 10
 
-    let policyStack = NSStackView(views: [
-      masterRow,
-      Self.makeSeparator(),
-      reattachRow,
-      Self.makeSeparator(),
-      wakeRow,
-      Self.makeSeparator(),
-      wakeMidTurnRow,
-      Self.makeSeparator(),
-      maxRow,
-    ])
-    policyStack.orientation = .vertical
-    policyStack.alignment = .leading
-    policyStack.spacing = 10
-    for v in policyStack.arrangedSubviews {
-      v.widthAnchor.constraint(equalTo: policyStack.widthAnchor).isActive = true
-    }
-    let policyCard = makeGlassCard(content: policyStack)
+    let generalCard = makeSectionCard(
+      title: L10n.t("hooks.section.general"),
+      rows: [masterRow, maxRow]
+    )
 
-    // Card 2: Recent Activity (single-column clean list)
+    // Section 2: Compaction Re-attach
+    let (reattachRow, rSw) = makeSwitchRow(
+      title: L10n.t("hooks.reattach_enable"),
+      subtitle: L10n.t("hooks.reattach_enable.subtitle"),
+      action: #selector(onToggleReattach)
+    )
+    reattachSwitch = rSw
+
+    let reattachCard = makeSectionCard(
+      title: L10n.t("hooks.section.reattach"),
+      rows: [reattachRow]
+    )
+
+    // Section 3: Background Wake
+    let (wakeRow, wSw) = makeSwitchRow(
+      title: L10n.t("hooks.wake_enable"),
+      subtitle: L10n.t("hooks.wake_enable.subtitle"),
+      action: #selector(onToggleWake)
+    )
+    wakeSwitch = wSw
+
+    let (wakeMidTurnRow, wmSw) = makeSwitchRow(
+      title: L10n.t("hooks.wake_mid_turn"),
+      subtitle: L10n.t("hooks.wake_mid_turn.subtitle"),
+      action: #selector(onToggleWakeMidTurn)
+    )
+    wakeMidTurnSwitch = wmSw
+
+    let wakeCard = makeSectionCard(
+      title: L10n.t("hooks.section.wake"),
+      rows: [wakeRow, wakeMidTurnRow]
+    )
+
+    // Section 4: Recent Activity (single-column clean list)
     let logsTitle = NSTextField(labelWithString: L10n.t("hooks.logs.title"))
     logsTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
@@ -332,20 +355,27 @@ final class HooksTabView: NSView {
       scroll.bottomAnchor.constraint(equalTo: logsCardContent.bottomAnchor),
     ])
     let logsCard = makeGlassCard(content: logsCardContent)
-
-    policyCard.setContentHuggingPriority(.required, for: .vertical)
-    policyCard.setContentCompressionResistancePriority(.required, for: .vertical)
     logsCard.setContentHuggingPriority(.defaultLow, for: .vertical)
     logsCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-    container.addSubview(policyCard)
+    container.addSubview(generalCard)
+    container.addSubview(reattachCard)
+    container.addSubview(wakeCard)
     container.addSubview(logsCard)
     NSLayoutConstraint.activate([
-      policyCard.topAnchor.constraint(equalTo: container.topAnchor),
-      policyCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      policyCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      generalCard.topAnchor.constraint(equalTo: container.topAnchor),
+      generalCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      generalCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
-      logsCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 12),
+      reattachCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
+      reattachCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      reattachCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
+      wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      logsCard.topAnchor.constraint(equalTo: wakeCard.bottomAnchor, constant: 10),
       logsCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       logsCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
       logsCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),

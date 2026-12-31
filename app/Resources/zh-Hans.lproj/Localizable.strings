@@ -80,6 +80,9 @@
 /* Hooks Tab */
 "hooks.seg.preregister" = "MCP 预注册";
 "hooks.seg.automation" = "防压缩与唤醒";
+"hooks.section.general" = "通用";
+"hooks.section.reattach" = "防压缩";
+"hooks.section.wake" = "后台唤醒";
 "hooks.master_enable" = "自动续接与唤醒";
 "hooks.master_enable.subtitle" = "允许在对话空闲时自动重连 MCP 或唤醒后台任务，不影响 MCP 预注册";
 "hooks.reattach_enable" = "防压缩自动重连";

@@ -170,7 +170,7 @@
 | `hooks_enabled` | `Bool` | `true` | 自动派发类 Hook 总开关（控制 `reattach` 与 `wake`，不影响 MCP 预注册） |
 | `reattach_enabled` | `Bool` | `true` | 防压缩自动重连（`compaction_reattach`）独立开关 |
 | `wake_enabled` | `Bool` | `true` | 后台任务 / 子代理完工自动唤醒（`wake`）独立开关 |
-| `wake_allow_mid_turn` | `Bool` | `false` | 开启后 `wake` 在对话生成中直接发送（不等回复结束，仅对 `wake` 生效，不影响 `reattach`） |
+| `wake_allow_mid_turn` | `Bool` | `true` | 开启后 `wake` 在对话生成中直接发送（不等回复结束，仅对 `wake` 生效，不影响 `reattach`） |
 | `max_consecutive_auto_turns` | `Int` | `5` | 单会话无人类新输入时的连续自动派发硬上限（可调范围 `1...20`） |
 | `wake_ttl_seconds` | `Int` | `600` | 排队等待的 `wake` 默认最大存活时长（10 分钟，上限 `1800s`） |
 

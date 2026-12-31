@@ -80,6 +80,9 @@
 /* Hooks Tab */
 "hooks.seg.preregister" = "MCP Prefill";
 "hooks.seg.automation" = "Re-attach & Wake";
+"hooks.section.general" = "General";
+"hooks.section.reattach" = "Compaction";
+"hooks.section.wake" = "Background Wake";
 "hooks.master_enable" = "Auto re-attach & wake";
 "hooks.master_enable.subtitle" = "Reconnect MCPs or resume idle chats when background tasks finish (MCP prefill stays separate)";
 "hooks.reattach_enable" = "Compaction re-attach";

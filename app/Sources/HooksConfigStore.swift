@@ -34,7 +34,7 @@ struct HooksConfig: Codable, Equatable {
     hooksEnabled: Bool = true,
     reattachEnabled: Bool = true,
     wakeEnabled: Bool = true,
-    wakeAllowMidTurn: Bool = false,
+    wakeAllowMidTurn: Bool = true,
     maxConsecutiveAutoTurns: Int = HooksConfig.defaultMaxConsecutiveAutoTurns,
     wakeTtlSeconds: Int = HooksConfig.defaultWakeTtlSeconds
   ) {
@@ -53,7 +53,7 @@ struct HooksConfig: Codable, Equatable {
     hooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .hooksEnabled) ?? true
     reattachEnabled = try c.decodeIfPresent(Bool.self, forKey: .reattachEnabled) ?? true
     wakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .wakeEnabled) ?? true
-    wakeAllowMidTurn = try c.decodeIfPresent(Bool.self, forKey: .wakeAllowMidTurn) ?? false
+    wakeAllowMidTurn = try c.decodeIfPresent(Bool.self, forKey: .wakeAllowMidTurn) ?? true
     let rawMax = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveAutoTurns)
       ?? Self.defaultMaxConsecutiveAutoTurns
     maxConsecutiveAutoTurns = Self.clampMaxAutoTurns(rawMax)
