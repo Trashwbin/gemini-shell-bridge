@@ -127,8 +127,8 @@ RESULTS_DIR="$ROOT/hooks/results"
 usage() {{
   cat <<'EOF'
 usage:
-  gsb-hook reattach [c_<id> | sidebar.conversation.c_<id> | --conv <id>] [--wait <secs> | --no-wait]
-  gsb-hook wake --conv <id> (--message <text> | --message-file <path>) [--kind <wake|gsb_task_done|custom_wakeup>] [--source <src>] [--mentions <csv>] [--task-id <id>] [--role <role>] [--result-path <path>] [--turn <n>] [--wake-group <id>] [--task-status <st>] [--task-outcome <out>] [--batch-window <secs>] [--ttl <secs>] [--no-bg-switch] [--no-fallback|--fallback] [--wait <secs> | --no-wait]
+  gsb-hook reattach [conv_id] [--wait <secs>]
+  gsb-hook wake --message <text> [--conv <id>] [--wait <secs>]
   gsb-hook status <req_id>
 EOF
 }}
@@ -183,12 +183,11 @@ check_runtime_dirs() {{
 
 resolve_conv_id() {{
   RAW_INPUT="$1"
-  ALLOW_ENV="$2"
   RESOLVED_SOURCE="arg"
   RAW_CONV=""
   if [ -n "$RAW_INPUT" ]; then
     RAW_CONV="${{RAW_INPUT#sidebar.conversation.}}"
-  elif [ "$ALLOW_ENV" = "1" ] && [ -n "${{GEMINI_WORKSPACE_DIR:-}}" ]; then
+  elif [ -n "${{GEMINI_WORKSPACE_DIR:-}}" ]; then
     RESOLVED_SOURCE="env:GEMINI_WORKSPACE_DIR"
     RAW_CONV="$(printf '%s' "$GEMINI_WORKSPACE_DIR" | /usr/bin/sed -nE 's#.*(c_[A-Za-z0-9_-]+).*#\\1#p' | /usr/bin/head -n 1)"
   fi
@@ -209,27 +208,6 @@ resolve_conv_id() {{
       ;;
   esac
   CONV_ID="sidebar.conversation.$RAW_CONV"
-}}
-
-build_mentions_json() {{
-  CSV="$1"
-  OUT=""
-  if [ -n "$CSV" ]; then
-    OLD_IFS="$IFS"
-    IFS=','
-    for ITEM in $CSV; do
-      TRIMMED="$(printf '%s' "$ITEM" | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-      [ -n "$TRIMMED" ] || continue
-      ESC="$(json_escape "$TRIMMED")"
-      if [ -n "$OUT" ]; then
-        OUT="$OUT,\\"$ESC\\""
-      else
-        OUT="\\"$ESC\\""
-      fi
-    done
-    IFS="$OLD_IFS"
-  fi
-  printf '[%s]' "$OUT"
 }}
 
 wait_for_receipt() {{
@@ -317,9 +295,6 @@ case "$SUBCMD" in
         --wait=*)
           WAIT_SECS="${{1#--wait=}}"
           ;;
-        --no-wait)
-          WAIT_SECS="0"
-          ;;
         -h|--help)
           usage
           exit 0
@@ -341,7 +316,7 @@ case "$SUBCMD" in
     done
 
     WAIT_SECS="$(normalize_int "$WAIT_SECS" "wait seconds" 60)"
-    resolve_conv_id "$RAW_ARG" 1
+    resolve_conv_id "$RAW_ARG"
     check_runtime_dirs
 
     TS="$(/bin/date +%s)"
@@ -366,21 +341,6 @@ case "$SUBCMD" in
   wake)
     RAW_ARG=""
     MSG_TEXT=""
-    MSG_FILE=""
-    KIND="wake"
-    SOURCE_VAL="gsb-hook"
-    MENTIONS_CSV=""
-    TASK_ID=""
-    ROLE_VAL=""
-    RESULT_PATH=""
-    TURN_NUM=""
-    WAKE_GROUP=""
-    TASK_STATUS=""
-    TASK_OUTCOME=""
-    BATCH_WINDOW=""
-    TTL_SECS="90"
-    ALLOW_BG="true"
-    FALLBACK_PREFILL="false"
     WAIT_SECS="${{GSB_HOOK_WAIT_SECS:-8}}"
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -400,119 +360,6 @@ case "$SUBCMD" in
         --message=*)
           MSG_TEXT="${{1#--message=}}"
           ;;
-        --message-file)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --message-file" >&2; exit 2; }}
-          MSG_FILE="$1"
-          ;;
-        --message-file=*)
-          MSG_FILE="${{1#--message-file=}}"
-          ;;
-        --kind)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --kind" >&2; exit 2; }}
-          KIND="$1"
-          ;;
-        --kind=*)
-          KIND="${{1#--kind=}}"
-          ;;
-        --source)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --source" >&2; exit 2; }}
-          SOURCE_VAL="$1"
-          ;;
-        --source=*)
-          SOURCE_VAL="${{1#--source=}}"
-          ;;
-        --mentions)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --mentions" >&2; exit 2; }}
-          MENTIONS_CSV="$1"
-          ;;
-        --mentions=*)
-          MENTIONS_CSV="${{1#--mentions=}}"
-          ;;
-        --task-id)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --task-id" >&2; exit 2; }}
-          TASK_ID="$1"
-          ;;
-        --task-id=*)
-          TASK_ID="${{1#--task-id=}}"
-          ;;
-        --role)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --role" >&2; exit 2; }}
-          ROLE_VAL="$1"
-          ;;
-        --role=*)
-          ROLE_VAL="${{1#--role=}}"
-          ;;
-        --result-path)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --result-path" >&2; exit 2; }}
-          RESULT_PATH="$1"
-          ;;
-        --result-path=*)
-          RESULT_PATH="${{1#--result-path=}}"
-          ;;
-        --turn)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --turn" >&2; exit 2; }}
-          TURN_NUM="$1"
-          ;;
-        --turn=*)
-          TURN_NUM="${{1#--turn=}}"
-          ;;
-        --wake-group)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --wake-group" >&2; exit 2; }}
-          WAKE_GROUP="$1"
-          ;;
-        --wake-group=*)
-          WAKE_GROUP="${{1#--wake-group=}}"
-          ;;
-        --task-status)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --task-status" >&2; exit 2; }}
-          TASK_STATUS="$1"
-          ;;
-        --task-status=*)
-          TASK_STATUS="${{1#--task-status=}}"
-          ;;
-        --task-outcome)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --task-outcome" >&2; exit 2; }}
-          TASK_OUTCOME="$1"
-          ;;
-        --task-outcome=*)
-          TASK_OUTCOME="${{1#--task-outcome=}}"
-          ;;
-        --batch-window)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --batch-window" >&2; exit 2; }}
-          BATCH_WINDOW="$1"
-          ;;
-        --batch-window=*)
-          BATCH_WINDOW="${{1#--batch-window=}}"
-          ;;
-        --ttl)
-          shift
-          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --ttl" >&2; exit 2; }}
-          TTL_SECS="$1"
-          ;;
-        --ttl=*)
-          TTL_SECS="${{1#--ttl=}}"
-          ;;
-        --no-bg-switch)
-          ALLOW_BG="false"
-          ;;
-        --no-fallback)
-          FALLBACK_PREFILL="false"
-          ;;
-        --fallback)
-          FALLBACK_PREFILL="true"
-          ;;
         --wait)
           shift
           [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --wait" >&2; exit 2; }}
@@ -520,9 +367,6 @@ case "$SUBCMD" in
           ;;
         --wait=*)
           WAIT_SECS="${{1#--wait=}}"
-          ;;
-        --no-wait)
-          WAIT_SECS="0"
           ;;
         -h|--help)
           usage
@@ -540,29 +384,13 @@ case "$SUBCMD" in
       shift
     done
 
-    case "$KIND" in
-      wake|gsb_task_done|custom_wakeup) ;;
-      *)
-        echo "gsb-hook: invalid wake kind: $KIND" >&2
-        exit 2
-        ;;
-    esac
-    if [ -n "$MSG_FILE" ]; then
-      if [ ! -f "$MSG_FILE" ] || [ -L "$MSG_FILE" ]; then
-        echo "gsb-hook: message file unavailable: $MSG_FILE" >&2
-        exit 2
-      fi
-      MSG_TEXT="$(/bin/cat "$MSG_FILE")"
-    fi
     if [ -z "$MSG_TEXT" ]; then
-      echo "gsb-hook: wake requires --message or --message-file" >&2
+      echo "gsb-hook: wake requires --message" >&2
       exit 2
     fi
 
     WAIT_SECS="$(normalize_int "$WAIT_SECS" "wait seconds" 60)"
-    TTL_SECS="$(normalize_int "$TTL_SECS" "ttl seconds" 600)"
-    [ "$TTL_SECS" -ge 10 ] || TTL_SECS=10
-    resolve_conv_id "$RAW_ARG" 0
+    resolve_conv_id "$RAW_ARG"
     check_runtime_dirs
 
     TS="$(/bin/date +%s)"
@@ -572,39 +400,16 @@ case "$SUBCMD" in
     trap '/bin/rm -f "$TMP_FILE"' EXIT
 
     MSG_ESC="$(json_escape "$MSG_TEXT")"
-    SRC_ESC="$(json_escape "$SOURCE_VAL")"
-    MENTIONS_JSON="$(build_mentions_json "$MENTIONS_CSV")"
-    DELIVERY_EXTRA=""
-    if [ -n "$BATCH_WINDOW" ]; then
-      BW_NORM="$(normalize_int "$BATCH_WINDOW" "batch window seconds" 30)"
-      DELIVERY_EXTRA=",\\"batch_window_seconds\\":$BW_NORM"
-    fi
-    META_JSON=""
-    if [ -n "$TASK_ID" ] || [ -n "$ROLE_VAL" ] || [ -n "$RESULT_PATH" ] || [ -n "$TURN_NUM" ] || [ -n "$WAKE_GROUP" ] || [ -n "$TASK_STATUS" ] || [ -n "$TASK_OUTCOME" ]; then
-      T_ESC="$(json_escape "$TASK_ID")"
-      R_ESC="$(json_escape "$ROLE_VAL")"
-      P_ESC="$(json_escape "$RESULT_PATH")"
-      WG_ESC="$(json_escape "$WAKE_GROUP")"
-      TS_ESC="$(json_escape "$TASK_STATUS")"
-      TO_ESC="$(json_escape "$TASK_OUTCOME")"
-      TURN_JSON=""
-      if [ -n "$TURN_NUM" ]; then
-        TURN_NORM="$(normalize_int "$TURN_NUM" "turn" 999)"
-        [ "$TURN_NORM" -ge 1 ] || TURN_NORM=1
-        TURN_JSON=",\\"turn\\":$TURN_NORM"
-      fi
-      META_JSON=",\\"meta\\":{{\\"task_id\\":\\"$T_ESC\\",\\"role\\":\\"$R_ESC\\",\\"result_path\\":\\"$P_ESC\\",\\"wake_group\\":\\"$WG_ESC\\",\\"task_status\\":\\"$TS_ESC\\",\\"task_outcome\\":\\"$TO_ESC\\"$TURN_JSON}}"
-    fi
-
+    SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
     umask 077
     set -C
-    printf '{{"schema_version":1,"req_id":"%s","kind":"%s","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":%s,"message":"%s","delivery":{{"ensure_mcp_mentions":%s,"allow_background_switch":%s,"fallback_prefill":%s%s}}%s}}\n' \
-      "$REQ_ID" "$KIND" "$SRC_ESC" "$CONV_ID" "$TS" "$TTL_SECS" "$MSG_ESC" "$MENTIONS_JSON" "$ALLOW_BG" "$FALLBACK_PREFILL" "$DELIVERY_EXTRA" "$META_JSON" > "$TMP_FILE"
+    printf '{{"schema_version":1,"req_id":"%s","kind":"wake","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":90,"message":"%s","delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":false}}}}\n' \
+      "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$TS" "$MSG_ESC" > "$TMP_FILE"
     set +C
     /bin/mv -f "$TMP_FILE" "$DST_FILE"
     TMP_FILE=""
 
-    echo "gsb-hook: queued $KIND for $CONV_ID req_id=$REQ_ID" || true
+    echo "gsb-hook: queued wake for $CONV_ID req_id=$REQ_ID" || true
     wait_for_receipt "$REQ_ID" "$DST_FILE" "$WAIT_SECS"
     ;;
 

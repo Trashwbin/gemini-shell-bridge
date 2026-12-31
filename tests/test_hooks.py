@@ -70,9 +70,11 @@ class TestHookBusAndCli(unittest.TestCase):
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         res = self._run_hook(script, ["--help"])
         self.assertEqual(res.returncode, 0)
-        self.assertIn("gsb-hook reattach", res.stdout)
-        self.assertIn("gsb-hook wake", res.stdout)
-        self.assertIn("gsb-hook status", res.stdout)
+        self.assertIn("gsb-hook reattach [conv_id] [--wait <secs>]", res.stdout)
+        self.assertIn("gsb-hook wake --message <text> [--conv <id>] [--wait <secs>]", res.stdout)
+        self.assertIn("gsb-hook status <req_id>", res.stdout)
+        self.assertNotIn("--no-wait", res.stdout)
+        self.assertNotIn("--mentions", res.stdout)
 
         bad = self._run_hook(script, ["nonexistent"])
         self.assertEqual(bad.returncode, 2)
@@ -83,7 +85,7 @@ class TestHookBusAndCli(unittest.TestCase):
 
         r1 = self._run_hook(
             script,
-            ["reattach", "--no-wait"],
+            ["reattach", "--wait", "0"],
             env_extra={"GEMINI_WORKSPACE_DIR": "/working_dir/c_alpha111"},
         )
         self.assertEqual(r1.returncode, 0, msg=r1.stderr)
@@ -91,7 +93,7 @@ class TestHookBusAndCli(unittest.TestCase):
 
         r2 = self._run_hook(
             script,
-            ["reattach", "sidebar.conversation.c_beta222", "--no-wait"],
+            ["reattach", "sidebar.conversation.c_beta222", "--wait", "0"],
         )
         self.assertEqual(r2.returncode, 0, msg=r2.stderr)
         self.assertIn("queued compaction_reattach for sidebar.conversation.c_beta222", r2.stdout)
@@ -108,13 +110,17 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertTrue(by_conv["sidebar.conversation.c_alpha111"]["delivery"]["fallback_prefill"])
         self.assertEqual(by_conv["sidebar.conversation.c_beta222"]["source"], "arg")
 
+        # Removed --no-wait flag must be rejected cleanly with rc=2.
+        r_removed = self._run_hook(script, ["reattach", "c_alpha111", "--no-wait"])
+        self.assertEqual(r_removed.returncode, 2)
+
     def test_reattach_rejects_missing_or_invalid_conv(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
-        r_missing = self._run_hook(script, ["reattach", "--no-wait"])
+        r_missing = self._run_hook(script, ["reattach", "--wait", "0"])
         self.assertEqual(r_missing.returncode, 1)
         self.assertIn("refusing to guess", r_missing.stderr)
 
-        r_bad = self._run_hook(script, ["reattach", "not_a_conv", "--no-wait"])
+        r_bad = self._run_hook(script, ["reattach", "not_a_conv", "--wait", "0"])
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn("must start with c_", r_bad.stderr)
 
@@ -163,15 +169,21 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(res_timeout.returncode, 1)
         self.assertIn("timeout_unconsumed", res_timeout.stderr)
 
-    def test_wake_json_escaping_mentions_and_meta(self) -> None:
+    def test_wake_slim_cli_env_auto_bind_and_json_escaping(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
-        # wake must NOT guess conv_id from GEMINI_WORKSPACE_DIR
-        r_no_conv = self._run_hook(
-            script,
-            ["wake", "--message", "hello", "--no-wait"],
-            env_extra={"GEMINI_WORKSPACE_DIR": "/working_dir/c_shouldnotguess"},
-        )
+
+        # Missing both --conv and GEMINI_WORKSPACE_DIR must fail without guessing.
+        r_no_conv = self._run_hook(script, ["wake", "--message", "hello", "--wait", "0"])
         self.assertEqual(r_no_conv.returncode, 1)
+        self.assertIn("refusing to guess", r_no_conv.stderr)
+
+        # In Gemini sandbox, wake automatically extracts conv_id from GEMINI_WORKSPACE_DIR.
+        r_env = self._run_hook(
+            script,
+            ["wake", "--message", "build finished", "--wait", "0"],
+            env_extra={"GEMINI_WORKSPACE_DIR": "/working_dir/c_sandbox42"},
+        )
+        self.assertEqual(r_env.returncode, 0, msg=r_env.stderr)
 
         tricky_msg = 'Line 1 with "quotes" and \\backslash\\ and\ttab\n\nLine 3 after blank line'
         r_wake = self._run_hook(
@@ -179,73 +191,41 @@ class TestHookBusAndCli(unittest.TestCase):
             [
                 "wake",
                 "--conv", "c_parent99",
-                "--kind", "gsb_task_done",
-                "--source", "gsb-agent",
                 "--message", tricky_msg,
-                "--mentions", "Gemini Shell Bridge, Keenable Web Search",
-                "--task-id", "task_001",
-                "--role", "reviewer",
-                "--result-path", "/tmp/out/result.md",
-                "--turn", "2",
-                "--wake-group", "pr-batch",
-                "--task-status", "completed",
-                "--task-outcome", "ok",
-                "--batch-window", "0",
-                "--ttl", "180",
-                "--no-bg-switch",
-                "--no-wait",
+                "--wait", "0",
             ],
         )
         self.assertEqual(r_wake.returncode, 0, msg=r_wake.stderr)
-        pending_files = list((self.tmp_root / "hooks" / "pending").glob("*.json"))
-        self.assertEqual(len(pending_files), 1)
-        env_obj = json.loads(pending_files[0].read_text(encoding="utf-8"))
-        self.assertEqual(env_obj["schema_version"], 1)
-        self.assertEqual(env_obj["kind"], "gsb_task_done")
-        self.assertEqual(env_obj["source"], "gsb-agent")
-        self.assertEqual(env_obj["conv_id"], "sidebar.conversation.c_parent99")
-        self.assertEqual(env_obj["ttl_seconds"], 180)
-        self.assertEqual(env_obj["message"], tricky_msg)
-        self.assertEqual(env_obj["delivery"]["ensure_mcp_mentions"], ["Gemini Shell Bridge", "Keenable Web Search"])
-        self.assertFalse(env_obj["delivery"]["allow_background_switch"])
-        self.assertFalse(env_obj["delivery"]["fallback_prefill"])
-        self.assertEqual(env_obj["delivery"]["batch_window_seconds"], 0)
-        self.assertEqual(env_obj["meta"]["task_id"], "task_001")
-        self.assertEqual(env_obj["meta"]["role"], "reviewer")
-        self.assertEqual(env_obj["meta"]["result_path"], "/tmp/out/result.md")
-        self.assertEqual(env_obj["meta"]["turn"], 2)
-        self.assertEqual(env_obj["meta"]["wake_group"], "pr-batch")
-        self.assertEqual(env_obj["meta"]["task_status"], "completed")
-        self.assertEqual(env_obj["meta"]["task_outcome"], "ok")
 
-        # --batch-window > 30 clamps to 30; non-numeric --batch-window and --turn fail fast with rc=2
-        r_clamp_bw = self._run_hook(
-            script,
-            ["wake", "--conv", "c_clamp99", "--message", "hi", "--batch-window", "31", "--no-wait"],
-        )
-        self.assertEqual(r_clamp_bw.returncode, 0, msg=r_clamp_bw.stderr)
-        clamp_files = [
-            p for p in (self.tmp_root / "hooks" / "pending").glob("*.json")
-            if "c_clamp99" in p.name
-        ]
-        self.assertEqual(len(clamp_files), 1)
-        clamp_obj = json.loads(clamp_files[0].read_text(encoding="utf-8"))
-        self.assertEqual(clamp_obj["delivery"]["batch_window_seconds"], 30)
+        pending_files = sorted((self.tmp_root / "hooks" / "pending").glob("*.json"))
+        self.assertEqual(len(pending_files), 2)
+        by_conv = {
+            json.loads(p.read_text(encoding="utf-8"))["conv_id"]: json.loads(p.read_text(encoding="utf-8"))
+            for p in pending_files
+        }
+        env_obj = by_conv["sidebar.conversation.c_sandbox42"]
+        self.assertEqual(env_obj["kind"], "wake")
+        self.assertEqual(env_obj["source"], "env:GEMINI_WORKSPACE_DIR")
+        self.assertEqual(env_obj["message"], "build finished")
 
-        r_bad_bw = self._run_hook(
-            script,
-            ["wake", "--conv", "c_parent99", "--message", "hi", "--batch-window", "nope", "--no-wait"],
-        )
-        self.assertEqual(r_bad_bw.returncode, 2)
-        r_bad_turn = self._run_hook(
-            script,
-            ["wake", "--conv", "c_parent99", "--message", "hi", "--turn", "abc", "--no-wait"],
-        )
-        self.assertEqual(r_bad_turn.returncode, 2)
+        arg_obj = by_conv["sidebar.conversation.c_parent99"]
+        self.assertEqual(arg_obj["schema_version"], 1)
+        self.assertEqual(arg_obj["kind"], "wake")
+        self.assertEqual(arg_obj["source"], "arg")
+        self.assertEqual(arg_obj["ttl_seconds"], 90)
+        self.assertEqual(arg_obj["message"], tricky_msg)
+        self.assertEqual(arg_obj["delivery"]["ensure_mcp_mentions"], [])
+        self.assertTrue(arg_obj["delivery"]["allow_background_switch"])
+        self.assertFalse(arg_obj["delivery"]["fallback_prefill"])
+
+        # Removed verbose flags must fail fast with rc=2.
+        for bad_flag in (["--no-wait"], ["--mentions", "Gemini Shell Bridge"], ["--task-id", "t1"]):
+            r_bad = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "hi", *bad_flag])
+            self.assertEqual(r_bad.returncode, 2, msg=f"expected rc=2 for {bad_flag}")
 
     def test_status_subcommand(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
-        r_enq = self._run_hook(script, ["reattach", "c_status01", "--no-wait"])
+        r_enq = self._run_hook(script, ["reattach", "c_status01", "--wait", "0"])
         self.assertEqual(r_enq.returncode, 0)
         pending_files = list((self.tmp_root / "hooks" / "pending").glob("*.json"))
         req_id = json.loads(pending_files[0].read_text(encoding="utf-8"))["req_id"]
@@ -274,38 +254,32 @@ class TestHookBusAndCli(unittest.TestCase):
         repo = Path(__file__).resolve().parent.parent
         sources = repo / "app" / "Sources"
 
-        # Legacy CompactionReattachManager must be deleted (zero compat).
+        # Legacy CompactionReattachManager and withdrawn AgentWakeupHook must not exist.
         self.assertFalse((sources / "CompactionReattachManager.swift").exists())
+        self.assertFalse((sources / "AgentWakeupHook.swift").exists())
 
         dispatcher_src = (sources / "SafeTurnDispatcher.swift").read_text(encoding="utf-8")
         bus_src = (sources / "HookEventBus.swift").read_text(encoding="utf-8")
         hook_src = (sources / "CompactionReattachHook.swift").read_text(encoding="utf-8")
-        wakeup_src = (sources / "AgentWakeupHook.swift").read_text(encoding="utf-8")
         approver_src = (sources / "ApproverEngine.swift").read_text(encoding="utf-8")
         skill_src = (repo / "skills" / "gemini-shell-bridge" / "SKILL.md").read_text(encoding="utf-8")
-        agent_skill_src = (repo / "skills" / "gsb-agent" / "SKILL.md").read_text(encoding="utf-8")
 
         # SafeTurnDispatcher invariants
         self.assertIn("UiAutomationLock.shared.acquire", dispatcher_src)
         self.assertIn("notifyQueuedTerminalFailure", dispatcher_src)
         self.assertIn("applyFallbackPrefillIfNeeded", dispatcher_src)
 
-        # HookEventBus invariants: per-conv isolation + batching/dedup + capacity eviction + zero global timestamp file
+        # HookEventBus invariants: per-conv isolation + smart auto-attach on wake + zero global timestamp file
         self.assertIn("recordConversationTurnCompleted", bus_src)
         self.assertIn("recordConversationTurnStarted", bus_src)
-        self.assertIn("PendingAgentWakeBatch", bus_src)
-        self.assertIn("seenAgentWakeKeys", bus_src)
-        self.assertIn("batch_window_seconds", bus_src)
+        self.assertIn("includeAllEnabledPreregistered: true", bus_src)
         self.assertIn("evicted_queue_capacity", bus_src)
         self.assertIn("superseded_by_newer", bus_src)
         self.assertNotIn("/last_mcp_call.json", bus_src)
         self.assertNotIn("/reattach.json", bus_src)
 
-        # Hook plugins
+        # CompactionReattachHook plugin
         self.assertIn('static let kind = "compaction_reattach"', hook_src)
-        self.assertIn('static let kind = "gsb_task_done"', wakeup_src)
-        self.assertIn("buildCombinedMessage", wakeup_src)
-        self.assertIn("buildDelivery", wakeup_src)
 
         # ApproverEngine wiring
         self.assertIn("HookEventBus.shared.pollAndHandleIfNeeded", approver_src)
@@ -323,9 +297,6 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn("/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach", skill_src)
         self.assertNotIn("gsb-reattach", skill_src)
         self.assertNotIn("$(", skill_src)
-        self.assertIn("parent_conv_id", agent_skill_src)
-        self.assertIn("wake_group", agent_skill_src)
-        self.assertNotIn("$(", agent_skill_src)
 
 
 if __name__ == "__main__":

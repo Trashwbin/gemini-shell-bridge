@@ -32,9 +32,7 @@ AGENT_MCP_INSTRUCTIONS = (
     "verification commands) and pass context via file paths. Use `send` to iterate in the same conversation, "
     "or a fresh `spawn` for unbiased review/verification. "
     "`spawn` and `send` are purely asynchronous (~3s return with `status='running'`, `task_id`, `conv_id`, "
-    "`result_path`); never spin-poll—continue other work and check `status(task_id)` every ~60s, or pass "
-    "`parent_conv_id` (plus optional shared `wake_group` for parallel batches) when running inside Gemini Mac App "
-    "so completed subagents automatically wake your conversation with zero polling. "
+    "`result_path`); never spin-poll—continue other work and check `status(task_id)` every ~60s. "
     "Use `cleanup='after_done'` for one-shot tasks or default `ttl:30m` for iterative work, and call "
     "`close(task_id)` or `cleanup(all_done=true)` once reviewed. Subagents verify their own slice; "
     "the orchestrator owns cross-slice integration and final verification."
@@ -98,18 +96,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "maximum": 1800,
                         "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 0 disables).",
                     },
-                    "parent_conv_id": {
-                        "type": "string",
-                        "description": "Optional parent Gemini conversation ID (`c_<id>` or `sidebar.conversation.c_<id>`) to automatically wake when this subagent finishes.",
-                    },
-                    "wake_parent": {
-                        "type": "boolean",
-                        "description": "Whether to wake `parent_conv_id` on completion/failure/timeout (defaults to true when `parent_conv_id` is provided).",
-                    },
-                    "wake_group": {
-                        "type": "string",
-                        "description": "Optional barrier group name (`[A-Za-z0-9_.-]{1,64}`) shared across parallel subagents so the parent is woken once when the whole batch finishes.",
-                    },
                 },
                 "required": ["dir", "prompt"],
             },
@@ -146,18 +132,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "minimum": 0,
                         "maximum": 1800,
                         "description": "Optional first-activity timeout override in seconds for this turn (0 disables).",
-                    },
-                    "parent_conv_id": {
-                        "type": "string",
-                        "description": "Optional parent conversation ID override (`c_<id>` or `sidebar.conversation.c_<id>`); omit to inherit from the task.",
-                    },
-                    "wake_parent": {
-                        "type": "boolean",
-                        "description": "Optional override for parent auto-wakeup on this turn; omit to inherit from the task.",
-                    },
-                    "wake_group": {
-                        "type": "string",
-                        "description": "Optional wake-group barrier override for this turn; omit to inherit from the task.",
                     },
                 },
                 "required": ["task_id", "message"],
@@ -465,9 +439,6 @@ class AgentMcpServer:
                 cleanup=args.get("cleanup"),
                 timeout_min=args.get("timeout_min"),
                 first_activity_timeout_sec=args.get("first_activity_timeout_sec"),
-                parent_conv_id=args.get("parent_conv_id"),
-                wake_parent=args.get("wake_parent"),
-                wake_group=args.get("wake_group"),
             )
             if res.get("ok") and res.get("task_id"):
                 self._watch_task(str(res["task_id"]), 1)
@@ -479,9 +450,6 @@ class AgentMcpServer:
                 message=str(args.get("message") or ""),
                 timeout_min=args.get("timeout_min"),
                 first_activity_timeout_sec=args.get("first_activity_timeout_sec"),
-                parent_conv_id=args.get("parent_conv_id"),
-                wake_parent=args.get("wake_parent"),
-                wake_group=args.get("wake_group"),
             )
             if res.get("ok") and res.get("task_id"):
                 self._watch_task(str(res["task_id"]), int(res.get("turn") or 2))
