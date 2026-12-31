@@ -569,3 +569,63 @@ def find_safe_utf8_end(buf: bytes, max_bytes: int) -> int:
             if esc_pos > 0:
                 end = esc_pos
     return max(1, end) if max_bytes > 0 and len(buf) > 0 else end
+
+
+def find_safe_stream_end(buf: bytes) -> int:
+    """Return the largest prefix length of a live PTY byte slice that does not end
+    mid-UTF-8 character or mid-ANSI/VT escape sequence (CSI, OSC, DCS/APC/PM/SOS, charset).
+    """
+    end = len(buf)
+    if end == 0:
+        return 0
+
+    # 1. Back up over a trailing incomplete UTF-8 sequence (at most 3 trailing bytes).
+    scan = end
+    cont_count = 0
+    while scan > 0 and cont_count < 3 and (buf[scan - 1] & 0xC0) == 0x80:
+        scan -= 1
+        cont_count += 1
+    if scan > 0:
+        lead = buf[scan - 1]
+        expected = 0
+        if 0xC2 <= lead <= 0xDF:
+            expected = 2
+        elif 0xE0 <= lead <= 0xEF:
+            expected = 3
+        elif 0xF0 <= lead <= 0xF4:
+            expected = 4
+        if expected and (scan - 1 + expected) > end:
+            end = scan - 1
+
+    # 2. Back up over a trailing incomplete ANSI/VT escape sequence (at most 2 passes
+    # so an OSC/DCS ending in the first byte of ST `\x1b\\` backs up to the OSC/DCS start).
+    for _ in range(2):
+        if end == 0:
+            break
+        esc_pos = buf.rfind(b"\x1b", max(0, end - 256), end)
+        if esc_pos == -1:
+            break
+        tail = buf[esc_pos:end]
+        if len(tail) == 1:
+            end = esc_pos
+            continue
+        second = tail[1]
+        if second == ord("["):  # CSI: ESC [ ... final_byte(0x40..0x7E)
+            if len(tail) < 64 and not any(0x40 <= b <= 0x7E for b in tail[2:]):
+                end = esc_pos
+                continue
+        elif second == ord("]"):  # OSC: ESC ] ... (BEL or ESC \)
+            if len(tail) < 256 and b"\x07" not in tail[2:] and b"\x1b\\" not in tail[2:]:
+                end = esc_pos
+                continue
+        elif second in (ord("("), ord(")"), ord("*"), ord("+")):  # 3-byte charset designation
+            if len(tail) == 2:
+                end = esc_pos
+                continue
+        elif second in (ord("P"), ord("_"), ord("^"), ord("X")):  # DCS/APC/PM/SOS: ... ESC \
+            if len(tail) < 256 and b"\x1b\\" not in tail[2:]:
+                end = esc_pos
+                continue
+        break
+
+    return end

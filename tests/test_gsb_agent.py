@@ -1804,6 +1804,63 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         finally:
             server.stop_watcher()
 
+    def test_send_followup_preserves_new_started_marker_and_restores_on_failure(self) -> None:
+        now = time.time()
+        tid = "t_fu_race_started"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        rpath.write_text("status: ok\nTurn 1\nDONE\n", encoding="utf-8")
+        started_path = tdir / "started"
+        failed_path = tdir / "failed_turn"
+        started_path.write_text("old-turn", encoding="utf-8")
+        failed_path.write_text("old-fail", encoding="utf-8")
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_furace",
+                    "status": "completed",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 150,
+                    "turn": 1,
+                    "created_at": now - 30,
+                    "last_active_at": now - 20,
+                    "finished_at": now - 10,
+                    "delete_after": now + 1800,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": None,
+                },
+            )
+        )
+
+        # Case 1: agent-send fails -> previous started & failed_turn markers are restored.
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={"ok": False, "status": "error", "message": "send failed"},
+        ):
+            fail_res = agent_runner.send_followup(task_id=tid, message="Try again", start_monitor=False)
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(started_path.read_text(encoding="utf-8"), "old-turn")
+        self.assertEqual(failed_path.read_text(encoding="utf-8"), "old-fail")
+
+        # Case 2: subagent touches `started` while agent-send is still returning -> must be preserved!
+        def fake_fast_send(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            self.assertEqual(subcmd, "agent-send")
+            self.assertFalse(started_path.exists())
+            started_path.write_text("new-turn", encoding="utf-8")
+            return {"ok": True, "status": "sent", "message": "sent"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_fast_send):
+            ok_res = agent_runner.send_followup(task_id=tid, message="Run long tool", start_monitor=False)
+        self.assertTrue(ok_res["ok"])
+        self.assertTrue(started_path.is_file())
+        self.assertEqual(started_path.read_text(encoding="utf-8"), "new-turn")
+        self.assertFalse(failed_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

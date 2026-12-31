@@ -76,7 +76,7 @@ CompactionReattachManager
 `gsb-reattach` 随运行时部署至 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach`，权限为 `0700`，具备自愈能力（若文件被删、被替换为符号链接或权限放宽，运行时会自动重建并恢复 `0700`）。
 
 1. **会话 ID 提取与严格校验**
-   - 提取优先级：CLI 显式参数 > `GEMINI_WORKSPACE_DIR` 路径中的 `c_<id>` > 当前工作目录 `CWD`。
+   - 提取优先级：CLI 显式参数 > `GEMINI_WORKSPACE_DIR` 路径中的 `c_<id>`（两者均缺失时直接拒绝猜测并退出码 `1`，不回退 `CWD`）。
    - 使用 POSIX `case` 模式 `c_|c_*[!A-Za-z0-9_-]*` 进行字符集白名单校验，封堵换行符注入与路径穿越绕过。
 2. **目录与文件安全加固**
    - 执行前强校验私有根目录 `[ ! -d "$ROOT" ] || [ -L "$ROOT" ] || [ ! -O "$ROOT" ]`，拒绝符号链接与非当前 UID 属主目录。

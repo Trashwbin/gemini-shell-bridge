@@ -30,7 +30,7 @@ from src import audit_log, config
 from src.terminal_vt import (
     TerminalEmulator,
     collapse_repeated_lines,
-    find_safe_utf8_end,
+    find_safe_stream_end,
     render_clean_text,
     truncate_head_tail,
 )
@@ -644,14 +644,20 @@ class TerminalSession:
             else:
                 rel_start = effective_start - self.ring_start_offset
                 raw_avail = bytes(self._ring[rel_start:])
-                cleaned = collapse_repeated_lines(render_clean_text(raw_avail))
+                if self.status == "running":
+                    safe_len = find_safe_stream_end(raw_avail)
+                    raw_slice = raw_avail[:safe_len]
+                    delivered_end = effective_start + safe_len
+                else:
+                    raw_slice = raw_avail
+                    delivered_end = self.total_bytes
+                cleaned = collapse_repeated_lines(render_clean_text(raw_slice))
                 output_text, was_truncated = truncate_head_tail(
                     cleaned,
                     max_output_chars,
                     head_ratio=0.20,
                     log_file=str(self.log_path),
                 )
-                delivered_end = self.total_bytes
 
             res["output"] = output_text
             res["nextCursor"] = delivered_end

@@ -186,6 +186,47 @@ class WaitForExitAndMcpTests(unittest.TestCase):
         self.assertIn("waitForExit=true", content)
         self.assertLess(len(content.splitlines()), 150)
 
+    def test_streaming_poll_preserves_split_utf8_and_escape_bytes(self) -> None:
+        sess = self._make_stub_session()
+        full_text = "你好世界\x1b[31mRED\x1b[0m\x1b]0;title\x1b\\done\n".encode("utf-8")
+        # Split mid-UTF-8 ("好" is 3 bytes: e5 a5 bd -> cut after 1st byte) and mid-CSI ("\x1b[3")
+        utf8_cut = "你".encode("utf-8") + "好".encode("utf-8")[:1]
+        with sess.cond:
+            sess._ring.extend(utf8_cut)
+            sess.total_bytes = len(utf8_cut)
+        r1 = sess.wait_and_read(yield_ms=0, cursor=0, max_output_chars=20000, coalesce_on_output=False)
+        self.assertEqual(r1["output"], "你")
+        self.assertEqual(r1["nextCursor"], len("你".encode("utf-8")))
+
+        # Append rest of "好世界" + incomplete CSI "\x1b[31"
+        mid_csi = "好".encode("utf-8")[1:] + "世界\x1b[31".encode("utf-8")
+        with sess.cond:
+            sess._ring.extend(mid_csi)
+            sess.total_bytes += len(mid_csi)
+        r2 = sess.wait_and_read(yield_ms=0, cursor=r1["nextCursor"], max_output_chars=20000, coalesce_on_output=False)
+        self.assertEqual(r2["output"], "好世界")
+        self.assertNotIn("\ufffd", r2["output"])
+
+        # Append rest of CSI + incomplete OSC ending in ESC of ST ("\x1b]0;title\x1b")
+        mid_osc = "mRED\x1b[0m\x1b]0;title\x1b".encode("utf-8")
+        with sess.cond:
+            sess._ring.extend(mid_osc)
+            sess.total_bytes += len(mid_osc)
+        r3 = sess.wait_and_read(yield_ms=0, cursor=r2["nextCursor"], max_output_chars=20000, coalesce_on_output=False)
+        self.assertEqual(r3["output"], "RED")
+
+        # Complete OSC + exit
+        tail = "\\done\n".encode("utf-8")
+        with sess.cond:
+            sess._ring.extend(tail)
+            sess.total_bytes += len(tail)
+            sess.status = "exited"
+            sess.exit_code = 0
+            sess.finished_at = time.monotonic()
+        r4 = sess.wait_and_read(yield_ms=0, cursor=r3["nextCursor"], max_output_chars=20000, coalesce_on_output=False)
+        self.assertEqual(r4["output"], "done\n")
+        self.assertEqual(r4["nextCursor"], len(full_text))
+
 
 if __name__ == "__main__":
     unittest.main()

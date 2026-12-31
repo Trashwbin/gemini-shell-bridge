@@ -943,7 +943,9 @@ def send_followup(
     followup_file.write_text(composed, encoding="utf-8")
     os.chmod(followup_file, 0o600)
 
-    # Archive previous turn's result.md before sending, and restore it cleanly if agent-send fails.
+    # Archive previous turn's result.md and clear per-turn markers BEFORE sending so a
+    # fast follow-up tool call cannot have its newly written `started` marker deleted
+    # after `agent-send` returns. Restore cleanly if `agent-send` fails.
     archived_prev = False
     if result_path.is_file():
         try:
@@ -952,6 +954,25 @@ def send_followup(
             archived_prev = True
         except OSError:
             archived_prev = False
+
+    started_backup = tdir / f".started.turn-{prev_turn}.bak"
+    failed_backup = tdir / f".failed_turn.turn-{prev_turn}.bak"
+    had_started = False
+    had_failed = False
+    if started_path.is_file():
+        try:
+            shutil.copy2(started_path, started_backup)
+            started_path.unlink(missing_ok=True)
+            had_started = True
+        except OSError:
+            had_started = False
+    if failed_turn_path.is_file():
+        try:
+            shutil.copy2(failed_turn_path, failed_backup)
+            failed_turn_path.unlink(missing_ok=True)
+            had_failed = True
+        except OSError:
+            had_failed = False
 
     ax_res = invoke_app_subcommand(
         "agent-send",
@@ -964,6 +985,18 @@ def send_followup(
                 shutil.copy2(archive_path, result_path)
             except OSError:
                 pass
+        if had_started and started_backup.is_file() and not started_path.exists():
+            try:
+                shutil.copy2(started_backup, started_path)
+            except OSError:
+                pass
+        if had_failed and failed_backup.is_file() and not failed_turn_path.exists():
+            try:
+                shutil.copy2(failed_backup, failed_turn_path)
+            except OSError:
+                pass
+        started_backup.unlink(missing_ok=True)
+        failed_backup.unlink(missing_ok=True)
         return {
             "ok": False,
             "status": str(ax_res.get("status") or "error"),
@@ -972,10 +1005,10 @@ def send_followup(
             "error": str(ax_res.get("message") or "agent-send failed"),
         }
 
-    # Stop any previous monitor and clear per-turn markers only after the follow-up was actually sent.
+    # Stop any previous monitor and discard temporary marker backups after send succeeds.
     _stop_monitor_pid(task.get("runner_pid"))
-    started_path.unlink(missing_ok=True)
-    failed_turn_path.unlink(missing_ok=True)
+    started_backup.unlink(missing_ok=True)
+    failed_backup.unlink(missing_ok=True)
 
     now = time.time()
     def _reset_running(tasks: dict[str, Any]) -> None:
