@@ -155,14 +155,63 @@ class CompactionReattachTests(unittest.TestCase):
         link_dir = self.tmp_root / "link"
         link_dir.symlink_to(real_dir)
 
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "GSB_MEDIA_TMP_ROOT": str(link_dir),
-            "GSB_REATTACH_WAIT_SECS": "0",
-        }
-        proc = subprocess.run([str(script), "c_1234abcd"], env=env, capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertFalse((real_dir / "reattach.json").exists())
+        for candidate in (str(link_dir), f"{link_dir}/"):
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "GSB_MEDIA_TMP_ROOT": candidate,
+                "GSB_REATTACH_WAIT_SECS": "0",
+            }
+            proc = subprocess.run([str(script), "c_1234abcd"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0, msg=f"expected symlink rejection for {candidate!r}")
+            self.assertFalse((real_dir / "reattach.json").exists())
+
+    def test_script_clamps_huge_wait_and_exits_early_when_consumed(self) -> None:
+        import threading
+        import time
+
+        script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
+        req_path = self.tmp_root / "reattach.json"
+        stop = threading.Event()
+
+        def consume() -> None:
+            deadline = time.monotonic() + 3.0
+            while not stop.is_set() and time.monotonic() < deadline:
+                if req_path.exists():
+                    time.sleep(0.05)
+                    try:
+                        req_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    return
+                time.sleep(0.02)
+
+        t = threading.Thread(target=consume, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [str(script), "c_hugewait99", "--wait", "99999999999999999999999999999"],
+                env={"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertLess(elapsed, 2.5)
+        self.assertFalse(req_path.exists())
+
+    def test_ensure_reattach_script_embeds_custom_media_tmp_root(self) -> None:
+        custom_root = self.tmp_root / "custom-gsb-root"
+        with mock.patch.object(config, "MEDIA_TMP_ROOT", custom_root):
+            script = bridge_helper.ensure_reattach_script()
+        self.assertEqual(script, custom_root / "gsb-reattach")
+        content = script.read_text(encoding="utf-8")
+        self.assertIn(str(custom_root), content)
 
     def test_record_mcp_activity_on_exec_updates_timestamp_file(self) -> None:
         mgr = TerminalManager(stage_files_fn=lambda paths, cwd=None: ([], [], []), log_fn=lambda _m: None)
@@ -200,6 +249,7 @@ class CompactionReattachTests(unittest.TestCase):
 
         self.assertIn("excludingReasonKeys: Set<String> = []", overlay_src)
         self.assertIn("func preferredWidth(maxWidth: CGFloat) -> CGFloat", overlay_src)
+        self.assertIn("sizeThatFits(", overlay_src)
         self.assertIn('reason == "user_viewed"', approver_src)
         self.assertIn('"attention.reason.reattach_draft"', approver_src)
         self.assertIn("applyFallbackPrefillIfNeeded(", approver_src)
@@ -207,8 +257,13 @@ class CompactionReattachTests(unittest.TestCase):
         self.assertIn("resolveDisplayTitle(for: convId, in: window)", reattach_src)
         self.assertIn("SessionStore.shared.title(for: convId)", reattach_src)
         self.assertIn("func applyFallbackPrefillIfNeeded(", reattach_src)
+        self.assertIn('"AXMarkedTextRange"', reattach_src)
+        self.assertIn("textAlreadyMentions(", reattach_src)
+        self.assertIn("reattachAttentionAtByConv", reattach_src)
+        self.assertIn("fallbackLock", reattach_src)
         self.assertIn("reason=active_draft_appended", reattach_src)
         self.assertIn('"已固定，"', session_src)
+        self.assertIn('L10n.t("sessions.untitled")', session_src)
 
 
 if __name__ == "__main__":

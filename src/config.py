@@ -67,7 +67,7 @@ def resolve_bridge_entrypoint() -> Path:
     if BRIDGE_ENTRYPOINT != _DEFAULT_BRIDGE_ENTRYPOINT:
         return BRIDGE_ENTRYPOINT
     if not IS_BUNDLED_APP and APP_BRIDGE_ENTRYPOINT.is_file() and os.access(APP_BRIDGE_ENTRYPOINT, os.X_OK):
-        return APP_BRIDGE_ENTRYPOINT
+        return APP_BRIDGE_ENTRYPOINT.resolve()
     return BRIDGE_ENTRYPOINT
 PREBUILT_BIN = REPO_DIR / "app" / "prebuilt" / "GeminiShellBridge"
 PTY_LAUNCHER_NAME = "gsb-pty-launcher"

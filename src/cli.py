@@ -644,6 +644,7 @@ def inspect_connector_health(
         and tools == expected_tools
         and reg.get("ops_sha256") == expected_ops_sha
         and reg.get("args_valid", True) is True
+        and reg.get("readonly_consistent", True) is True
     )
     return {
         "gemini_store_exists": store_exists,
@@ -696,6 +697,7 @@ def cmd_install(
     full_disk_access: bool = False,
     skip_fda: bool = False,
     keep_approver: bool = False,
+    sync_mcp: bool = True,
 ) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
@@ -710,9 +712,10 @@ def cmd_install(
     except Exception:
         pass
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
-    if not config.IS_BUNDLED_APP or not os.access(config.BRIDGE_ENTRYPOINT, os.X_OK):
+    bridge_entry = config.resolve_bridge_entrypoint()
+    if not config.IS_BUNDLED_APP or not os.access(bridge_entry, os.X_OK):
         try:
-            os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
+            os.chmod(bridge_entry, 0o755)
         except OSError:
             pass
 
@@ -783,11 +786,12 @@ def cmd_install(
     print(f"assistant: installed ({config.APPROVER_LABEL})")
     mcp_error: Exception | None = None
     mcp_sync: dict | None = None
-    try:
-        mcp_sync = ensure_local_mcp_registered()
-    except Exception as exc:
-        mcp_error = exc
-        print(f"error: failed to register local MCP in Gemini store: {exc}", file=sys.stderr)
+    if sync_mcp:
+        try:
+            mcp_sync = ensure_local_mcp_registered()
+        except Exception as exc:
+            mcp_error = exc
+            print(f"error: failed to register local MCP in Gemini store: {exc}", file=sys.stderr)
     if mcp_sync is not None:
         if mcp_sync["status"] == "store_missing":
             print(f"mcp      : skipped (Gemini Mac App store not found at {config.GEMINI_STORE}; open Gemini once to initialize)")
@@ -896,7 +900,7 @@ def set_assistant_pref(key: str, value: bool) -> None:
     run(["defaults", "write", config.APP_BUNDLE_ID, key, "-bool", "true" if value else "false"])
 
 
-def ensure_installed_for_launch() -> bool:
+def ensure_installed_for_launch(*, sync_mcp: bool = True) -> bool:
     """Auto-install or update GeminiShellBridge.app & LaunchAgents whenever missing or outdated."""
     reasons: list[str] = []
     if not config.HELPER_PLIST.exists():
@@ -911,7 +915,7 @@ def ensure_installed_for_launch() -> bool:
     if not reasons:
         return True
     print(f"  setup    : auto-installing/updating ({', '.join(reasons)})...")
-    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True) == 0
+    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True, sync_mcp=sync_mcp) == 0
 
 
 def try_start_menubar_assistant() -> tuple[bool, bool]:
@@ -940,7 +944,7 @@ def try_start_menubar_assistant() -> tuple[bool, bool]:
 
 def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
     print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
-    if not ensure_installed_for_launch():
+    if not ensure_installed_for_launch(sync_mcp=False):
         return 1
     if not config.GEMINI_STORE.exists():
         print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
@@ -2021,13 +2025,15 @@ def cmd_doctor() -> int:
             )
     check("gemini store", config.GEMINI_STORE.exists(), str(config.GEMINI_STORE))
     reg = registrar.inspect_registration()
+    health = inspect_connector_health(reg=reg)
     check(
         "connector",
-        bool(reg and reg["full_access"] and reg["command"] == str(bridge_entry)),
+        bool(health["connector_ready"]),
         (
             f"{reg['name']} full_access={reg['full_access']} "
             f"tools={','.join(reg.get('tools') or [])} "
             f"mode={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
+            f"{'' if reg.get('readonly_consistent', True) else ' (readonly_drift)'}"
             if reg
             else "not registered"
         ),

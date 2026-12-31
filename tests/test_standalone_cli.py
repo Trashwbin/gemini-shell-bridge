@@ -612,11 +612,22 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                  mock.patch.object(config, "APP_BRIDGE_ENTRYPOINT", app_entry):
                 # Before .app exists, falls back to repo bin/
                 self.assertEqual(config.resolve_bridge_entrypoint(), repo_entry)
-                # Once .app bundled entrypoint exists and is executable, prefers it so repo CLI matches .app self-check
+                # Once .app bundled entrypoint exists and is executable, prefers its canonical resolved path
                 app_entry.parent.mkdir(parents=True, exist_ok=True)
                 app_entry.write_text("#!/bin/sh\n", encoding="utf-8")
                 os.chmod(app_entry, 0o755)
-                self.assertEqual(config.resolve_bridge_entrypoint(), app_entry)
+                self.assertEqual(config.resolve_bridge_entrypoint(), app_entry.resolve())
+
+            # Symlinked .app bundle should also resolve to the canonical path
+            symlink_app = root / "Apps" / "GeminiShellBridge.app"
+            symlink_app.parent.mkdir(parents=True, exist_ok=True)
+            symlink_app.symlink_to(root / "app" / "GeminiShellBridge.app")
+            symlink_entry = symlink_app / "Contents" / "Resources" / "runtime" / "bin" / "gemini-shell-bridge-mcp"
+            with mock.patch.object(config, "IS_BUNDLED_APP", False), \
+                 mock.patch.object(config, "_DEFAULT_BRIDGE_ENTRYPOINT", repo_entry), \
+                 mock.patch.object(config, "BRIDGE_ENTRYPOINT", repo_entry), \
+                 mock.patch.object(config, "APP_BRIDGE_ENTRYPOINT", symlink_entry):
+                self.assertEqual(config.resolve_bridge_entrypoint(), app_entry.resolve())
 
     def test_cmd_start_skips_gemini_restart_when_mcp_up_to_date(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -630,7 +641,7 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 stack.enter_context(mock.patch.object(config, "BACKUP_DIR", backups))
                 stack.enter_context(mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry))
                 stack.enter_context(mock.patch.object(config, "LEGACY_APPROVER_PLIST", root / "legacy.plist"))
-                stack.enter_context(mock.patch.object(cli, "ensure_installed_for_launch", return_value=True))
+                m_ensure = stack.enter_context(mock.patch.object(cli, "ensure_installed_for_launch", return_value=True))
                 stack.enter_context(mock.patch.object(cli, "set_assistant_pref"))
                 stack.enter_context(mock.patch.object(cli, "require_approver_accessibility", return_value=True))
                 stack.enter_context(mock.patch.object(cli, "try_start_menubar_assistant", return_value=(True, True)))
@@ -650,6 +661,7 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 with redirect_stdout(out1):
                     rc1 = cli.cmd_start(dangerous=True)
                 self.assertEqual(rc1, 0)
+                m_ensure.assert_called_with(sync_mcp=False)
                 m_quit.assert_not_called()
                 m_run.assert_not_called()
                 self.assertIn("up to date", out1.getvalue())
@@ -675,6 +687,56 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 m_run.assert_called_once_with(["open", "-a", "Gemini"])
                 reg_after = cli.registrar.inspect_registration(store_path=store)
                 self.assertFalse(reg_after["readonly_auto_allow"])
+
+    def test_inspect_connector_health_and_doctor_detect_readonly_half_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "bin" / "gemini-shell-bridge-mcp"
+            self._create_empty_gemini_store(store)
+
+            with mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "BACKUP_DIR", backups), \
+                 mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry):
+                cli.registrar.register(force=True, readonly_auto_allow=False, store_path=store, backup_dir=backups)
+                reg_ok = cli.registrar.inspect_registration(store_path=store)
+                self.assertTrue(reg_ok["readonly_consistent"])
+                self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+                # Corrupt only ZENVIRONMENTVARIABLES to set GSB_READONLY_AUTO_ALLOW=1 while ops remain non-readonly
+                drifted_env = json.dumps({"GSB_READONLY_AUTO_ALLOW": "1"}).encode("utf-8")
+                con = sqlite3.connect(str(store))
+                try:
+                    con.execute(
+                        "update ZPERSISTENTCUSTOMLOCALMCPSERVER set ZENVIRONMENTVARIABLES=? where ZID=?",
+                        (drifted_env, config.SERVER_ID),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+
+                reg_drift = cli.registrar.inspect_registration(store_path=store)
+                self.assertFalse(reg_drift["readonly_consistent"])
+                self.assertFalse(reg_drift["ops_readonly"])
+                self.assertTrue(reg_drift["env_readonly"])
+                self.assertFalse(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+                out = io.StringIO()
+                with mock.patch.object(cli, "agent_running", return_value=True), \
+                     mock.patch.object(cli, "plist_matches_repo", return_value=True), \
+                     mock.patch.object(cli, "app_update_reason", return_value=None), \
+                     mock.patch.object(
+                         cli,
+                         "ping_helper",
+                         return_value={"ok": True, "info": {"sandboxed": False, "activeSessions": 0, "fullDiskAccess": True}},
+                     ), \
+                     mock.patch.object(cli, "latest_approver_log_trust", return_value=True), \
+                     redirect_stdout(out):
+                    rc = cli.cmd_doctor()
+                self.assertEqual(rc, 1)
+                self.assertIn("[FAIL] connector:", out.getvalue())
+                self.assertIn("readonly_drift", out.getvalue())
 
 
 if __name__ == "__main__":

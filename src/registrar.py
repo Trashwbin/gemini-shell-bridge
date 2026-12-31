@@ -148,6 +148,9 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
         "env_python": env_python,
         "tools": ops_tools,
         "readonly_auto_allow": readonly_auto_allow,
+        "ops_readonly": ops_readonly,
+        "env_readonly": env_readonly,
+        "readonly_consistent": ops_readonly == env_readonly,
     }
 
 

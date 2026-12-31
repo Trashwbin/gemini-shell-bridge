@@ -114,7 +114,7 @@ set -eu
 
 ROOT="${{GSB_MEDIA_TMP_ROOT:-{root_expr}}}"
 RAW_ARG=""
-WAIT_SECS="${{GSB_REATTACH_WAIT_SECS:-12}}"
+WAIT_SECS="${{GSB_REATTACH_WAIT_SECS:-8}}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -163,6 +163,11 @@ case "$WAIT_SECS" in
     exit 2
     ;;
 esac
+WAIT_SECS="${{WAIT_SECS#"${{WAIT_SECS%%[!0]*}}"}}"
+[ -n "$WAIT_SECS" ] || WAIT_SECS=0
+case "$WAIT_SECS" in
+  ???*) WAIT_SECS=60 ;;
+esac
 if [ "$WAIT_SECS" -gt 60 ]; then
   WAIT_SECS=60
 fi
@@ -195,6 +200,9 @@ case "$RAW_CONV" in
     ;;
 esac
 
+while [ "$ROOT" != "/" ] && [ "${{ROOT%/}}" != "$ROOT" ]; do
+  ROOT="${{ROOT%/}}"
+done
 if [ ! -d "$ROOT" ] || [ -L "$ROOT" ]; then
   echo "gsb-reattach: bridge runtime directory unavailable: $ROOT" >&2
   exit 1
@@ -204,15 +212,22 @@ CONV_ID="sidebar.conversation.$RAW_CONV"
 TS="$(/bin/date +%s)"
 TMP_FILE="$ROOT/.reattach.$$.$TS.tmp"
 DST_FILE="$ROOT/reattach.json"
+trap 'rm -f "$TMP_FILE"' EXIT
 
 umask 077
 printf '{{"conv_id":"%s","raw_conv_id":"%s","ts":%s,"pid":%s,"source":"%s"}}\\n' \\
   "$CONV_ID" "$RAW_CONV" "$TS" "$$" "$SOURCE" > "$TMP_FILE"
 /bin/mv -f "$TMP_FILE" "$DST_FILE"
+TMP_FILE=""
 
-echo "gsb-reattach: queued MCP re-attach for $CONV_ID"
+trap 'exit 0' INT TERM
+echo "gsb-reattach: queued MCP re-attach for $CONV_ID" || true
 if [ "$WAIT_SECS" -gt 0 ]; then
-  /bin/sleep "$WAIT_SECS"
+  TICKS=$((WAIT_SECS * 4))
+  while [ "$TICKS" -gt 0 ] && [ -e "$DST_FILE" ]; do
+    /bin/sleep 0.25
+    TICKS=$((TICKS - 1))
+  done
 fi
 """
 
@@ -220,9 +235,10 @@ fi
 def ensure_reattach_script(tmp_root: Path | None = None) -> Path:
     """Create or refresh /tmp/gemini-shell-bridge-<uid>/gsb-reattach with 0700 non-symlink hardening."""
     root = tmp_root or config.MEDIA_TMP_ROOT
+    default_root = Path(f"/tmp/{config.APP_NAME}-{os.getuid()}")
     ensure_private_dir(root)
     script_path = root / "gsb-reattach"
-    content = render_reattach_script(tmp_root=tmp_root).encode("utf-8")
+    content = render_reattach_script(tmp_root=root if root != default_root else None).encode("utf-8")
 
     try:
         st = os.lstat(script_path)
