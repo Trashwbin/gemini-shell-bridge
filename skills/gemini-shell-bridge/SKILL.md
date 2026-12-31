@@ -9,11 +9,11 @@ Coordinate local macOS terminal tasks through `shell.exec`, `shell.write`, and `
 
 ## 1. Reconnecting After Context Compaction
 
-Before starting local work after a long conversation compacts, check both directly declared tools and deferred tools (expand `shell.exec`, `shell.write`, and `system.info` via tool expansion if they appear in deferred tools). Do **not** treat a "computer disconnected" / `client:*` unavailable notice (e.g. when continuing from mobile/web or across a transient device drop) as proof that `gemini-shell-bridge` is offline—MCP tools (`shell.exec`, `shell.write`, `system.info`, local or remote) operate independently of `client:*` and should be expanded and verified first. Only if they are genuinely absent from both declared and deferred tools:
+Before starting local work after a long conversation compacts, check both directly declared tools and deferred tools (expand the exact deferred tool names matching `shell.exec`, `shell.write`, and `system.info`—including provider prefixes such as `custom_local_mcp__gemini-shell-bridge:shell.exec` or `custom_mcp__<id>:shell.exec`—via tool expansion if they appear in deferred tools). Do **not** treat a "computer disconnected" / `client:*` unavailable notice (e.g. when continuing from mobile/web or across a transient device drop) as proof that `gemini-shell-bridge` is offline—MCP tools (`shell.exec`, `shell.write`, `system.info`, local or remote) operate independently of `client:*` and should be expanded and verified first. Only if they are genuinely absent from both declared and deferred tools:
 
-1. Ask the local menu bar app to reconnect by running the `gsb-reattach` helper once (stored in the per-user bridge temp directory `/tmp/gemini-shell-bridge-<uid>/gsb-reattach`, where `<uid>` is the current numeric macOS user ID).
+1. If local Mac command execution (`client:run_command`) is available, ask the local menu bar app to reconnect by running the `gsb-reattach` helper once (stored in `/tmp/gemini-shell-bridge-<uid>/gsb-reattach`, where `<uid>` is the current numeric macOS user ID). If `client:run_command` is unavailable (e.g. mobile/web), do not invoke it in the Linux Cloud VM; instead ask the user to reconnect or send `@Gemini Shell Bridge`.
 2. Stop after one attempt in the same turn; never retry `gsb-reattach` in a loop.
-3. Once reconnected, expand `shell.exec` / `shell.write` / `system.info` if deferred, then call `system.info` to inspect any still-running `sessionId`s before starting duplicate commands.
+3. Once reconnected, expand the exact deferred tool names for `shell.exec` / `shell.write` / `system.info` if deferred, then call `system.info` to inspect any still-running `sessionId`s before starting duplicate commands.
 
 ## 2. Polling Finite Commands to Completion
 
