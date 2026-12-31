@@ -86,7 +86,7 @@ class TestHookBusAndCli(unittest.TestCase):
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         res = self._run_hook(script, ["--help"])
         self.assertEqual(res.returncode, 0)
-        self.assertIn("gsb-hook reattach [conv_id] [--wait <secs>]", res.stdout)
+        self.assertIn("gsb-hook reattach [conv_id | --conv <id>] [--wait <secs>]", res.stdout)
         self.assertIn("gsb-hook wake --message <text> [--conv <id>] [--wait <secs>]", res.stdout)
         self.assertIn("gsb-hook status <req_id>", res.stdout)
         self.assertNotIn("--no-wait", res.stdout)
@@ -438,6 +438,89 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(terminal_manager.DEFAULT_WAIT_FOR_EXIT_YIELD_MS, 15_000)
         self.assertIn("yieldMs=15000", config.MCP_SERVER_INSTRUCTIONS)
         self.assertNotIn("yieldMs=50000", config.MCP_SERVER_INSTRUCTIONS)
+
+    def test_gsb_hook_rejects_explicit_empty_conv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            script = bridge_helper.ensure_hook_script(tmp_root=root)
+            env = {
+                **os.environ,
+                "GSB_MEDIA_TMP_ROOT": str(root),
+                "GEMINI_WORKSPACE_DIR": "/tmp/ws/c_fromenv123",
+            }
+            for argv in (
+                [str(script), "reattach", "--conv", "", "--wait", "0"],
+                [str(script), "reattach", "--conv=", "--wait", "0"],
+                [str(script), "wake", "--conv", "", "--message", "hi", "--wait", "0"],
+                [str(script), "wake", "--conv=", "--message", "hi", "--wait", "0"],
+            ):
+                proc = subprocess.run(argv, env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2, f"expected exit 2 for {argv}, got {proc.returncode}: {proc.stderr}")
+                self.assertIn("empty value for --conv", proc.stderr)
+            self.assertEqual(list((root / "hooks" / "pending").glob("*.json")), [])
+
+    def test_gsb_hook_rejects_symlink_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            script = bridge_helper.ensure_hook_script(tmp_root=root)
+            real_target = root / "real_pending"
+            real_target.mkdir(mode=0o700)
+            pending_dir = root / "hooks" / "pending"
+            pending_dir.rmdir()
+            pending_dir.symlink_to(real_target)
+
+            env = {**os.environ, "GSB_MEDIA_TMP_ROOT": str(root)}
+            proc = subprocess.run(
+                [str(script), "wake", "--conv", "c_symlink1", "--message", "hi", "--wait", "0"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unavailable", proc.stderr.lower())
+
+    def test_gsb_hook_wait_validation_and_shell_metacharacters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            script = bridge_helper.ensure_hook_script(tmp_root=root)
+            env = {**os.environ, "GSB_MEDIA_TMP_ROOT": str(root)}
+
+            bad_wait = subprocess.run(
+                [str(script), "wake", "--conv", "c_wait1", "--message", "hi", "--wait", "abc"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_wait.returncode, 2)
+
+            tricky_msg = "-n $(echo PWNED) `id` 'single' \"double\" %s%n line1\r\nline2"
+            ok_proc = subprocess.run(
+                [str(script), "wake", "--conv", "c_meta1", "--message", tricky_msg, "--wait", "0"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            files = list((root / "hooks" / "pending").glob("*.json"))
+            self.assertEqual(len(files), 1)
+            payload = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload["message"], tricky_msg)
+            self.assertNotIn("PWNED", ok_proc.stdout)
+            # REQ_ID should contain random hex suffix (pid-ts-hex)
+            self.assertGreaterEqual(len(payload["req_id"].split("-")), 3)
+
+    def test_maybe_heal_hook_script_heals_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            script = bridge_helper.ensure_hook_script(tmp_root=root)
+            script.write_bytes(b"")
+            os.chmod(script, 0o700)
+            self.assertTrue(bridge_helper.maybe_heal_hook_script(tmp_root=root))
+            self.assertGreater(script.stat().st_size, 100)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ final class SafeTurnDispatcher {
   static let retryBackoffSeconds: TimeInterval = 1.5
   static let turnInFlightRetryBackoffSeconds: TimeInterval = 0.5
   static let backgroundTurnInFlightRetryBackoffSeconds: TimeInterval = 2.5
+  static let collapsedSidebarDeferBackoffSeconds: TimeInterval = 5.0
   static let turnIdleSettleUsec: useconds_t = 350_000
   static let fallbackStateTtlSeconds: TimeInterval = 86400.0
   static let attentionTtlSeconds: TimeInterval = 1800.0
@@ -179,9 +180,9 @@ final class SafeTurnDispatcher {
   /// Lightweight TTL pruning called on the 2s fallback cadence so `HookEventBus.hasPendingWork()` stays idle.
   func pruneStaleAttentionIfNeeded() {
     lock.lock()
-    let hasAttention = !attentionAtByConv.isEmpty
+    let hasAnyState = !attentionAtByConv.isEmpty || !pendingFallbackPrefillConvs.isEmpty || !fallbackInjectedConvs.isEmpty
     lock.unlock()
-    guard hasAttention else { return }
+    guard hasAnyState else { return }
     pruneExpiredState()
   }
 
@@ -374,6 +375,17 @@ final class SafeTurnDispatcher {
     return best == .greatestFiniteMagnitude ? 999.0 : best
   }
 
+  private static func hasNonEmptyEditableField(in window: AXUIElement) -> Bool {
+    AXSupport.findInChatAreaPruned(in: window, maxNodes: 180) { el in
+      let role = AXSupport.axRole(el)
+      guard role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) else {
+        return false
+      }
+      guard AXSupport.axEnabled(el) else { return false }
+      return !AXSupport.axValueStr(el).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    } != nil
+  }
+
   private static func shouldDeferOnConnectorsPage(
     window: AXUIElement,
     geminiFrontmost: Bool,
@@ -382,6 +394,7 @@ final class SafeTurnDispatcher {
     guard AXSupport.isOnConnectorsOrDetailPage(window: window) else { return false }
     if !allowBackgroundSwitch { return true }
     if AXSupport.isOnSkillEditorPage(window: window) { return true }
+    if hasNonEmptyEditableField(in: window) { return true }
     if geminiFrontmost && secondsSinceLastUserInput() < connectorsIdleGraceSeconds { return true }
     return false
   }
@@ -405,16 +418,28 @@ final class SafeTurnDispatcher {
     }
   }
 
-  private static func findSendButton(in window: AXUIElement) -> AXUIElement? {
-    if let byId = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: {
-      AXSupport.axId($0) == "send_button"
-    }) {
-      return byId
+  private static func findSendButton(in window: AXUIElement, composer: AXUIElement? = nil) -> AXUIElement? {
+    let resolvedComposer = composer ?? findComposer(in: window)
+    if let comp = resolvedComposer, let container = AgentDispatcher.composerContainer(for: comp) {
+      var byId: AXUIElement? = nil
+      var byLabel: AXUIElement? = nil
+      AXSupport.walkWithInfo(root: container, maxNodes: 90, pruneOutline: true, pruneToolbar: true, pruneCells: true) { el, role, id in
+        if id == "send_button" && !isStopButtonElement(el) {
+          byId = el
+          return false
+        }
+        if byLabel == nil, role == (kAXButtonRole as String), !isStopButtonElement(el) {
+          let lbl = AXSupport.axLabel(el).lowercased()
+          if lbl == "提交" || lbl == "发送" || lbl == "submit" || lbl == "send" {
+            byLabel = el
+          }
+        }
+        return true
+      }
+      return byId ?? byLabel
     }
     return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
-      guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
-      let lbl = AXSupport.axLabel(el).lowercased()
-      return lbl == "提交" || lbl == "发送" || lbl == "submit" || lbl == "send"
+      AXSupport.axId(el) == "send_button" && !isStopButtonElement(el)
     }
   }
 
@@ -431,7 +456,7 @@ final class SafeTurnDispatcher {
       || lbl == "stop" || lbl == "stop generating" || lbl == "stop response"
   }
 
-  private static func findStopButton(in window: AXUIElement, composer: AXUIElement? = nil) -> AXUIElement? {
+  static func findStopButton(in window: AXUIElement, composer: AXUIElement? = nil) -> AXUIElement? {
     let resolvedComposer = composer ?? findComposer(in: window)
     if let comp = resolvedComposer, let container = AgentDispatcher.composerContainer(for: comp) {
       var found: AXUIElement? = nil
@@ -537,17 +562,25 @@ final class SafeTurnDispatcher {
   private static func writeComposerAndSend(
     window: AXUIElement,
     composer: AXUIElement,
-    text: String
+    text: String,
+    restoreOnFailure: String? = nil
   ) -> Bool {
     AXUIElementSetMessagingTimeout(composer, 0.8)
     guard AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
       return false
     }
 
+    let restoreComposer = {
+      let fallbackVal = restoreOnFailure ?? ""
+      let target = Self.findComposer(in: window) ?? composer
+      _ = AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, fallbackVal as CFTypeRef)
+    }
+
     guard let sendBtn = AXSupport.waitFor(timeout: 2.5, pollMs: 60, { () -> AXUIElement? in
-      guard let btn = findSendButton(in: window), AXSupport.axEnabled(btn) else { return nil }
+      guard let btn = findSendButton(in: window, composer: composer), AXSupport.axEnabled(btn) else { return nil }
       return btn
     }) else {
+      restoreComposer()
       return false
     }
 
@@ -568,6 +601,7 @@ final class SafeTurnDispatcher {
         usleep(120_000)
       }
     }
+    restoreComposer()
     return false
   }
 
@@ -638,6 +672,30 @@ final class SafeTurnDispatcher {
       } else {
         preIsActive = false
       }
+      // When the sidebar is collapsed, avoid expanding it while the user is actively typing/composing
+      // (or when background switching is disallowed and the visible chat is busy).
+      if preSavedView == .unknown && !AXSupport.isSidebarVisible(in: window) {
+        let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
+        let visComposer = Self.findComposer(in: window)
+        let hasIme = visComposer.map { Self.hasActiveMarkedText($0) } ?? false
+        if recentlyTyped || hasIme {
+          return .deferred(
+            reason: "user_editing_active_chat",
+            detail: "collapsedSidebar=true recentKey=\(recentlyTyped) ime=\(hasIme)",
+            backoffSeconds: Self.collapsedSidebarDeferBackoffSeconds,
+            isTurnInFlight: false
+          )
+        }
+        if !request.allowMidTurnDelivery && !request.allowBackgroundSwitch,
+           Self.findStopButton(in: window, composer: visComposer) != nil {
+          return .deferred(
+            reason: "turn_in_flight",
+            detail: "collapsedSidebar=true",
+            backoffSeconds: Self.collapsedSidebarDeferBackoffSeconds,
+            isTurnInFlight: true
+          )
+        }
+      }
       var preComposer = preIsActive ? Self.findComposer(in: window) : nil
       if !request.allowMidTurnDelivery {
         if Self.isConversationGenerating(convId: convId, in: window, isActive: preIsActive, composer: preComposer) {
@@ -688,7 +746,7 @@ final class SafeTurnDispatcher {
       return .deferred(reason: "on_connectors_page", detail: "", backoffSeconds: Self.retryBackoffSeconds, isTurnInFlight: false)
     }
 
-    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    var savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     let isTargetCurrentlyActive: Bool
     if case .conversation(let activeId) = savedView, activeId == convId {
       isTargetCurrentlyActive = true
@@ -711,16 +769,47 @@ final class SafeTurnDispatcher {
     }
 
     // Path 2: Background target (or collapsed sidebar / idle Connectors page where savedView == .unknown).
-    if AXSupport.isOnConnectorsOrDetailPage(window: window),
-       let backBtn = AXSupport.findBackButton(in: window) {
-      _ = AXSupport.press(backBtn)
-      _ = AXSupport.waitFor(timeout: 1.8, pollMs: 60) { AXSupport.findBackButton(in: window) == nil ? true : nil }
+    if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+      for _ in 0..<2 {
+        guard AXSupport.isOnConnectorsOrDetailPage(window: window),
+              let backBtn = AXSupport.findBackButton(in: window) else {
+          break
+        }
+        _ = AXSupport.press(backBtn)
+        _ = AXSupport.waitFor(timeout: 1.5, pollMs: 60) { () -> Bool? in
+          !AXSupport.isOnConnectorsOrDetailPage(window: window) ? true : nil
+        }
+      }
+      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+        return .deferred(
+          reason: "on_connectors_page",
+          detail: "back_nav_incomplete",
+          backoffSeconds: Self.retryBackoffSeconds,
+          isTurnInFlight: false
+        )
+      }
     }
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+      if savedView == .unknown {
+        savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+      }
+    }
+
+    let bumpCollapsedBackoff: (DeliveryOutcome) -> DeliveryOutcome = { outcome in
+      guard didExpandSidebar else { return outcome }
+      if case .deferred(let reason, let detail, let backoff, let isTurnInFlight) = outcome {
+        return .deferred(
+          reason: reason,
+          detail: detail,
+          backoffSeconds: max(backoff, Self.collapsedSidebarDeferBackoffSeconds),
+          isTurnInFlight: isTurnInFlight
+        )
+      }
+      return outcome
     }
 
     var switchedView = false
@@ -746,17 +835,17 @@ final class SafeTurnDispatcher {
     }
     let convRawLabel = AXSupport.axLabel(convBtn)
     if !request.allowMidTurnDelivery && isWorkingSidebarLabel(convRawLabel) {
-      return .deferred(
+      return bumpCollapsedBackoff(.deferred(
         reason: "turn_in_flight",
         detail: "",
         backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
         isTurnInFlight: true
-      )
+      ))
     }
 
     // Collapsed sidebar where target row is already selected -> route through active-chat guards.
     if AXSupport.isConversationRowSelected(convBtn) {
-      return deliverToActiveConversation(
+      return bumpCollapsedBackoff(deliverToActiveConversation(
         request: request,
         window: window,
         preregisterStore: preregisterStore,
@@ -765,17 +854,17 @@ final class SafeTurnDispatcher {
         defaultSuffix: defaultSuffix,
         didSettleInPreCheck: false,
         onBeforeUnlockSent: onBeforeUnlockSent
-      )
+      ))
     }
 
     let convDisplayTitle = SessionManager.cleanDisplayTitle(from: convRawLabel)
     guard request.allowBackgroundSwitch else {
-      return .deferred(
+      return bumpCollapsedBackoff(.deferred(
         reason: "background_switch_disallowed",
         detail: "",
         backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
         isTurnInFlight: false
-      )
+      ))
     }
 
     let pressErr = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
@@ -798,22 +887,22 @@ final class SafeTurnDispatcher {
 
     if !request.allowMidTurnDelivery {
       if Self.findStopButton(in: window, composer: composer) != nil {
-        return .deferred(
+        return bumpCollapsedBackoff(.deferred(
           reason: "turn_in_flight",
           detail: "",
           backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
           isTurnInFlight: true
-        )
+        ))
       }
       if request.ackedQueued || request.lastReason == "turn_in_flight" {
         usleep(Self.turnIdleSettleUsec)
         if Self.findStopButton(in: window, composer: composer) != nil {
-          return .deferred(
+          return bumpCollapsedBackoff(.deferred(
             reason: "turn_in_flight",
             detail: "",
             backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
             isTurnInFlight: true
-          )
+          ))
         }
       }
     }
@@ -838,7 +927,12 @@ final class SafeTurnDispatcher {
     let trimmedDraft = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     let savedPlainDraft: String? = (!trimmedDraft.isEmpty && trimmedDraft != defaultPrefix && trimmedDraft != defaultSuffix) ? rawDraft : nil
 
-    let sent = Self.writeComposerAndSend(window: window, composer: composer, text: request.messageText)
+    let sent = Self.writeComposerAndSend(
+      window: window,
+      composer: composer,
+      text: request.messageText,
+      restoreOnFailure: savedPlainDraft
+    )
     if sent {
       onBeforeUnlockSent?("sent_bg")
       if let draftToRestore = savedPlainDraft {
@@ -859,13 +953,14 @@ final class SafeTurnDispatcher {
       )
       return .sent(mode: "sent_bg")
     } else {
-      if let draftToRestore = savedPlainDraft {
-        let restoreComposer = Self.findComposer(in: window) ?? composer
-        _ = AXUIElementSetAttributeValue(
-          restoreComposer,
-          kAXValueAttribute as CFString,
-          draftToRestore as CFTypeRef
-        )
+      if request.allowMidTurnDelivery && Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: composer) {
+        fputs("[\(ts())] [dispatcher] deferred (bg) conv=\(convId) reason=turn_in_flight detail=mid_turn_send_unavailable\n", stderr)
+        return bumpCollapsedBackoff(.deferred(
+          reason: "turn_in_flight",
+          detail: "mid_turn_send_unavailable",
+          backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
+          isTurnInFlight: true
+        ))
       }
       if request.fallbackPrefill {
         markPendingFallbackPrefill(convId: convId)
@@ -1039,6 +1134,15 @@ final class SafeTurnDispatcher {
       )
       return .sent(mode: "sent_active")
     } else {
+      if request.allowMidTurnDelivery && Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: composer) {
+        fputs("[\(ts())] [dispatcher] deferred (active) conv=\(convId) reason=turn_in_flight detail=mid_turn_send_unavailable\n", stderr)
+        return .deferred(
+          reason: "turn_in_flight",
+          detail: "mid_turn_send_unavailable",
+          backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
+          isTurnInFlight: true
+        )
+      }
       if request.fallbackPrefill {
         markPendingFallbackPrefill(convId: convId)
       }

@@ -128,10 +128,19 @@ RESULTS_DIR="$ROOT/hooks/results"
 usage() {{
   cat <<'EOF'
 usage:
-  gsb-hook reattach [conv_id] [--wait <secs>]
+  gsb-hook reattach [conv_id | --conv <id>] [--wait <secs>]
   gsb-hook wake --message <text> [--conv <id>] [--wait <secs>]
   gsb-hook status <req_id>
 EOF
+}}
+
+make_req_id() {{
+  RAND_HEX="$(/usr/bin/od -An -tx1 -N4 /dev/urandom 2>/dev/null | /usr/bin/tr -dc '0-9a-f')"
+  if [ -n "$RAND_HEX" ]; then
+    printf '%s-%s-%s' "$$" "$1" "$RAND_HEX"
+  else
+    printf '%s-%s' "$$" "$1"
+  fi
 }}
 
 json_escape() {{
@@ -203,8 +212,13 @@ check_runtime_dirs() {{
 
 resolve_conv_id() {{
   RAW_INPUT="$1"
+  EXPLICIT_CONV="${{2:-0}}"
   RESOLVED_SOURCE="arg"
   RAW_CONV=""
+  if [ "$EXPLICIT_CONV" = "1" ] && [ -z "$RAW_INPUT" ]; then
+    echo "gsb-hook: empty value for --conv" >&2
+    exit 2
+  fi
   if [ -n "$RAW_INPUT" ]; then
     RAW_CONV="${{RAW_INPUT#sidebar.conversation.}}"
   elif [ -n "${{GEMINI_WORKSPACE_DIR:-}}" ]; then
@@ -315,6 +329,7 @@ case "$SUBCMD" in
 
   reattach)
     RAW_ARG=""
+    CONV_SPECIFIED=0
     WAIT_SECS="${{GSB_HOOK_WAIT_SECS:-8}}"
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -322,9 +337,11 @@ case "$SUBCMD" in
           shift
           [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --conv" >&2; exit 2; }}
           RAW_ARG="$1"
+          CONV_SPECIFIED=1
           ;;
         --conv=*)
           RAW_ARG="${{1#--conv=}}"
+          CONV_SPECIFIED=1
           ;;
         --wait)
           shift
@@ -343,8 +360,9 @@ case "$SUBCMD" in
           exit 2
           ;;
         *)
-          if [ -z "$RAW_ARG" ]; then
+          if [ "$CONV_SPECIFIED" = "0" ] && [ -z "$RAW_ARG" ]; then
             RAW_ARG="$1"
+            CONV_SPECIFIED=1
           else
             echo "gsb-hook: unexpected extra argument: $1" >&2
             exit 2
@@ -355,11 +373,11 @@ case "$SUBCMD" in
     done
 
     WAIT_SECS="$(normalize_int "$WAIT_SECS" "wait seconds" 60)"
-    resolve_conv_id "$RAW_ARG"
+    resolve_conv_id "$RAW_ARG" "$CONV_SPECIFIED"
     check_runtime_dirs
 
     TS="$(/bin/date +%s)"
-    REQ_ID="$$-$TS"
+    REQ_ID="$(make_req_id "$TS")"
     TMP_FILE="$PENDING_DIR/.tmp.$REQ_ID"
     DST_FILE="$PENDING_DIR/$TS-$REQ_ID-$RAW_CONV.json"
     trap '/bin/rm -f "$TMP_FILE"' EXIT
@@ -379,6 +397,7 @@ case "$SUBCMD" in
 
   wake)
     RAW_ARG=""
+    CONV_SPECIFIED=0
     MSG_TEXT=""
     WAIT_SECS="${{GSB_HOOK_WAIT_SECS:-8}}"
     while [ "$#" -gt 0 ]; do
@@ -387,9 +406,11 @@ case "$SUBCMD" in
           shift
           [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --conv" >&2; exit 2; }}
           RAW_ARG="$1"
+          CONV_SPECIFIED=1
           ;;
         --conv=*)
           RAW_ARG="${{1#--conv=}}"
+          CONV_SPECIFIED=1
           ;;
         --message)
           shift
@@ -433,11 +454,11 @@ case "$SUBCMD" in
     fi
 
     WAIT_SECS="$(normalize_int "$WAIT_SECS" "wait seconds" 60)"
-    resolve_conv_id "$RAW_ARG"
+    resolve_conv_id "$RAW_ARG" "$CONV_SPECIFIED"
     check_runtime_dirs
 
     TS="$(/bin/date +%s)"
-    REQ_ID="$$-$TS"
+    REQ_ID="$(make_req_id "$TS")"
     TMP_FILE="$PENDING_DIR/.tmp.$REQ_ID"
     DST_FILE="$PENDING_DIR/$TS-$REQ_ID-$RAW_CONV.json"
     trap '/bin/rm -f "$TMP_FILE"' EXIT
@@ -526,6 +547,7 @@ def maybe_heal_hook_script(tmp_root: Path | None = None) -> bool:
             and not stat.S_ISLNK(st.st_mode)
             and st.st_uid == uid
             and stat.S_IMODE(st.st_mode) == 0o700
+            and st.st_size > 0
         )
         dirs_ok = True
         for sub in (root, root / "hooks", root / "hooks" / "pending", root / "hooks" / "results"):
@@ -862,7 +884,7 @@ def handle_request(
             chars=resolved_chars,
             yield_ms=yield_ms,
             cursor=cursor,
-            max_output_chars=max_output_chars or DEFAULT_MAX_OUTPUT_CHARS,
+            max_output_chars=max_output_chars if max_output_chars is not None else DEFAULT_MAX_OUTPUT_CHARS,
             signal_action=signal_action,
             resize=resize,
             wait_for_exit=bool(wait_for_exit),
@@ -983,11 +1005,11 @@ def handle_request(
             cwd=cwd,
             env=env,
             stdin_text=resolved_stdin,
-            cols=cols or DEFAULT_COLS,
-            rows=rows or DEFAULT_ROWS,
+            cols=cols if cols is not None else DEFAULT_COLS,
+            rows=rows if rows is not None else DEFAULT_ROWS,
             yield_ms=yield_ms if yield_ms is not None else DEFAULT_EXEC_YIELD_MS,
             timeout_ms=timeout_ms,
-            max_output_chars=max_output_chars or DEFAULT_MAX_OUTPUT_CHARS,
+            max_output_chars=max_output_chars if max_output_chars is not None else DEFAULT_MAX_OUTPUT_CHARS,
             return_files=return_files,
             cmd=command,
             origin_meta=origin,
@@ -1120,19 +1142,25 @@ def main() -> int:
     signal.signal(signal.SIGINT, _shutdown)
 
     last_hook_check = time.monotonic()
+
+    def _maybe_heal_if_due() -> None:
+        nonlocal last_hook_check
+        now_mono = time.monotonic()
+        if now_mono - last_hook_check >= 30.0:
+            last_hook_check = now_mono
+            try:
+                if maybe_heal_hook_script():
+                    log("healed missing gsb-hook script or hook directories in temp directory")
+            except Exception as exc:
+                log(f"warning: failed to heal gsb-hook script: {exc}")
+
     try:
         while not stop_event.is_set():
+            _maybe_heal_if_due()
             try:
                 conn, _ = srv.accept()
             except socket.timeout:
-                now_mono = time.monotonic()
-                if now_mono - last_hook_check >= 30.0:
-                    last_hook_check = now_mono
-                    try:
-                        if maybe_heal_hook_script():
-                            log("healed missing gsb-hook script or hook directories in temp directory")
-                    except Exception as exc:
-                        log(f"warning: failed to heal gsb-hook script: {exc}")
+                _maybe_heal_if_due()
                 continue
             except OSError as e:
                 if not stop_event.is_set():

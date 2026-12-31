@@ -113,6 +113,13 @@ final class ApproverEngine {
   private var modelGuardRestoreTargetConvId: String? = nil
   // Independent per-conversation sidebar status tracker for HookEventBus circuit-breaker recovery (guarded by stateLock).
   private var hookBusPrevSidebarStatus: [String: String] = [:]
+  private var hookBusLastActiveConvIdByWindow: [String: String] = [:]
+  private var hookBusCollapsedPrevGenerating: [String: Bool] = [:]
+  private static let maxSidebarStatusCacheEntries = 500
+  private static let hookAttentionReasonKeys: Set<String> = [
+    "attention.reason.reattach_draft",
+    "attention.reason.hook_wake",
+  ]
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
@@ -375,6 +382,8 @@ final class ApproverEngine {
     modelGuardRunningModel.removeAll()
     modelGuardPendingRestore.removeAll()
     hookBusPrevSidebarStatus.removeAll()
+    hookBusLastActiveConvIdByWindow.removeAll()
+    hookBusCollapsedPrevGenerating.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
@@ -660,7 +669,7 @@ final class ApproverEngine {
       SafeTurnDispatcher.shared.clearFallbackPrefill(convId: cid)
       HookEventBus.shared.recordConversationTurnStarted(convId: cid)
     }
-    let excludeKeys: Set<String> = (reason == "user_viewed") ? ["attention.reason.reattach_draft"] : []
+    let excludeKeys: Set<String> = (reason == "user_viewed") ? Self.hookAttentionReasonKeys : []
     TakeoverOverlayController.shared.removeHumanAttentionItem(
       convId: cid,
       clearDismissed: reason == "user_sent",
@@ -792,7 +801,10 @@ final class ApproverEngine {
   private func detachObserver(for pid: pid_t) {
     stateLock.lock()
     let pending = pendingScans.removeValue(forKey: pid)
-    prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix("\(pid)|") }
+    let pidPrefix = "\(pid)|"
+    prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix(pidPrefix) }
+    hookBusLastActiveConvIdByWindow = hookBusLastActiveConvIdByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
+    hookBusCollapsedPrevGenerating = hookBusCollapsedPrevGenerating.filter { !$0.key.hasPrefix(pidPrefix) }
     observerRetryState.removeValue(forKey: pid)
     observerBrokenPids.remove(pid)
     let obs = observers.removeValue(forKey: pid)
@@ -1091,7 +1103,7 @@ final class ApproverEngine {
           primaryWindowForBgSweep = (window, nil)
         }
         if !AXSupport.isOnConnectorsOrDetailPage(window: window) {
-          let sidebarSnap = observeSidebarForHookBus(window: window)
+          let sidebarSnap = observeSidebarForHookBus(pid: pid, winIdx: winIdx, window: window, composer: resolvedComposer)
           if modelGuardEnabled {
             observeSidebarForModelGuard(
               pid: pid,
@@ -1426,9 +1438,51 @@ final class ApproverEngine {
   /// so background deliveries (`sent_bg`) and Model-Guard-off users still feed turn start/completion
   /// signals to the per-conversation circuit breaker.
   @discardableResult
-  private func observeSidebarForHookBus(window: AXUIElement) -> SidebarAttentionSnapshot? {
+  private func observeSidebarForHookBus(
+    pid: pid_t,
+    winIdx: Int,
+    window: AXUIElement,
+    composer: AXUIElement?
+  ) -> SidebarAttentionSnapshot? {
     guard !ApproverEngine.externalUiBusy, !isSweepingBg else { return nil }
-    guard AXSupport.isSidebarVisible(in: window) else { return nil }
+    let winKey = "\(pid)|\(winIdx)"
+    if !AXSupport.isSidebarVisible(in: window) {
+      // If the user opened a blank / new chat (e.g. Cmd+N) while the sidebar is collapsed,
+      // drop the stale per-window convId so we never misattribute turns to the prior chat.
+      if AXSupport.isNewChatWindowTitle(AXSupport.axTitle(window)) {
+        stateLock.lock()
+        hookBusLastActiveConvIdByWindow.removeValue(forKey: winKey)
+        hookBusCollapsedPrevGenerating.removeValue(forKey: winKey)
+        stateLock.unlock()
+        return nil
+      }
+      // Fallback when sidebar is collapsed: track active-window stop button transitions
+      // for the last known selected conversation on this window so circuit breakers still recover.
+      stateLock.lock()
+      let knownConvId = hookBusLastActiveConvIdByWindow[winKey]
+      let prevGen = hookBusCollapsedPrevGenerating[winKey]
+      stateLock.unlock()
+      guard let convId = knownConvId else { return nil }
+      let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
+      let isGen = SafeTurnDispatcher.findStopButton(in: window, composer: composer) != nil
+      stateLock.lock()
+      hookBusCollapsedPrevGenerating[winKey] = isGen
+      stateLock.unlock()
+      guard !activeSubagentIds.contains(convId) else { return nil }
+      if let prev = prevGen, prev != isGen {
+        if isGen {
+          HookEventBus.shared.recordConversationTurnStarted(convId: convId)
+          resetPrefillState(for: pid)
+          unparkConversationOnUserInteraction(convId, reason: "user_sent")
+          bgSweepQueue.async {
+            AgentDispatcher.adoptConversationIfTracked(convId: convId)
+          }
+        } else {
+          HookEventBus.shared.recordConversationTurnCompleted(convId: convId)
+        }
+      }
+      return nil
+    }
 
     let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
     guard !snap.visibleItems.isEmpty else { return snap }
@@ -1436,8 +1490,16 @@ final class ApproverEngine {
     let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
     var startedIds: [String] = []
     var completedIds: [String] = []
+    var newlyWorkingSelectedConvId: String? = nil
 
     stateLock.lock()
+    if let selectedCid = snap.selectedId {
+      hookBusLastActiveConvIdByWindow[winKey] = selectedCid
+      if let selItem = snap.visibleItems.first(where: { $0.id == selectedCid }) {
+        let selStatus = classifySidebarRowStatus(selItem.rawLabel)
+        hookBusCollapsedPrevGenerating[winKey] = (selStatus == "working" || selStatus == "attention")
+      }
+    }
     for item in snap.visibleItems {
       let cid = item.id
       let curStatus = classifySidebarRowStatus(item.rawLabel)
@@ -1452,11 +1514,17 @@ final class ApproverEngine {
         if prevStatus != "working" && prevStatus != "attention" {
           startedIds.append(cid)
         }
+        if prevStatus != "working" && item.isSelected {
+          newlyWorkingSelectedConvId = cid
+        }
       } else if curStatus == "idle" {
         if prevStatus == "working" || prevStatus == "attention" {
           completedIds.append(cid)
         }
       }
+    }
+    if hookBusPrevSidebarStatus.count > Self.maxSidebarStatusCacheEntries {
+      hookBusPrevSidebarStatus = hookBusPrevSidebarStatus.filter { snap.visibleIds.contains($0.key) }
     }
     stateLock.unlock()
 
@@ -1465,6 +1533,13 @@ final class ApproverEngine {
     }
     for cid in startedIds {
       HookEventBus.shared.recordConversationTurnStarted(convId: cid)
+    }
+    if let workingCid = newlyWorkingSelectedConvId {
+      resetPrefillState(for: pid)
+      unparkConversationOnUserInteraction(workingCid, reason: "user_sent")
+      bgSweepQueue.async {
+        AgentDispatcher.adoptConversationIfTracked(convId: workingCid)
+      }
     }
     return snap
   }
@@ -1525,6 +1600,9 @@ final class ApproverEngine {
       }
       // "attention" keeps modelGuardRunningModel[cid] intact across tool-approval pauses.
     }
+    if modelGuardPrevSidebarStatus.count > Self.maxSidebarStatusCacheEntries {
+      modelGuardPrevSidebarStatus = modelGuardPrevSidebarStatus.filter { snap.visibleIds.contains($0.key) }
+    }
 
     // Phase 3: trigger a single 0.25s settle check when viewing/returning to a pending conversation.
     if let selectedCid = snap.selectedId, modelGuardPendingRestore[selectedCid] != nil {
@@ -1558,11 +1636,6 @@ final class ApproverEngine {
     }
 
     if let workingCid = newlyWorkingSelectedConvId {
-      resetPrefillState(for: pid)
-      unparkConversationOnUserInteraction(workingCid, reason: "user_sent")
-      bgSweepQueue.async {
-        AgentDispatcher.adoptConversationIfTracked(convId: workingCid)
-      }
 
       let currentModel: String
       if let btn = modelButton {
@@ -1956,7 +2029,7 @@ final class ApproverEngine {
       TakeoverOverlayController.shared.removeHumanAttentionItem(
         convId: cid,
         clearDismissed: true,
-        excludingReasonKeys: ["attention.reason.reattach_draft"]
+        excludingReasonKeys: Self.hookAttentionReasonKeys
       )
       fputs("[\(ts())] [bg-unpark] conv=\(cid) reason=badge_cleared\n", stderr)
     }

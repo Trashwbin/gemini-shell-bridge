@@ -155,6 +155,7 @@ final class HookEventBus {
   private let breakerStateURL: URL
   private var inFlight = false
   private var isPaused = false
+  private var queueClearEpoch: UInt64 = 0
   private var deferredByKey: [String: DeferredEvent] = [:]
   private var breakerByConv: [String: ReattachBreakerState] = [:]
   private var autoDispatchByConv: [String: PersistedAutoDispatchState] = [:]
@@ -267,7 +268,9 @@ final class HookEventBus {
     let logs = recentAuditEntries
 
     var trippedMap: [String: HookTrippedConversation] = [:]
-    for (cid, state) in autoDispatchByConv where state.consecutiveAutoDispatches >= maxAllowed {
+    for (cid, state) in autoDispatchByConv
+      where (now - state.updatedAt) <= Self.breakerRetentionSeconds
+        && state.consecutiveAutoDispatches >= maxAllowed {
       trippedMap[cid] = HookTrippedConversation(
         convId: cid,
         consecutiveAutoDispatches: state.consecutiveAutoDispatches,
@@ -317,6 +320,7 @@ final class HookEventBus {
   func clearPendingQueue() -> Int {
     let tmpRoot = Self.resolveTmpRoot()
     lock.lock()
+    queueClearEpoch &+= 1
     let drained = Array(deferredByKey.values)
     deferredByKey.removeAll()
     lock.unlock()
@@ -327,7 +331,8 @@ final class HookEventBus {
         reason: "cancelled_by_user",
         tmpRoot: tmpRoot,
         statusWhenUnacked: "failed",
-        allowFallbackPrefill: false
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
       )
     }
     if !drained.isEmpty {
@@ -354,6 +359,7 @@ final class HookEventBus {
   func pruneExpiredOnSystemWake() {
     let tmpRoot = Self.resolveTmpRoot()
     let now = Date().timeIntervalSince1970
+    SafeTurnDispatcher.shared.pruneExpiredState(now: now)
     var expired: [DeferredEvent] = []
     lock.lock()
     for (key, entry) in deferredByKey {
@@ -387,7 +393,14 @@ final class HookEventBus {
     lock.unlock()
     if hasDeferred { return true }
 
-    let pendingDir = Self.resolveTmpRoot() + "/hooks/pending"
+    let tmpRoot = Self.resolveTmpRoot()
+    let hooksDir = tmpRoot + "/hooks"
+    let pendingDir = hooksDir + "/pending"
+    guard Self.verifyPrivateDirectory(tmpRoot),
+          Self.verifyPrivateDirectory(hooksDir),
+          Self.verifyPrivateDirectory(pendingDir) else {
+      return false
+    }
     guard let dir = Darwin.opendir(pendingDir) else { return false }
     defer { Darwin.closedir(dir) }
     while let ent = Darwin.readdir(dir) {
@@ -413,8 +426,13 @@ final class HookEventBus {
       breakerByConv[convId] = state
     }
     if var autoState = autoDispatchByConv[convId], autoState.lastAutoDispatchAt > 0, now > autoState.lastAutoDispatchAt {
+      let changed = !autoState.sawCompletedTurnAfterSend
       autoState.sawCompletedTurnAfterSend = true
+      autoState.updatedAt = now
       autoDispatchByConv[convId] = autoState
+      if changed {
+        persistBreakerStateLocked()
+      }
     }
   }
 
@@ -673,10 +691,16 @@ final class HookEventBus {
   // MARK: - Per-Conversation Circuit Breakers & Rate Limits
 
   private func checkConsecutiveAutoDispatchLimit(convId: String, maxAllowed: Int) -> String? {
+    let now = Date().timeIntervalSince1970
     lock.lock()
     defer { lock.unlock() }
-    let count = autoDispatchByConv[convId]?.consecutiveAutoDispatches ?? 0
-    if count >= maxAllowed {
+    guard let state = autoDispatchByConv[convId] else { return nil }
+    if (now - state.updatedAt) > Self.breakerRetentionSeconds {
+      autoDispatchByConv.removeValue(forKey: convId)
+      persistBreakerStateLocked()
+      return nil
+    }
+    if state.consecutiveAutoDispatches >= maxAllowed {
       return "circuit_breaker_tripped"
     }
     return nil
@@ -806,10 +830,12 @@ final class HookEventBus {
     reason: String,
     tmpRoot: String,
     statusWhenUnacked: String,
-    allowFallbackPrefill: Bool = true
+    allowFallbackPrefill: Bool = true,
+    notifyAttentionOnAcked: Bool = true
   ) {
     let isReattach = (entry.kind == CompactionReattachHook.kind)
     let detailPrefix = isReattach ? "Auto re-attach failed" : "Hook delivery failed"
+    let reasonKey = isReattach ? "attention.reason.reattach_draft" : "attention.reason.hook_wake"
     let shouldPrefill = allowFallbackPrefill && isReattach && entry.fallbackPrefill
     if shouldPrefill {
       SafeTurnDispatcher.shared.markPendingFallbackPrefill(convId: entry.convId)
@@ -823,10 +849,11 @@ final class HookEventBus {
         reason: reason,
         tmpRoot: tmpRoot
       )
-    } else {
+    } else if notifyAttentionOnAcked {
       SafeTurnDispatcher.shared.notifyQueuedTerminalFailure(
         convId: entry.convId,
         reason: reason,
+        reasonKey: reasonKey,
         detailPrefix: detailPrefix,
         fallbackPrefill: shouldPrefill
       )
@@ -846,7 +873,8 @@ final class HookEventBus {
     reason: String,
     detail: String = "",
     tmpRoot: String,
-    backoffSeconds: TimeInterval
+    backoffSeconds: TimeInterval,
+    expectedClearEpoch: UInt64? = nil
   ) {
     let now = Date().timeIntervalSince1970
     let remaining = entry.ttlSeconds - (now - entry.requestedAt)
@@ -885,11 +913,16 @@ final class HookEventBus {
 
     var evictedByCapacity: DeferredEvent? = nil
     var supersededEntry: DeferredEvent? = nil
+    var cancelledByClear = false
     lock.lock()
-    if let existing = deferredByKey[updated.queueKey], existing.requestedAt > updated.requestedAt {
+    if let expected = expectedClearEpoch, queueClearEpoch != expected {
+      cancelledByClear = true
+    } else if let existing = deferredByKey[updated.queueKey], existing.requestedAt >= updated.requestedAt {
       supersededEntry = updated
     } else {
-      deferredByKey[updated.queueKey] = updated
+      if let replaced = deferredByKey.updateValue(updated, forKey: updated.queueKey) {
+        supersededEntry = replaced
+      }
       if deferredByKey.count > Self.maxDeferredRequests,
          let oldestKey = deferredByKey.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key {
         evictedByCapacity = deferredByKey.removeValue(forKey: oldestKey)
@@ -897,13 +930,26 @@ final class HookEventBus {
     }
     lock.unlock()
 
+    if cancelledByClear {
+      notifyTerminalDrop(
+        updated,
+        reason: "cancelled_by_user",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
+      )
+      return
+    }
+
     if let superseded = supersededEntry {
       notifyTerminalDrop(
         superseded,
         reason: "superseded_by_newer",
         tmpRoot: tmpRoot,
         statusWhenUnacked: "failed",
-        allowFallbackPrefill: false
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
       )
     }
     if let dropped = evictedByCapacity {
@@ -1023,12 +1069,14 @@ final class HookEventBus {
       }
     }
 
+    var poppedClearEpoch: UInt64 = 0
     if !inFlight && !isPaused,
        let oldest = deferredByKey.values
          .filter({ $0.nextRetryAt <= now })
          .min(by: { $0.requestedAt < $1.requestedAt }) {
       deferredByKey.removeValue(forKey: oldest.queueKey)
       inFlight = true
+      poppedClearEpoch = queueClearEpoch
       candidate = oldest
     }
     lock.unlock()
@@ -1039,7 +1087,8 @@ final class HookEventBus {
         reason: "superseded_by_newer",
         tmpRoot: tmpRoot,
         statusWhenUnacked: "failed",
-        allowFallbackPrefill: false
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
       )
     }
     for dropped in evictedEntries {
@@ -1062,7 +1111,14 @@ final class HookEventBus {
       lock.lock()
       inFlight = false
       lock.unlock()
-      notifyTerminalDrop(entry, reason: "hook_disabled_by_user", tmpRoot: tmpRoot, statusWhenUnacked: "failed", allowFallbackPrefill: false)
+      notifyTerminalDrop(
+        entry,
+        reason: "hook_disabled_by_user",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
+      )
       return
     }
 
@@ -1136,7 +1192,7 @@ final class HookEventBus {
         allowBackgroundSwitch: entry.allowBackgroundSwitch,
         fallbackPrefill: entry.fallbackPrefill,
         pulseReason: "hook_wake",
-        attentionReasonKey: "attention.reason.reattach_draft",
+        attentionReasonKey: "attention.reason.hook_wake",
         attentionDetailPrefix: "Hook wake failed",
         ackedQueued: entry.ackedQueued,
         lastReason: entry.lastReason,
@@ -1179,6 +1235,7 @@ final class HookEventBus {
           isCompaction: isCompaction,
           attemptAt: now,
           previousCompactionAttemptAt: previousCompactionAttemptAt,
+          clearEpoch: poppedClearEpoch,
           tmpRoot: tmpRoot
         )
       }
@@ -1191,6 +1248,7 @@ final class HookEventBus {
     isCompaction: Bool,
     attemptAt: Double,
     previousCompactionAttemptAt: Double,
+    clearEpoch: UInt64,
     tmpRoot: String
   ) {
     let rollbackQuota = {
@@ -1221,6 +1279,20 @@ final class HookEventBus {
 
     case .deferred(let reason, let detail, let backoffSeconds, let isTurnInFlight):
       rollbackQuota()
+      lock.lock()
+      let clearedWhileInFlight = (queueClearEpoch != clearEpoch)
+      lock.unlock()
+      if clearedWhileInFlight {
+        notifyTerminalDrop(
+          entry,
+          reason: "cancelled_by_user",
+          tmpRoot: tmpRoot,
+          statusWhenUnacked: "failed",
+          allowFallbackPrefill: false,
+          notifyAttentionOnAcked: false
+        )
+        return
+      }
       var nextEntry = entry
       if isTurnInFlight && !nextEntry.ackedQueued {
         Self.writeHookResult(
@@ -1239,7 +1311,8 @@ final class HookEventBus {
         reason: reason,
         detail: detail,
         tmpRoot: tmpRoot,
-        backoffSeconds: backoffSeconds
+        backoffSeconds: backoffSeconds,
+        expectedClearEpoch: clearEpoch
       )
 
     case .manual(let reason):
@@ -1261,6 +1334,7 @@ final class HookEventBus {
         SafeTurnDispatcher.shared.notifyQueuedTerminalFailure(
           convId: entry.convId,
           reason: reason,
+          reasonKey: isCompaction ? "attention.reason.reattach_draft" : "attention.reason.hook_wake",
           detailPrefix: isCompaction ? "Auto re-attach failed" : "Hook wake failed",
           fallbackPrefill: isCompaction && entry.fallbackPrefill,
           title: title

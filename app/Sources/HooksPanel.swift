@@ -358,6 +358,7 @@ final class HooksTabView: NSView {
     logsCard.setContentHuggingPriority(.defaultLow, for: .vertical)
     logsCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
+    container.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(generalCard)
     container.addSubview(reattachCard)
     container.addSubview(wakeCard)
@@ -378,9 +379,28 @@ final class HooksTabView: NSView {
       logsCard.topAnchor.constraint(equalTo: wakeCard.bottomAnchor, constant: 10),
       logsCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       logsCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      logsCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
       logsCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
-    return container
+
+    let outerScroll = NSScrollView()
+    outerScroll.hasVerticalScroller = true
+    outerScroll.autohidesScrollers = true
+    outerScroll.borderType = .noBorder
+    outerScroll.drawsBackground = false
+    outerScroll.translatesAutoresizingMaskIntoConstraints = false
+
+    let outerClip = FlippedClipView()
+    outerClip.drawsBackground = false
+    outerScroll.contentView = outerClip
+    outerScroll.documentView = container
+    NSLayoutConstraint.activate([
+      container.topAnchor.constraint(equalTo: outerClip.topAnchor),
+      container.leadingAnchor.constraint(equalTo: outerClip.leadingAnchor),
+      container.trailingAnchor.constraint(equalTo: outerClip.trailingAnchor),
+      container.heightAnchor.constraint(greaterThanOrEqualTo: outerClip.heightAnchor),
+    ])
+    return outerScroll
   }
 
   private func observeNotifications() {
@@ -417,11 +437,16 @@ final class HooksTabView: NSView {
     wakeMidTurnSwitch.state = cfg.wakeAllowMidTurn ? .on : .off
     wakeMidTurnSwitch.isEnabled = cfg.hooksEnabled && cfg.wakeEnabled
 
-    if let idx = Self.maxTurnOptions.firstIndex(of: cfg.maxConsecutiveAutoTurns) {
-      maxTurnsPopup.selectItem(at: idx)
-    } else {
-      maxTurnsPopup.selectItem(withTag: HooksConfig.defaultMaxConsecutiveAutoTurns)
+    let curMax = cfg.maxConsecutiveAutoTurns
+    if !maxTurnsPopup.itemArray.contains(where: { $0.tag == curMax }) {
+      let options = Array(Set(Self.maxTurnOptions + [curMax])).sorted()
+      maxTurnsPopup.removeAllItems()
+      for val in options {
+        maxTurnsPopup.addItem(withTitle: L10n.f("hooks.turns_count", val))
+        maxTurnsPopup.lastItem?.tag = val
+      }
     }
+    maxTurnsPopup.selectItem(withTag: curMax)
     maxTurnsPopup.isEnabled = cfg.hooksEnabled
 
     let snap = HookEventBus.shared.runtimeSnapshot()
@@ -446,7 +471,10 @@ final class HooksTabView: NSView {
     if kind == CompactionReattachHook.kind {
       return L10n.t("hooks.kind.reattach")
     }
-    return L10n.t("hooks.kind.wake")
+    if kind == "wake" {
+      return L10n.t("hooks.kind.wake")
+    }
+    return kind
   }
 
   private static func localizedOutcome(status: String, reason: String) -> (text: String, color: NSColor) {
@@ -529,28 +557,23 @@ final class HooksTabView: NSView {
 
   @objc private func onToggleMaster() {
     hooksStore.setHooksEnabled(masterSwitch.state == .on)
-    reloadAutomationAndLogs()
   }
 
   @objc private func onToggleReattach() {
     hooksStore.setReattachEnabled(reattachSwitch.state == .on)
-    reloadAutomationAndLogs()
   }
 
   @objc private func onToggleWake() {
     hooksStore.setWakeEnabled(wakeSwitch.state == .on)
-    reloadAutomationAndLogs()
   }
 
   @objc private func onToggleWakeMidTurn() {
     hooksStore.setWakeAllowMidTurn(wakeMidTurnSwitch.state == .on)
-    reloadAutomationAndLogs()
   }
 
   @objc private func onMaxTurnsChanged() {
     guard let val = maxTurnsPopup.selectedItem?.tag, val > 0 else { return }
     hooksStore.setMaxConsecutiveAutoTurns(val)
-    reloadAutomationAndLogs()
   }
 
   @objc private func onClearQueue() {
@@ -560,7 +583,6 @@ final class HooksTabView: NSView {
       text: L10n.f("hooks.banner.cleared_queue", cleared),
       autoDismissSeconds: 3.5
     ))
-    reloadAutomationAndLogs()
   }
 
   @objc private func onResetBreakers() {
@@ -570,7 +592,6 @@ final class HooksTabView: NSView {
       text: L10n.f("hooks.banner.reset_breakers", count),
       autoDismissSeconds: 3.5
     ))
-    reloadAutomationAndLogs()
   }
 
   @objc private func onOpenLogClicked() {

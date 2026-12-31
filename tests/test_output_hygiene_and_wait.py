@@ -153,7 +153,28 @@ class WaitForExitAndMcpTests(unittest.TestCase):
             call_fn=_fake_call,
         )
         self.assertTrue(captured["payload"]["waitForExit"])
-        self.assertEqual(captured["timeout"], 65.0)
+        self.assertEqual(captured["timeout"], 30.0)
+
+    def test_mcp_core_wait_for_exit_overrides_for_signal_resize_chars(self) -> None:
+        cases = [
+            ({"sessionId": "ses_1", "waitForExit": True, "signal": "terminate"}, 15.5),
+            ({"sessionId": "ses_1", "waitForExit": True, "signal": "interrupt"}, 15.3),
+            ({"sessionId": "ses_1", "waitForExit": True, "resize": {"cols": 80, "rows": 24}}, 15.3),
+            ({"sessionId": "ses_1", "waitForExit": True, "chars": "y\n"}, 15.3),
+        ]
+        for arguments, expected_timeout in cases:
+            captured: dict[str, object] = {}
+
+            def _fake_call(payload, timeout=45.0, **_kwargs):
+                captured["timeout"] = timeout
+                return {"ok": True, "sessionId": "ses_1", "status": "running", "output": ""}
+
+            mcp_core.execute_tool_call(
+                "m2",
+                {"name": "shell.write", "arguments": arguments},
+                call_fn=_fake_call,
+            )
+            self.assertEqual(captured["timeout"], expected_timeout, f"failed for {arguments}")
 
     def test_bridge_helper_rejects_non_bool_wait_for_exit(self) -> None:
         mgr = mock.MagicMock()
@@ -170,6 +191,45 @@ class WaitForExitAndMcpTests(unittest.TestCase):
         )
         self.assertFalse(res["ok"])
         self.assertIn("waitForExit must be boolean", res["error"])
+
+    def test_bridge_helper_preserves_zero_numeric_overrides(self) -> None:
+        mgr = mock.MagicMock()
+        mgr.start_session.return_value = {"ok": True, "sessionId": "ses_z", "status": "exited", "exitCode": 0, "output": ""}
+        mgr.write_session.return_value = {"ok": True, "sessionId": "ses_z", "status": "running", "output": ""}
+        mgr.get_session_meta.return_value = {}
+
+        res_exec = bridge_helper.handle_request(
+            {
+                "id": "r_zero_exec",
+                "bridgeProtocol": config.HELPER_PROTOCOL_VERSION,
+                "op": "exec",
+                "command": "/bin/echo",
+                "args": ["hi"],
+                "maxOutputChars": 0,
+                "cols": 0,
+                "rows": 0,
+            },
+            manager=mgr,
+        )
+        self.assertTrue(res_exec["ok"])
+        exec_kwargs = mgr.start_session.call_args.kwargs
+        self.assertEqual(exec_kwargs["max_output_chars"], 0)
+        self.assertEqual(exec_kwargs["cols"], 0)
+        self.assertEqual(exec_kwargs["rows"], 0)
+
+        res_write = bridge_helper.handle_request(
+            {
+                "id": "r_zero_write",
+                "bridgeProtocol": config.HELPER_PROTOCOL_VERSION,
+                "op": "write",
+                "sessionId": "ses_z",
+                "maxOutputChars": 0,
+            },
+            manager=mgr,
+        )
+        self.assertTrue(res_write["ok"])
+        write_kwargs = mgr.write_session.call_args.kwargs
+        self.assertEqual(write_kwargs["max_output_chars"], 0)
 
     def test_mcp_schema_and_skill_file(self) -> None:
         tools = {t["name"]: t for t in config.get_tools()}

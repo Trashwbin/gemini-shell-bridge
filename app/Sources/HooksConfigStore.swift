@@ -137,6 +137,7 @@ final class HooksConfigStore {
         self.config = decoded
         self.lastLoadedStat = currentFileStat()
       } catch {
+        self.lastLoadedStat = currentFileStat()
         fputs("[\(ts())] [hooks-config] warning: failed to decode \(fileURL.path): \(error); preserving file on disk\n", stderr)
       }
       return

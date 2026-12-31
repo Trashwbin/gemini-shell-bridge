@@ -11,7 +11,7 @@ import socket
 import threading
 from typing import Callable
 
-from src import config
+from src import config, terminal_manager
 
 
 def call_helper(
@@ -210,12 +210,23 @@ def execute_tool_call(
     elif name == "shell.write":
         yield_ms = args.get("yieldMs")
         wait_for_exit = args.get("waitForExit")
-        if args.get("chars"):
-            default_y = 300
-        elif wait_for_exit is True:
-            default_y = 50_000
+        signal_action = args.get("signal")
+        resize = args.get("resize")
+        has_chars = bool(args.get("chars"))
+        effective_wait_for_exit = (
+            wait_for_exit is True
+            and not has_chars
+            and signal_action is None
+            and resize is None
+        )
+        if signal_action in ("terminate", "kill"):
+            default_y = 500
+        elif has_chars or signal_action == "interrupt" or resize is not None:
+            default_y = terminal_manager.DEFAULT_WRITE_YIELD_MS
+        elif effective_wait_for_exit:
+            default_y = terminal_manager.DEFAULT_WAIT_FOR_EXIT_YIELD_MS
         else:
-            default_y = 10_000
+            default_y = terminal_manager.DEFAULT_POLL_YIELD_MS
         sock_timeout = calc_socket_timeout(yield_ms, default_yield_ms=default_y)
         res = call_fn(
             {
