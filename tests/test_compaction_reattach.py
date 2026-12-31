@@ -174,6 +174,7 @@ class CompactionReattachTests(unittest.TestCase):
         req_path = self.tmp_root / "reattach.json"
 
         for status, reason, expected_rc in (
+            ("queued", "waiting_for_turn_idle", 0),
             ("sent", "sent_active", 0),
             ("manual", "draft_appended", 0),
             ("failed", "ax_untrusted", 1),
@@ -293,6 +294,13 @@ class CompactionReattachTests(unittest.TestCase):
         self.assertIn("reason=active_draft_appended", reattach_src)
         self.assertIn("writeReattachResult(", reattach_src)
         self.assertIn("isValidReqId(", reattach_src)
+        self.assertIn("isConversationGenerating(", reattach_src)
+        self.assertIn("findStopButton(", reattach_src)
+        self.assertIn("waiting_for_turn_idle", reattach_src)
+        self.assertIn("turn_in_flight", reattach_src)
+        self.assertIn("hasPendingWork(", reattach_src)
+        self.assertIn("reattachTimer", approver_src)
+        self.assertIn("reattachTickOnQueue", approver_src)
         self.assertIn('"已固定，"', session_src)
         self.assertIn('L10n.t("sessions.untitled")', session_src)
 

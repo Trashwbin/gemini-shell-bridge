@@ -50,6 +50,7 @@ final class ApproverEngine {
   private let initialExecutableIdentity: ExecutableIdentity? = ApproverEngine.captureExecutableIdentity()
   private let axWorkQueue = DispatchQueue(label: "com.gemini-shell-bridge.ax-work", qos: .userInitiated)
   private let bgSweepQueue = DispatchQueue(label: "com.gemini-shell-bridge.bg-sweep", qos: .utility)
+  private let reattachQueue = DispatchQueue(label: "com.gemini-shell-bridge.reattach", qos: .userInitiated)
   private let stateLock = NSLock()
 
   // All mutable state below is guarded by `stateLock` (or strictly owned by `axWorkQueue` as noted).
@@ -113,6 +114,7 @@ final class ApproverEngine {
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
+  private var reattachTimer: DispatchSourceTimer?
   private var trustRevokedLogged = false
   private var executableInvalidLogged = false
   private var observerRetryState: [pid_t: (failures: Int, nextRetryAt: Date, lastError: Int32)] = [:]
@@ -327,6 +329,14 @@ final class ApproverEngine {
       }
     }
 
+    // Dedicated 0.5s reattach timer on reattachQueue: never blocked by _isScanningAx or bgSweepQueue.
+    let rTimer = DispatchSource.makeTimerSource(queue: reattachQueue)
+    rTimer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
+    rTimer.setEventHandler { [weak self] in
+      self?.reattachTickOnQueue()
+    }
+    rTimer.resume()
+
     // Low-frequency 2.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
     let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
       self?.fallbackTickOnMain()
@@ -334,6 +344,7 @@ final class ApproverEngine {
     RunLoop.main.add(timer, forMode: .common)
     stateLock.lock()
     fallbackTimer = timer
+    reattachTimer = rTimer
     stateLock.unlock()
   }
 
@@ -355,10 +366,13 @@ final class ApproverEngine {
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
+    let rTimerToCancel = reattachTimer
+    reattachTimer = nil
     let tokensToRemove = workspaceTokens
     workspaceTokens.removeAll()
     stateLock.unlock()
 
+    rTimerToCancel?.cancel()
     for item in scansToCancel {
       item.cancel()
     }
@@ -421,6 +435,26 @@ final class ApproverEngine {
     }
   }
 
+  private func reattachTickOnQueue() {
+    stateLock.lock()
+    let isStopped = stopped
+    stateLock.unlock()
+    guard !isStopped else { return }
+    guard CompactionReattachManager.shared.hasPendingWork() else { return }
+    guard isExecutableIdentityValid(), AXIsProcessTrusted() else { return }
+
+    let livePids = findGeminiPIDs()
+    guard !livePids.isEmpty else { return }
+    autoreleasepool {
+      CompactionReattachManager.shared.pollAndHandleIfNeeded(
+        livePids: livePids,
+        preregisterStore: preregisterStore,
+        geminiFrontmost: cachedFrontmostState().geminiFrontmost,
+        queue: reattachQueue
+      )
+    }
+  }
+
   private func fallbackTickOnWorkQueue() {
     heartbeat.beat()
     if isSweepingBg { return }
@@ -468,12 +502,6 @@ final class ApproverEngine {
     }
 
     let livePids = syncObservers()
-    CompactionReattachManager.shared.pollAndHandleIfNeeded(
-      livePids: livePids,
-      preregisterStore: preregisterStore,
-      geminiFrontmost: cachedFrontmostState().geminiFrontmost,
-      queue: bgSweepQueue
-    )
     maybeTriggerBackgroundCloudReload(livePids: livePids)
     maybeRunAgentGc(livePids: livePids)
     for pid in livePids {
