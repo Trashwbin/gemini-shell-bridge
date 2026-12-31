@@ -56,6 +56,11 @@ class TestHookBusAndCli(unittest.TestCase):
         # Intact -> heal returns False.
         self.assertFalse(bridge_helper.maybe_heal_hook_script(tmp_root=self.tmp_root))
 
+        # Tampered permissions on root dir -> heal returns True and restores 0700.
+        os.chmod(self.tmp_root, 0o755)
+        self.assertTrue(bridge_helper.maybe_heal_hook_script(tmp_root=self.tmp_root))
+        self.assertEqual(stat.S_IMODE(os.lstat(self.tmp_root).st_mode), 0o700)
+
         # Tampered permissions on pending dir -> heal returns True and restores 0700.
         os.chmod(self.tmp_root / "hooks" / "pending", 0o755)
         self.assertTrue(bridge_helper.maybe_heal_hook_script(tmp_root=self.tmp_root))
@@ -66,6 +71,16 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertTrue(bridge_helper.maybe_heal_hook_script(tmp_root=self.tmp_root))
         self.assertTrue(script.is_file())
 
+    def test_runtime_dir_permission_enforcement(self) -> None:
+        script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
+        os.chmod(self.tmp_root / "hooks" / "pending", 0o755)
+        try:
+            r = self._run_hook(script, ["reattach", "c_permtest1", "--wait", "0"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("unsafe directory permissions", r.stderr)
+        finally:
+            os.chmod(self.tmp_root / "hooks" / "pending", 0o700)
+
     def test_help_and_unknown_subcommand(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         res = self._run_hook(script, ["--help"])
@@ -75,6 +90,10 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn("gsb-hook status <req_id>", res.stdout)
         self.assertNotIn("--no-wait", res.stdout)
         self.assertNotIn("--mentions", res.stdout)
+
+        res_status_help = self._run_hook(script, ["status", "--help"])
+        self.assertEqual(res_status_help.returncode, 0)
+        self.assertIn("gsb-hook status <req_id>", res_status_help.stdout)
 
         bad = self._run_hook(script, ["nonexistent"])
         self.assertEqual(bad.returncode, 2)
@@ -114,7 +133,7 @@ class TestHookBusAndCli(unittest.TestCase):
         r_removed = self._run_hook(script, ["reattach", "c_alpha111", "--no-wait"])
         self.assertEqual(r_removed.returncode, 2)
 
-    def test_reattach_rejects_missing_or_invalid_conv(self) -> None:
+    def test_reattach_rejects_missing_or_invalid_conv_and_multi_segment_workspace(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         r_missing = self._run_hook(script, ["reattach", "--wait", "0"])
         self.assertEqual(r_missing.returncode, 1)
@@ -124,37 +143,68 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn("must start with c_", r_bad.stderr)
 
-    def test_reattach_wait_receipt_states(self) -> None:
+        # Non-ASCII under UTF-8 locale must be rejected strictly as ASCII-only.
+        r_non_ascii = self._run_hook(
+            script,
+            ["reattach", "c_café", "--wait", "0"],
+            env_extra={"LC_ALL": "en_US.UTF-8"},
+        )
+        self.assertEqual(r_non_ascii.returncode, 1)
+        self.assertIn("invalid conversation id", r_non_ascii.stderr)
+
+        # >128-char suffix (total >130 chars) must be rejected.
+        r_long = self._run_hook(script, ["reattach", "c_" + "a" * 129, "--wait", "0"])
+        self.assertEqual(r_long.returncode, 1)
+        self.assertIn("invalid conversation id length", r_long.stderr)
+
+        # Multi-c_ path: must pick the first full c_... segment, not a later substring or greedy match.
+        r_multi = self._run_hook(
+            script,
+            ["reattach", "--wait", "0"],
+            env_extra={"GEMINI_WORKSPACE_DIR": "/working_dir/c_realconv01/src/c_nested_subdir/foo_c_bar"},
+        )
+        self.assertEqual(r_multi.returncode, 0, msg=r_multi.stderr)
+        self.assertIn("sidebar.conversation.c_realconv01", r_multi.stdout)
+
+    def test_reattach_wait_receipt_states_and_retention(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         pending_dir = self.tmp_root / "hooks" / "pending"
         results_dir = self.tmp_root / "hooks" / "results"
 
-        def _simulate_bus(status: str, reason: str) -> None:
+        captured_req_ids: list[str] = []
+
+        def _simulate_bus(status: str, reason: str, write_receipt: bool = True) -> None:
             deadline = time.time() + 5.0
             while time.time() < deadline:
                 files = list(pending_dir.glob("*.json"))
                 if files:
                     data = json.loads(files[0].read_text(encoding="utf-8"))
+                    captured_req_ids.append(data["req_id"])
                     files[0].unlink()
-                    receipt = {
-                        "req_id": data["req_id"],
-                        "conv_id": data["conv_id"],
-                        "kind": data["kind"],
-                        "status": status,
-                        "reason": reason,
-                        "ts": int(time.time()),
-                    }
-                    (results_dir / f"{data['req_id']}.json").write_text(json.dumps(receipt), encoding="utf-8")
+                    if write_receipt:
+                        receipt = {
+                            "req_id": data["req_id"],
+                            "conv_id": data["conv_id"],
+                            "kind": data["kind"],
+                            "status": status,
+                            "reason": reason,
+                            "ts": int(time.time()),
+                        }
+                        (results_dir / f"{data['req_id']}.json").write_text(json.dumps(receipt), encoding="utf-8")
                     return
                 time.sleep(0.05)
 
-        # queued -> exit 0
+        # queued -> exit 0 AND receipt retained for subsequent `gsb-hook status`
         t = threading.Thread(target=_simulate_bus, args=("queued", "waiting_for_turn_idle"), daemon=True)
         t.start()
         res_ok = self._run_hook(script, ["reattach", "c_waitok1", "--wait", "3"])
         t.join(timeout=2)
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
         self.assertIn('"status": "queued"', res_ok.stdout)
+        self.assertEqual(len(captured_req_ids), 1)
+        res_status_after = self._run_hook(script, ["status", captured_req_ids[0]])
+        self.assertEqual(res_status_after.returncode, 0, msg=res_status_after.stderr)
+        self.assertEqual(json.loads(res_status_after.stdout)["status"], "queued")
 
         # failed -> exit 1
         t2 = threading.Thread(target=_simulate_bus, args=("failed", "circuit_open"), daemon=True)
@@ -163,6 +213,14 @@ class TestHookBusAndCli(unittest.TestCase):
         t2.join(timeout=2)
         self.assertEqual(res_fail.returncode, 1)
         self.assertIn('"status": "failed"', res_fail.stdout)
+
+        # consumed without receipt -> exit 1 with timeout_no_receipt
+        t3 = threading.Thread(target=_simulate_bus, args=("", "", False), daemon=True)
+        t3.start()
+        res_noreceipt = self._run_hook(script, ["reattach", "c_waitnoreceipt1", "--wait", "1"])
+        t3.join(timeout=2)
+        self.assertEqual(res_noreceipt.returncode, 1)
+        self.assertIn("timeout_no_receipt", res_noreceipt.stderr)
 
         # timeout unconsumed -> exit 1
         res_timeout = self._run_hook(script, ["reattach", "c_waittimeout1", "--wait", "1"])
@@ -177,6 +235,11 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(r_no_conv.returncode, 1)
         self.assertIn("refusing to guess", r_no_conv.stderr)
 
+        # Oversized wake message (>15 KiB) rejected early with rc=2.
+        r_huge = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "x" * 16000, "--wait", "0"])
+        self.assertEqual(r_huge.returncode, 2)
+        self.assertIn("exceeds 15360 bytes", r_huge.stderr)
+
         # In Gemini sandbox, wake automatically extracts conv_id from GEMINI_WORKSPACE_DIR.
         r_env = self._run_hook(
             script,
@@ -185,7 +248,8 @@ class TestHookBusAndCli(unittest.TestCase):
         )
         self.assertEqual(r_env.returncode, 0, msg=r_env.stderr)
 
-        tricky_msg = 'Line 1 with "quotes" and \\backslash\\ and\ttab\n\nLine 3 after blank line'
+        # Control chars (\x1b, \x08, \x0c, \r, \t), trailing newlines, and UTF-8/emoji must round-trip cleanly.
+        tricky_msg = 'Line 1 with "quotes", \\slash\\, tab\t, bs\x08, ff\x0c, esc\x1b[31m, 中文🚀\n\nLine 3\n\n'
         r_wake = self._run_hook(
             script,
             [
@@ -223,17 +287,27 @@ class TestHookBusAndCli(unittest.TestCase):
             r_bad = self._run_hook(script, ["wake", "--conv", "c_parent99", "--message", "hi", *bad_flag])
             self.assertEqual(r_bad.returncode, 2, msg=f"expected rc=2 for {bad_flag}")
 
-    def test_status_subcommand(self) -> None:
+    def test_status_subcommand_exact_match(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
         r_enq = self._run_hook(script, ["reattach", "c_status01", "--wait", "0"])
         self.assertEqual(r_enq.returncode, 0)
         pending_files = list((self.tmp_root / "hooks" / "pending").glob("*.json"))
         req_id = json.loads(pending_files[0].read_text(encoding="utf-8"))["req_id"]
 
-        # Pending state
+        # Pending state exact match
         r_pend = self._run_hook(script, ["status", req_id])
         self.assertEqual(r_pend.returncode, 0)
         self.assertEqual(json.loads(r_pend.stdout)["status"], "pending")
+
+        # Partial/prefix req_id (e.g. just PID before '-') must NOT false-positive match.
+        pid_part = req_id.split("-", 1)[0]
+        r_partial = self._run_hook(script, ["status", pid_part])
+        self.assertEqual(r_partial.returncode, 1)
+        self.assertEqual(json.loads(r_partial.stdout)["status"], "not_found")
+
+        # >64-char req_id rejected with rc=2.
+        r_long_req = self._run_hook(script, ["status", "a" * 65])
+        self.assertEqual(r_long_req.returncode, 2)
 
         # Receipt state
         pending_files[0].unlink()
@@ -243,6 +317,7 @@ class TestHookBusAndCli(unittest.TestCase):
         )
         r_done = self._run_hook(script, ["status", req_id])
         self.assertEqual(r_done.returncode, 0)
+        self.assertTrue(r_done.stdout.endswith("\n"))
         self.assertEqual(json.loads(r_done.stdout)["status"], "sent")
 
         # Not found
@@ -268,6 +343,7 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn("UiAutomationLock.shared.acquire", dispatcher_src)
         self.assertIn("notifyQueuedTerminalFailure", dispatcher_src)
         self.assertIn("applyFallbackPrefillIfNeeded", dispatcher_src)
+        self.assertIn("onBeforeUnlockSent", dispatcher_src)
 
         # HookEventBus invariants: per-conv isolation + smart auto-attach on wake + zero global timestamp file
         self.assertIn("recordConversationTurnCompleted", bus_src)
@@ -275,6 +351,7 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn("includeAllEnabledPreregistered: true", bus_src)
         self.assertIn("evicted_queue_capacity", bus_src)
         self.assertIn("superseded_by_newer", bus_src)
+        self.assertIn("Darwin.fchmod(fd, 0o600)", bus_src)
         self.assertNotIn("/last_mcp_call.json", bus_src)
         self.assertNotIn("/reattach.json", bus_src)
 
@@ -282,6 +359,7 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn('static let kind = "compaction_reattach"', hook_src)
 
         # ApproverEngine wiring
+        self.assertIn("observeSidebarForHookBus", approver_src)
         self.assertIn("HookEventBus.shared.pollAndHandleIfNeeded", approver_src)
         self.assertIn("HookEventBus.shared.recordConversationTurnCompleted", approver_src)
         self.assertIn("HookEventBus.shared.recordConversationTurnStarted", approver_src)

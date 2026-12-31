@@ -111,6 +111,8 @@ final class ApproverEngine {
   private var modelGuardPendingRestore: [String: String] = [:]
   private var modelGuardRestoreWorkItem: DispatchWorkItem? = nil
   private var modelGuardRestoreTargetConvId: String? = nil
+  // Independent per-conversation sidebar status tracker for HookEventBus circuit-breaker recovery (guarded by stateLock).
+  private var hookBusPrevSidebarStatus: [String: String] = [:]
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
@@ -363,6 +365,7 @@ final class ApproverEngine {
     modelGuardPrevSidebarStatus.removeAll()
     modelGuardRunningModel.removeAll()
     modelGuardPendingRestore.removeAll()
+    hookBusPrevSidebarStatus.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
@@ -1078,13 +1081,17 @@ final class ApproverEngine {
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
         }
-        if modelGuardEnabled && !AXSupport.isOnConnectorsOrDetailPage(window: window) {
-          observeSidebarForModelGuard(
-            pid: pid,
-            window: window,
-            composer: resolvedComposer,
-            modelButton: outcome.modelSelectorButton
-          )
+        if !AXSupport.isOnConnectorsOrDetailPage(window: window) {
+          let sidebarSnap = observeSidebarForHookBus(window: window)
+          if modelGuardEnabled {
+            observeSidebarForModelGuard(
+              pid: pid,
+              window: window,
+              composer: resolvedComposer,
+              modelButton: outcome.modelSelectorButton,
+              preloadedSnap: sidebarSnap
+            )
+          }
         }
       }
 
@@ -1405,6 +1412,54 @@ final class ApproverEngine {
     return "idle"
   }
 
+  /// Dedicated per-conversation sidebar lifecycle observer for `HookEventBus`.
+  /// Runs regardless of `modelGuardEnabled`, selection state, or `modelGuardRunningModel`,
+  /// so background deliveries (`sent_bg`) and Model-Guard-off users still feed turn start/completion
+  /// signals to the per-conversation circuit breaker.
+  @discardableResult
+  private func observeSidebarForHookBus(window: AXUIElement) -> SidebarAttentionSnapshot? {
+    guard !ApproverEngine.externalUiBusy, !isSweepingBg else { return nil }
+    guard AXSupport.isSidebarVisible(in: window) else { return nil }
+
+    let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    guard !snap.visibleItems.isEmpty else { return snap }
+
+    let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
+    var startedIds: [String] = []
+    var completedIds: [String] = []
+
+    stateLock.lock()
+    for item in snap.visibleItems {
+      let cid = item.id
+      let curStatus = classifySidebarRowStatus(item.rawLabel)
+      if activeSubagentIds.contains(cid) {
+        hookBusPrevSidebarStatus[cid] = curStatus
+        continue
+      }
+      let prevStatus = hookBusPrevSidebarStatus[cid]
+      hookBusPrevSidebarStatus[cid] = curStatus
+
+      if curStatus == "working" {
+        if prevStatus != "working" && prevStatus != "attention" {
+          startedIds.append(cid)
+        }
+      } else if curStatus == "idle" {
+        if prevStatus == "working" || prevStatus == "attention" {
+          completedIds.append(cid)
+        }
+      }
+    }
+    stateLock.unlock()
+
+    for cid in completedIds {
+      HookEventBus.shared.recordConversationTurnCompleted(convId: cid)
+    }
+    for cid in startedIds {
+      HookEventBus.shared.recordConversationTurnStarted(convId: cid)
+    }
+    return snap
+  }
+
   /// Watches visible sidebar conversation rows to detect:
   /// 1. A selected non-GSB conversation entering "working" -> reads model ONCE and records it.
   /// 2. That conversation leaving "working" into "idle" -> queues a one-shot pending check.
@@ -1413,12 +1468,17 @@ final class ApproverEngine {
     pid: pid_t,
     window: AXUIElement,
     composer: AXUIElement?,
-    modelButton: AXUIElement?
+    modelButton: AXUIElement?,
+    preloadedSnap: SidebarAttentionSnapshot? = nil
   ) {
     guard modelGuardEnabled, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
-    guard AXSupport.isSidebarVisible(in: window) else { return }
-
-    let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    let snap: SidebarAttentionSnapshot
+    if let preloaded = preloadedSnap {
+      snap = preloaded
+    } else {
+      guard AXSupport.isSidebarVisible(in: window) else { return }
+      snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    }
     guard !snap.visibleItems.isEmpty else { return }
 
     let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
@@ -1482,7 +1542,6 @@ final class ApproverEngine {
     workItemToCancel?.cancel()
 
     for done in completedTransitions {
-      HookEventBus.shared.recordConversationTurnCompleted(convId: done.convId)
       fputs(
         "[\(ts())] [model-guard] turn completed conv=\(done.convId) expected=[\(done.expected)] (pending one-shot check)\n",
         stderr

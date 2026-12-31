@@ -67,6 +67,7 @@ final class HookEventBus {
   }
 
   private struct DeferredEvent {
+    let uniqueId: String
     let reqId: String?
     let kind: String
     let convId: String
@@ -87,7 +88,11 @@ final class HookEventBus {
       if let tid = taskId, !tid.isEmpty {
         return "\(convId)|\(kind)|\(tid)"
       }
-      return "\(convId)|\(kind)"
+      if kind == CompactionReattachHook.kind {
+        return "\(convId)|\(kind)"
+      }
+      let suffix = (reqId?.isEmpty == false) ? reqId! : uniqueId
+      return "\(convId)|\(kind)|\(suffix)"
     }
   }
 
@@ -120,6 +125,7 @@ final class HookEventBus {
     guard let dir = Darwin.opendir(pendingDir) else { return false }
     defer { Darwin.closedir(dir) }
     while let ent = Darwin.readdir(dir) {
+      if ent.pointee.d_type == UInt8(DT_DIR) { continue }
       let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
         ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
       }
@@ -190,8 +196,11 @@ final class HookEventBus {
     if Darwin.lstat(path, &st) == 0 {
       return false
     }
-    guard Darwin.mkdir(path, 0o700) == 0 || errno == EEXIST else { return false }
-    _ = Darwin.chmod(path, 0o700)
+    if Darwin.mkdir(path, 0o700) == 0 {
+      _ = Darwin.chmod(path, 0o700)
+      return verifyPrivateDirectory(path)
+    }
+    guard errno == EEXIST else { return false }
     return verifyPrivateDirectory(path)
   }
 
@@ -285,9 +294,11 @@ final class HookEventBus {
       }
       wroteAll = (total == buf.count)
     }
+    if wroteAll {
+      _ = Darwin.fchmod(fd, 0o600)
+    }
     Darwin.close(fd)
     if wroteAll {
-      _ = Darwin.chmod(tmpPath, 0o600)
       if Darwin.rename(tmpPath, dstPath) != 0 {
         _ = Darwin.unlink(tmpPath)
       }
@@ -329,8 +340,15 @@ final class HookEventBus {
       let fullPath = "\(pendingDir)/\(name)"
       var st = Darwin.stat()
       guard Darwin.lstat(fullPath, &st) == 0 else { continue }
-      // Always unlink once observed so malformed/symlink files never spin.
-      defer { _ = Darwin.unlink(fullPath) }
+      let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+      // Always remove once observed so malformed/symlink/directory entries never spin.
+      defer {
+        if isDir {
+          _ = Darwin.rmdir(fullPath)
+        } else {
+          _ = Darwin.unlink(fullPath)
+        }
+      }
 
       guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else {
         fputs("[\(ts())] [hooks] rejected unsafe pending file=\(name)\n", stderr)
@@ -357,6 +375,7 @@ final class HookEventBus {
       }
       envelopes.append(env)
     }
+    envelopes.sort { ($0.ts ?? now) < ($1.ts ?? now) }
     return envelopes
   }
 
@@ -378,6 +397,11 @@ final class HookEventBus {
       let rem = Int(ceil(state.trippedUntil - now))
       breakerByConv[convId] = state
       return ("circuit_open(\(rem)s_remaining)", state.lastAttemptAt)
+    }
+    if state.trippedUntil > 0 && state.trippedUntil <= now {
+      // Cooldown elapsed: half-open recovery allows one fresh attempt.
+      state.trippedUntil = 0
+      state.consecutiveUnrecovered = 0
     }
 
     if state.lastAttemptAt > 0 && (now - state.lastAttemptAt) < Self.rapidTriggerWindowSeconds {
@@ -428,9 +452,19 @@ final class HookEventBus {
     lock.lock()
     defer { lock.unlock() }
     let cutoff = now - Self.customWakeWindowSeconds
+    if wakeTimestampsByConv.count > 200 {
+      wakeTimestampsByConv = wakeTimestampsByConv.compactMapValues { timestamps in
+        let kept = timestamps.filter { $0 >= cutoff }
+        return kept.isEmpty ? nil : kept
+      }
+    }
     var recent = (wakeTimestampsByConv[convId] ?? []).filter { $0 >= cutoff }
     if recent.count >= Self.customWakeMaxPerWindow {
-      wakeTimestampsByConv[convId] = recent
+      if recent.isEmpty {
+        wakeTimestampsByConv.removeValue(forKey: convId)
+      } else {
+        wakeTimestampsByConv[convId] = recent
+      }
       return "rate_limited(\(Self.customWakeMaxPerWindow)_per_\(Int(Self.customWakeWindowSeconds))s)"
     }
     recent.append(now)
@@ -444,15 +478,26 @@ final class HookEventBus {
     guard var recent = wakeTimestampsByConv[convId],
           let idx = recent.lastIndex(of: timestamp) else { return }
     recent.remove(at: idx)
-    wakeTimestampsByConv[convId] = recent
+    if recent.isEmpty {
+      wakeTimestampsByConv.removeValue(forKey: convId)
+    } else {
+      wakeTimestampsByConv[convId] = recent
+    }
   }
 
   // MARK: - Deferred Queue Management (Zero Silent Evictions)
 
-  private func notifyTerminalDrop(_ entry: DeferredEvent, reason: String, tmpRoot: String, statusWhenUnacked: String) {
+  private func notifyTerminalDrop(
+    _ entry: DeferredEvent,
+    reason: String,
+    tmpRoot: String,
+    statusWhenUnacked: String,
+    allowFallbackPrefill: Bool = true
+  ) {
     let isReattach = (entry.kind == CompactionReattachHook.kind)
     let detailPrefix = isReattach ? "Auto re-attach failed" : "Hook delivery failed"
-    if isReattach && entry.fallbackPrefill {
+    let shouldPrefill = allowFallbackPrefill && isReattach && entry.fallbackPrefill
+    if shouldPrefill {
       SafeTurnDispatcher.shared.markPendingFallbackPrefill(convId: entry.convId)
     }
     if !entry.ackedQueued {
@@ -469,7 +514,7 @@ final class HookEventBus {
         convId: entry.convId,
         reason: reason,
         detailPrefix: detailPrefix,
-        fallbackPrefill: isReattach && entry.fallbackPrefill
+        fallbackPrefill: shouldPrefill
       )
     }
     fputs("[\(ts())] [hooks] dropped kind=\(entry.kind) conv=\(entry.convId) reason=\(reason)\n", stderr)
@@ -485,7 +530,12 @@ final class HookEventBus {
     let now = Date().timeIntervalSince1970
     let remaining = entry.ttlSeconds - (now - entry.requestedAt)
     if remaining <= 0 {
-      notifyTerminalDrop(entry, reason: "deferred_timeout(\(reason))", tmpRoot: tmpRoot, statusWhenUnacked: "manual")
+      notifyTerminalDrop(
+        entry,
+        reason: "deferred_timeout(\(reason))",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: entry.fallbackPrefill ? "manual" : "failed"
+      )
       return
     }
 
@@ -493,6 +543,7 @@ final class HookEventBus {
       || entry.lastReason != reason
       || (now - entry.lastLogAt) >= Self.deferredLogThrottleSeconds
     let updated = DeferredEvent(
+      uniqueId: entry.uniqueId,
       reqId: entry.reqId,
       kind: entry.kind,
       convId: entry.convId,
@@ -525,14 +576,13 @@ final class HookEventBus {
     }
     lock.unlock()
 
-    if let superseded = supersededEntry, !superseded.ackedQueued {
-      Self.writeHookResult(
-        reqId: superseded.reqId,
-        convId: superseded.convId,
-        kind: superseded.kind,
-        status: "failed",
+    if let superseded = supersededEntry {
+      notifyTerminalDrop(
+        superseded,
         reason: "superseded_by_newer",
-        tmpRoot: tmpRoot
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false
       )
     }
     if let dropped = evictedByCapacity {
@@ -577,6 +627,7 @@ final class HookEventBus {
       }
       let ttl = min(Self.maxTtlSeconds, max(10.0, env.ttl_seconds ?? Self.defaultTtlSeconds))
       let item = DeferredEvent(
+        uniqueId: UUID().uuidString,
         reqId: env.req_id,
         kind: env.kind,
         convId: env.conv_id,
@@ -593,7 +644,9 @@ final class HookEventBus {
         nextRetryAt: 0,
         ackedQueued: false
       )
-      if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey), !replaced.ackedQueued {
+      if let existing = deferredByKey[item.queueKey], existing.requestedAt > item.requestedAt {
+        supersededEntries.append(item)
+      } else if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey) {
         supersededEntries.append(replaced)
       }
       while deferredByKey.count > Self.maxDeferredRequests,
@@ -623,13 +676,12 @@ final class HookEventBus {
     lock.unlock()
 
     for superseded in supersededEntries {
-      Self.writeHookResult(
-        reqId: superseded.reqId,
-        convId: superseded.convId,
-        kind: superseded.kind,
-        status: "failed",
+      notifyTerminalDrop(
+        superseded,
         reason: "superseded_by_newer",
-        tmpRoot: tmpRoot
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false
       )
     }
     for dropped in evictedEntries {
@@ -637,7 +689,12 @@ final class HookEventBus {
     }
     for item in expiredEntries {
       let reason = item.lastReason.isEmpty ? "expired" : item.lastReason
-      notifyTerminalDrop(item, reason: "deferred_timeout(\(reason))", tmpRoot: tmpRoot, statusWhenUnacked: "manual")
+      notifyTerminalDrop(
+        item,
+        reason: "deferred_timeout(\(reason))",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: item.fallbackPrefill ? "manual" : "failed"
+      )
     }
 
     guard let entry = candidate else { return }
@@ -731,7 +788,12 @@ final class HookEventBus {
           request: deliveryReq,
           livePids: livePids,
           preregisterStore: preregisterStore,
-          geminiFrontmost: geminiFrontmost
+          geminiFrontmost: geminiFrontmost,
+          onBeforeUnlockSent: { _ in
+            if isCompaction {
+              self.recordCompactionSent(convId: entry.convId, sentAt: Date().timeIntervalSince1970)
+            }
+          }
         )
         self.handleDeliveryOutcome(
           outcome: outcome,
@@ -767,9 +829,6 @@ final class HookEventBus {
 
     switch outcome {
     case .sent(let mode):
-      if isCompaction {
-        recordCompactionSent(convId: entry.convId, sentAt: Date().timeIntervalSince1970)
-      }
       if !entry.ackedQueued {
         Self.writeHookResult(
           reqId: entry.reqId,

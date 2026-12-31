@@ -156,6 +156,8 @@ final class SafeTurnDispatcher {
       for (cid, upsertAt) in attentionAtByConv {
         if (now - upsertAt) > Self.attentionTtlSeconds {
           attentionAtByConv.removeValue(forKey: cid)
+          pendingFallbackPrefillConvs.removeValue(forKey: cid)
+          fallbackInjectedConvs.removeValue(forKey: cid)
           staleIds.append(cid)
         }
       }
@@ -163,8 +165,12 @@ final class SafeTurnDispatcher {
     lock.unlock()
 
     for cid in staleIds {
-      clearFallbackPrefill(convId: cid)
-      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+      lock.lock()
+      let stillAbsent = attentionAtByConv[cid] == nil
+      lock.unlock()
+      if stillAbsent {
+        TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+      }
     }
   }
 
@@ -265,21 +271,13 @@ final class SafeTurnDispatcher {
     if alreadyDone { return .alreadyPresent }
     guard isPending else { return .deferred }
 
-    let (mentions, _) = Self.buildMentions(store: preregisterStore, includeAllEnabledPreregistered: true)
-    guard !mentions.isEmpty else { return .deferred }
+    let (mentions, entries) = Self.buildMentions(store: preregisterStore, includeAllEnabledPreregistered: true)
+    let mentionNames = entries.map(\.name)
+    guard !mentions.isEmpty, !mentionNames.isEmpty else { return .deferred }
     let targetSuffix = " " + mentions
 
     let currentVal = AXSupport.axValueStr(composer)
     let trimmedVal = currentVal.trimmingCharacters(in: .whitespacesAndNewlines)
-
-    let snap = preregisterStore.snapshot()
-    let allNames = snap.mcps.map(\.name) + snap.discoveredRemoteMcps + [Self.localBridgeMcpName]
-    if McpPreregisterStore.textAlreadyMentions(currentVal, mcpName: Self.localBridgeMcpName, allConfiguredNames: allNames) {
-      lock.lock()
-      fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
-      lock.unlock()
-      return .alreadyPresent
-    }
 
     // Case A: Composer text is empty (e.g. image-only attachment or cleared draft) -> prefill with caret at 0.
     if trimmedVal.isEmpty {
@@ -294,6 +292,18 @@ final class SafeTurnDispatcher {
       lock.unlock()
       fputs("[\(ts())] [dispatcher] fallback prefill (empty) conv=\(convId) text=[\(targetSuffix)]\n", stderr)
       return .injected
+    }
+
+    let appended = Self.appendMissingMentions(
+      to: currentVal,
+      mentionNames: mentionNames,
+      preregisterStore: preregisterStore
+    )
+    if appended == currentVal {
+      lock.lock()
+      fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
+      lock.unlock()
+      return .alreadyPresent
     }
 
     // Case B: User already typed text -> wait for keyboard idle (>= 3s) and no active IME composition.
@@ -321,8 +331,6 @@ final class SafeTurnDispatcher {
       return .deferred
     }
 
-    let endsWithWhitespace = currentVal.last?.isWhitespace == true || currentVal.last?.isNewline == true
-    let appended = currentVal + (endsWithWhitespace ? mentions : targetSuffix)
     let setErr = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, appended as CFTypeRef)
     guard setErr == .success else { return .deferred }
 
@@ -337,7 +345,8 @@ final class SafeTurnDispatcher {
     lock.lock()
     fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
     lock.unlock()
-    fputs("[\(ts())] [dispatcher] fallback append (draft) conv=\(convId) suffix=[\(targetSuffix)]\n", stderr)
+    let addedSuffix = appended.dropFirst(currentVal.count)
+    fputs("[\(ts())] [dispatcher] fallback append (draft) conv=\(convId) suffix=[\(addedSuffix)]\n", stderr)
     return .injected
   }
 
@@ -560,7 +569,8 @@ final class SafeTurnDispatcher {
     request: DeliveryRequest,
     livePids: [pid_t],
     preregisterStore: McpPreregisterStore,
-    geminiFrontmost: Bool
+    geminiFrontmost: Bool,
+    onBeforeUnlockSent: ((String) -> Void)? = nil
   ) -> DeliveryOutcome {
     let convId = request.convId
     guard AXIsProcessTrusted() else {
@@ -667,7 +677,8 @@ final class SafeTurnDispatcher {
         geminiFrontmost: geminiFrontmost,
         defaultPrefix: defaultPrefix,
         defaultSuffix: defaultSuffix,
-        didSettleInPreCheck: didSettleActiveInPreCheck
+        didSettleInPreCheck: didSettleActiveInPreCheck,
+        onBeforeUnlockSent: onBeforeUnlockSent
       )
     }
 
@@ -719,7 +730,8 @@ final class SafeTurnDispatcher {
         geminiFrontmost: geminiFrontmost,
         defaultPrefix: defaultPrefix,
         defaultSuffix: defaultSuffix,
-        didSettleInPreCheck: false
+        didSettleInPreCheck: false,
+        onBeforeUnlockSent: onBeforeUnlockSent
       )
     }
 
@@ -793,6 +805,7 @@ final class SafeTurnDispatcher {
 
     let sent = Self.writeComposerAndSend(window: window, composer: composer, text: request.messageText)
     if sent {
+      onBeforeUnlockSent?("sent_bg")
       if let draftToRestore = savedPlainDraft {
         usleep(120_000)
         let restoreComposer = Self.findComposer(in: window) ?? composer
@@ -839,6 +852,10 @@ final class SafeTurnDispatcher {
   ) -> DeliveryOutcome? {
     let convId = request.convId
     if Self.composerHasAttachments(composer) {
+      if request.fallbackPrefill && !holdingUiLock {
+        // Keep lockless pre-check strictly read-only; acquire UiAutomationLock before mutating composer.
+        return nil
+      }
       if request.fallbackPrefill {
         markPendingFallbackPrefill(convId: convId)
         _ = applyFallbackPrefillDetailed(
@@ -867,6 +884,10 @@ final class SafeTurnDispatcher {
 
     if hasMeaningfulDraft && !recentlyTyped && !hasIme {
       if request.fallbackPrefill {
+        if !holdingUiLock {
+          // Keep lockless pre-check strictly read-only; acquire UiAutomationLock before mutating composer.
+          return nil
+        }
         markPendingFallbackPrefill(convId: convId)
         let outcome = applyFallbackPrefillDetailed(
           convId: convId,
@@ -926,7 +947,8 @@ final class SafeTurnDispatcher {
     geminiFrontmost: Bool,
     defaultPrefix: String,
     defaultSuffix: String,
-    didSettleInPreCheck: Bool
+    didSettleInPreCheck: Bool,
+    onBeforeUnlockSent: ((String) -> Void)? = nil
   ) -> DeliveryOutcome {
     let convId = request.convId
     let initialComposer = Self.findComposer(in: window)
@@ -934,7 +956,7 @@ final class SafeTurnDispatcher {
       return .deferred(
         reason: "turn_in_flight",
         detail: "",
-        backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
+        backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
         isTurnInFlight: true
       )
     }
@@ -945,7 +967,7 @@ final class SafeTurnDispatcher {
         return .deferred(
           reason: "turn_in_flight",
           detail: "",
-          backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
+          backoffSeconds: Self.turnInFlightRetryBackoffSeconds,
           isTurnInFlight: true
         )
       }
@@ -970,6 +992,7 @@ final class SafeTurnDispatcher {
 
     let sent = Self.writeComposerAndSend(window: window, composer: composer, text: request.messageText)
     if sent {
+      onBeforeUnlockSent?("sent_active")
       clearFallbackPrefill(convId: convId)
       TakeoverOverlayController.shared.removeHumanAttentionItem(convId: convId, clearDismissed: true)
       TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: request.pulseReason)
