@@ -132,11 +132,12 @@ enum AgentDispatcher {
 
     if allowScrollSearch {
       guard let outline = AXSupport.findOutlineShallow(in: window) else { return .notFoundIncomplete }
-      let visCount = max(1, AXSupport.axVisibleRows(outline).count)
+      let rawVisCount = AXSupport.axVisibleRows(outline).count
       let knownTotalRows = AXSupport.sidebarOutlineRowCount(in: window)
-      if let total = knownTotalRows, total <= visCount {
+      if let total = knownTotalRows, rawVisCount > 0, total <= rawVisCount {
         return .notFoundExhaustive
       }
+      let visCount = max(1, rawVisCount)
 
       let currentScroll = AXSupport.sidebarVerticalScrollValue(in: window)
       var triedPositions: [Double] = []
@@ -151,11 +152,12 @@ enum AgentDispatcher {
         for delta in offsets {
           let pos = min(1.0, max(0.0, hint + delta))
           guard shouldTry(pos) else { continue }
-          triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
             usleep(45_000)
             let s = scanVisible()
             if let hit = s.button { return .found(hit) }
+            guard s.outlinePresent else { return .notFoundIncomplete }
+            triedPositions.append(pos)
           }
         }
       }
