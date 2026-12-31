@@ -22,6 +22,7 @@ final class HooksTabView: NSView {
   private var masterSwitch: NSSwitch!
   private var reattachSwitch: NSSwitch!
   private var wakeSwitch: NSSwitch!
+  private var wakeMidTurnSwitch: NSSwitch!
   private var maxTurnsPopup: NSPopUpButton!
 
   // Recent activity card (single-column list; queue/limit actions appear only when non-zero)
@@ -208,6 +209,13 @@ final class HooksTabView: NSView {
     )
     wakeSwitch = wSw
 
+    let (wakeMidTurnRow, wmSw) = makeSwitchRow(
+      title: L10n.t("hooks.wake_mid_turn"),
+      subtitle: L10n.t("hooks.wake_mid_turn.subtitle"),
+      action: #selector(onToggleWakeMidTurn)
+    )
+    wakeMidTurnSwitch = wmSw
+
     let maxTitle = NSTextField(labelWithString: L10n.t("hooks.max_auto_turns"))
     maxTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     let maxSub = NSTextField(wrappingLabelWithString: L10n.t("hooks.max_auto_turns.subtitle"))
@@ -242,6 +250,8 @@ final class HooksTabView: NSView {
       reattachRow,
       Self.makeSeparator(),
       wakeRow,
+      Self.makeSeparator(),
+      wakeMidTurnRow,
       Self.makeSeparator(),
       maxRow,
     ])
@@ -374,6 +384,8 @@ final class HooksTabView: NSView {
     reattachSwitch.isEnabled = cfg.hooksEnabled
     wakeSwitch.state = cfg.wakeEnabled ? .on : .off
     wakeSwitch.isEnabled = cfg.hooksEnabled
+    wakeMidTurnSwitch.state = cfg.wakeAllowMidTurn ? .on : .off
+    wakeMidTurnSwitch.isEnabled = cfg.hooksEnabled && cfg.wakeEnabled
 
     if let idx = Self.maxTurnOptions.firstIndex(of: cfg.maxConsecutiveAutoTurns) {
       maxTurnsPopup.selectItem(at: idx)
@@ -497,6 +509,11 @@ final class HooksTabView: NSView {
 
   @objc private func onToggleWake() {
     hooksStore.setWakeEnabled(wakeSwitch.state == .on)
+    reloadAutomationAndLogs()
+  }
+
+  @objc private func onToggleWakeMidTurn() {
+    hooksStore.setWakeAllowMidTurn(wakeMidTurnSwitch.state == .on)
     reloadAutomationAndLogs()
   }
 

@@ -1139,7 +1139,8 @@ final class HookEventBus {
         attentionReasonKey: "attention.reason.reattach_draft",
         attentionDetailPrefix: "Hook wake failed",
         ackedQueued: entry.ackedQueued,
-        lastReason: entry.lastReason
+        lastReason: entry.lastReason,
+        allowMidTurnDelivery: cfg.wakeAllowMidTurn
       )
 
     default:

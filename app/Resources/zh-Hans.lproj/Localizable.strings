@@ -85,7 +85,9 @@
 "hooks.reattach_enable" = "防压缩自动重连";
 "hooks.reattach_enable.subtitle" = "长会话触发上下文压缩后，自动补挂已启用的 MCP 并继续任务";
 "hooks.wake_enable" = "后台任务完成唤醒";
-"hooks.wake_enable.subtitle" = "耗时命令或子代理结束后，在对话空闲时自动发送续接消息";
+"hooks.wake_enable.subtitle" = "耗时命令或子代理结束后，自动发送续接消息";
+"hooks.wake_mid_turn" = "生成中立即发送唤醒";
+"hooks.wake_mid_turn.subtitle" = "开启后，后台唤醒不再等待当前回复结束（可能打断正在进行的回答）";
 "hooks.max_auto_turns" = "连续唤醒次数上限";
 "hooks.max_auto_turns.subtitle" = "单会话未收到新回复前，最多连续自动唤醒的次数";
 "hooks.turns_count" = "%d 次";

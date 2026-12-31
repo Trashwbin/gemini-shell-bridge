@@ -15,6 +15,7 @@ struct HooksConfig: Codable, Equatable {
   var hooksEnabled: Bool
   var reattachEnabled: Bool
   var wakeEnabled: Bool
+  var wakeAllowMidTurn: Bool
   var maxConsecutiveAutoTurns: Int
   var wakeTtlSeconds: Int
 
@@ -23,6 +24,7 @@ struct HooksConfig: Codable, Equatable {
     case hooksEnabled = "hooks_enabled"
     case reattachEnabled = "reattach_enabled"
     case wakeEnabled = "wake_enabled"
+    case wakeAllowMidTurn = "wake_allow_mid_turn"
     case maxConsecutiveAutoTurns = "max_consecutive_auto_turns"
     case wakeTtlSeconds = "wake_ttl_seconds"
   }
@@ -32,6 +34,7 @@ struct HooksConfig: Codable, Equatable {
     hooksEnabled: Bool = true,
     reattachEnabled: Bool = true,
     wakeEnabled: Bool = true,
+    wakeAllowMidTurn: Bool = false,
     maxConsecutiveAutoTurns: Int = HooksConfig.defaultMaxConsecutiveAutoTurns,
     wakeTtlSeconds: Int = HooksConfig.defaultWakeTtlSeconds
   ) {
@@ -39,6 +42,7 @@ struct HooksConfig: Codable, Equatable {
     self.hooksEnabled = hooksEnabled
     self.reattachEnabled = reattachEnabled
     self.wakeEnabled = wakeEnabled
+    self.wakeAllowMidTurn = wakeAllowMidTurn
     self.maxConsecutiveAutoTurns = Self.clampMaxAutoTurns(maxConsecutiveAutoTurns)
     self.wakeTtlSeconds = Self.clampWakeTtl(wakeTtlSeconds)
   }
@@ -49,6 +53,7 @@ struct HooksConfig: Codable, Equatable {
     hooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .hooksEnabled) ?? true
     reattachEnabled = try c.decodeIfPresent(Bool.self, forKey: .reattachEnabled) ?? true
     wakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .wakeEnabled) ?? true
+    wakeAllowMidTurn = try c.decodeIfPresent(Bool.self, forKey: .wakeAllowMidTurn) ?? false
     let rawMax = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveAutoTurns)
       ?? Self.defaultMaxConsecutiveAutoTurns
     maxConsecutiveAutoTurns = Self.clampMaxAutoTurns(rawMax)
@@ -226,6 +231,15 @@ final class HooksConfigStore {
     lock.lock()
     reloadIfChangedLocked()
     config.wakeEnabled = enabled
+    saveToDiskLocked()
+    lock.unlock()
+    notifyConfigChanged()
+  }
+
+  func setWakeAllowMidTurn(_ enabled: Bool) {
+    lock.lock()
+    reloadIfChangedLocked()
+    config.wakeAllowMidTurn = enabled
     saveToDiskLocked()
     lock.unlock()
     notifyConfigChanged()
