@@ -628,7 +628,7 @@ def inspect_connector_health(
     store_exists = store.exists()
     if reg is None and store_exists:
         reg = registrar.inspect_registration(store_path=store)
-    expected_command = str(config.BRIDGE_ENTRYPOINT)
+    expected_command = str(config.resolve_bridge_entrypoint())
     readonly_mode = bool(reg.get("readonly_auto_allow")) if reg else False
     expected_tools = [t["name"] for t in config.get_tools(readonly_auto_allow=readonly_mode)]
     expected_ops_sha = hashlib.sha256(
@@ -792,7 +792,7 @@ def cmd_install(
         if mcp_sync["status"] == "store_missing":
             print(f"mcp      : skipped (Gemini Mac App store not found at {config.GEMINI_STORE}; open Gemini once to initialize)")
         elif mcp_sync["status"] == "up_to_date":
-            print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.BRIDGE_ENTRYPOINT})")
+            print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.resolve_bridge_entrypoint()})")
         else:
             res = mcp_sync["result"]
             mode_tag = "readonly-auto-allow" if res.get("readonly_auto_allow") else "manual-approve"
@@ -980,22 +980,37 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         else:
             print("  assistant: off (run gsb install to set up the menu bar assistant)")
 
-        quit_gemini()
-        res = registrar.register(force=True, readonly_auto_allow=dangerous)
-        registered_readonly = bool(dangerous)
-        mode_tag = "full access, readonly-auto-allow" if dangerous else "full access"
-        print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
+        health = inspect_connector_health()
+        reg = health.get("connector")
+        desired_readonly = bool(dangerous)
+        mcp_up_to_date = bool(
+            health.get("connector_ready")
+            and reg
+            and bool(reg.get("readonly_auto_allow")) == desired_readonly
+        )
+        mode_tag = "full access, readonly-auto-allow" if desired_readonly else "full access"
+        gemini_was_running = registrar.gemini_running()
+        if mcp_up_to_date:
+            print(f"  mcp      : up to date ({config.SERVER_NAME}, {mode_tag})")
+        else:
+            quit_gemini()
+            res = registrar.register(force=True, readonly_auto_allow=desired_readonly)
+            registered_readonly = desired_readonly
+            print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
 
-        open_res = None
-        for _ in range(4):
-            open_res = run(["open", "-a", "Gemini"])
-            if open_res.returncode == 0:
-                break
-            time.sleep(0.5)
-        if open_res is None or open_res.returncode != 0:
-            err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
-            raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
-        print("  gemini   : launched")
+        if mcp_up_to_date and gemini_was_running:
+            print("  gemini   : already running (no restart needed)")
+        else:
+            open_res = None
+            for _ in range(4):
+                open_res = run(["open", "-a", "Gemini"])
+                if open_res.returncode == 0:
+                    break
+                time.sleep(0.5)
+            if open_res is None or open_res.returncode != 0:
+                err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
+                raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
+            print("  gemini   : launched")
         return 0
     except Exception:
         if registered_readonly and not registrar.gemini_running():
@@ -1976,7 +1991,8 @@ def cmd_doctor() -> int:
             issues += 1
         print(f"  [{mark}] {label}: {detail}")
 
-    check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
+    bridge_entry = config.resolve_bridge_entrypoint()
+    check("entrypoint", os.access(bridge_entry, os.X_OK), str(bridge_entry))
     launcher = config.resolve_pty_launcher()
     check("pty launcher", launcher is not None, str(launcher) if launcher else "missing gsb-pty-launcher (run ./app/build.sh --compile)")
     update_reason = app_update_reason()
@@ -2007,7 +2023,7 @@ def cmd_doctor() -> int:
     reg = registrar.inspect_registration()
     check(
         "connector",
-        bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
+        bool(reg and reg["full_access"] and reg["command"] == str(bridge_entry)),
         (
             f"{reg['name']} full_access={reg['full_access']} "
             f"tools={','.join(reg.get('tools') or [])} "

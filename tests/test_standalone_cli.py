@@ -598,6 +598,84 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertTrue(d2["gemini_store_exists"])
                 self.assertTrue(d2["connector_ready"])
 
+    def test_resolve_bridge_entrypoint_prefers_bundled_app_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_entry = root / "bin" / "gemini-shell-bridge-mcp"
+            app_entry = root / "app" / "GeminiShellBridge.app" / "Contents" / "Resources" / "runtime" / "bin" / "gemini-shell-bridge-mcp"
+            repo_entry.parent.mkdir(parents=True, exist_ok=True)
+            repo_entry.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(repo_entry, 0o755)
+            with mock.patch.object(config, "IS_BUNDLED_APP", False), \
+                 mock.patch.object(config, "_DEFAULT_BRIDGE_ENTRYPOINT", repo_entry), \
+                 mock.patch.object(config, "BRIDGE_ENTRYPOINT", repo_entry), \
+                 mock.patch.object(config, "APP_BRIDGE_ENTRYPOINT", app_entry):
+                # Before .app exists, falls back to repo bin/
+                self.assertEqual(config.resolve_bridge_entrypoint(), repo_entry)
+                # Once .app bundled entrypoint exists and is executable, prefers it so repo CLI matches .app self-check
+                app_entry.parent.mkdir(parents=True, exist_ok=True)
+                app_entry.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(app_entry, 0o755)
+                self.assertEqual(config.resolve_bridge_entrypoint(), app_entry)
+
+    def test_cmd_start_skips_gemini_restart_when_mcp_up_to_date(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "bin" / "gemini-shell-bridge-mcp"
+            self._create_empty_gemini_store(store)
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(config, "GEMINI_STORE", store))
+                stack.enter_context(mock.patch.object(config, "BACKUP_DIR", backups))
+                stack.enter_context(mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry))
+                stack.enter_context(mock.patch.object(config, "LEGACY_APPROVER_PLIST", root / "legacy.plist"))
+                stack.enter_context(mock.patch.object(cli, "ensure_installed_for_launch", return_value=True))
+                stack.enter_context(mock.patch.object(cli, "set_assistant_pref"))
+                stack.enter_context(mock.patch.object(cli, "require_approver_accessibility", return_value=True))
+                stack.enter_context(mock.patch.object(cli, "try_start_menubar_assistant", return_value=(True, True)))
+                stack.enter_context(mock.patch.object(cli, "bootstrap_agent"))
+                stack.enter_context(mock.patch.object(cli, "wait_for_helper_socket", return_value={"ok": True}))
+                m_quit = stack.enter_context(mock.patch.object(cli, "quit_gemini"))
+                m_run = stack.enter_context(
+                    mock.patch.object(cli, "run", return_value=mock.Mock(returncode=0, stdout="", stderr=""))
+                )
+                m_running = stack.enter_context(mock.patch.object(cli.registrar, "gemini_running", return_value=True))
+
+                # Pre-register in dangerous (readonly_auto_allow=True) mode
+                cli.registrar.register(force=True, readonly_auto_allow=True, store_path=store, backup_dir=backups)
+
+                # Case 1: Same mode + Gemini already running -> no quit, no re-register, no open
+                out1 = io.StringIO()
+                with redirect_stdout(out1):
+                    rc1 = cli.cmd_start(dangerous=True)
+                self.assertEqual(rc1, 0)
+                m_quit.assert_not_called()
+                m_run.assert_not_called()
+                self.assertIn("up to date", out1.getvalue())
+                self.assertIn("no restart needed", out1.getvalue())
+
+                # Case 2: Same mode + Gemini NOT running -> no quit, launches Gemini
+                m_running.return_value = False
+                out2 = io.StringIO()
+                with redirect_stdout(out2):
+                    rc2 = cli.cmd_start(dangerous=True)
+                self.assertEqual(rc2, 0)
+                m_quit.assert_not_called()
+                m_run.assert_called_once_with(["open", "-a", "Gemini"])
+
+                # Case 3: Mode switched (dangerous=False) -> quits, re-registers, relaunches
+                m_run.reset_mock()
+                m_running.return_value = True
+                out3 = io.StringIO()
+                with redirect_stdout(out3):
+                    rc3 = cli.cmd_start(dangerous=False)
+                self.assertEqual(rc3, 0)
+                m_quit.assert_called_once()
+                m_run.assert_called_once_with(["open", "-a", "Gemini"])
+                reg_after = cli.registrar.inspect_registration(store_path=store)
+                self.assertFalse(reg_after["readonly_auto_allow"])
+
 
 if __name__ == "__main__":
     unittest.main()

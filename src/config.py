@@ -45,7 +45,8 @@ _BUNDLED_APP = (
     else None
 )
 IS_BUNDLED_APP = _BUNDLED_APP is not None
-BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
+_DEFAULT_BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
+BRIDGE_ENTRYPOINT = _DEFAULT_BRIDGE_ENTRYPOINT
 CLI_ENTRYPOINT = REPO_DIR / "bin" / "gsb"
 DEFAULT_CLI_LINK_DIR = Path.home() / ".local" / "bin"
 DEFAULT_CLI_LINK = DEFAULT_CLI_LINK_DIR / "gsb"
@@ -54,6 +55,20 @@ APP_INFO_PLIST = APP_BUNDLE / "Contents" / "Info.plist"
 APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "GeminiShellBridge"
 APP_RUNTIME_DIR = APP_BUNDLE / "Contents" / "Resources" / "runtime"
 APP_CLI_ENTRYPOINT = APP_RUNTIME_DIR / "bin" / "gsb"
+APP_BRIDGE_ENTRYPOINT = APP_RUNTIME_DIR / "bin" / "gemini-shell-bridge-mcp"
+
+
+def resolve_bridge_entrypoint() -> Path:
+    """Prefer the self-contained bundled MCP entrypoint inside GeminiShellBridge.app when present.
+
+    Respects explicit overrides to config.BRIDGE_ENTRYPOINT (e.g. in tests) and falls back
+    to REPO_DIR/bin/gemini-shell-bridge-mcp before the .app bundle is assembled.
+    """
+    if BRIDGE_ENTRYPOINT != _DEFAULT_BRIDGE_ENTRYPOINT:
+        return BRIDGE_ENTRYPOINT
+    if not IS_BUNDLED_APP and APP_BRIDGE_ENTRYPOINT.is_file() and os.access(APP_BRIDGE_ENTRYPOINT, os.X_OK):
+        return APP_BRIDGE_ENTRYPOINT
+    return BRIDGE_ENTRYPOINT
 PREBUILT_BIN = REPO_DIR / "app" / "prebuilt" / "GeminiShellBridge"
 PTY_LAUNCHER_NAME = "gsb-pty-launcher"
 APP_LAUNCHER_BIN = APP_BUNDLE / "Contents" / "MacOS" / PTY_LAUNCHER_NAME

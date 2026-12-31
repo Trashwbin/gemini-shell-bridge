@@ -165,7 +165,7 @@ def register(
     if store_path is None and gemini_running() and not force:
         raise RuntimeError("Gemini is running; quit it before modifying SwiftData store.")
 
-    command = str(config.BRIDGE_ENTRYPOINT)
+    command = str(config.resolve_bridge_entrypoint())
     sandbox_bytes = json.dumps(config.FULL_ACCESS_SANDBOX, separators=(",", ":")).encode("utf-8")
     ops_bytes = config.encode_supported_ops(readonly_auto_allow=readonly_auto_allow)
     args_bytes = config.encode_ns_string_array([])
