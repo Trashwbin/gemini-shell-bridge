@@ -1,13 +1,12 @@
 import AppKit
 import Foundation
 
-// MARK: - Unified Hooks Tab View (MCP Pre-register + Compaction/Wake Automation + Activity Log)
+// MARK: - Unified Hooks Tab View (MCP Pre-register + Compaction/Wake)
 
 final class HooksTabView: NSView {
   private enum SubView: Int {
     case preregister = 0
     case automation = 1
-    case logs = 2
   }
 
   private let preregisterStore: McpPreregisterStore
@@ -18,23 +17,17 @@ final class HooksTabView: NSView {
   private var subSegment: NSSegmentedControl!
   private var preregisterView: McpPreregisterTabView!
   private var automationView: NSView!
-  private var logsView: NSView!
 
-  // Automation sub-view controls
+  // Automation controls
   private var masterSwitch: NSSwitch!
   private var reattachSwitch: NSSwitch!
   private var wakeSwitch: NSSwitch!
   private var maxTurnsPopup: NSPopUpButton!
-  private let runtimeDot = HooksTabView.makeDot()
-  private let runtimeSummaryLabel = NSTextField(wrappingLabelWithString: "")
-  private let trippedDetailLabel = NSTextField(wrappingLabelWithString: "")
-  private var pauseToggleBtn: NSButton!
+
+  // Recent activity card (single-column list; queue/limit actions appear only when non-zero)
   private var clearQueueBtn: NSButton!
   private var resetBreakersBtn: NSButton!
-
-  // Logs sub-view controls
   private var logsStack: NSStackView!
-  private let logsCountLabel = NSTextField(labelWithString: "")
 
   private var notificationTokens: [NSObjectProtocol] = []
   private var currentSubView: SubView = .preregister
@@ -146,7 +139,6 @@ final class HooksTabView: NSView {
       labels: [
         L10n.t("hooks.seg.preregister"),
         L10n.t("hooks.seg.automation"),
-        L10n.t("hooks.seg.logs"),
       ],
       trackingMode: .selectOne,
       target: self,
@@ -161,9 +153,8 @@ final class HooksTabView: NSView {
     contentHost.translatesAutoresizingMaskIntoConstraints = false
 
     automationView = buildAutomationView()
-    logsView = buildLogsView()
 
-    for sub in [preregisterView!, automationView!, logsView!] {
+    for sub in [preregisterView!, automationView!] {
       sub.translatesAutoresizingMaskIntoConstraints = false
       contentHost.addSubview(sub)
       NSLayoutConstraint.activate([
@@ -188,9 +179,14 @@ final class HooksTabView: NSView {
     ])
   }
 
+  private final class FlippedClipView: NSClipView {
+    override var isFlipped: Bool { true }
+  }
+
   private func buildAutomationView() -> NSView {
     let container = NSView()
 
+    // Card 1: Toggles & consecutive wake limit
     let (masterRow, mSw) = makeSwitchRow(
       title: L10n.t("hooks.master_enable"),
       subtitle: L10n.t("hooks.master_enable.subtitle"),
@@ -257,106 +253,35 @@ final class HooksTabView: NSView {
     }
     let policyCard = makeGlassCard(content: policyStack)
 
-    // Runtime & Kill Switch card
-    let rtTitle = NSTextField(labelWithString: L10n.t("hooks.runtime.title"))
-    rtTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    // Card 2: Recent Activity (single-column clean list)
+    let logsTitle = NSTextField(labelWithString: L10n.t("hooks.logs.title"))
+    logsTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
 
-    runtimeSummaryLabel.font = NSFont.systemFont(ofSize: 12)
-    runtimeSummaryLabel.textColor = .secondaryLabelColor
-    runtimeSummaryLabel.maximumNumberOfLines = 2
-    runtimeSummaryLabel.lineBreakMode = .byWordWrapping
-    runtimeSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-    let rtStatusRow = NSStackView(views: [runtimeDot, runtimeSummaryLabel])
-    rtStatusRow.orientation = .horizontal
-    rtStatusRow.alignment = .centerY
-    rtStatusRow.spacing = 8
-
-    trippedDetailLabel.font = NSFont.systemFont(ofSize: 11)
-    trippedDetailLabel.textColor = .systemOrange
-    trippedDetailLabel.maximumNumberOfLines = 3
-    trippedDetailLabel.lineBreakMode = .byWordWrapping
-    trippedDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    trippedDetailLabel.isHidden = true
-
-    pauseToggleBtn = NSButton(title: L10n.t("hooks.action.pause"), target: self, action: #selector(onTogglePause))
-    pauseToggleBtn.bezelStyle = .rounded
-    pauseToggleBtn.controlSize = .small
-
-    clearQueueBtn = NSButton(title: L10n.t("hooks.action.clear_queue"), target: self, action: #selector(onClearQueue))
+    clearQueueBtn = NSButton(title: "", target: self, action: #selector(onClearQueue))
     clearQueueBtn.bezelStyle = .rounded
     clearQueueBtn.controlSize = .small
+    clearQueueBtn.isHidden = true
 
-    resetBreakersBtn = NSButton(title: L10n.t("hooks.action.reset_breakers"), target: self, action: #selector(onResetBreakers))
+    resetBreakersBtn = NSButton(title: "", target: self, action: #selector(onResetBreakers))
     resetBreakersBtn.bezelStyle = .rounded
     resetBreakersBtn.controlSize = .small
-
-    let btnRow = NSStackView(views: [pauseToggleBtn, clearQueueBtn, resetBreakersBtn, Self.makeFlexSpacer()])
-    btnRow.orientation = .horizontal
-    btnRow.alignment = .centerY
-    btnRow.spacing = 8
-
-    let rtStack = NSStackView(views: [rtTitle, rtStatusRow, trippedDetailLabel, Self.makeSeparator(), btnRow])
-    rtStack.orientation = .vertical
-    rtStack.alignment = .leading
-    rtStack.spacing = 8
-    for v in rtStack.arrangedSubviews {
-      v.widthAnchor.constraint(equalTo: rtStack.widthAnchor).isActive = true
-    }
-    let rtCard = makeGlassCard(content: rtStack)
-
-    let vSpacer = NSView()
-    vSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
-    vSpacer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-    policyCard.setContentHuggingPriority(.required, for: .vertical)
-    rtCard.setContentHuggingPriority(.required, for: .vertical)
-
-    let mainStack = NSStackView(views: [policyCard, rtCard, vSpacer])
-    mainStack.orientation = .vertical
-    mainStack.alignment = .leading
-    mainStack.spacing = 12
-    mainStack.translatesAutoresizingMaskIntoConstraints = false
-
-    container.addSubview(mainStack)
-    NSLayoutConstraint.activate([
-      mainStack.topAnchor.constraint(equalTo: container.topAnchor),
-      mainStack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      mainStack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      mainStack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-      policyCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-      rtCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-    ])
-    return container
-  }
-
-  private final class FlippedClipView: NSClipView {
-    override var isFlipped: Bool { true }
-  }
-
-  private func buildLogsView() -> NSView {
-    let container = NSView()
-
-    let titleLbl = NSTextField(labelWithString: L10n.t("hooks.logs.title"))
-    titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-
-    logsCountLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-    logsCountLabel.textColor = .secondaryLabelColor
+    resetBreakersBtn.isHidden = true
 
     let openLogBtn = NSButton(title: L10n.t("hooks.logs.open_approver"), target: self, action: #selector(onOpenLogClicked))
     openLogBtn.bezelStyle = .rounded
     openLogBtn.controlSize = .small
 
-    let hdrRow = NSStackView(views: [titleLbl, logsCountLabel, Self.makeFlexSpacer(), openLogBtn])
-    hdrRow.orientation = .horizontal
-    hdrRow.alignment = .centerY
-    hdrRow.spacing = 8
-    hdrRow.translatesAutoresizingMaskIntoConstraints = false
+    let logsHeader = NSStackView(views: [logsTitle, Self.makeFlexSpacer(), clearQueueBtn, resetBreakersBtn, openLogBtn])
+    logsHeader.orientation = .horizontal
+    logsHeader.alignment = .centerY
+    logsHeader.spacing = 6
+    logsHeader.translatesAutoresizingMaskIntoConstraints = false
 
     logsStack = NSStackView()
     logsStack.orientation = .vertical
     logsStack.alignment = .leading
     logsStack.spacing = 6
-    logsStack.edgeInsets = NSEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
+    logsStack.edgeInsets = NSEdgeInsets(top: 4, left: 2, bottom: 4, right: 2)
     logsStack.translatesAutoresizingMaskIntoConstraints = false
 
     let scroll = NSScrollView()
@@ -377,33 +302,43 @@ final class HooksTabView: NSView {
     ])
 
     let sep = Self.makeSeparator()
-    let cardContent = NSView()
-    cardContent.translatesAutoresizingMaskIntoConstraints = false
-    cardContent.addSubview(hdrRow)
-    cardContent.addSubview(sep)
-    cardContent.addSubview(scroll)
+    let logsCardContent = NSView()
+    logsCardContent.translatesAutoresizingMaskIntoConstraints = false
+    logsCardContent.addSubview(logsHeader)
+    logsCardContent.addSubview(sep)
+    logsCardContent.addSubview(scroll)
     NSLayoutConstraint.activate([
-      hdrRow.topAnchor.constraint(equalTo: cardContent.topAnchor),
-      hdrRow.leadingAnchor.constraint(equalTo: cardContent.leadingAnchor),
-      hdrRow.trailingAnchor.constraint(equalTo: cardContent.trailingAnchor),
+      logsHeader.topAnchor.constraint(equalTo: logsCardContent.topAnchor),
+      logsHeader.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
+      logsHeader.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
 
-      sep.topAnchor.constraint(equalTo: hdrRow.bottomAnchor, constant: 8),
-      sep.leadingAnchor.constraint(equalTo: cardContent.leadingAnchor),
-      sep.trailingAnchor.constraint(equalTo: cardContent.trailingAnchor),
+      sep.topAnchor.constraint(equalTo: logsHeader.bottomAnchor, constant: 8),
+      sep.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
+      sep.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
 
       scroll.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 8),
-      scroll.leadingAnchor.constraint(equalTo: cardContent.leadingAnchor),
-      scroll.trailingAnchor.constraint(equalTo: cardContent.trailingAnchor),
-      scroll.bottomAnchor.constraint(equalTo: cardContent.bottomAnchor),
+      scroll.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
+      scroll.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
+      scroll.bottomAnchor.constraint(equalTo: logsCardContent.bottomAnchor),
     ])
+    let logsCard = makeGlassCard(content: logsCardContent)
 
-    let card = makeGlassCard(content: cardContent)
-    container.addSubview(card)
+    policyCard.setContentHuggingPriority(.required, for: .vertical)
+    policyCard.setContentCompressionResistancePriority(.required, for: .vertical)
+    logsCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+    logsCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+    container.addSubview(policyCard)
+    container.addSubview(logsCard)
     NSLayoutConstraint.activate([
-      card.topAnchor.constraint(equalTo: container.topAnchor),
-      card.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      card.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      card.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      policyCard.topAnchor.constraint(equalTo: container.topAnchor),
+      policyCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      policyCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      logsCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 12),
+      logsCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      logsCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      logsCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
     return container
   }
@@ -424,7 +359,6 @@ final class HooksTabView: NSView {
     subSegment.selectedSegment = sub.rawValue
     preregisterView.isHidden = (sub != .preregister)
     automationView.isHidden = (sub != .automation)
-    logsView.isHidden = (sub != .logs)
     reloadUI()
   }
 
@@ -449,53 +383,52 @@ final class HooksTabView: NSView {
     maxTurnsPopup.isEnabled = cfg.hooksEnabled
 
     let snap = HookEventBus.shared.runtimeSnapshot()
-    if !cfg.hooksEnabled {
-      runtimeDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
-      runtimeSummaryLabel.stringValue = L10n.t("hooks.runtime.disabled")
-    } else if snap.isPaused {
-      runtimeDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-      runtimeSummaryLabel.stringValue = L10n.f("hooks.runtime.paused", snap.pendingDeferredCount)
-    } else if !snap.trippedConversations.isEmpty {
-      runtimeDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-      runtimeSummaryLabel.stringValue = L10n.f(
-        "hooks.runtime.summary_tripped",
-        snap.pendingDeferredCount,
-        snap.trippedConversations.count
-      )
-    } else if snap.pendingDeferredCount > 0 {
-      runtimeDot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-      runtimeSummaryLabel.stringValue = L10n.f("hooks.runtime.pending", snap.pendingDeferredCount)
+    if snap.pendingDeferredCount > 0 {
+      clearQueueBtn.title = L10n.f("hooks.action.clear_queue", snap.pendingDeferredCount)
+      clearQueueBtn.isHidden = false
     } else {
-      runtimeDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-      runtimeSummaryLabel.stringValue = L10n.t("hooks.runtime.idle")
+      clearQueueBtn.isHidden = true
     }
 
-    if snap.trippedConversations.isEmpty {
-      trippedDetailLabel.isHidden = true
-      trippedDetailLabel.stringValue = ""
+    if !snap.trippedConversations.isEmpty {
+      resetBreakersBtn.title = L10n.f("hooks.action.reset_breakers", snap.trippedConversations.count)
+      resetBreakersBtn.isHidden = false
     } else {
-      let summary = snap.trippedConversations.prefix(3).map { item -> String in
-        let shortId = Self.shortConvId(item.convId)
-        if item.cooldownRemainingSeconds > 0 {
-          return "\(shortId) (\(item.consecutiveAutoDispatches)/\(item.maxAllowed), \(item.cooldownRemainingSeconds)s)"
-        }
-        return "\(shortId) (\(item.consecutiveAutoDispatches)/\(item.maxAllowed))"
-      }.joined(separator: " · ")
-      trippedDetailLabel.stringValue = L10n.f("hooks.runtime.tripped_detail", summary)
-      trippedDetailLabel.isHidden = false
+      resetBreakersBtn.isHidden = true
     }
-
-    pauseToggleBtn.title = snap.isPaused ? L10n.t("hooks.action.resume") : L10n.t("hooks.action.pause")
-    clearQueueBtn.isEnabled = snap.pendingDeferredCount > 0
-    resetBreakersBtn.isEnabled = !snap.trippedConversations.isEmpty
 
     rebuildLogsList(snap.recentLogs)
   }
 
-  private static func shortConvId(_ convId: String) -> String {
-    let stripped = convId.replacingOccurrences(of: "sidebar.conversation.", with: "")
-    if stripped.count <= 12 { return stripped }
-    return String(stripped.prefix(12)) + "…"
+  private static func localizedKind(_ kind: String) -> String {
+    if kind == CompactionReattachHook.kind {
+      return L10n.t("hooks.kind.reattach")
+    }
+    return L10n.t("hooks.kind.wake")
+  }
+
+  private static func localizedOutcome(status: String, reason: String) -> (text: String, color: NSColor) {
+    switch status {
+    case "sent":
+      return (L10n.t("hooks.status.sent"), .systemGreen)
+    case "queued":
+      return (L10n.t("hooks.status.queued"), .controlAccentColor)
+    case "manual":
+      return (L10n.t("hooks.status.manual"), .systemOrange)
+    default:
+      switch reason {
+      case "hook_disabled_by_user", "paused_by_user":
+        return (L10n.t("hooks.status.disabled"), .tertiaryLabelColor)
+      case "circuit_breaker_tripped":
+        return (L10n.t("hooks.status.tripped"), .systemOrange)
+      case "expired", "stale_event":
+        return (L10n.t("hooks.status.expired"), .secondaryLabelColor)
+      case "cancelled_by_user":
+        return (L10n.t("hooks.status.cancelled"), .secondaryLabelColor)
+      default:
+        return (L10n.t("hooks.status.failed"), .systemRed)
+      }
+    }
   }
 
   private func rebuildLogsList(_ logs: [HookAuditEntry]) {
@@ -503,7 +436,6 @@ final class HooksTabView: NSView {
       logsStack.removeArrangedSubview(v)
       v.removeFromSuperview()
     }
-    logsCountLabel.stringValue = logs.isEmpty ? "" : "(\(logs.count))"
 
     if logs.isEmpty {
       let empty = NSTextField(labelWithString: L10n.t("hooks.logs.empty"))
@@ -514,17 +446,18 @@ final class HooksTabView: NSView {
     }
 
     for entry in logs {
+      let outcome = Self.localizedOutcome(status: entry.status, reason: entry.reason)
       let dot = Self.makeDot()
-      switch entry.status {
-      case "sent":
-        dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-      case "queued":
-        dot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-      case "manual":
-        dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-      default:
-        dot.layer?.backgroundColor = NSColor.systemRed.cgColor
-      }
+      dot.layer?.backgroundColor = outcome.color.cgColor
+
+      let summaryLbl = NSTextField(
+        labelWithString: "\(Self.localizedKind(entry.kind)) · \(outcome.text)"
+      )
+      summaryLbl.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+      summaryLbl.textColor = .labelColor
+      summaryLbl.lineBreakMode = .byTruncatingTail
+      summaryLbl.toolTip = "\(entry.convId) · \(entry.kind) · \(entry.status) (\(entry.reason))"
+      summaryLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
       let timeStr = Self.timeFormatter.string(from: Date(timeIntervalSince1970: entry.ts))
       let timeLbl = NSTextField(labelWithString: timeStr)
@@ -532,23 +465,10 @@ final class HooksTabView: NSView {
       timeLbl.textColor = .tertiaryLabelColor
       timeLbl.setContentHuggingPriority(.required, for: .horizontal)
 
-      let kindText = (entry.kind == CompactionReattachHook.kind) ? "reattach" : entry.kind
-      let metaLbl = NSTextField(labelWithString: "\(kindText) · \(Self.shortConvId(entry.convId))")
-      metaLbl.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
-      metaLbl.textColor = .labelColor
-      metaLbl.setContentHuggingPriority(.required, for: .horizontal)
-
-      let detailLbl = NSTextField(labelWithString: "\(entry.status) (\(entry.reason))")
-      detailLbl.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-      detailLbl.textColor = (entry.status == "failed") ? .systemRed : .secondaryLabelColor
-      detailLbl.lineBreakMode = .byTruncatingTail
-      detailLbl.toolTip = "\(entry.convId) · \(entry.kind) · \(entry.status): \(entry.reason)"
-      detailLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-      let row = NSStackView(views: [dot, timeLbl, metaLbl, detailLbl, Self.makeFlexSpacer()])
+      let row = NSStackView(views: [dot, summaryLbl, Self.makeFlexSpacer(), timeLbl])
       row.orientation = .horizontal
       row.alignment = .centerY
-      row.spacing = 6
+      row.spacing = 8
       row.translatesAutoresizingMaskIntoConstraints = false
       logsStack.addArrangedSubview(row)
       row.widthAnchor.constraint(equalTo: logsStack.widthAnchor, constant: -4).isActive = true
@@ -580,17 +500,6 @@ final class HooksTabView: NSView {
   @objc private func onMaxTurnsChanged() {
     guard let val = maxTurnsPopup.selectedItem?.tag, val > 0 else { return }
     hooksStore.setMaxConsecutiveAutoTurns(val)
-    reloadAutomationAndLogs()
-  }
-
-  @objc private func onTogglePause() {
-    let nextPaused = !HookEventBus.shared.runtimeSnapshot().isPaused
-    HookEventBus.shared.setPaused(nextPaused)
-    onBanner(PanelBannerMessage(
-      level: nextPaused ? .warning : .success,
-      text: nextPaused ? L10n.t("hooks.banner.paused") : L10n.t("hooks.banner.resumed"),
-      autoDismissSeconds: 3.0
-    ))
     reloadAutomationAndLogs()
   }
 
