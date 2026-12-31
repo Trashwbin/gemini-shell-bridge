@@ -89,21 +89,56 @@ enum AgentDispatcher {
     scrollHint: Double? = nil,
     allowScrollSearch: Bool = false
   ) -> AXUIElement? {
-    guard convId.hasPrefix("sidebar.conversation.") else { return nil }
-    func scanVisible() -> AXUIElement? {
-      guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
+    switch findConversationButtonDetailed(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: allowScrollTopRetry,
+      scrollHint: scrollHint,
+      allowScrollSearch: allowScrollSearch
+    ) {
+    case .found(let btn): return btn
+    case .notFoundExhaustive, .notFoundIncomplete: return nil
+    }
+  }
+
+  private enum ConversationButtonLookup {
+    case found(AXUIElement)
+    case notFoundExhaustive
+    case notFoundIncomplete
+  }
+
+  private static func findConversationButtonDetailed(
+    convId: String,
+    in window: AXUIElement,
+    allowScrollTopRetry: Bool = false,
+    scrollHint: Double? = nil,
+    allowScrollSearch: Bool = false
+  ) -> ConversationButtonLookup {
+    guard convId.hasPrefix("sidebar.conversation.") else { return .notFoundIncomplete }
+    func scanVisible() -> (outlinePresent: Bool, button: AXUIElement?) {
+      guard let outline = AXSupport.findOutlineShallow(in: window) else { return (false, nil) }
       for row in AXSupport.axVisibleRows(outline) {
         if let btn = AXSupport.findFirst(in: row, maxNodes: 16, matching: {
           AXSupport.axRole($0) == (kAXButtonRole as String) && AXSupport.axId($0) == convId
         }) {
-          return btn
+          return (true, btn)
         }
       }
-      return nil
+      return (true, nil)
     }
-    if let hit = scanVisible() { return hit }
+    let initialScan = scanVisible()
+    if let hit = initialScan.button { return .found(hit) }
+    guard initialScan.outlinePresent else { return .notFoundIncomplete }
 
     if allowScrollSearch {
+      guard let outline = AXSupport.findOutlineShallow(in: window) else { return .notFoundIncomplete }
+      let rawVisCount = AXSupport.axVisibleRows(outline).count
+      let knownTotalRows = AXSupport.sidebarOutlineRowCount(in: window)
+      if let total = knownTotalRows, rawVisCount > 0, total <= rawVisCount {
+        return .notFoundExhaustive
+      }
+      let visCount = max(1, rawVisCount)
+
       let currentScroll = AXSupport.sidebarVerticalScrollValue(in: window)
       var triedPositions: [Double] = []
       if let cur = currentScroll {
@@ -117,18 +152,18 @@ enum AgentDispatcher {
         for delta in offsets {
           let pos = min(1.0, max(0.0, hint + delta))
           guard shouldTry(pos) else { continue }
-          triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
             usleep(45_000)
-            if let hit = scanVisible() { return hit }
+            let s = scanVisible()
+            if let hit = s.button { return .found(hit) }
+            guard s.outlinePresent else { return .notFoundIncomplete }
+            triedPositions.append(pos)
           }
         }
       }
       // Fallback sweep across the sidebar vertical scrollbar in overlapping steps.
       // When hint was in the lower half, sweep bottom-up (1.0 -> 0.0) so shifted bottom rows are found immediately.
-      guard let outline = AXSupport.findOutlineShallow(in: window) else { return nil }
-      let visCount = max(1, AXSupport.axVisibleRows(outline).count)
-      let totalRows = AXSupport.sidebarOutlineRowCount(in: window) ?? (visCount * 4)
+      let totalRows = knownTotalRows ?? (visCount * 4)
       let step: Double
       if totalRows > visCount {
         step = max(0.04, min(0.18, Double(max(1, visCount - 2)) / Double(max(1, totalRows - visCount))))
@@ -138,32 +173,53 @@ enum AgentDispatcher {
       let sweepBottomUp = (scrollHint ?? currentScroll ?? 0.0) >= 0.5
       var pos = sweepBottomUp ? 1.0 : 0.0
       var iterations = 0
+      var sweepAllScrollsOk = true
+      var scrollSucceededCount = 0
+      var reachedOppositeEnd = false
       while iterations < 48 {
         iterations += 1
         if shouldTry(pos) {
-          triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
+            scrollSucceededCount += 1
             usleep(45_000)
-            if let hit = scanVisible() { return hit }
+            let s = scanVisible()
+            if let hit = s.button { return .found(hit) }
+            if !s.outlinePresent {
+              sweepAllScrollsOk = false
+              break
+            }
+            triedPositions.append(pos)
+          } else {
+            sweepAllScrollsOk = false
           }
         }
         if sweepBottomUp {
-          if pos <= 0.0 { break }
+          if pos <= 0.0 {
+            reachedOppositeEnd = true
+            break
+          }
           pos = max(0.0, pos - step)
         } else {
-          if pos >= 1.0 { break }
+          if pos >= 1.0 {
+            reachedOppositeEnd = true
+            break
+          }
           pos = min(1.0, pos + step)
         }
       }
-      return nil
+      return (sweepAllScrollsOk && reachedOppositeEnd && scrollSucceededCount > 0)
+        ? .notFoundExhaustive
+        : .notFoundIncomplete
     }
 
     if allowScrollTopRetry {
       AXSupport.scrollSidebarOutlineToTopSilently(window: window)
       usleep(120_000)
-      if let hit = scanVisible() { return hit }
+      let s = scanVisible()
+      if let hit = s.button { return .found(hit) }
+      if !s.outlinePresent { return .notFoundIncomplete }
     }
-    return nil
+    return isSidebarFullyVisible(in: window) ? .notFoundExhaustive : .notFoundIncomplete
   }
 
   private static func findComposer(in window: AXUIElement) -> AXUIElement? {
@@ -216,29 +272,89 @@ enum AgentDispatcher {
 
   // MARK: - Zero-Popup Model Selector (AXMenuBar "Next Model" Cycling)
 
-  private static func findModelSelectorButton(in window: AXUIElement) -> AXUIElement? {
-    if let byId = AXSupport.findInChatAreaPruned(in: window, maxNodes: 260, matching: {
-      AXSupport.axId($0) == "tab_stop_model_selector"
-    }) {
-      return byId
+  /// Climb up to 3 ancestor containers from `composer` (stopping before window/split/scroll roots)
+  /// to isolate the compact composer bar (~15-30 nodes) without touching chat history.
+  static func composerContainer(for composer: AXUIElement) -> AXUIElement? {
+    var container: AXUIElement? = parentOf(composer)
+    for _ in 0..<2 {
+      guard let cur = container, let up = parentOf(cur) else { break }
+      let role = AXSupport.axRole(up)
+      if role == "AXWindow" || role == "AXSplitGroup" || role == "AXScrollArea" {
+        break
+      }
+      container = up
+    }
+    return container
+  }
+
+  static func isModelSelectorElement(_ el: AXUIElement) -> Bool {
+    let (role, id) = AXSupport.axRoleAndId(el)
+    return isModelSelectorElement(el, role: role, id: id)
+  }
+
+  static func isModelSelectorElement(_ el: AXUIElement, role: String, id: String) -> Bool {
+    if id == "tab_stop_model_selector" {
+      return true
+    }
+    guard role == (kAXButtonRole as String)
+      || role == (kAXPopUpButtonRole as String)
+      || role == (kAXMenuButtonRole as String) else {
+      return false
     }
     let lex = GeminiLexicon.shared.current
+    let desc = AXSupport.axDesc(el)
+    if GeminiLexicon.containsAny(desc, terms: lex.modelSelectorDescTerms) {
+      return true
+    }
+    let help = attr(el, kAXHelpAttribute)
+    if GeminiLexicon.containsAny(help, terms: lex.nextModelTooltipTerms) {
+      return true
+    }
+    return false
+  }
+
+  static func findModelSelectorButton(near composer: AXUIElement) -> AXUIElement? {
+    guard let container = composerContainer(for: composer) else { return nil }
+    return findModelSelectorButtonReverse(in: container, maxNodes: 60)
+  }
+
+  private static func findModelSelectorButtonReverse(in root: AXUIElement, maxNodes: Int = 180) -> AXUIElement? {
+    var visited = 0
+    func dfs(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+      if visited >= maxNodes || depth > 28 { return nil }
+      visited += 1
+      let (role, id) = AXSupport.axRoleAndId(el)
+      if depth > 0 {
+        if role == "AXOutline"
+          || role == "AXMenuBar"
+          || role == "AXToolbar"
+          || role == "AXScrollBar"
+          || role == "AXSplitter"
+          || id.hasPrefix("sidebar.") {
+          return nil
+        }
+        if isModelSelectorElement(el, role: role, id: id) {
+          return el
+        }
+        if role == "AXStaticText" || role == "AXImage" || role == "AXButton" || role == "AXTextField" || role == "AXCheckBox" {
+          return nil
+        }
+      }
+      for child in AXSupport.axChildren(el).reversed() {
+        if visited >= maxNodes { return nil }
+        if let hit = dfs(child, depth + 1) { return hit }
+      }
+      return nil
+    }
+    return dfs(root, 0)
+  }
+
+  private static func findModelSelectorButton(in window: AXUIElement) -> AXUIElement? {
+    if let hit = findModelSelectorButtonReverse(in: window, maxNodes: 180) {
+      return hit
+    }
     return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
-      let role = AXSupport.axRole(el)
-      guard role == (kAXButtonRole as String)
-        || role == (kAXPopUpButtonRole as String)
-        || role == (kAXMenuButtonRole as String) else {
-        return false
-      }
-      let desc = AXSupport.axDesc(el)
-      if GeminiLexicon.containsAny(desc, terms: lex.modelSelectorDescTerms) {
-        return true
-      }
-      let help = attr(el, kAXHelpAttribute)
-      if GeminiLexicon.containsAny(help, terms: lex.nextModelTooltipTerms) {
-        return true
-      }
-      return false
+      isModelSelectorElement(el)
     }
   }
 
@@ -282,6 +398,14 @@ enum AgentDispatcher {
       }
     }
     return text.trimmingCharacters(in: CharacterSet(charactersIn: " ,，:：-–—\t\n"))
+  }
+
+  static func readCurrentModelName(near composer: AXUIElement, in window: AXUIElement) -> String {
+    if let btn = findModelSelectorButton(near: composer) {
+      let name = extractModelName(from: btn)
+      if !name.isEmpty { return name }
+    }
+    return readCurrentModelName(in: window)
   }
 
   static func readCurrentModelName(in window: AXUIElement) -> String {
@@ -346,7 +470,7 @@ enum AgentDispatcher {
     guard err == .success || err.rawValue == -25200 || err.rawValue == -25205 else {
       return nil
     }
-    return AXSupport.waitFor(timeout: 1.5, pollMs: 40) { () -> String? in
+    return AXSupport.waitFor(timeout: 0.9, pollMs: 20) { () -> String? in
       let now = readCurrentModelName(in: window)
       return (!now.isEmpty && now != prevModel) ? now : nil
     }
@@ -560,8 +684,7 @@ enum AgentDispatcher {
       guard !clean.isEmpty else { return }
       let key = clean.lowercased()
       guard seen.insert(key).inserted else { return }
-      let epoch = snap.mcps.first(where: { $0.name.lowercased() == key })?.epoch ?? 1
-      desired.append(McpPreregisterEntry(name: clean, enabled: true, epoch: epoch))
+      desired.append(McpPreregisterEntry(name: clean, enabled: true))
     }
 
     // Always guarantee local Gemini Shell Bridge is included for unsandboxed host workspace access.
@@ -954,6 +1077,7 @@ enum AgentDispatcher {
     }
 
     let defaultPrefix = McpPreregisterStore.shared.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
+    let defaultSuffix = McpPreregisterStore.shared.activeDefaultSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
     let composer = AXSupport.waitFor(timeout: 3.5, pollMs: 80) { () -> AXUIElement? in
       let curView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
       if case .conversation = curView {
@@ -963,7 +1087,9 @@ enum AgentDispatcher {
       guard let c = findComposer(in: window) else { return nil }
       let curVal = AXSupport.axValueStr(c).trimmingCharacters(in: .whitespacesAndNewlines)
       let desc = AXSupport.axDesc(c)
-      let emptyOrDefault = curVal.isEmpty || (!defaultPrefix.isEmpty && curVal == defaultPrefix)
+      let emptyOrDefault = curVal.isEmpty
+        || (!defaultPrefix.isEmpty && curVal == defaultPrefix)
+        || (!defaultSuffix.isEmpty && curVal == defaultSuffix)
       if isNewTaskComposerDescription(desc) || (emptyOrDefault && curView == .newChat) {
         return c
       }
@@ -1046,9 +1172,6 @@ enum AgentDispatcher {
       }
     }
 
-    if !capturedId.isEmpty && !accountedEntries.isEmpty {
-      McpPreregisterStore.shared.markInjected(conversationId: capturedId, entries: accountedEntries)
-    }
 
     let ok = !capturedId.isEmpty
     return AgentDispatchResult(
@@ -1389,6 +1512,56 @@ enum AgentDispatcher {
     }
   }
 
+  private static let trackedTasksCacheLock = NSLock()
+  private static var trackedTasksCacheMtime: (sec: Int, nsec: Int, size: Int64)? = nil
+  private static var trackedTasksCacheIds: Set<String> = []
+
+  /// Fast mtime-cached set of active, non-adopted GSB subagent conversation IDs (`sidebar.conversation.c_...`).
+  static func trackedActiveSubagentConvIds() -> Set<String> {
+    let tasksPath = resolveDataDir() + "/agent-tasks.json"
+    let fd = Darwin.open(tasksPath, O_RDONLY | O_CLOEXEC)
+    guard fd >= 0 else {
+      trackedTasksCacheLock.lock()
+      trackedTasksCacheMtime = nil
+      trackedTasksCacheIds = []
+      trackedTasksCacheLock.unlock()
+      return []
+    }
+    var st = Darwin.stat()
+    let statOk = (Darwin.fstat(fd, &st) == 0)
+    Darwin.close(fd)
+    guard statOk else { return [] }
+    let sig = (sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: Int64(st.st_size))
+
+    trackedTasksCacheLock.lock()
+    if let prev = trackedTasksCacheMtime, prev == sig {
+      let cached = trackedTasksCacheIds
+      trackedTasksCacheLock.unlock()
+      return cached
+    }
+    trackedTasksCacheLock.unlock()
+
+    var activeIds = Set<String>()
+    if let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+       let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+       let tasks = root["tasks"] as? [String: [String: Any]] {
+      for (_, entry) in tasks {
+        let status = (entry["status"] as? String) ?? ""
+        if status == "cleaned" { continue }
+        if (entry["human_adopted"] as? Bool) == true { continue }
+        if let cid = entry["conv_id"] as? String, cid.hasPrefix("sidebar.conversation.") {
+          activeIds.insert(cid)
+        }
+      }
+    }
+
+    trackedTasksCacheLock.lock()
+    trackedTasksCacheMtime = sig
+    trackedTasksCacheIds = activeIds
+    trackedTasksCacheLock.unlock()
+    return activeIds
+  }
+
   private static func isConversationHumanAdopted(convId: String) -> Bool {
     let tasksPath = resolveDataDir() + "/agent-tasks.json"
     guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
@@ -1557,22 +1730,26 @@ enum AgentDispatcher {
     }
 
     let effectiveScrollHint = scrollHint ?? SessionStore.shared.scrollHint(for: convId)
-    guard let convBtn = findConversationButton(
+    let lookup = findConversationButtonDetailed(
       convId: convId,
       in: window,
       allowScrollTopRetry: !allowScrollSearch,
       scrollHint: effectiveScrollHint,
       allowScrollSearch: allowScrollSearch
-    ) else {
-      if isSidebarFullyVisible(in: window) || allowScrollSearch {
-        if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
-        return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
-      }
+    )
+    let convBtn: AXUIElement
+    switch lookup {
+    case .found(let btn):
+      convBtn = btn
+    case .notFoundExhaustive:
+      if syncStore { SessionStore.shared.removeSessions(ids: [convId]) }
+      return AgentActionResult(ok: true, conv_id: convId, status: "already_gone", message: "Conversation not in sidebar")
+    case .notFoundIncomplete:
       return AgentActionResult(
         ok: false,
         conv_id: convId,
         status: "not_visible",
-        message: "Conversation not found in top visible sidebar rows (may be scrolled below viewport)"
+        message: "Conversation not found in visible sidebar rows (sidebar unavailable or scroll scan incomplete)"
       )
     }
 
@@ -2053,6 +2230,11 @@ enum AgentDispatcher {
 
   private static let cleanedLedgerRetentionDays: Double = 7.0
   private static let maxCleanedLedgerEntries: Int = 200
+  private static let gcStateLock = NSLock()
+  private static var gcNextRetryAt: [String: Date] = [:]
+  private static var gcFailureStreak: [String: Int] = [:]
+  private static var lastGcDeferredLogAt: Date = .distantPast
+  private static var lastGcDeferredStatus: String = ""
 
   static func runScheduledGcPass() {
     autoreleasepool {
@@ -2122,75 +2304,150 @@ enum AgentDispatcher {
 
       let snap = snapshotDueAndPrunable()
       let dueTasks = snap.due
+      let nowDate = Date()
+
+      // Filter out tasks currently in exponential backoff and prune stale backoff entries.
+      let dueTaskIdSet = Set(dueTasks.map(\.taskId))
+      gcStateLock.lock()
+      gcNextRetryAt = gcNextRetryAt.filter { dueTaskIdSet.contains($0.key) }
+      gcFailureStreak = gcFailureStreak.filter { dueTaskIdSet.contains($0.key) }
+      let actionableDue = dueTasks.filter { item in
+        guard let nextAt = gcNextRetryAt[item.taskId] else { return true }
+        return nowDate >= nextAt
+      }
+      gcStateLock.unlock()
 
       // Keep UiAutomationLock strictly scoped to UI deletion — release it BEFORE acquiring agent-tasks.lock.
       var cleanedIds: [String] = []
-      if !dueTasks.isEmpty {
+      if !actionableDue.isEmpty {
         if let blocked = checkBackgroundDeleteAllowed() {
-          fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status))\n", stderr)
-        } else if UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_gc") {
-          defer { UiAutomationLock.shared.release() }
-          let batchWindow = findGeminiMainWindow()?.window
-          let batchSavedView: SavedGeminiView? = batchWindow.map {
-            AXSupport.captureActiveViewWithoutTogglingSidebar(window: $0)
+          gcStateLock.lock()
+          let shouldLog = (blocked.status != lastGcDeferredStatus) || (nowDate.timeIntervalSince(lastGcDeferredLogAt) >= 600.0)
+          if shouldLog {
+            lastGcDeferredStatus = blocked.status
+            lastGcDeferredLogAt = nowDate
           }
-          let batchPrevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
-            guard let app = NSWorkspace.shared.frontmostApplication,
-                  app.bundleIdentifier != "com.google.GeminiMacOS" else {
-              return nil
-            }
-            return app
+          gcStateLock.unlock()
+          if shouldLog {
+            fputs("[\(ts())] [agent-gc] deferred pass (\(blocked.status), pending=\(actionableDue.count))\n", stderr)
           }
-          var attemptedUiDelete = false
-          var deletedConvIds: Set<String> = []
-          defer {
-            if attemptedUiDelete,
-               let win = batchWindow,
-               let saved = batchSavedView,
-               case .conversation(let origId) = saved,
-               !deletedConvIds.contains(origId) {
-              AXSupport.restoreActiveViewInBackground(window: win, saved: saved)
-            }
-            restorePreviousFrontAppIfStolen(batchPrevFrontApp)
+        } else if let (_, _, preWin) = findGeminiMainWindow() {
+          // Read-only pre-check BEFORE acquiring UiAutomationLock so we never flash the Takeover
+          // Overlay when all due conversations are currently selected or unavailable.
+          AXUIElementSetMessagingTimeout(preWin, 0.8)
+          let sidebarVisible = AXSupport.isSidebarVisible(in: preWin)
+          let preSnap: SidebarAttentionSnapshot = sidebarVisible
+            ? AXSupport.inspectVisibleSidebarConversations(in: preWin)
+            : SidebarAttentionSnapshot(visibleIds: [], visibleItems: [], attentionItems: [], attentionIds: [], selectedId: nil, allVisiblePinned: false)
+          let preSelectedId: String?
+          if let sid = preSnap.selectedId {
+            preSelectedId = sid
+          } else if !sidebarVisible,
+                    case .conversation(let activeId) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: preWin) {
+            preSelectedId = activeId
+          } else {
+            preSelectedId = nil
           }
-          for item in dueTasks.prefix(5) {
-            var shouldStop = false
-            autoreleasepool {
-              // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
-              let freshDue = snapshotDueAndPrunable().due
-              guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
-                return
-              }
-              let res = deleteConversation(
-                convId: item.convId,
-                allowSelected: false,
-                allowForeground: false,
-                acquireLock: false,
-                respectIdle: true,
-                restoreViewAfterDelete: false,
-                restoreFrontAppAfterDelete: false
-              )
-              if res.status != "skipped_selected"
-                  && res.status != "skipped_adopted"
-                  && !res.status.hasPrefix("skipped_")
-                  && res.status != "already_gone"
-                  && res.status != "not_visible" {
-                attemptedUiDelete = true
-              }
-              if res.ok && res.status == "deleted" {
-                deletedConvIds.insert(item.convId)
-              }
-              if res.ok && (res.status == "deleted" || res.status == "already_gone") {
-                cleanedIds.append(item.taskId)
-                fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
-              } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
-                fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
-                shouldStop = true
-              } else if res.status == "skipped_selected" || res.status == "skipped_adopted" {
-                fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (\(res.status))\n", stderr)
-              }
+
+          var readyTasks: [(taskId: String, convId: String, needsScrollSearch: Bool)] = []
+          for item in actionableDue {
+            if preSelectedId == item.convId {
+              continue
             }
-            if shouldStop { break }
+            let inVisible = preSnap.visibleIds.contains(item.convId)
+            readyTasks.append((item.taskId, item.convId, needsScrollSearch: !inVisible))
+          }
+
+          if !readyTasks.isEmpty, UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_gc") {
+            defer { UiAutomationLock.shared.release() }
+            let batchWindow = findGeminiMainWindow()?.window
+            let batchSavedView: SavedGeminiView? = batchWindow.map {
+              AXSupport.captureActiveViewWithoutTogglingSidebar(window: $0)
+            }
+            let origSidebarScroll: Double? = batchWindow.flatMap {
+              AXSupport.sidebarVerticalScrollValue(in: $0)
+            }
+            let batchPrevFrontApp: NSRunningApplication? = AXSupport.runOnMainSync {
+              guard let app = NSWorkspace.shared.frontmostApplication,
+                    app.bundleIdentifier != "com.google.GeminiMacOS" else {
+                return nil
+              }
+              return app
+            }
+            var attemptedUiDelete = false
+            var deletedConvIds: Set<String> = []
+            defer {
+              if let win = batchWindow, let origScroll = origSidebarScroll,
+                 let curScroll = AXSupport.sidebarVerticalScrollValue(in: win),
+                 abs(curScroll - origScroll) > 0.005 {
+                _ = AXSupport.setSidebarVerticalScrollValue(origScroll, in: win)
+              }
+              if attemptedUiDelete,
+                 let win = batchWindow,
+                 let saved = batchSavedView,
+                 case .conversation(let origId) = saved,
+                 !deletedConvIds.contains(origId) {
+                AXSupport.restoreActiveViewInBackground(window: win, saved: saved)
+              }
+              restorePreviousFrontAppIfStolen(batchPrevFrontApp)
+            }
+            for item in readyTasks.prefix(5) {
+              var shouldStop = false
+              autoreleasepool {
+                // Re-verify task is still due right before deleting (prevents TOCTOU race with `gsb agent send`).
+                let freshDue = snapshotDueAndPrunable().due
+                guard freshDue.contains(where: { $0.taskId == item.taskId && $0.convId == item.convId }) else {
+                  return
+                }
+                let res = deleteConversation(
+                  convId: item.convId,
+                  allowSelected: false,
+                  allowForeground: false,
+                  acquireLock: false,
+                  respectIdle: true,
+                  restoreViewAfterDelete: false,
+                  restoreFrontAppAfterDelete: false,
+                  scrollHint: SessionStore.shared.scrollHint(for: item.convId),
+                  allowScrollSearch: item.needsScrollSearch
+                )
+                if res.status != "skipped_selected"
+                    && res.status != "skipped_adopted"
+                    && !res.status.hasPrefix("skipped_")
+                    && res.status != "already_gone"
+                    && res.status != "not_visible" {
+                  attemptedUiDelete = true
+                }
+                if res.ok && res.status == "deleted" {
+                  deletedConvIds.insert(item.convId)
+                }
+                if res.ok && (res.status == "deleted" || res.status == "already_gone") {
+                  gcStateLock.lock()
+                  gcNextRetryAt.removeValue(forKey: item.taskId)
+                  gcFailureStreak.removeValue(forKey: item.taskId)
+                  gcStateLock.unlock()
+                  cleanedIds.append(item.taskId)
+                  TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.convId, clearDismissed: true)
+                  fputs("[\(ts())] [agent-gc] cleaned task=\(item.taskId) conv=\(item.convId) status=\(res.status)\n", stderr)
+                } else if res.status.hasPrefix("skipped_") && res.status != "skipped_selected" && res.status != "skipped_adopted" {
+                  fputs("[\(ts())] [agent-gc] paused pass (\(res.status))\n", stderr)
+                  shouldStop = true
+                } else if res.status == "skipped_selected" || res.status == "skipped_adopted" {
+                  gcStateLock.lock()
+                  gcNextRetryAt[item.taskId] = Date().addingTimeInterval(120.0)
+                  gcStateLock.unlock()
+                  fputs("[\(ts())] [agent-gc] deferred task=\(item.taskId) conv=\(item.convId) (\(res.status))\n", stderr)
+                } else {
+                  gcStateLock.lock()
+                  let streak = (gcFailureStreak[item.taskId] ?? 0) + 1
+                  gcFailureStreak[item.taskId] = streak
+                  let backoffSec: TimeInterval = streak == 1 ? 300.0 : (streak == 2 ? 900.0 : 3600.0)
+                  gcNextRetryAt[item.taskId] = Date().addingTimeInterval(backoffSec)
+                  gcStateLock.unlock()
+                  fputs("[\(ts())] [agent-gc] backoff task=\(item.taskId) conv=\(item.convId) status=\(res.status) nextRetry=\(Int(backoffSec))s\n", stderr)
+                }
+              }
+              if shouldStop { break }
+            }
           }
         }
       }
@@ -2369,6 +2626,59 @@ enum AgentDispatcher {
       return
     }
     writePrivateAtomic(data: out, to: URL(fileURLWithPath: tasksPath), in: dataDir)
+  }
+
+  private static let failedTurnLock = NSLock()
+  private static var notifiedFailedTurnKeys: Set<String> = []
+
+  /// Write a task-scoped `failed_turn` marker file when `ApproverEngine` detects
+  /// `chat.failedTurnErrorView` inside a running `gsb agent` conversation so Python
+  /// `run_monitor()` can fast-fail the task without waiting for timeout.
+  static func markTaskFailedTurnIfTracked(convId: String) {
+    guard convId.hasPrefix("sidebar.conversation.") else { return }
+    let dataDir = resolveDataDir()
+    let tasksPath = dataDir + "/agent-tasks.json"
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tasks = root["tasks"] as? [String: [String: Any]] else {
+      return
+    }
+    let now = Date().timeIntervalSince1970
+    for (tid, entry) in tasks {
+      guard (entry["status"] as? String) == "running" else { continue }
+      guard (entry["conv_id"] as? String) == convId else { continue }
+      let turn = (entry["turn"] as? Int) ?? (entry["turn"] as? NSNumber)?.intValue ?? 1
+      let dedupeKey = "\(tid)|\(turn)"
+      failedTurnLock.lock()
+      let inserted = notifiedFailedTurnKeys.insert(dedupeKey).inserted
+      if notifiedFailedTurnKeys.count > 256 {
+        notifiedFailedTurnKeys.removeAll()
+        notifiedFailedTurnKeys.insert(dedupeKey)
+      }
+      failedTurnLock.unlock()
+      guard inserted else { continue }
+
+      let taskDir: String
+      if let rp = entry["result_path"] as? String, !rp.isEmpty {
+        taskDir = (rp as NSString).deletingLastPathComponent
+      } else {
+        taskDir = NSHomeDirectory() + "/.gsb/tasks/" + tid
+      }
+      guard FileManager.default.fileExists(atPath: taskDir) else { continue }
+      let markerPath = taskDir + "/failed_turn"
+      let payload: [String: Any] = [
+        "task_id": tid,
+        "conv_id": convId,
+        "turn": turn,
+        "reason": "failed_turn",
+        "ts": now,
+      ]
+      if let out = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+        if writePrivateAtomic(data: out, to: URL(fileURLWithPath: markerPath), in: taskDir, tmpPrefix: ".failed-turn") {
+          fputs("[\(ts())] [agent-failed-turn] marked task=\(tid) turn=\(turn) conv=\(convId)\n", stderr)
+        }
+      }
+    }
   }
 }
 

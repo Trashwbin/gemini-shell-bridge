@@ -707,6 +707,25 @@ private final class TakeoverCapsuleView: NSView {
       needsLayout = true
     }
   }
+
+  /// Compute natural single-line width so `.defaultLow` compression resistance on `statusLabel`
+  /// never collapses the notch to the 164pt floor before reaching `maxWidth`.
+  func preferredWidth(maxWidth: CGFloat) -> CGFloat {
+    let sidePad = (Self.shoulderRadius + 12.0) * 2.0
+    let probe = NSSize(width: CGFloat.greatestFiniteMagnitude, height: 24.0)
+    let textWidth = ceil(statusLabel.sizeThatFits(probe).width) + 4.0
+    let contentWidth: CGFloat
+    if isInteractive {
+      let countW = max(16.0, ceil(countLabel.sizeThatFits(probe).width) + 9.0)
+      // iconBadge(20) + 6 + countPill + 5 + statusLabel + 4 + chevron(12)
+      contentWidth = 20.0 + 6.0 + countW + 5.0 + textWidth + 4.0 + 12.0
+    } else {
+      let brandW = ceil(brandLabel.sizeThatFits(probe).width) + 2.0
+      // iconBadge(20) + 6 + brandLabel + 5 + statusLabel
+      contentWidth = 20.0 + 6.0 + brandW + 5.0 + textWidth
+    }
+    return min(max(164.0, ceil(sidePad + contentWidth)), maxWidth)
+  }
 }
 
 final class TakeoverOverlayController {
@@ -736,12 +755,19 @@ final class TakeoverOverlayController {
   private var cachedHasOtherWaiters = false
 
   private var sustainedActive = false
+  private var sustainedRevealWorkItem: DispatchWorkItem?
+  private var pendingSustainedReason: String = ""
+  private var pendingCustomStatusText: String? = nil
   private var pulseUntil: CFTimeInterval = 0
   private var idleGraceUntil: CFTimeInterval = 0
   private var graceCapUntil: CFTimeInterval = 0
   private var lastWaiterCheckTime: CFTimeInterval = 0
+  private static let attentionRevealDebounce: CFTimeInterval = 0.25
+  private static let sustainedRevealDebounce: TimeInterval = 0.12
+
   private var isCurrentlyVisible = false
   private var isAttentionModeVisible = false
+  private var attentionRevealCandidateSince: CFTimeInterval = 0
   private var humanAttentionItems: [HumanAttentionItem] = []
   private var dismissedAttentionIds: Set<String> = []
   private var isAttentionDrawerExpanded = false
@@ -762,6 +788,7 @@ final class TakeoverOverlayController {
     switch reason {
     case "discover_remote": return L10n.t("takeover.discover_remote")
     case "sync_remote": return L10n.t("takeover.sync_remote")
+    case "sync_gemini_skill": return L10n.t("takeover.sync_gemini_skill")
     case "auto_approve": return L10n.t("takeover.auto_approve")
     case "bg_reload": return L10n.t("takeover.bg_reload")
     case "bg_sweep": return L10n.t("takeover.bg_sweep")
@@ -773,6 +800,7 @@ final class TakeoverOverlayController {
     case "session_open": return L10n.t("takeover.session_open")
     case "preregister": return L10n.t("takeover.preregister")
     case "model_guard": return L10n.t("takeover.model_guard")
+    case "compaction_reattach": return L10n.t("takeover.compaction_reattach")
     default: return L10n.t("takeover.default")
     }
   }
@@ -839,33 +867,79 @@ final class TakeoverOverlayController {
       let now = CACurrentMediaTime()
       let wasSustained = self.sustainedActive
       let isStillVisibleOnScreen = self.isCurrentlyVisible && self.masterAlpha >= 0.08
-      self.sustainedActive = active
       if active {
-        self.idleGraceUntil = 0
-        self.graceCapUntil = 0
-        if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
-          self.currentReason = reason
-          self.currentStatusText = Self.displayLabel(for: reason)
-        } else if !isStillVisibleOnScreen {
-          self.currentReason = reason
-          self.currentStatusText = Self.displayLabel(for: reason)
+        let isSpecificReason = !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock"
+        if wasSustained || isStillVisibleOnScreen || now < self.idleGraceUntil || now < self.pulseUntil {
+          self.sustainedRevealWorkItem?.cancel()
+          self.sustainedRevealWorkItem = nil
+          self.pendingSustainedReason = ""
+          self.activateSustainedOnMain(reason: reason)
+        } else {
+          // Debounce initial reveal from hidden so sub-120ms no-op lock acquisitions
+          // never flash the Metal border or notch.
+          if isSpecificReason || self.pendingSustainedReason.isEmpty {
+            self.pendingSustainedReason = reason
+          }
+          if self.sustainedRevealWorkItem == nil {
+            let work = DispatchWorkItem { [weak self] in
+              guard let self = self else { return }
+              self.sustainedRevealWorkItem = nil
+              guard self.isEnabled,
+                    UiAutomationLock.shared.isLocallyHeld || UiAutomationLock.shared.isBusy() else {
+                self.pendingSustainedReason = ""
+                self.pendingCustomStatusText = nil
+                return
+              }
+              let pending = self.pendingSustainedReason
+              self.pendingSustainedReason = ""
+              self.activateSustainedOnMain(reason: pending)
+            }
+            self.sustainedRevealWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.sustainedRevealDebounce, execute: work)
+          }
         }
-        self.capsuleView?.setStatusText(self.currentStatusText)
-        self.lastLockPollTime = now
-        // Only play the bottom-up rising sweep when appearing from hidden;
-        // queued handoffs keep the glowing border continuous and only update the notch title.
-        if !isStillVisibleOnScreen {
-          self.beginFreshSweepOnMain()
+      } else {
+        self.sustainedRevealWorkItem?.cancel()
+        self.sustainedRevealWorkItem = nil
+        self.pendingSustainedReason = ""
+        self.pendingCustomStatusText = nil
+        self.sustainedActive = false
+        if wasSustained || (isStillVisibleOnScreen && now < self.idleGraceUntil) {
+          // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
+          // queued task takes over smoothly by updating only the notch title without blinking.
+          self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
+          self.graceCapUntil = max(self.graceCapUntil, now + 1.2)
+          self.lastWaiterCheckTime = 0
         }
-        self.ensureRenderLoopOnMain()
-      } else if wasSustained || isStillVisibleOnScreen {
-        // Hold briefly across FIFO lock handoffs (in-process or cross-process) so the next
-        // queued task takes over smoothly by updating only the notch title without blinking.
-        self.idleGraceUntil = max(self.idleGraceUntil, now + 0.28)
-        self.graceCapUntil = max(self.graceCapUntil, now + 1.2)
-        self.lastWaiterCheckTime = 0
       }
     }
+  }
+
+  private func activateSustainedOnMain(reason: String) {
+    let now = CACurrentMediaTime()
+    let isStillVisibleOnScreen = self.isCurrentlyVisible && self.masterAlpha >= 0.08
+    self.sustainedActive = true
+    self.idleGraceUntil = 0
+    self.graceCapUntil = 0
+    if let custom = self.pendingCustomStatusText {
+      self.pendingCustomStatusText = nil
+      self.currentReason = ""
+      self.currentStatusText = custom
+    } else if !reason.isEmpty && reason != "lock_poll" && reason != "ipc_lock" && reason != "ipc_unlock" && reason != "ui_lock" {
+      self.currentReason = reason
+      self.currentStatusText = Self.displayLabel(for: reason)
+    } else if !isStillVisibleOnScreen {
+      self.currentReason = reason
+      self.currentStatusText = Self.displayLabel(for: reason)
+    }
+    self.capsuleView?.setStatusText(self.currentStatusText)
+    self.lastLockPollTime = now
+    // Only play the bottom-up rising sweep when appearing from hidden;
+    // queued handoffs keep the glowing border continuous and only update the notch title.
+    if !isStillVisibleOnScreen {
+      self.beginFreshSweepOnMain()
+    }
+    self.ensureRenderLoopOnMain()
   }
 
   /// Update the live status label inside the top-center notch while a sustained takeover is active.
@@ -873,6 +947,9 @@ final class TakeoverOverlayController {
     guard isEnabled else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      if self.sustainedRevealWorkItem != nil {
+        self.pendingCustomStatusText = text
+      }
       self.currentReason = ""
       self.currentStatusText = text
       self.capsuleView?.setStatusText(text)
@@ -923,14 +1000,22 @@ final class TakeoverOverlayController {
   }
 
   /// Remove a conversation from the top-edge amber notch (e.g. user opened/replied or badge cleared).
-  func removeHumanAttentionItem(convId: String, clearDismissed: Bool = false) {
+  /// Pass `excludingReasonKeys` when passive view detection (`user_viewed`) should clear background
+  /// reminders without wiping an active conversation's `attention.reason.reattach_draft` reminder.
+  func removeHumanAttentionItem(
+    convId: String,
+    clearDismissed: Bool = false,
+    excludingReasonKeys: Set<String> = []
+  ) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       if clearDismissed {
         self.dismissedAttentionIds.remove(convId)
       }
       let before = self.humanAttentionItems.count
-      self.humanAttentionItems.removeAll { $0.convId == convId }
+      self.humanAttentionItems.removeAll { item in
+        item.convId == convId && !excludingReasonKeys.contains(item.reasonKey)
+      }
       guard self.humanAttentionItems.count != before else { return }
       if self.humanAttentionItems.isEmpty {
         self.collapseAttentionDrawerOnMain()
@@ -1313,9 +1398,8 @@ final class TakeoverOverlayController {
     cv.setTakeoverMode(statusText: currentStatusText)
     cv.layoutSubtreeIfNeeded()
 
-    let fitSize = cv.fittingSize
     let maxW = max(164.0, floor(currentTargetFrame.width - 32.0))
-    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let w = cv.preferredWidth(maxWidth: maxW)
     let targetRect = computeCapsuleFrame(width: w)
     if cp.frame != targetRect {
       cp.setFrame(targetRect, display: true)
@@ -1332,9 +1416,8 @@ final class TakeoverOverlayController {
     cv.setAttentionMode(items: humanAttentionItems, expanded: isAttentionDrawerExpanded)
     cv.layoutSubtreeIfNeeded()
 
-    let fitSize = cv.fittingSize
     let maxW = min(TakeoverCapsuleView.attentionMaxWidth, max(164.0, floor(currentTargetFrame.width - 32.0)))
-    let w = min(max(164.0, ceil(fitSize.width)), maxW)
+    let w = cv.preferredWidth(maxWidth: maxW)
     let targetRect = computeCapsuleFrame(width: w)
     if cp.frame != targetRect {
       cp.setFrame(targetRect, display: true)
@@ -1372,7 +1455,13 @@ final class TakeoverOverlayController {
     renderTickOnMain()
   }
 
-  private func stopRenderAndHide() {
+  private func stopRenderAndHide(cancelPendingReveal: Bool = true) {
+    if cancelPendingReveal {
+      sustainedRevealWorkItem?.cancel()
+      sustainedRevealWorkItem = nil
+      pendingSustainedReason = ""
+      pendingCustomStatusText = nil
+    }
     renderTimer?.invalidate()
     renderTimer = nil
     renderTimerInterval = 0
@@ -1384,7 +1473,10 @@ final class TakeoverOverlayController {
     idleGraceUntil = 0
     graceCapUntil = 0
     lastWaiterCheckTime = 0
+    currentTargetFrame = .zero
     currentTargetWindowNumber = 0
+    lastFrameSyncTime = 0
+    attentionRevealCandidateSince = 0
     collapseAttentionDrawerOnMain()
     if isCurrentlyVisible || isAttentionModeVisible {
       isCurrentlyVisible = false
@@ -1441,13 +1533,22 @@ final class TakeoverOverlayController {
       }
       guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
       if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
-      if let ownerName = info[kCGWindowOwnerName as String] as? String,
-         ownerName == "WindowManager" || ownerName == "Dock" || ownerName == "SystemUIServer" {
-        continue
-      }
       guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
             let otherRect = CGRect(dictionaryRepresentation: boundsDict) else {
         continue
+      }
+      if let ownerName = info[kCGWindowOwnerName as String] as? String {
+        if ownerName == "WindowManager" {
+          // In Stage Manager, WindowManager places an identically-sized layer-0 frame over parked strip thumbnails.
+          if abs(otherRect.minX - qRect.minX) <= 4 && abs(otherRect.minY - qRect.minY) <= 4
+            && abs(otherRect.width - qRect.width) <= 4 && abs(otherRect.height - qRect.height) <= 4 {
+            return nil
+          }
+          continue
+        }
+        if ownerName == "Dock" || ownerName == "SystemUIServer" {
+          continue
+        }
       }
       let inter = qRect.intersection(otherRect)
       if !inter.isNull && (inter.width * inter.height) / bestArea > 0.35 {
@@ -1561,7 +1662,7 @@ final class TakeoverOverlayController {
         let syncInterval: CFTimeInterval = isAttentionDrawerExpanded ? 0.04 : 0.10
         setRenderTimerIntervalOnMain(syncInterval)
         var needsReorder = false
-        if (now - lastFrameSyncTime) >= syncInterval || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+        if (now - lastFrameSyncTime) >= syncInterval {
           lastFrameSyncTime = now
           if let found = currentGeminiMainWindowCocoaFrame() {
             if currentTargetFrame != found.frame {
@@ -1572,31 +1673,49 @@ final class TakeoverOverlayController {
               needsReorder = true
             }
           } else {
-            collapseAttentionDrawerOnMain()
-            capsulePanel?.orderOut(nil)
-            isAttentionModeVisible = false
+            currentTargetFrame = .zero
+            currentTargetWindowNumber = 0
+            attentionRevealCandidateSince = 0
+            if isAttentionModeVisible || isAttentionDrawerExpanded {
+              collapseAttentionDrawerOnMain()
+              capsulePanel?.orderOut(nil)
+              isAttentionModeVisible = false
+            }
             return
           }
         }
         guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
-          collapseAttentionDrawerOnMain()
-          capsulePanel?.orderOut(nil)
-          isAttentionModeVisible = false
+          attentionRevealCandidateSince = 0
+          if isAttentionModeVisible || isAttentionDrawerExpanded {
+            collapseAttentionDrawerOnMain()
+            capsulePanel?.orderOut(nil)
+            isAttentionModeVisible = false
+          }
           return
         }
         if !isAttentionModeVisible {
+          // Hysteresis on reveal (hiding stays immediate) so transient window/menu/Stage Manager
+          // frames never cause visible flickering.
+          if attentionRevealCandidateSince == 0 {
+            attentionRevealCandidateSince = now
+            return
+          }
+          if (now - attentionRevealCandidateSince) < Self.attentionRevealDebounce {
+            return
+          }
           isAttentionModeVisible = true
           needsReorder = true
         }
         updateAttentionNotchOnMain(needsReorder: needsReorder)
         return
       }
-      stopRenderAndHide()
+      stopRenderAndHide(cancelPendingReveal: false)
       return
     }
 
     // Takeover animation active: restore 60fps timer and collapse drawer so it never overlaps takeover.
     setRenderTimerIntervalOnMain(1.0 / 60.0)
+    attentionRevealCandidateSince = 0
     if isAttentionModeVisible || isAttentionDrawerExpanded {
       isAttentionModeVisible = false
       collapseAttentionDrawerOnMain()
@@ -1610,7 +1729,7 @@ final class TakeoverOverlayController {
     // Refresh Gemini window bounds & windowNumber at ~30Hz via zero-IPC CGWindowList.
     var backingScale: CGFloat = p.backingScaleFactor
     var needsReorder = false
-    if (now - lastFrameSyncTime) >= 0.032 || currentTargetFrame == .zero || currentTargetWindowNumber == 0 {
+    if (now - lastFrameSyncTime) >= 0.032 {
       lastFrameSyncTime = now
       if let found = currentGeminiMainWindowCocoaFrame() {
         backingScale = found.scale
@@ -1623,6 +1742,8 @@ final class TakeoverOverlayController {
           needsReorder = true
         }
       } else {
+        currentTargetFrame = .zero
+        currentTargetWindowNumber = 0
         if isCurrentlyVisible {
           isCurrentlyVisible = false
           fputs("[\(ts())] [overlay] hidden (no on-screen Gemini window)\n", stderr)
@@ -1634,6 +1755,9 @@ final class TakeoverOverlayController {
     }
 
     guard currentTargetFrame.width > 120, currentTargetFrame.height > 120, currentTargetWindowNumber > 0 else {
+      if isCurrentlyVisible {
+        isCurrentlyVisible = false
+      }
       capsulePanel?.orderOut(nil)
       p.orderOut(nil)
       return

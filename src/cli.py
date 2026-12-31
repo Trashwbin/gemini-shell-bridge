@@ -628,7 +628,7 @@ def inspect_connector_health(
     store_exists = store.exists()
     if reg is None and store_exists:
         reg = registrar.inspect_registration(store_path=store)
-    expected_command = str(config.BRIDGE_ENTRYPOINT)
+    expected_command = str(config.resolve_bridge_entrypoint())
     readonly_mode = bool(reg.get("readonly_auto_allow")) if reg else False
     expected_tools = [t["name"] for t in config.get_tools(readonly_auto_allow=readonly_mode)]
     expected_ops_sha = hashlib.sha256(
@@ -644,6 +644,7 @@ def inspect_connector_health(
         and tools == expected_tools
         and reg.get("ops_sha256") == expected_ops_sha
         and reg.get("args_valid", True) is True
+        and reg.get("readonly_consistent", True) is True
     )
     return {
         "gemini_store_exists": store_exists,
@@ -696,6 +697,7 @@ def cmd_install(
     full_disk_access: bool = False,
     skip_fda: bool = False,
     keep_approver: bool = False,
+    sync_mcp: bool = True,
 ) -> int:
     if full_disk_access and skip_fda:
         print("error: --full-disk-access and --skip-fda cannot be used together.", file=sys.stderr)
@@ -710,9 +712,10 @@ def cmd_install(
     except Exception:
         pass
     config.LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
-    if not config.IS_BUNDLED_APP or not os.access(config.BRIDGE_ENTRYPOINT, os.X_OK):
+    bridge_entry = config.resolve_bridge_entrypoint()
+    if not config.IS_BUNDLED_APP or not os.access(bridge_entry, os.X_OK):
         try:
-            os.chmod(config.BRIDGE_ENTRYPOINT, 0o755)
+            os.chmod(bridge_entry, 0o755)
         except OSError:
             pass
 
@@ -783,16 +786,17 @@ def cmd_install(
     print(f"assistant: installed ({config.APPROVER_LABEL})")
     mcp_error: Exception | None = None
     mcp_sync: dict | None = None
-    try:
-        mcp_sync = ensure_local_mcp_registered()
-    except Exception as exc:
-        mcp_error = exc
-        print(f"error: failed to register local MCP in Gemini store: {exc}", file=sys.stderr)
+    if sync_mcp:
+        try:
+            mcp_sync = ensure_local_mcp_registered()
+        except Exception as exc:
+            mcp_error = exc
+            print(f"error: failed to register local MCP in Gemini store: {exc}", file=sys.stderr)
     if mcp_sync is not None:
         if mcp_sync["status"] == "store_missing":
             print(f"mcp      : skipped (Gemini Mac App store not found at {config.GEMINI_STORE}; open Gemini once to initialize)")
         elif mcp_sync["status"] == "up_to_date":
-            print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.BRIDGE_ENTRYPOINT})")
+            print(f"mcp      : up to date ({config.SERVER_NAME} -> {config.resolve_bridge_entrypoint()})")
         else:
             res = mcp_sync["result"]
             mode_tag = "readonly-auto-allow" if res.get("readonly_auto_allow") else "manual-approve"
@@ -896,7 +900,7 @@ def set_assistant_pref(key: str, value: bool) -> None:
     run(["defaults", "write", config.APP_BUNDLE_ID, key, "-bool", "true" if value else "false"])
 
 
-def ensure_installed_for_launch() -> bool:
+def ensure_installed_for_launch(*, sync_mcp: bool = True) -> bool:
     """Auto-install or update GeminiShellBridge.app & LaunchAgents whenever missing or outdated."""
     reasons: list[str] = []
     if not config.HELPER_PLIST.exists():
@@ -911,7 +915,7 @@ def ensure_installed_for_launch() -> bool:
     if not reasons:
         return True
     print(f"  setup    : auto-installing/updating ({', '.join(reasons)})...")
-    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True) == 0
+    return cmd_install(rebuild=False, full_disk_access=False, skip_fda=True, sync_mcp=sync_mcp) == 0
 
 
 def try_start_menubar_assistant() -> tuple[bool, bool]:
@@ -940,7 +944,7 @@ def try_start_menubar_assistant() -> tuple[bool, bool]:
 
 def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
     print(f"{config.APP_NAME} v{config.APP_VERSION} ({'FULL-ACCESS auto-approve' if dangerous else 'safe manual-approve'})")
-    if not ensure_installed_for_launch():
+    if not ensure_installed_for_launch(sync_mcp=False):
         return 1
     if not config.GEMINI_STORE.exists():
         print(f"error: Gemini MCP store not found ({config.GEMINI_STORE}). Launch Gemini Mac App once first.", file=sys.stderr)
@@ -980,22 +984,37 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         else:
             print("  assistant: off (run gsb install to set up the menu bar assistant)")
 
-        quit_gemini()
-        res = registrar.register(force=True, readonly_auto_allow=dangerous)
-        registered_readonly = bool(dangerous)
-        mode_tag = "full access, readonly-auto-allow" if dangerous else "full access"
-        print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
+        health = inspect_connector_health()
+        reg = health.get("connector")
+        desired_readonly = bool(dangerous)
+        mcp_up_to_date = bool(
+            health.get("connector_ready")
+            and reg
+            and bool(reg.get("readonly_auto_allow")) == desired_readonly
+        )
+        mode_tag = "full access, readonly-auto-allow" if desired_readonly else "full access"
+        gemini_was_running = registrar.gemini_running()
+        if mcp_up_to_date:
+            print(f"  mcp      : up to date ({config.SERVER_NAME}, {mode_tag})")
+        else:
+            quit_gemini()
+            res = registrar.register(force=True, readonly_auto_allow=desired_readonly)
+            registered_readonly = desired_readonly
+            print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
 
-        open_res = None
-        for _ in range(4):
-            open_res = run(["open", "-a", "Gemini"])
-            if open_res.returncode == 0:
-                break
-            time.sleep(0.5)
-        if open_res is None or open_res.returncode != 0:
-            err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
-            raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
-        print("  gemini   : launched")
+        if mcp_up_to_date and gemini_was_running:
+            print("  gemini   : already running (no restart needed)")
+        else:
+            open_res = None
+            for _ in range(4):
+                open_res = run(["open", "-a", "Gemini"])
+                if open_res.returncode == 0:
+                    break
+                time.sleep(0.5)
+            if open_res is None or open_res.returncode != 0:
+                err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
+                raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
+            print("  gemini   : launched")
         return 0
     except Exception:
         if registered_readonly and not registrar.gemini_running():
@@ -1293,9 +1312,9 @@ def cmd_status(*, as_json: bool = False) -> int:
             },
             "preregister": {
                 "enabled": bool(prereg.get("enabled", True)),
-                "mode": prereg.get("mode", "on_send"),
+                "mode": prereg.get("mode", "smart"),
+                "prefill_shell_skill": bool(prereg.get("prefill_shell_skill", True)),
                 "mcps": prereg.get("mcps") or [],
-                "tracked_conversations": len(prereg.get("conversations") or {}),
             },
             "cli_link": cli_link,
         }
@@ -1976,7 +1995,8 @@ def cmd_doctor() -> int:
             issues += 1
         print(f"  [{mark}] {label}: {detail}")
 
-    check("entrypoint", os.access(config.BRIDGE_ENTRYPOINT, os.X_OK), str(config.BRIDGE_ENTRYPOINT))
+    bridge_entry = config.resolve_bridge_entrypoint()
+    check("entrypoint", os.access(bridge_entry, os.X_OK), str(bridge_entry))
     launcher = config.resolve_pty_launcher()
     check("pty launcher", launcher is not None, str(launcher) if launcher else "missing gsb-pty-launcher (run ./app/build.sh --compile)")
     update_reason = app_update_reason()
@@ -2005,13 +2025,15 @@ def cmd_doctor() -> int:
             )
     check("gemini store", config.GEMINI_STORE.exists(), str(config.GEMINI_STORE))
     reg = registrar.inspect_registration()
+    health = inspect_connector_health(reg=reg)
     check(
         "connector",
-        bool(reg and reg["full_access"] and reg["command"] == str(config.BRIDGE_ENTRYPOINT)),
+        bool(health["connector_ready"]),
         (
             f"{reg['name']} full_access={reg['full_access']} "
             f"tools={','.join(reg.get('tools') or [])} "
             f"mode={'readonly-auto-allow' if reg.get('readonly_auto_allow') else 'manual-approve'}"
+            f"{'' if reg.get('readonly_consistent', True) else ' (readonly_drift)'}"
             if reg
             else "not registered"
         ),
@@ -2055,17 +2077,18 @@ def _clean_mcp_name(raw: str) -> str:
     return text
 
 
+PREREGISTER_MODES = ("smart", "always")
+
+
 def load_preregister_config(path: Path | None = None, *, strict: bool = False) -> dict:
     target = path or config.MCP_PREREGISTER_FILE
     default = {
         "version": 1,
         "enabled": True,
-        "mode": "every_send",
-        "mcps": [{"name": config.SERVER_NAME, "enabled": True, "epoch": 1}],
-        "conversations": {},
-        "conversation_updated_at": {},
+        "mode": "smart",
+        "prefill_shell_skill": True,
+        "mcps": [{"name": config.SERVER_NAME, "enabled": True}],
         "discovered_remote_mcps": [],
-        "fingerprints": {},
     }
     if not target.exists():
         return default
@@ -2080,17 +2103,23 @@ def load_preregister_config(path: Path | None = None, *, strict: bool = False) -
             raise ValueError(f"preregister config is corrupted ({target}): {exc}") from exc
         return default
     merged = dict(default)
-    merged.update(data)
+    for key in ("version", "enabled", "mcps", "discovered_remote_mcps"):
+        if key in data:
+            merged[key] = data[key]
+    if "prefill_shell_skill" in data:
+        merged["prefill_shell_skill"] = bool(data["prefill_shell_skill"])
+    raw_mode = str(data.get("mode") or "").strip().lower()
+    merged["mode"] = raw_mode if raw_mode in PREREGISTER_MODES else "smart"
     if not isinstance(merged.get("mcps"), list):
         merged["mcps"] = default["mcps"]
-    if not isinstance(merged.get("conversations"), dict):
-        merged["conversations"] = {}
-    if not isinstance(merged.get("conversation_updated_at"), dict):
-        merged["conversation_updated_at"] = {}
+    else:
+        cleaned_mcps = []
+        for item in merged["mcps"]:
+            if isinstance(item, dict) and item.get("name"):
+                cleaned_mcps.append({"name": str(item["name"]), "enabled": bool(item.get("enabled", True))})
+        merged["mcps"] = cleaned_mcps
     if not isinstance(merged.get("discovered_remote_mcps"), list):
         merged["discovered_remote_mcps"] = []
-    if not isinstance(merged.get("fingerprints"), dict):
-        merged["fingerprints"] = {}
     return merged
 
 
@@ -2113,9 +2142,9 @@ def cmd_preregister(args: argparse.Namespace) -> int:
 
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")
-        print(f"mode          : {cfg.get('mode', 'on_send')}")
+        print(f"mode          : {cfg.get('mode', 'smart')}")
+        print(f"shell skill   : {cfg.get('prefill_shell_skill', True)} (@gemini-shell-bridge)")
         print(f"config file   : {config.MCP_PREREGISTER_FILE}")
-        print(f"conversations : {len(cfg.get('conversations') or {})} tracked")
         mcps = cfg.get("mcps") or []
         if not mcps:
             print("mcps          : (none)")
@@ -2123,7 +2152,40 @@ def cmd_preregister(args: argparse.Namespace) -> int:
             print("mcps          :")
             for item in mcps:
                 mark = "ON " if item.get("enabled", True) else "OFF"
-                print(f"  [{mark}] @{item.get('name', '')}  (epoch=v{item.get('epoch', 1)})")
+                print(f"  [{mark}] @{item.get('name', '')}")
+        return 0
+
+    if action == "mode":
+        if not name_arg:
+            print(f"preregister   : mode={cfg.get('mode', 'smart')}")
+            return 0
+        desired = name_arg.strip().lower()
+        if desired not in PREREGISTER_MODES:
+            print(
+                f"error: unknown mode {name_arg!r}; choose one of: {', '.join(PREREGISTER_MODES)}",
+                file=sys.stderr,
+            )
+            return 2
+        cfg["mode"] = desired
+        save_preregister_config(cfg)
+        print(f"preregister   : mode={desired}")
+        return 0
+
+    if action == "skill":
+        if not name_arg:
+            print(f"preregister   : prefill_shell_skill={cfg.get('prefill_shell_skill', True)}")
+            return 0
+        desired = name_arg.strip().lower()
+        if desired in ("on", "true", "1", "yes"):
+            val = True
+        elif desired in ("off", "false", "0", "no"):
+            val = False
+        else:
+            print(f"error: expected 'on' or 'off', got {name_arg!r}", file=sys.stderr)
+            return 2
+        cfg["prefill_shell_skill"] = val
+        save_preregister_config(cfg)
+        print(f"preregister   : prefill_shell_skill={val}")
         return 0
 
     if action == "add":
@@ -2135,11 +2197,11 @@ def cmd_preregister(args: argparse.Namespace) -> int:
             if str(item.get("name", "")).lower() == name_arg.lower():
                 item["enabled"] = True
                 save_preregister_config(cfg)
-                print(f"preregister   : enabled @{item['name']} (epoch=v{item.get('epoch', 1)})")
+                print(f"preregister   : enabled @{item['name']}")
                 return 0
-        mcps.append({"name": name_arg, "enabled": True, "epoch": 1})
+        mcps.append({"name": name_arg, "enabled": True})
         save_preregister_config(cfg)
-        print(f"preregister   : added @{name_arg} (epoch=v1)")
+        print(f"preregister   : added @{name_arg}")
         return 0
 
     if action == "remove":
@@ -2169,35 +2231,6 @@ def cmd_preregister(args: argparse.Namespace) -> int:
                 return 0
         print(f"preregister   : not found (@{name_arg}); use 'add' first", file=sys.stderr)
         return 1
-
-    if action == "mode":
-        if name_arg not in ("every_send", "on_send", "prefill"):
-            print("error: mode must be 'every_send', 'on_send', or 'prefill'", file=sys.stderr)
-            return 2
-        cfg["mode"] = name_arg
-        save_preregister_config(cfg)
-        print(f"preregister   : mode={name_arg}")
-        return 0
-
-    if action == "bump":
-        bumped: list[str] = []
-        for item in cfg["mcps"]:
-            if not name_arg or str(item.get("name", "")).lower() == name_arg.lower():
-                item["epoch"] = max(1, int(item.get("epoch", 1))) + 1
-                bumped.append(f"@{item['name']}:v{item['epoch']}")
-        if not bumped:
-            print(f"preregister   : no matching MCP found ({name_arg})", file=sys.stderr)
-            return 1
-        save_preregister_config(cfg)
-        print(f"preregister   : bumped {', '.join(bumped)}")
-        return 0
-
-    if action == "clear":
-        cfg["conversations"] = {}
-        cfg["conversation_updated_at"] = {}
-        save_preregister_config(cfg)
-        print("preregister   : cleared tracked conversation records")
-        return 0
 
     return 2
 
@@ -2611,16 +2644,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser(
         "preregister",
-        help="Manage automatic per-conversation MCP pre-registration.",
+        help="Manage automatic MCP prefill & compaction re-attach list.",
     )
     p_pre.add_argument(
         "prereg_action",
         nargs="?",
-        choices=["status", "add", "remove", "toggle", "mode", "bump", "clear"],
+        choices=["status", "add", "remove", "toggle", "mode", "skill"],
         default="status",
-        help="Action: status, add <name>, remove <name>, toggle [name], mode <value>, bump [name], or clear.",
+        help="Action: status, add <name>, remove <name>, toggle [name], mode [smart|always], or skill [on|off].",
     )
-    p_pre.add_argument("target", nargs="*", help="Target MCP name or mode value.")
+    p_pre.add_argument("target", nargs="*", help="Target MCP name, mode (smart|always), or skill toggle (on|off).")
 
     p_agent = sub.add_parser(
         "agent",

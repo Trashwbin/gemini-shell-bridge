@@ -137,6 +137,12 @@ case "ax-prompt":
   runPermissionPromptMode(kind: .accessibility, required: cliArgs.contains("--required"))
 case "sync-remote-mcp":
   runSyncRemoteMcpMode(args: Array(cliArgs.dropFirst()))
+case "sync-skill":
+  let res = GeminiSkillSyncer.syncToGeminiApp()
+  if let data = try? JSONEncoder().encode(res), let s = String(data: data, encoding: .utf8) {
+    print(s)
+  }
+  exit(res.ok ? 0 : 1)
 case "discover-remote-mcps":
   runDiscoverRemoteMcpsMode(args: Array(cliArgs.dropFirst()))
 case "agent-dispatch":

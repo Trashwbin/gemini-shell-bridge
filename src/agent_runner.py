@@ -31,6 +31,7 @@ from src import config, registrar
 LEDGER_VERSION = 1
 DEFAULT_CLEANUP_POLICY = "ttl:30m"
 DEFAULT_TIMEOUT_MIN = 15
+DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC = 150
 DEFAULT_DISK_RETENTION_DAYS = 7
 DEFAULT_CLEANUP_IDLE_SECONDS = 180
 SUGGESTED_POLL_SECONDS = 60
@@ -65,6 +66,7 @@ DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "default_model": "",
     "available_models": [],
     "default_timeout_min": DEFAULT_TIMEOUT_MIN,
+    "default_first_activity_timeout_sec": DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC,
     "auto_gc_enabled": True,
     "disk_retention_days": DEFAULT_DISK_RETENTION_DAYS,
     "cleanup_idle_seconds": DEFAULT_CLEANUP_IDLE_SECONDS,
@@ -222,6 +224,15 @@ def load_agent_config() -> dict[str, Any]:
         cfg["default_timeout_min"] = max(1, min(t_min, 120))
     except (TypeError, ValueError):
         cfg["default_timeout_min"] = DEFAULT_TIMEOUT_MIN
+    raw_fa = cfg.get("default_first_activity_timeout_sec", DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC)
+    if isinstance(raw_fa, bool):
+        cfg["default_first_activity_timeout_sec"] = DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC
+    else:
+        try:
+            fa_val = int(raw_fa)
+            cfg["default_first_activity_timeout_sec"] = 0 if fa_val <= 0 else max(30, min(fa_val, 1800))
+        except (TypeError, ValueError, OverflowError):
+            cfg["default_first_activity_timeout_sec"] = DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC
     cfg["auto_gc_enabled"] = bool(cfg.get("auto_gc_enabled", True))
     cfg["default_model"] = str(cfg.get("default_model") or "").strip()
     cfg["available_models"] = _normalize_model_list(cfg.get("available_models"))
@@ -255,6 +266,14 @@ def save_agent_config(updates: dict[str, Any]) -> dict[str, Any]:
         if val < 1 or val > 120:
             raise ValueError("default_timeout_min must be between 1 and 120")
         cfg["default_timeout_min"] = val
+    if "default_first_activity_timeout_sec" in updates and updates["default_first_activity_timeout_sec"] is not None:
+        raw_fa = updates["default_first_activity_timeout_sec"]
+        if isinstance(raw_fa, bool):
+            raise ValueError("default_first_activity_timeout_sec must be 0 or between 30 and 1800")
+        fa_val = int(raw_fa)
+        if fa_val != 0 and (fa_val < 30 or fa_val > 1800):
+            raise ValueError("default_first_activity_timeout_sec must be 0 (disabled) or between 30 and 1800")
+        cfg["default_first_activity_timeout_sec"] = fa_val
     if "auto_gc_enabled" in updates and updates["auto_gc_enabled"] is not None:
         cfg["auto_gc_enabled"] = bool(updates["auto_gc_enabled"])
     if "disk_retention_days" in updates and updates["disk_retention_days"] is not None:
@@ -477,20 +496,37 @@ def format_result_for_delivery(result_path: Path) -> dict[str, Any]:
     }
 
 
+def _is_task_started(task_dir: Path, result_path: Path, turn_started: float) -> bool:
+    """Return True once the subagent has shown real tool activity for the current turn."""
+    started_path = task_dir / "started"
+    if started_path.is_file():
+        return True
+    if result_path.is_file():
+        try:
+            st = result_path.stat()
+            if st.st_size > 0 or st.st_mtime >= (turn_started - 1.0):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def compose_task_prompt(
     *,
     workspace_dir: str,
     prompt: str,
     result_path: Path,
     role: str = "",
+    started_path: Path | None = None,
 ) -> str:
     role_line = f"Role: {role}\n" if role.strip() else ""
+    s_path = started_path or (result_path.parent / "started")
     return (
         f"{role_line}"
         f"Workspace: {workspace_dir}\n"
         f"Deliverable: {result_path}\n\n"
         "Instructions:\n"
-        "1. Use Gemini Shell Bridge (`shell.exec`) to complete the task in the workspace directory instead of staying inside the restricted sandbox.\n"
+        f"1. Use Gemini Shell Bridge (`shell.exec`) to complete the task in the workspace directory instead of staying inside the restricted sandbox. On your first `shell.exec` call, run `touch {s_path}` to mark execution started.\n"
         f"2. When finished, write the full Markdown report to `{result_path}` via `shell.exec` (space-free path; do not modify unrelated files in the target repository).\n"
         "3. Required deliverable format:\n"
         "   - First line: `status: ok` (or `status: partial` / `status: blocked`)\n"
@@ -501,9 +537,11 @@ def compose_task_prompt(
     )
 
 
-def compose_followup_prompt(*, message: str, result_path: Path) -> str:
+def compose_followup_prompt(*, message: str, result_path: Path, started_path: Path | None = None) -> str:
+    s_path = started_path or (result_path.parent / "started")
     return (
         f"Follow-up instructions:\n{message.strip()}\n\n"
+        f"On your first `shell.exec` call for this follow-up, run `touch {s_path}`. "
         f"When finished, overwrite `{result_path}` with the updated full Markdown report "
         "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line).\n"
     )
@@ -685,6 +723,7 @@ def spawn_task(
     mcps: list[str] | None = None,
     cleanup: str | None = None,
     timeout_min: int | None = None,
+    first_activity_timeout_sec: int | None = None,
     on_done: str = "",
     start_monitor: bool = True,
 ) -> dict[str, Any]:
@@ -701,6 +740,12 @@ def spawn_task(
     eff_timeout = int(timeout_min if timeout_min is not None else cfg["default_timeout_min"])
     if eff_timeout < 1 or eff_timeout > 120:
         raise ValueError("timeout_min must be between 1 and 120")
+    raw_fa = first_activity_timeout_sec if first_activity_timeout_sec is not None else cfg["default_first_activity_timeout_sec"]
+    if isinstance(raw_fa, bool):
+        raise ValueError("first_activity_timeout_sec must be 0 or between 30 and 1800")
+    eff_first_activity = int(raw_fa)
+    if eff_first_activity != 0 and (eff_first_activity < 30 or eff_first_activity > 1800):
+        raise ValueError("first_activity_timeout_sec must be 0 (disabled) or between 30 and 1800")
 
     try:
         prune_old_task_dirs(cfg["disk_retention_days"])
@@ -711,6 +756,7 @@ def spawn_task(
     tdir = ensure_task_dir(task_id)
     brief_path = tdir / "brief.md"
     result_path = tdir / "result.md"
+    started_path = tdir / "started"
     alive_path = tdir / ".alive"
     meta_path = tdir / "meta.json"
 
@@ -719,6 +765,7 @@ def spawn_task(
         prompt=prompt,
         result_path=result_path,
         role=role,
+        started_path=started_path,
     )
     brief_path.write_text(composed, encoding="utf-8")
     os.chmod(brief_path, 0o600)
@@ -735,8 +782,12 @@ def spawn_task(
         "model": eff_model,
         "status": "dispatching",
         "outcome": None,
+        "reason": None,
+        "started": False,
+        "started_at": None,
         "cleanup_policy": policy,
         "timeout_min": eff_timeout,
+        "first_activity_timeout_sec": eff_first_activity,
         "turn": 1,
         "nudge_count": 0,
         "created_at": now,
@@ -841,6 +892,7 @@ def send_followup(
     task_id: str,
     message: str,
     timeout_min: int | None = None,
+    first_activity_timeout_sec: int | None = None,
     on_done: str = "",
     start_monitor: bool = True,
 ) -> dict[str, Any]:
@@ -866,19 +918,34 @@ def send_followup(
     eff_timeout = int(timeout_min if timeout_min is not None else (task.get("timeout_min") or DEFAULT_TIMEOUT_MIN))
     if eff_timeout < 1 or eff_timeout > 120:
         raise ValueError("timeout_min must be between 1 and 120")
+    cfg = load_agent_config()
+    raw_fa = (
+        first_activity_timeout_sec
+        if first_activity_timeout_sec is not None
+        else task.get("first_activity_timeout_sec", cfg["default_first_activity_timeout_sec"])
+    )
+    if isinstance(raw_fa, bool):
+        raise ValueError("first_activity_timeout_sec must be 0 or between 30 and 1800")
+    eff_first_activity = int(raw_fa)
+    if eff_first_activity != 0 and (eff_first_activity < 30 or eff_first_activity > 1800):
+        raise ValueError("first_activity_timeout_sec must be 0 (disabled) or between 30 and 1800")
 
     tdir = ensure_task_dir(task_id)
     result_path = Path(str(task.get("result_path") or (tdir / "result.md")))
+    started_path = tdir / "started"
+    failed_turn_path = tdir / "failed_turn"
     prev_turn = int(task.get("turn") or 1)
     next_turn = prev_turn + 1
     archive_path = tdir / f"result.turn-{prev_turn}.md"
 
     followup_file = tdir / f"followup.turn-{next_turn}.md"
-    composed = compose_followup_prompt(message=message, result_path=result_path)
+    composed = compose_followup_prompt(message=message, result_path=result_path, started_path=started_path)
     followup_file.write_text(composed, encoding="utf-8")
     os.chmod(followup_file, 0o600)
 
-    # Archive previous turn's result.md before sending, and restore it cleanly if agent-send fails.
+    # Archive previous turn's result.md and clear per-turn markers BEFORE sending so a
+    # fast follow-up tool call cannot have its newly written `started` marker deleted
+    # after `agent-send` returns. Restore cleanly if `agent-send` fails.
     archived_prev = False
     if result_path.is_file():
         try:
@@ -887,6 +954,25 @@ def send_followup(
             archived_prev = True
         except OSError:
             archived_prev = False
+
+    started_backup = tdir / f".started.turn-{prev_turn}.bak"
+    failed_backup = tdir / f".failed_turn.turn-{prev_turn}.bak"
+    had_started = False
+    had_failed = False
+    if started_path.is_file():
+        try:
+            shutil.copy2(started_path, started_backup)
+            started_path.unlink(missing_ok=True)
+            had_started = True
+        except OSError:
+            had_started = False
+    if failed_turn_path.is_file():
+        try:
+            shutil.copy2(failed_turn_path, failed_backup)
+            failed_turn_path.unlink(missing_ok=True)
+            had_failed = True
+        except OSError:
+            had_failed = False
 
     ax_res = invoke_app_subcommand(
         "agent-send",
@@ -899,6 +985,18 @@ def send_followup(
                 shutil.copy2(archive_path, result_path)
             except OSError:
                 pass
+        if had_started and started_backup.is_file() and not started_path.exists():
+            try:
+                shutil.copy2(started_backup, started_path)
+            except OSError:
+                pass
+        if had_failed and failed_backup.is_file() and not failed_turn_path.exists():
+            try:
+                shutil.copy2(failed_backup, failed_turn_path)
+            except OSError:
+                pass
+        started_backup.unlink(missing_ok=True)
+        failed_backup.unlink(missing_ok=True)
         return {
             "ok": False,
             "status": str(ax_res.get("status") or "error"),
@@ -907,8 +1005,10 @@ def send_followup(
             "error": str(ax_res.get("message") or "agent-send failed"),
         }
 
-    # Stop any previous monitor only after the new follow-up message was actually sent.
+    # Stop any previous monitor and discard temporary marker backups after send succeeds.
     _stop_monitor_pid(task.get("runner_pid"))
+    started_backup.unlink(missing_ok=True)
+    failed_backup.unlink(missing_ok=True)
 
     now = time.time()
     def _reset_running(tasks: dict[str, Any]) -> None:
@@ -917,11 +1017,15 @@ def send_followup(
             return
         t["status"] = "running"
         t["outcome"] = None
+        t["reason"] = None
+        t["started"] = False
+        t["started_at"] = None
         t["error"] = None
         t["turn"] = next_turn
         t["nudge_count"] = 0
         t["nudge_sent_at"] = None
         t["timeout_min"] = eff_timeout
+        t["first_activity_timeout_sec"] = eff_first_activity
         t["finished_at"] = None
         t["delete_after"] = None
         t["last_active_at"] = now
@@ -947,11 +1051,18 @@ def send_followup(
 def _enrich_task_view(task: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
     out = dict(task)
     out["human_adopted"] = bool(out.get("human_adopted"))
+    out["reason"] = out.get("reason")
     now = time.time()
     created = float(out.get("created_at") or now)
+    turn_started = float(out.get("last_active_at") or created)
     finished = out.get("finished_at")
     out["elapsed_seconds"] = round((float(finished) if finished else now) - created, 1)
     rpath = Path(str(out.get("result_path") or ""))
+    tdir = rpath.parent if str(out.get("result_path") or "") else (config.AGENT_TASKS_ROOT / str(out.get("task_id") or ""))
+    started_flag = bool(out.get("started"))
+    if not started_flag and out.get("status") == "running" and tdir.is_dir():
+        started_flag = _is_task_started(tdir, rpath, turn_started)
+    out["started"] = started_flag
 
     if out.get("status") == "running":
         out["suggested_poll_seconds"] = SUGGESTED_POLL_SECONDS
@@ -1287,6 +1398,8 @@ def _finalize_monitor_terminal(
     status: str,
     outcome: str | None = None,
     error: str | None = None,
+    reason: str | None = None,
+    started: bool | None = None,
 ) -> None:
     """Unified terminal finalizer for `_monitor`: updates ledger, executes L1 after_done deletion,
     writes meta.json, and fires optional CLI `--on-done` callback."""
@@ -1304,6 +1417,10 @@ def _finalize_monitor_terminal(
             t["outcome"] = outcome
         if error is not None:
             t["error"] = error
+        if reason is not None:
+            t["reason"] = reason
+        if started is not None:
+            t["started"] = started
         t["finished_at"] = t.get("finished_at") or now
         t["last_active_at"] = now
         policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
@@ -1386,12 +1503,17 @@ def run_monitor(task_id: str) -> int:
     on_done_cmd = os.environ.get("GSB_AGENT_ON_DONE", "").strip()
     tdir = ensure_task_dir(task_id)
     result_path = Path(str(task.get("result_path") or (tdir / "result.md")))
+    failed_turn_path = tdir / "failed_turn"
     alive_path = tdir / ".alive"
     meta_path = tdir / "meta.json"
     conv_id = str(task.get("conv_id") or "")
     timeout_sec = max(60, int(task.get("timeout_min") or DEFAULT_TIMEOUT_MIN) * 60)
+    cfg = load_agent_config()
+    raw_fa = task.get("first_activity_timeout_sec", cfg["default_first_activity_timeout_sec"])
+    first_activity_timeout_sec = int(raw_fa) if isinstance(raw_fa, (int, float)) and not isinstance(raw_fa, bool) else DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC
     turn_started = float(task.get("last_active_at") or time.time())
     deadline = turn_started + timeout_sec
+    has_started = bool(task.get("started"))
 
     # Keep host awake while this monitor process is alive (if user enabled keep-awake); caffeinate exits with us.
     caffeinate_proc: subprocess.Popen | None = None
@@ -1444,6 +1566,7 @@ def run_monitor(task_id: str) -> int:
                     on_done_cmd=on_done_cmd,
                     status="completed",
                     outcome=str(cur_task.get("outcome") or "ok"),
+                    started=True,
                 )
                 return 0
             if cur_status != "running":
@@ -1459,8 +1582,39 @@ def run_monitor(task_id: str) -> int:
                     on_done_cmd=on_done_cmd,
                     status="completed",
                     outcome=parsed["outcome"] or "ok",
+                    started=True,
                 )
                 return 0
+
+            # 1b. Track Stage-1 -> Stage-2 transition (first tool activity / started marker).
+            if not has_started and _is_task_started(tdir, result_path, turn_started):
+                has_started = True
+                def _mark_started(tasks: dict[str, Any]) -> None:
+                    t = tasks.get(task_id)
+                    if isinstance(t, dict) and not t.get("started"):
+                        t["started"] = True
+                        t["started_at"] = now
+                mutate_ledger(_mark_started)
+
+            # 1c. Fast-fail if ApproverEngine observed `chat.failedTurnErrorView` for this turn.
+            if failed_turn_path.is_file():
+                try:
+                    ft_mtime = failed_turn_path.stat().st_mtime
+                except OSError:
+                    ft_mtime = 0.0
+                if ft_mtime >= (turn_started - 2.0):
+                    _finalize_monitor_terminal(
+                        task_id=task_id,
+                        conv_id=conv_id,
+                        meta_path=meta_path,
+                        on_done_cmd=on_done_cmd,
+                        status="failed",
+                        outcome="blocked",
+                        reason="failed_turn",
+                        started=has_started,
+                        error="Gemini reported a failed/cancelled turn (chat.failedTurnErrorView)",
+                    )
+                    return 0
 
             # 2. Refresh heartbeat every 15s.
             if now - last_heartbeat >= 15.0:
@@ -1470,7 +1624,24 @@ def run_monitor(task_id: str) -> int:
                 except OSError:
                     pass
 
-            # 3. Check hard timeout (stop active Gemini generation before finalizing).
+            # 3a. Stage-1 first-activity timeout: fast-fail tasks stuck before any tool call.
+            if not has_started and first_activity_timeout_sec > 0 and (now - turn_started) >= first_activity_timeout_sec:
+                if conv_id.startswith("sidebar.conversation."):
+                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                _finalize_monitor_terminal(
+                    task_id=task_id,
+                    conv_id=conv_id,
+                    meta_path=meta_path,
+                    on_done_cmd=on_done_cmd,
+                    status="failed",
+                    outcome="blocked",
+                    reason="stuck_at_start",
+                    started=False,
+                    error=f"stuck at start: no tool activity within {first_activity_timeout_sec}s",
+                )
+                return 0
+
+            # 3b. Stage-2 hard timeout (stop active Gemini generation before finalizing).
             if now >= deadline:
                 if conv_id.startswith("sidebar.conversation."):
                     invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
@@ -1481,6 +1652,8 @@ def run_monitor(task_id: str) -> int:
                     on_done_cmd=on_done_cmd,
                     status="timed_out",
                     outcome="blocked",
+                    reason="hard_timeout",
+                    started=has_started,
                     error=f"timed out after {timeout_sec // 60}m without DONE sentinel",
                 )
                 return 0

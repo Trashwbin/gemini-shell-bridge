@@ -443,24 +443,166 @@ def render_clean_text(raw: bytes) -> str:
     return "\n".join(lines)
 
 
-def find_safe_utf8_end(buf: bytes, max_bytes: int) -> int:
-    """Return an end index <= max_bytes that does not split a UTF-8 sequence or CSI/OSC tail."""
-    if len(buf) <= max_bytes:
-        return len(buf)
-    end = max_bytes
-    # Back up over UTF-8 continuation bytes (10xxxxxx) and incomplete lead byte.
-    while end > 0 and (buf[end - 1] & 0xC0) == 0x80:
-        end -= 1
-    if end > 0 and (buf[end - 1] & 0x80) != 0:
-        lead = buf[end - 1]
-        expected = 2 if (lead & 0xE0) == 0xC0 else (3 if (lead & 0xF0) == 0xE0 else 4)
-        if end - 1 + expected > max_bytes:
-            end -= 1
-    # Avoid slicing mid-escape sequence near the tail (look back up to 32 bytes for ESC).
-    esc_pos = buf.rfind(b"\x1b", max(0, end - 32), end)
-    if esc_pos != -1:
+def collapse_repeated_lines(text: str, *, min_repeats: int = 3) -> str:
+    """Collapse runs of identical consecutive non-empty lines into a single line plus a repeat marker."""
+    if not text or min_repeats < 2:
+        return text
+    has_trailing_nl = text.endswith("\n")
+    lines = text.splitlines()
+    if len(lines) < min_repeats:
+        return text
+
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        j = i + 1
+        if line:
+            while j < n and lines[j] == line:
+                j += 1
+        run_len = j - i
+        if line and run_len >= min_repeats:
+            out.append(line)
+            out.append(f"[... repeated {run_len - 1} more times ...]")
+        else:
+            out.extend(lines[i:j])
+        i = j
+
+    result = "\n".join(out)
+    if has_trailing_nl:
+        result += "\n"
+    return result
+
+
+def truncate_head_tail(
+    text: str,
+    max_chars: int,
+    *,
+    head_ratio: float = 0.20,
+    log_file: str | None = None,
+) -> tuple[str, bool]:
+    """Truncate text keeping head_ratio at the start and (1 - head_ratio) at the end, snapped to line boundaries.
+
+    Returns (truncated_text, was_truncated). Always guarantees len(truncated_text) <= max_chars.
+    """
+    if max_chars <= 0:
+        return ("", bool(text))
+    if len(text) <= max_chars:
+        return (text, False)
+
+    def _make_marker(omitted_chars: int, omitted_lines: int) -> str:
+        if log_file:
+            return (
+                f"\n[... truncated {omitted_chars} chars ({omitted_lines} lines); "
+                f"full output in {log_file} — read it instead of re-running ...]\n"
+            )
+        return f"\n[... truncated {omitted_chars} chars ({omitted_lines} lines) ...]\n"
+
+    est_marker = _make_marker(len(text), text.count("\n") + 1)
+    budget = max_chars - len(est_marker)
+    if budget < 40:
+        short_marker = "\n[... truncated ...]\n"
+        if max_chars <= len(short_marker) + 16:
+            return (text[-max_chars:], True)
+        tail_len = max_chars - len(short_marker)
+        return (short_marker + text[-tail_len:], True)
+
+    head_budget = max(0, int(budget * head_ratio))
+    tail_budget = max(0, budget - head_budget)
+
+    # Snap head end backward to a newline boundary within the last 25% of head_budget.
+    head_end = head_budget
+    if head_end > 0:
+        nl = text.rfind("\n", int(head_end * 0.75), head_end)
+        if nl > 0:
+            head_end = nl
+
+    # Snap tail start forward to a newline boundary within the first 25% of tail_budget.
+    tail_start = len(text) - tail_budget
+    if tail_budget > 0 and tail_start < len(text):
+        nl = text.find("\n", tail_start, min(len(text), tail_start + int(tail_budget * 0.25) + 1))
+        if nl != -1 and nl + 1 < len(text):
+            tail_start = nl + 1
+
+    if tail_start <= head_end:
+        return (text[:max_chars], True)
+
+    omitted_slice = text[head_end:tail_start]
+    omitted_chars = len(omitted_slice)
+    omitted_lines = omitted_slice.count("\n") + (1 if omitted_slice and not omitted_slice.endswith("\n") else 0)
+    marker = _make_marker(omitted_chars, omitted_lines)
+
+    head = text[:head_end]
+    tail = text[tail_start:]
+    combined = f"{head}{marker}{tail}"
+    if len(combined) > max_chars:
+        overflow = len(combined) - max_chars
+        if len(head) >= overflow:
+            head = head[:-overflow]
+        else:
+            rem = overflow - len(head)
+            head = ""
+            tail = tail[rem:]
+        combined = f"{head}{marker}{tail}"
+    return (combined[:max_chars], True)
+
+
+def find_safe_stream_end(buf: bytes) -> int:
+    """Return the largest prefix length of a live PTY byte slice that does not end
+    mid-UTF-8 character or mid-ANSI/VT escape sequence (CSI, OSC, DCS/APC/PM/SOS, charset).
+    """
+    end = len(buf)
+    if end == 0:
+        return 0
+
+    # 1. Back up over a trailing incomplete UTF-8 sequence (at most 3 trailing bytes).
+    scan = end
+    cont_count = 0
+    while scan > 0 and cont_count < 3 and (buf[scan - 1] & 0xC0) == 0x80:
+        scan -= 1
+        cont_count += 1
+    if scan > 0:
+        lead = buf[scan - 1]
+        expected = 0
+        if 0xC2 <= lead <= 0xDF:
+            expected = 2
+        elif 0xE0 <= lead <= 0xEF:
+            expected = 3
+        elif 0xF0 <= lead <= 0xF4:
+            expected = 4
+        if expected and (scan - 1 + expected) > end:
+            end = scan - 1
+
+    # 2. Back up over a trailing incomplete ANSI/VT escape sequence (at most 2 passes
+    # so an OSC/DCS ending in the first byte of ST `\x1b\\` backs up to the OSC/DCS start).
+    for _ in range(2):
+        if end == 0:
+            break
+        esc_pos = buf.rfind(b"\x1b", max(0, end - 256), end)
+        if esc_pos == -1:
+            break
         tail = buf[esc_pos:end]
-        if len(tail) == 1 or (tail.startswith(b"\x1b[") and not any(0x40 <= b <= 0x7E for b in tail[2:])):
-            if esc_pos > 0:
+        if len(tail) == 1:
+            end = esc_pos
+            continue
+        second = tail[1]
+        if second == ord("["):  # CSI: ESC [ ... final_byte(0x40..0x7E)
+            if len(tail) < 64 and not any(0x40 <= b <= 0x7E for b in tail[2:]):
                 end = esc_pos
-    return max(1, end) if max_bytes > 0 and len(buf) > 0 else end
+                continue
+        elif second == ord("]"):  # OSC: ESC ] ... (BEL or ESC \)
+            if len(tail) < 256 and b"\x07" not in tail[2:] and b"\x1b\\" not in tail[2:]:
+                end = esc_pos
+                continue
+        elif second in (ord("("), ord(")"), ord("*"), ord("+")):  # 3-byte charset designation
+            if len(tail) == 2:
+                end = esc_pos
+                continue
+        elif second in (ord("P"), ord("_"), ord("^"), ord("X")):  # DCS/APC/PM/SOS: ... ESC \
+            if len(tail) < 256 and b"\x1b\\" not in tail[2:]:
+                end = esc_pos
+                continue
+        break
+
+    return end

@@ -31,6 +31,7 @@
 /* Human Attention Notch & Drawer */
 "attention.reason.question" = "Question";
 "attention.reason.confirm" = "Confirm";
+"attention.reason.reattach_draft" = "Re-attach MCP";
 "attention.dismiss" = "Dismiss";
 "attention.dismiss_tooltip" = "Dismiss this reminder";
 "attention.tooltip_single" = "%@: %@";
@@ -41,6 +42,7 @@
 "takeover.default" = "Operating Gemini…";
 "takeover.discover_remote" = "Scanning remote MCPs…";
 "takeover.sync_remote" = "Syncing remote config…";
+"takeover.sync_gemini_skill" = "Syncing Terminal Skill…";
 "takeover.auto_approve" = "Auto-approved";
 "takeover.bg_reload" = "Syncing chats in background…";
 "takeover.bg_sweep" = "Checking pending chats…";
@@ -52,6 +54,7 @@
 "takeover.session_open" = "Opening chat…";
 "takeover.preregister" = "MCP attached";
 "takeover.model_guard" = "Restoring selected model…";
+"takeover.compaction_reattach" = "Re-attaching MCP…";
 
 /* Permission Prompt */
 "perm.title.fda" = "Gemini Shell Bridge — Full Disk Access";
@@ -113,6 +116,31 @@
 "general.removing_cli" = "Removing gsb…";
 "general.cli_installed_ok" = "Installed gsb";
 "general.cli_removed_ok" = "Removed gsb";
+"general.skill_title" = "Terminal Skill (Required)";
+"general.skill_synced" = "Synced to Gemini";
+"general.skill_update_needed" = "Update Available";
+"general.skill_not_installed" = "Not Installed";
+"general.skill_sync_btn" = "Sync to Gemini";
+"general.skill_update_btn" = "Update";
+"general.skill_resync_btn" = "Re-sync";
+"general.skill_menu" = "SKILL.md";
+"general.skill_menu_tooltip" = "Copy SKILL.md content, open it, or reveal the skill folder in Finder";
+"general.skill_copy" = "Copy SKILL.md";
+"general.skill_open" = "Open SKILL.md";
+"general.skill_reveal" = "Reveal Skill Folder in Finder";
+"general.skill_installing" = "Syncing Terminal Skill via Gemini Customize → Skills…";
+"general.skill_installed_ok" = "Synced Terminal Skill into Gemini Mac App";
+"general.skill_up_to_date" = "Terminal Skill in Gemini Mac App is already up to date";
+"general.skill_copied" = "Copied gemini-shell-bridge SKILL.md to clipboard";
+"general.skill_missing" = "Could not locate gemini-shell-bridge SKILL.md";
+"skill.err.need_ax" = "Accessibility permission required to sync Gemini Skill";
+"skill.err.open_skills" = "Could not open Gemini Customize → Skills";
+"skill.err.no_create_btn" = "Could not find the Create button on the Skills page";
+"skill.err.no_create_menu" = "Could not open the Create menu";
+"skill.err.no_manual_btn" = "Could not find the Create manually option";
+"skill.err.editor_not_ready" = "Skill editor did not finish loading in time";
+"skill.err.save_disabled" = "Save button stayed disabled after filling the Skill fields";
+"skill.err.save_timeout" = "Timed out waiting for Gemini to save the Skill";
 "general.log.audit" = "Command Audit Log";
 "general.log.approver" = "App Runtime Log";
 "general.log.helper" = "Shell Execution Log";
@@ -129,10 +157,15 @@
 
 /* MCP Pre-register Tab */
 "prereg.auto_enable" = "Auto Pre-register";
-"prereg.mode.always" = "Every Msg";
-"prereg.mode.first" = "First Only";
-"prereg.mode.prefill" = "Empty Box";
-"prereg.mode.tooltip" = "Every Msg: attach to every message (survives compaction); First Only: attach on first message per chat; Empty Box: prefill empty input when switching chats";
+"prereg.prefill_tooltip" = "Prefills @MCP in empty new Task Mode chats (caret at start); compaction self-heal re-attaches automatically when needed";
+"prereg.mode_label" = "Prefill Mode";
+"prereg.mode.smart" = "Smart";
+"prereg.mode.always" = "Every Turn";
+"prereg.mode.smart_desc" = "Prefill new Task Mode chats only; auto re-attach after compaction (default)";
+"prereg.mode.always_desc" = "Prefill @MCP in every empty composer, including existing chats";
+"prereg.prefill_shell_skill" = "Also prefill Terminal Skill (@gemini-shell-bridge)";
+"prereg.prefill_shell_skill_desc" = "Include @gemini-shell-bridge alongside MCPs so Gemini loads shell guidelines immediately";
+"prereg.prefill_shell_skill_not_synced" = "Terminal Skill not synced yet — sync it in General tab for this to take effect";
 "prereg.list_title" = "Gemini Custom MCPs";
 "prereg.scan_remote" = "Scan Remote";
 "prereg.scanning" = "Scanning…";

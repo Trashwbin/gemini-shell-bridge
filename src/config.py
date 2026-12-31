@@ -45,7 +45,8 @@ _BUNDLED_APP = (
     else None
 )
 IS_BUNDLED_APP = _BUNDLED_APP is not None
-BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
+_DEFAULT_BRIDGE_ENTRYPOINT = REPO_DIR / "bin" / "gemini-shell-bridge-mcp"
+BRIDGE_ENTRYPOINT = _DEFAULT_BRIDGE_ENTRYPOINT
 CLI_ENTRYPOINT = REPO_DIR / "bin" / "gsb"
 DEFAULT_CLI_LINK_DIR = Path.home() / ".local" / "bin"
 DEFAULT_CLI_LINK = DEFAULT_CLI_LINK_DIR / "gsb"
@@ -54,6 +55,20 @@ APP_INFO_PLIST = APP_BUNDLE / "Contents" / "Info.plist"
 APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "GeminiShellBridge"
 APP_RUNTIME_DIR = APP_BUNDLE / "Contents" / "Resources" / "runtime"
 APP_CLI_ENTRYPOINT = APP_RUNTIME_DIR / "bin" / "gsb"
+APP_BRIDGE_ENTRYPOINT = APP_RUNTIME_DIR / "bin" / "gemini-shell-bridge-mcp"
+
+
+def resolve_bridge_entrypoint() -> Path:
+    """Prefer the self-contained bundled MCP entrypoint inside GeminiShellBridge.app when present.
+
+    Respects explicit overrides to config.BRIDGE_ENTRYPOINT (e.g. in tests) and falls back
+    to REPO_DIR/bin/gemini-shell-bridge-mcp before the .app bundle is assembled.
+    """
+    if BRIDGE_ENTRYPOINT != _DEFAULT_BRIDGE_ENTRYPOINT:
+        return BRIDGE_ENTRYPOINT
+    if not IS_BUNDLED_APP and APP_BRIDGE_ENTRYPOINT.is_file() and os.access(APP_BRIDGE_ENTRYPOINT, os.X_OK):
+        return APP_BRIDGE_ENTRYPOINT.resolve()
+    return BRIDGE_ENTRYPOINT
 PREBUILT_BIN = REPO_DIR / "app" / "prebuilt" / "GeminiShellBridge"
 PTY_LAUNCHER_NAME = "gsb-pty-launcher"
 APP_LAUNCHER_BIN = APP_BUNDLE / "Contents" / "MacOS" / PTY_LAUNCHER_NAME
@@ -75,6 +90,9 @@ REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
 MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
 SESSION_LOG_DIR = MEDIA_TMP_ROOT / "sessions"
+REATTACH_SCRIPT_PATH = MEDIA_TMP_ROOT / "gsb-reattach"
+REATTACH_REQUEST_FILE = MEDIA_TMP_ROOT / "reattach.json"
+LAST_MCP_CALL_FILE = MEDIA_TMP_ROOT / "last_mcp_call.json"
 
 LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / APP_NAME))
 HELPER_LOG = LOG_DIR / "helper.log"
@@ -136,18 +154,20 @@ FULL_ACCESS_SANDBOX = {
 }
 
 _ENCODED_URL_RULE = (
-    "Never pass raw URLs in tool arguments. Put them in `encodedUrls` using `^`-escaping "
-    "(`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`; e.g. `https^c^s^sapi^dexample^dcom^sv1`), "
-    "then reference `{{GSB_URL.<id>}}` (args/env/stdin/chars) or `{{GSB_URL_SH.<id>}}` (unquoted in shell scripts)."
+    "Never pass raw URLs in tool arguments; pass `^`-escaped URLs in `encodedUrls` "
+    "(`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`) and reference `{{GSB_URL.<id>}}` or `{{GSB_URL_SH.<id>}}`."
 )
 
 MCP_SERVER_INSTRUCTIONS = (
-    "Unsandboxed general-purpose local macOS terminal outside Gemini's Seatbelt sandbox (runs as the current user, not root). "
-    "Use `shell.exec` to start a terminal session (short command, long-running process, background dev server, or interactive shell/REPL/TUI) "
-    "and `shell.write` to send input, wait/read new output (omit or pass empty `chars`), resize, or terminate a running session. "
-    "Each `shell.exec` starts a fresh session (no implicit shared zsh or persisted cd/env); pass `command` and `args` directly or invoke `/bin/zsh -lc` for shell syntax. "
-    "Do not assume automatic completion notifications—poll running sessions explicitly with `shell.write`. "
-    f"URL literals: {_ENCODED_URL_RULE}"
+    "Unsandboxed local macOS terminal outside Gemini's Seatbelt sandbox (runs as the current user, not root). "
+    "Use `shell.exec` to start a fresh session (no persisted cd/env; use `/bin/zsh -lc` for shell syntax; do not use trailing `&` to background) "
+    "and `shell.write` to send input, wait, resize, or terminate. "
+    "There are NO automatic completion push notifications: when a finite task required for the user's goal returns `status='running'` "
+    "(builds, tests, installs, scripts, `gsb agent`), do NOT end your turn asking the user to wait—call "
+    "`shell.write(sessionId, waitForExit=true, yieldMs=50000)` repeatedly until `status != 'running'`. "
+    "Only reply while `running` for intentional persistent services (dev servers/watchers) once confirmed ready. "
+    "If output is truncated, read `logFile` instead of re-running the command. "
+    f"URLs: {_ENCODED_URL_RULE}"
 )
 
 REMOTE_MCP_INSTRUCTIONS = (
@@ -167,10 +187,8 @@ _ENCODED_URLS_SCHEMA = {
         "maxLength": 32768,
     },
     "description": (
-        "Optional per-call URL aliases: id -> `^`-escaped http(s) URL (max 16 KiB decoded): "
-        "replace `^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d` (e.g. `https^c^s^sapi^dexample^dcom^sv1`). "
-        "Reference {{GSB_URL.<id>}} (raw, for args/env/stdin/chars) or {{GSB_URL_SH.<id>}} (POSIX shell-quoted, no outer quotes). "
-        "Call-scoped, never persisted or logged."
+        "Per-call URL aliases: id -> `^`-escaped http(s) URL (`^`->`^^`, `:`->`^c`, `/`->`^s`, `.`->`^d`, max 16 KiB decoded). "
+        "Reference `{{GSB_URL.<id>}}` (raw) or `{{GSB_URL_SH.<id>}}` (POSIX-quoted, unquoted in shell). Call-scoped, never logged."
     ),
 }
 
@@ -193,8 +211,8 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "name": "system.info",
             "description": (
                 "Return host runtime environment outside Gemini's sandbox "
-                "(user, hostname, default PATH, mediaTmpDir, capabilities, and sanitized active terminal session summaries). "
-                "Call when you need environment details or to recover active sessionIds after context compaction."
+                "(user, hostname, default PATH, mediaTmpDir, capabilities, and active terminal session summaries). "
+                "Call to inspect host details or recover active `sessionId`s after context compaction."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -209,21 +227,13 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
         {
             "name": "shell.exec",
             "description": (
-                "Start a local macOS terminal session outside Gemini's Seatbelt sandbox with full user-level filesystem, "
-                "network, CLI, and interactive program access.\n"
-                "- Direct exec or shell: pass executable in `command` and arguments in `args` (e.g. command='git', args=['status']). "
-                "For pipes, redirects, or shell syntax, invoke command='/bin/zsh', args=['-lc', '<script>']. "
-                "For interactive shells, REPLs, or TUIs, start them directly in the foreground (e.g. '/bin/zsh' ['-il'], 'python3' ['-i'], 'vim').\n"
-                "- Yield vs timeout: `yieldMs` (default 10000, max 30000) only limits how long THIS call waits; if still running, "
-                "the process stays alive in the background and returns `status='running'` with `sessionId` for `shell.write`. "
-                "Start dev servers in the foreground (without trailing '&') and let `yieldMs` leave them running. "
-                "`timeoutMs` is an optional hard process timeout (omitted = never auto-killed on yield).\n"
-                "- Output & files: combined terminal output (clean incremental text for normal CLIs; rendered screen snapshot for full-screen TUIs), "
-                "with `cursor`/`nextCursor`, `status` (running/exited/signaled/timed_out), `exitCode`, `signal`, `elapsedMs`, `idleMs`, and `logFile` when truncated. "
-                "Use `returnFiles` to stage files under "
-                f"{MEDIA_TMP_DIR}/ (`files[].tmpPath` for `view_file`) and attach images (<=5MB).\n"
-                "- URL literals: never pass raw URLs; pass `^`-escaped URLs via `encodedUrls` and reference `{{GSB_URL.<id>}}` "
-                "(prefer `args` or `env` for long/complex URLs) or `{{GSB_URL_SH.<id>}}`."
+                "Start an unsandboxed local macOS terminal session outside Gemini's Seatbelt sandbox (full host filesystem, network, CLI, and TUI access).\n"
+                "- Exec vs shell: pass executable in `command` and argv in `args`; for pipes/redirects/shell syntax use `command='/bin/zsh'`, `args=['-lc', '<script>']`. "
+                "Do NOT use trailing `&` to background—start foreground and let `yieldMs` return `status='running'` + `sessionId`.\n"
+                "- Waiting: `yieldMs` (default 10000, max 55000) only caps this call's wait and never kills the process (`timeoutMs` is the optional hard kill timeout). "
+                "If a finite task returns `running`, wait with `shell.write(sessionId, waitForExit=true, yieldMs=50000)` rather than ending your turn or running `sleep`.\n"
+                "- Output & files: returns cleaned head+tail output (or rendered screen for full-screen TUIs) plus `logFile` when truncated (read `logFile` instead of re-running). "
+                f"Use `returnFiles` to stage files under {MEDIA_TMP_DIR}/ and attach images (<=5MB)."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -238,46 +248,47 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "array",
                         "items": {"type": "string"},
                         "default": [],
-                        "description": "Argument vector passed directly to the executable; supports {{GSB_URL.<id>}} and {{GSB_URL_SH.<id>}} placeholders.",
+                        "description": "Argument vector passed directly to the executable; supports `{{GSB_URL.<id>}}` / `{{GSB_URL_SH.<id>}}`.",
                     },
                     "encodedUrls": _ENCODED_URLS_SCHEMA,
                     "cwd": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Working directory for the session (supports '~'; defaults to user home).",
+                        "description": "Working directory (supports '~'; defaults to user home).",
                     },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
                         "propertyNames": {"type": "string"},
                         "description": (
-                            "Extra environment variables merged onto the host environment; values support {{GSB_URL.<id>}} placeholders "
-                            "(prefer a `GSB_*` prefix for URL variables to avoid colliding with host env vars)."
+                            "Extra environment variables merged onto host env (overrides non-interactive defaults: "
+                            "PAGER=cat, GIT_PAGER=cat, GH_PAGER=cat, GIT_TERMINAL_PROMPT=0, GIT_EDITOR=false, "
+                            "PIP_NO_INPUT=1, HOMEBREW_NO_AUTO_UPDATE=1); values support `{{GSB_URL.<id>}}` (prefer `GSB_*` names)."
                         ),
                     },
                     "stdin": {
                         "type": "string",
-                        "description": "Optional initial UTF-8 input written after launch; supports {{GSB_URL.<id>}} placeholders.",
+                        "description": "Optional initial UTF-8 input written after launch; supports `{{GSB_URL.<id>}}`.",
                     },
                     "returnFiles": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Optional file paths (absolute, '~', or relative to `cwd`) to stage under "
-                            f"{MEDIA_TMP_DIR}/ (returned in files[].tmpPath for view_file) and attach as MCP image blocks (<=5MB) when the session finishes."
+                            f"Optional file paths to stage under {MEDIA_TMP_DIR}/ (`files[].tmpPath` for `view_file`) "
+                            "and attach as inline images (<=5MB) on exit."
                         ),
                     },
                     "yieldMs": {
                         "type": "integer",
                         "minimum": 250,
-                        "maximum": 30000,
-                        "description": "Max milliseconds this call waits before returning running + sessionId (default 10000, max 30000). Does not kill the process.",
+                        "maximum": 55000,
+                        "description": "Max ms this call waits before returning `running` + `sessionId` (default 10000, max 55000). Never kills the process.",
                     },
                     "timeoutMs": {
                         "type": "integer",
                         "minimum": 1000,
                         "maximum": 3600000,
-                        "description": "Optional hard process timeout in milliseconds (omitted = no automatic timeout kill).",
+                        "description": "Optional hard process timeout in ms (omitted = no automatic timeout kill).",
                     },
                     "cols": {
                         "type": "integer",
@@ -295,7 +306,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "integer",
                         "minimum": 256,
                         "maximum": 64000,
-                        "description": "Max inline output characters returned in this response (default 20000, max 64000).",
+                        "description": "Max inline output characters returned (default 20000, max 64000; 20% head + 80% tail on truncation).",
                     },
                 },
                 "required": ["command"],
@@ -305,15 +316,12 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
         {
             "name": "shell.write",
             "description": (
-                "Continue an existing terminal session started by `shell.exec`: write input, wait/read new output, "
-                "resize the terminal window, or terminate the session.\n"
-                "- Write vs poll: pass non-empty `chars` to type input (use '\\r' or '\\n' for Enter, '\\u0003' for Ctrl-C, '\\u0004' for Ctrl-D); "
-                "omit `chars` or pass empty string '' to wait and read new output without writing any bytes. "
-                "Do not assume automatic completion notifications—call `shell.write` again if still running.\n"
-                "- Controls: pass `signal` ('interrupt', 'terminate', 'kill') to interrupt or stop the session process group, "
-                "or `resize` ({cols, rows}) to resize the terminal window.\n"
-                "- URL literals: never pass raw URLs; pass `^`-escaped URLs via `encodedUrls` and reference `{{GSB_URL.<id>}}` "
-                "(avoid typing >1 KiB URLs via `chars` into interactive line-buffered prompts; pass them via `shell.exec` `args` or `env` instead)."
+                "Continue a running session from `shell.exec`: wait for completion, send input, resize, or signal.\n"
+                "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 50000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
+                "Repeat until `status != 'running'`—do NOT end your turn asking the user to wait, and do NOT run `sleep` in `shell.exec`. "
+                "If several polls stay `running` with growing `idleMs` and no new output, inspect recent output for an interactive prompt before sending input or `signal='interrupt'`.\n"
+                "- Streaming / interactive input: leave `waitForExit=false` to return shortly after new output arrives; pass `chars` to type (`\\r`/`\\n` Enter, `\\u0003` Ctrl-C, `\\u0004` Ctrl-D), "
+                "`signal` ('interrupt', 'terminate', 'kill'), or `resize` ({cols, rows})."
             ),
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -326,30 +334,35 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                     },
                     "chars": {
                         "type": "string",
-                        "description": "Characters to write to the terminal (supports {{GSB_URL.<id>}} / {{GSB_URL_SH.<id>}}). Omit or pass '' to only wait/read new output.",
+                        "description": "Characters to write (supports `{{GSB_URL.<id>}}` / `{{GSB_URL_SH.<id>}}`). Omit or pass '' to wait/read only.",
+                    },
+                    "waitForExit": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When true (with empty `chars`), block quietly until process exit or `yieldMs` without returning early on incremental output. Ideal for waiting on builds/tests/scripts.",
                     },
                     "encodedUrls": _ENCODED_URLS_SCHEMA,
                     "yieldMs": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 30000,
-                        "description": "Max milliseconds to wait for new output or exit (default 300 when writing chars, 10000 when polling with empty chars; max 30000).",
+                        "maximum": 55000,
+                        "description": "Max ms to wait (default 300 with `chars`, 50000 with `waitForExit=true`, 10000 otherwise; max 55000).",
                     },
                     "cursor": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Raw byte offset to read from (use `nextCursor` from previous response; omitted continues from last delivered position).",
+                        "description": "Raw byte offset to read from (`nextCursor` from prior response; omitted continues from last delivered position).",
                     },
                     "maxOutputChars": {
                         "type": "integer",
                         "minimum": 256,
                         "maximum": 64000,
-                        "description": "Max inline output characters returned in this response (default 20000, max 64000).",
+                        "description": "Max inline output characters returned (default 20000, max 64000; 20% head + 80% tail on truncation).",
                     },
                     "signal": {
                         "type": "string",
                         "enum": ["interrupt", "terminate", "kill"],
-                        "description": "Optional session control signal: 'interrupt' (Ctrl-C), 'terminate' (SIGTERM then SIGKILL process group), or 'kill' (SIGKILL process group).",
+                        "description": "Session control signal: 'interrupt' (Ctrl-C), 'terminate' (SIGTERM->SIGKILL process group), or 'kill' (SIGKILL).",
                     },
                     "resize": {
                         "type": "object",
@@ -358,7 +371,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                             "rows": {"type": "integer", "minimum": 5, "maximum": 200},
                         },
                         "required": ["cols", "rows"],
-                        "description": "Optional terminal window resize ({cols, rows}); sends SIGWINCH to the session process group.",
+                        "description": "Resize terminal window ({cols, rows}) and send SIGWINCH.",
                     },
                 },
                 "required": ["sessionId"],

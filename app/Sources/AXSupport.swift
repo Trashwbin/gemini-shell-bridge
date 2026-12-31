@@ -152,7 +152,7 @@ struct SidebarAttentionSnapshot {
 }
 
 /// Cross-process + in-process FIFO UI automation lock so CLI `gsb agent`, `sync-remote-mcp`,
-/// menubar remote sync, remote discovery, SessionManager, ApproverEngine, and SendInterceptor
+/// menubar remote sync, remote discovery, SessionManager, and ApproverEngine
 /// queue cleanly in order and never fight over Gemini's UI.
 final class UiAutomationLock {
   static let shared = UiAutomationLock()
@@ -356,7 +356,7 @@ final class UiAutomationLock {
     }
   }
 
-  /// Non-blocking check used by ApproverEngine and SendInterceptor to yield whenever another
+  /// Non-blocking check used by ApproverEngine to yield whenever another
   /// thread or external CLI process (`gsb agent`, `sync-remote-mcp`) currently owns Gemini UI automation.
   func isBusy() -> Bool {
     lock.lock()
@@ -903,7 +903,10 @@ enum AXSupport {
   static func isOnConnectorsOrDetailPage(window: AXUIElement) -> Bool {
     findInChatAreaPruned(in: window, maxNodes: 150, matching: { el in
       let id = axId(el)
-      if id == "customize_tab_connectors" || id == "customize_connectors_reset_mcp_button" {
+      if id == "customize_tab_connectors"
+          || id == "customize_tab_skills"
+          || id == "customize_connectors_reset_mcp_button"
+          || id == "skill_editor.save_button" {
         return true
       }
       if id.hasPrefix("tab_stop_back_header_") && axRole(el) == "AXButton" {
@@ -1402,6 +1405,14 @@ enum AXSupport {
       return total
     }
     return nil
+  }
+
+  static func isGenericNewChatTitle(_ title: String) -> Bool {
+    var low = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if low.hasPrefix("gemini - ") {
+      low = String(low.dropFirst("gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return low.isEmpty || low == "gemini" || low == "new chat" || low == "新对话" || low == "新建对话"
   }
 
   /// Pure-background restore after millisecond background approval sweep (never steals focus).

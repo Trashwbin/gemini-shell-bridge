@@ -348,7 +348,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let snap = preregisterStore.snapshot()
     self.autoPrefillEnabled = snap.enabled
     fputs(
-      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) preregisterMode=\(snap.mode.rawValue) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
+      "[\(ts())] GeminiShellBridge approver started trusted=true mode=AXObserver preregister=\(snap.enabled) autoApprove=\(autoApproveEnabled) modelGuard=\(modelGuardEnabled)\n",
       stderr
     )
     eng.start()
@@ -1156,7 +1156,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let next = !preregisterStore.isEnabled
     preregisterStore.setEnabled(next)
     autoPrefillEnabled = next
-    engine?.refreshTapState()
+    engine?.refreshPrefillState()
     fputs("[\(ts())] [menu] preregister.enabled=\(next)\n", stderr)
     refreshUI()
     if next {
@@ -1558,10 +1558,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     TakeoverOverlayController.shared.isEnabled
   }
 
-  var isSendInterceptorActive: Bool {
-    engine?.isSendInterceptorActive ?? false
-  }
-
   var appVersionString: String {
     (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
   }
@@ -1686,13 +1682,16 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
       }
     }
+    let skillState = GeminiSkillSyncer.readLocalState()
     return PreferencesGeneralAsyncStatus(
       helperRunning: helperRunning,
       fullDiskAccess: fda,
       geminiStoreExists: geminiStoreExists,
       connectorReady: connectorReady,
       cliInstalled: cliInstalled,
-      cliPath: cliPath
+      cliPath: cliPath,
+      shellSkillInstalled: skillState.installed,
+      shellSkillUpToDate: skillState.upToDate
     )
   }
 
@@ -1714,7 +1713,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       let (code, output) = self.runCliCapture(args: ["status", "--json"], timeoutSeconds: 8.0)
       var result = (code == 0)
         ? self.parseGeneralStatusJson(output)
-        : PreferencesGeneralAsyncStatus(helperRunning: false, fullDiskAccess: nil, geminiStoreExists: false, connectorReady: false, cliInstalled: false, cliPath: NSHomeDirectory() + "/.local/bin/gsb")
+        : {
+            let skillState = GeminiSkillSyncer.readLocalState()
+            return PreferencesGeneralAsyncStatus(
+              helperRunning: false,
+              fullDiskAccess: nil,
+              geminiStoreExists: false,
+              connectorReady: false,
+              cliInstalled: false,
+              cliPath: NSHomeDirectory() + "/.local/bin/gsb",
+              shellSkillInstalled: skillState.installed,
+              shellSkillUpToDate: skillState.upToDate
+            )
+          }()
       var fdaBecameGranted = false
 
       // macOS TCC does not retroactively grant Full Disk Access to an already-running LaunchAgent.
@@ -1835,6 +1846,19 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       DispatchQueue.main.async {
         completion(code == 0, msg)
+      }
+    }
+  }
+
+  func resolveShellSkillFileURL() -> URL? {
+    GeminiSkillSyncer.resolveSkillFileURL()
+  }
+
+  func syncShellSkillToGeminiFromPanel(completion: @escaping (Bool, String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let res = GeminiSkillSyncer.syncToGeminiApp(timeoutSeconds: 40.0)
+      DispatchQueue.main.async {
+        completion(res.ok, res.message)
       }
     }
   }
@@ -2024,6 +2048,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func preregisterChangedFromPanel() {
+    engine?.refreshPrefillState()
     refreshUI()
     if preregisterStore.isEnabled {
       engine?.scanAllNow()

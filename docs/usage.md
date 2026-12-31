@@ -15,7 +15,7 @@ gsb panel                                     # 打开偏好设置面板
 gsb status [--json]                           # 查看当前运行状态
 gsb doctor                                    # 检查运行环境与权限
 gsb logs [--stats|--failed|--transport]       # 查询命令审计日志
-gsb preregister [status|add|remove|toggle|mode|bump|clear]
+gsb preregister [status|add|remove|toggle]
 gsb remote [start|status|stop|rotate|sync|logs]
 gsb stop                                      # 停止菜单栏服务
 gsb uninstall                                 # 卸载后台服务并清理配置
@@ -26,8 +26,16 @@ gsb uninstall                                 # 卸载后台服务并清理配�
 MCP 对外提供三个工具：
 
 - `system.info`：返回宿主环境信息与活跃会话摘要。
-- `shell.exec`：启动新终端会话，支持 `command`、`args`、`cwd`、`env`、`stdin`、`returnFiles`、`yieldMs`（单次等待上限，默认 10s，最大 30s）与 `timeoutMs`（可选硬超时）。
-- `shell.write`：继续已有会话（`sessionId` 必填），传入非空 `chars` 发送输入（Ctrl-C 为 `\u0003`），留空仅等待新输出；支持 `signal`（`interrupt` / `terminate` / `kill`）和 `resize`（`{cols, rows}`）。
+- `shell.exec`：启动新终端会话，支持 `command`、`args`、`cwd`、`env`、`stdin`、`returnFiles`、`yieldMs`（单次等待上限，默认 10s，最大 30s）与 `timeoutMs`（可选硬超时）。默认注入非交互环境变量（`PAGER=cat`、`GIT_PAGER=cat`、`GH_PAGER=cat`、`GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=false`、`PIP_NO_INPUT=1`、`HOMEBREW_NO_AUTO_UPDATE=1`），避免分页器或交互提示卡死。
+- `shell.write`：继续已有会话（`sessionId` 必填），传入非空 `chars` 发送输入（Ctrl-C 为 `\u0003`），留空仅等待新输出；支持 `waitForExit`（布尔值，默认 `false`，设为 `true` 时最长可单次长轮询等待 50s 直到进程退出或产生输出，减少编译/测试期间的空轮询）、`signal`（`interrupt` / `terminate` / `kill`）和 `resize`（`{cols, rows}`）。
+
+超出 `maxOutputChars` 的大输出会自动折叠连续重复行并采用 20% 头部 + 80% 尾部的截断策略，同时返回 `logFile` 路径便于按需查阅完整日志。
+
+## 宿主终端 Skill 与防压缩自动重挂载
+
+- **终端 Skill（Terminal Skill）**：仓库内置 `skills/gemini-shell-bridge/SKILL.md`，在菜单栏偏好设置的「通用」页顶部可直接点击「接入 Gemini」，通过无障碍自动化打开 Gemini 客户端「自定义 → Skill」自动创建或更新 `gemini-shell-bridge` 技能，教模型高效使用 `shell.exec` / `shell.write(waitForExit=true)` 与防压缩重挂载。
+- **新任务会话预填（仅任务模式）**：开启自动预注册后，仅在新建「任务模式（Assign）」对话的空输入框内预填带前导空格的 `@MCP` 后缀并将光标停在开头（位置 0），既不触发 `@` 联想弹窗也不污染侧边栏历史预览；已有对话与问答模式保持 100% 干净，手动清空后尊重用户意图。
+- **防压缩自动重挂载（`gsb-reattach`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach` 向菜单栏助手发出定向重挂载信号（携带精确 `conversation_id`）。助手会基于 `last_mcp_call.json` 与结果熔断器，仅在确需恢复且不打断用户草稿的前提下，自动向目标对话一起重挂所有已启用的 `@MCP` 并续跑。
 
 ## URL 编码引用
 

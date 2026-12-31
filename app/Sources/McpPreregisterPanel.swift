@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import CryptoKit
 import Foundation
 import SQLite3
 
@@ -20,9 +19,6 @@ enum McpDiscoveryScanner {
   private static let localStorePath =
     NSHomeDirectory() + "/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
   private static let ioQueue = DispatchQueue(label: "com.gemini-shell-bridge.discovery-io", qos: .utility)
-  private static let mtimeLock = NSLock()
-  private static var lastCheckedStoreMtime: Date?
-  private static var isSyncingLocal = false
 
   private static func dataDirURL() -> URL {
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
@@ -30,45 +26,6 @@ enum McpDiscoveryScanner {
     }
     return URL(fileURLWithPath: NSHomeDirectory())
       .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
-  }
-
-  /// Zero-overhead mtime-gated watcher: when Gemini's local MCP store changes (e.g. after `gsb install`
-  /// updates tool schemas/commands), automatically sync fingerprints on a background serial queue
-  /// and bump epochs on changed MCPs. Only updates `lastCheckedStoreMtime` when SQLite read succeeds.
-  static func syncLocalFingerprintsIfChanged(store: McpPreregisterStore = .shared, force: Bool = false) {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: localStorePath) else { return }
-    let attrs = try? fm.attributesOfItem(atPath: localStorePath)
-    let walAttrs = try? fm.attributesOfItem(atPath: localStorePath + "-wal")
-    let mainMtime = attrs?[.modificationDate] as? Date ?? .distantPast
-    let walMtime = walAttrs?[.modificationDate] as? Date ?? .distantPast
-    let newest = max(mainMtime, walMtime)
-
-    mtimeLock.lock()
-    if isSyncingLocal || (!force && lastCheckedStoreMtime != nil && newest <= lastCheckedStoreMtime!) {
-      mtimeLock.unlock()
-      return
-    }
-    isSyncingLocal = true
-    mtimeLock.unlock()
-
-    ioQueue.async {
-      defer {
-        mtimeLock.lock()
-        isSyncingLocal = false
-        mtimeLock.unlock()
-      }
-      let res = readGeminiLocalStoreRows(path: localStorePath)
-      guard res.ok else { return }
-      mtimeLock.lock()
-      lastCheckedStoreMtime = newest
-      mtimeLock.unlock()
-      var fps: [String: String] = [:]
-      for row in res.rows {
-        fps[row.name] = row.fingerprint
-      }
-      store.syncFingerprints(fps)
-    }
   }
 
   /// Scan only Gemini Mac App's own custom MCPs (safe to run on background `ioQueue`):
@@ -98,14 +55,11 @@ enum McpDiscoveryScanner {
       }
     }
 
-    let localRes = readGeminiLocalStoreRows(path: localStorePath)
+    let localRes = readGeminiLocalStoreNames(path: localStorePath)
     if localRes.ok {
-      var localFps: [String: String] = [:]
-      for row in localRes.rows {
-        appendLocal(row.name)
-        localFps[row.name] = row.fingerprint
+      for name in localRes.names {
+        appendLocal(name)
       }
-      store.syncFingerprints(localFps)
     }
 
     let snap = store.snapshot()
@@ -135,9 +89,9 @@ enum McpDiscoveryScanner {
     }
   }
 
-  private static func readGeminiLocalStoreRows(
+  private static func readGeminiLocalStoreNames(
     path: String
-  ) -> (ok: Bool, rows: [(name: String, fingerprint: String)]) {
+  ) -> (ok: Bool, names: [String]) {
     guard FileManager.default.fileExists(atPath: path) else { return (false, []) }
     var db: OpaquePointer?
     let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
@@ -149,7 +103,7 @@ enum McpDiscoveryScanner {
     sqlite3_busy_timeout(handle, 150)
 
     let sql = """
-      SELECT ZNAME, ZID, ZCOMMAND, ZSUPPORTEDOPERATIONSDATA
+      SELECT ZNAME, ZID
         FROM ZPERSISTENTCUSTOMLOCALMCPSERVER
        WHERE COALESCE(ZISBUNDLED, 0) = 0
        ORDER BY Z_PK ASC;
@@ -160,7 +114,7 @@ enum McpDiscoveryScanner {
     }
     defer { sqlite3_finalize(s) }
 
-    var results: [(String, String)] = []
+    var results: [String] = []
     var stepRc: Int32 = SQLITE_OK
     while true {
       stepRc = sqlite3_step(s)
@@ -177,23 +131,9 @@ enum McpDiscoveryScanner {
           }
           return ""
         }()
-        let cmdStr: String = {
-          if let ptr = sqlite3_column_text(s, 2) {
-            return String(cString: ptr)
-          }
-          return ""
-        }()
-        var payload = Data("local|\(idStr)|\(cmdStr)|".utf8)
-        if let blob = sqlite3_column_blob(s, 3) {
-          let len = Int(sqlite3_column_bytes(s, 3))
-          if len > 0 {
-            payload.append(Data(bytes: blob, count: len))
-          }
-        }
-        let digest = SHA256.hash(data: payload).prefix(8).map { String(format: "%02x", $0) }.joined()
         let picked = !nameStr.isEmpty ? nameStr : idStr
         if !picked.isEmpty {
-          results.append((picked, "local:\(digest)"))
+          results.append(picked)
         }
       } else {
         break
@@ -211,13 +151,15 @@ enum McpDiscoveryScanner {
 final class McpPreregisterTabView: NSView {
   private let store: McpPreregisterStore
   private let onChange: () -> Void
-  private let isTapActiveProvider: () -> Bool
   private let geminiStateProvider: () -> GeminiAppState
   private let onBanner: (PanelBannerMessage) -> Void
   private let onRequestBringToFront: () -> Void
 
   private var enabledSwitch: NSSwitch!
   private var modeSegment: NSSegmentedControl!
+  private var modeDescLabel: NSTextField!
+  private var shellSkillSwitch: NSSwitch!
+  private var shellSkillDescLabel: NSTextField!
   private var scanRemoteButton: NSButton!
   private var listStack: NSStackView!
   private var customNameField: NSTextField!
@@ -229,14 +171,12 @@ final class McpPreregisterTabView: NSView {
 
   init(
     store: McpPreregisterStore = .shared,
-    isTapActiveProvider: @escaping () -> Bool,
     geminiStateProvider: @escaping () -> GeminiAppState,
     onBanner: @escaping (PanelBannerMessage) -> Void,
     onChange: @escaping () -> Void,
     onRequestBringToFront: @escaping () -> Void
   ) {
     self.store = store
-    self.isTapActiveProvider = isTapActiveProvider
     self.geminiStateProvider = geminiStateProvider
     self.onBanner = onBanner
     self.onChange = onChange
@@ -250,7 +190,7 @@ final class McpPreregisterTabView: NSView {
   }
 
   private func buildUI() {
-    // Top card: enable switch + mode segment
+    // Top card: enable switch + prefill mode selector
     let enableLabel = NSTextField(labelWithString: L10n.t("prereg.auto_enable"))
     enableLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
 
@@ -258,27 +198,88 @@ final class McpPreregisterTabView: NSView {
     enabledSwitch.controlSize = .small
     enabledSwitch.target = self
     enabledSwitch.action = #selector(toggleGlobalEnabled)
-
-    modeSegment = NSSegmentedControl(
-      labels: [L10n.t("prereg.mode.always"), L10n.t("prereg.mode.first"), L10n.t("prereg.mode.prefill")],
-      trackingMode: .selectOne,
-      target: self,
-      action: #selector(onChangePreregisterMode)
-    )
-    modeSegment.controlSize = .small
-    modeSegment.toolTip = L10n.t("prereg.mode.tooltip")
+    enabledSwitch.toolTip = L10n.t("prereg.prefill_tooltip")
 
     let topSpacer = NSView()
     topSpacer.translatesAutoresizingMaskIntoConstraints = false
     topSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
     topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    let topRow = NSStackView(views: [enableLabel, enabledSwitch, topSpacer, modeSegment])
-    topRow.orientation = .horizontal
-    topRow.alignment = .centerY
-    topRow.spacing = 8
-    topRow.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
-    topRow.translatesAutoresizingMaskIntoConstraints = false
-    let topCard = makeGlassCard(content: topRow)
+    let enableRow = NSStackView(views: [enableLabel, topSpacer, enabledSwitch])
+    enableRow.orientation = .horizontal
+    enableRow.alignment = .centerY
+    enableRow.spacing = 8
+    enableRow.translatesAutoresizingMaskIntoConstraints = false
+
+    let modeLabel = NSTextField(labelWithString: L10n.t("prereg.mode_label"))
+    modeLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    modeSegment = NSSegmentedControl(
+      labels: [L10n.t("prereg.mode.smart"), L10n.t("prereg.mode.always")],
+      trackingMode: .selectOne,
+      target: self,
+      action: #selector(modeSegmentChanged(_:))
+    )
+    modeSegment.controlSize = .small
+    modeSegment.selectedSegment = 0
+
+    let modeSpacer = NSView()
+    modeSpacer.translatesAutoresizingMaskIntoConstraints = false
+    modeSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    modeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let modeRow = NSStackView(views: [modeLabel, modeSpacer, modeSegment])
+    modeRow.orientation = .horizontal
+    modeRow.alignment = .centerY
+    modeRow.spacing = 8
+    modeRow.translatesAutoresizingMaskIntoConstraints = false
+
+    modeDescLabel = NSTextField(wrappingLabelWithString: L10n.t("prereg.mode.smart_desc"))
+    modeDescLabel.font = NSFont.systemFont(ofSize: 11)
+    modeDescLabel.textColor = .secondaryLabelColor
+    modeDescLabel.maximumNumberOfLines = 2
+    modeDescLabel.lineBreakMode = .byWordWrapping
+    modeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    modeDescLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    let shellSkillLabel = NSTextField(labelWithString: L10n.t("prereg.prefill_shell_skill"))
+    shellSkillLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    shellSkillSwitch = NSSwitch()
+    shellSkillSwitch.controlSize = .small
+    shellSkillSwitch.target = self
+    shellSkillSwitch.action = #selector(togglePrefillShellSkill)
+
+    let shellSkillSpacer = NSView()
+    shellSkillSpacer.translatesAutoresizingMaskIntoConstraints = false
+    shellSkillSpacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    shellSkillSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let shellSkillRow = NSStackView(views: [shellSkillLabel, shellSkillSpacer, shellSkillSwitch])
+    shellSkillRow.orientation = .horizontal
+    shellSkillRow.alignment = .centerY
+    shellSkillRow.spacing = 8
+    shellSkillRow.translatesAutoresizingMaskIntoConstraints = false
+
+    shellSkillDescLabel = NSTextField(wrappingLabelWithString: L10n.t("prereg.prefill_shell_skill_desc"))
+    shellSkillDescLabel.font = NSFont.systemFont(ofSize: 11)
+    shellSkillDescLabel.textColor = .secondaryLabelColor
+    shellSkillDescLabel.maximumNumberOfLines = 2
+    shellSkillDescLabel.lineBreakMode = .byWordWrapping
+    shellSkillDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    shellSkillDescLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    let modeSep = makeSeparator()
+    let skillSep = makeSeparator()
+    let topStack = NSStackView(views: [enableRow, modeSep, modeRow, modeDescLabel, skillSep, shellSkillRow, shellSkillDescLabel])
+    topStack.orientation = .vertical
+    topStack.alignment = .leading
+    topStack.spacing = 8
+    topStack.setCustomSpacing(4, after: modeRow)
+    topStack.setCustomSpacing(4, after: shellSkillRow)
+    topStack.setHuggingPriority(NSLayoutConstraint.Priority(740), for: .vertical)
+    topStack.translatesAutoresizingMaskIntoConstraints = false
+    for v in topStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: topStack.widthAnchor).isActive = true
+    }
+    let topCard = makeGlassCard(content: topStack)
 
     // Middle glass card: section header + single scan button + transparent scroll list
     let listTitle = NSTextField(labelWithString: L10n.t("prereg.list_title"))
@@ -425,12 +426,22 @@ final class McpPreregisterTabView: NSView {
   func reloadUI() {
     let snap = store.snapshot()
     enabledSwitch.state = snap.enabled ? .on : .off
-    switch snap.mode {
-    case .everySend: modeSegment.selectedSegment = 0
-    case .onSend: modeSegment.selectedSegment = 1
-    case .prefill: modeSegment.selectedSegment = 2
-    }
+    modeSegment.selectedSegment = (snap.mode == .always) ? 1 : 0
     modeSegment.isEnabled = snap.enabled
+    modeDescLabel.stringValue = (snap.mode == .always)
+      ? L10n.t("prereg.mode.always_desc")
+      : L10n.t("prereg.mode.smart_desc")
+    modeDescLabel.textColor = snap.enabled ? .secondaryLabelColor : .tertiaryLabelColor
+
+    let skillInstalled = GeminiSkillSyncer.installedSkillName() != nil
+    shellSkillSwitch.state = snap.prefillShellSkill ? .on : .off
+    shellSkillSwitch.isEnabled = snap.enabled
+    shellSkillDescLabel.stringValue = skillInstalled
+      ? L10n.t("prereg.prefill_shell_skill_desc")
+      : L10n.t("prereg.prefill_shell_skill_not_synced")
+    shellSkillDescLabel.textColor = snap.enabled
+      ? (skillInstalled ? .secondaryLabelColor : .systemOrange)
+      : .tertiaryLabelColor
 
     scanRemoteButton.isEnabled = !isScanningRemote
     scanRemoteButton.title = isScanningRemote ? L10n.t("prereg.scanning") : L10n.t("prereg.scan_remote")
@@ -557,14 +568,15 @@ final class McpPreregisterTabView: NSView {
     reloadUI()
   }
 
-  @objc private func onChangePreregisterMode() {
-    let mode: McpPreregisterMode
-    switch modeSegment.selectedSegment {
-    case 0: mode = .everySend
-    case 1: mode = .onSend
-    default: mode = .prefill
-    }
+  @objc private func modeSegmentChanged(_ sender: NSSegmentedControl) {
+    let mode: McpPreregisterMode = (sender.selectedSegment == 1) ? .always : .smart
     store.setMode(mode)
+    onChange()
+    reloadUI()
+  }
+
+  @objc private func togglePrefillShellSkill() {
+    store.setPrefillShellSkill(shellSkillSwitch.state == .on)
     onChange()
     reloadUI()
   }

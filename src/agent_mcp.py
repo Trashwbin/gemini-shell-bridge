@@ -90,6 +90,12 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "maximum": 120,
                         "description": "Hard timeout in minutes before marking timed_out (default 15).",
                     },
+                    "first_activity_timeout_sec": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1800,
+                        "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 0 disables).",
+                    },
                 },
                 "required": ["dir", "prompt"],
             },
@@ -120,6 +126,12 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "minimum": 1,
                         "maximum": 120,
                         "description": "Optional timeout override in minutes for this turn.",
+                    },
+                    "first_activity_timeout_sec": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1800,
+                        "description": "Optional first-activity timeout override in seconds for this turn (0 disables).",
                     },
                 },
                 "required": ["task_id", "message"],
@@ -289,6 +301,8 @@ class AgentMcpServer:
                                     "conv_id": entry.get("conv_id") or "",
                                     "status": status,
                                     "outcome": entry.get("outcome") or "",
+                                    "reason": entry.get("reason") or "",
+                                    "started": bool(entry.get("started")),
                                     "result_path": entry.get("result_path") or "",
                                 },
                             },
@@ -424,6 +438,7 @@ class AgentMcpServer:
                 mcps=args.get("mcps") if isinstance(args.get("mcps"), list) else None,
                 cleanup=args.get("cleanup"),
                 timeout_min=args.get("timeout_min"),
+                first_activity_timeout_sec=args.get("first_activity_timeout_sec"),
             )
             if res.get("ok") and res.get("task_id"):
                 self._watch_task(str(res["task_id"]), 1)
@@ -434,6 +449,7 @@ class AgentMcpServer:
                 task_id=str(args.get("task_id") or ""),
                 message=str(args.get("message") or ""),
                 timeout_min=args.get("timeout_min"),
+                first_activity_timeout_sec=args.get("first_activity_timeout_sec"),
             )
             if res.get("ok") and res.get("task_id"):
                 self._watch_task(str(res["task_id"]), int(res.get("turn") or 2))

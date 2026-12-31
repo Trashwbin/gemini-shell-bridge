@@ -90,6 +90,16 @@ final class SessionStore {
     return items.first(where: { $0.id == convId })?.scrollHint
   }
 
+  func title(for convId: String) -> String? {
+    lock.lock()
+    let raw = items.first(where: { $0.id == convId })?.title
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    lock.unlock()
+    guard let raw = raw, !raw.isEmpty else { return nil }
+    let cleaned = SessionManager.cleanDisplayTitle(from: raw)
+    return (cleaned.isEmpty || cleaned == L10n.t("sessions.untitled")) ? nil : cleaned
+  }
+
   func replaceFromFullScan(_ result: SessionScanResult) {
     guard result.ok else { return }
     let now = Date()
@@ -487,6 +497,7 @@ enum SessionManager {
       "，等待批准", ", 等待批准", " · 等待批准", " 等待批准",
       "，进行中", ", 进行中", " · 进行中", " 进行中",
       "，准备就绪", ", 准备就绪", " · 准备就绪", " 准备就绪",
+      "，已固定", ", 已固定", " · 已固定", " 已固定",
       "，已置顶", ", 已置顶", " · 已置顶", " 已置顶",
       "，置顶", ", 置顶", " · 置顶", " 置顶",
       ", needs attention", " · needs attention", " - needs attention",
@@ -499,6 +510,11 @@ enum SessionManager {
       ", ready", " · ready", " - ready",
       ", pinned", " · pinned",
     ]
+    let prefixes = [
+      "已固定，", "已固定,", "已固定：", "已固定:", "已固定 ·", "已固定 ",
+      "已置顶，", "已置顶,", "已置顶：", "已置顶:", "已置顶 ·", "已置顶 ",
+      "pinned,", "pinned:", "pinned ·",
+    ]
     var changed = true
     while changed {
       changed = false
@@ -508,6 +524,17 @@ enum SessionManager {
           text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
           changed = true
           break
+        }
+      }
+      if changed { continue }
+      for prefix in prefixes {
+        if lower.hasPrefix(prefix.lowercased()) {
+          let rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !rest.isEmpty {
+            text = rest
+            changed = true
+            break
+          }
         }
       }
     }
@@ -987,8 +1014,11 @@ enum SessionManager {
       }
     }
 
-    // Sync GSB subagent ledger & global session cache AFTER releasing UiAutomationLock (strict lock ordering).
+    // Sync GSB subagent ledger, Dynamic Island attention list & global session cache AFTER releasing UiAutomationLock (strict lock ordering).
     if !deletedIds.isEmpty {
+      for cid in deletedIds {
+        TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+      }
       AgentDispatcher.markTasksCleanedByConvIds(deletedIds)
       if refreshedScan?.ok != true {
         SessionStore.shared.removeSessions(ids: deletedIds)
