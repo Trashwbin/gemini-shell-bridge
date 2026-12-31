@@ -1,7 +1,7 @@
 # 防上下文压缩 MCP 自动重挂载与终端体验优化技术文档
 
 > **适用分支 / PR**：`feat/compaction-reattach`（PR #13）  
-> **核心组件**：`app/Sources/CompactionReattachManager.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/server.py`、`skills/gemini-shell-bridge/SKILL.md`、`tests/test_compaction_reattach.py`
+> **核心组件**：`app/Sources/CompactionReattachManager.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/terminal_manager.py`、`src/terminal_vt.py`、`src/mcp_core.py`、`skills/gemini-shell-bridge/SKILL.md`、`tests/test_compaction_reattach.py`
 
 ---
 
@@ -45,7 +45,7 @@ gsb-reattach (POSIX sh, 0700)
   │ 2. 校验 conv_id / 私有目录属主 / 防符号链接
   │ 3. noclobber 写临时文件并原子 rename 为
   │    /tmp/gemini-shell-bridge-<uid>/reattach.json
-  │ 4. 轮询等待对应 request_id 的回执文件
+  │ 4. 轮询等待对应 req_id 的回执文件
   ▼
 ApproverEngine (reattachQueue + 0.5s reattachTimer, leeway 50ms)
   │ 5. 仅在 !isStopped && hasPendingWork() && isExecutableIdentityValid() 时唤醒
@@ -57,7 +57,7 @@ CompactionReattachManager
   │    ├─ 回滚熔断器计数，进入 deferredByConv 等待队列
   │    └─ 0.5s(前台只读预检) / 2.5s(后台) 退避重试，直到回合结束
   │
-  ├─ 回合空闲后：获取 UiAutomationLock -> 额外 settle 350ms
+  ├─ 回合空闲后：前台在无锁预检阶段先执行 350ms settle，再获取 UiAutomationLock（折叠侧边栏/后台路径在锁内补做 350ms settle）
   │    ├─ 确认无用户正在输入(>=3s 空闲)、无 IME 组字、无待发送附件
   │    ├─ 路由到目标会话（当前激活 / 折叠侧边栏且当前选中 / 后台切换）
   │    └─ 注入 "Continue previous task (MCP re-attached). @Gemini Shell Bridge ..." 并发送
@@ -157,8 +157,8 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 
 - **零破坏输入保护**：发送前检查用户是否在 `3.0s` 内有键入动作、是否存在 IME 组字状态（`hasActiveMarkedText`）、输入框是否已有草稿或待发送附件。
 - **优雅降级（`applyFallbackPrefillDetailed(...)`）**：
-  - 若输入框为空，将重连指令预填并把光标置于 `0`；
-  - 若输入框非空但已空闲 `>= 3s` 且无 IME 组字，在末尾追加并保留原光标位置。
+  - 若输入框为空，仅预填 `@MCP` 提及后缀（如 `" @Gemini Shell Bridge ..."`，不预填整段 `Continue previous task...` 提示词）并把光标置于 `0`；
+  - 若输入框非空但已空闲 `>= 3s` 且无 IME 组字，在末尾追加 `@MCP` 提及后缀并保留原光标位置。
 - **Queued 后终态失败补救（`notifyQueuedTerminalFailure(...)`）**：
   - 一旦此前已经向 `gsb-reattach` 返回过 `ackedQueued == true`（调用方已退出当前回合），后续在异步等待阶段若遇到任何终态失败，必须同时调用 `markPendingFallbackPrefill` 与 `upsertReattachAttention`，确保用户能在界面上看到明确接管提示，不发生“静默丢单”。
 
@@ -185,8 +185,8 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 为从源头减少上下文膨胀并提升长命令交互效率，PR #13 同步落地了三项终端层优化：
 
 1. **`shell.write(waitForExit=true)` 退出唤醒长轮询**
-   - 支持最长 `50s` 的内核/事件唤醒等待，进程退出即刻返回，大幅减少“sleep + poll”工具调用轮次。
-   - 结合客户端超时特性，常规轮询建议 `yieldMs=12000`（规避部分链路下 `>= 15000ms` 偶发 `REMOTE_TOOL_TIMEOUT`）。
+   - 本地链路默认 `yieldMs=50000`（上限 `55000ms`，与 `SKILL.md` 及 `src/mcp_core.py` 对齐），基于事件唤醒等待，进程退出即刻返回，大幅减少“sleep + poll”工具调用轮次。
+   - 远程或高延迟代理链路下，调用方可按需将单次 `yieldMs` 显式限制为 `12000` 以规避偶发 `REMOTE_TOOL_TIMEOUT`。
 2. **VT 输出卫生与防爆上下文**
    - **重复行折叠**：自动合并进度条、spinner 或高频重复刷屏输出。
    - **20% / 80% 头尾截断 + `logFile` 落盘**：超长输出保留前 20% 上下文线索与后 80% 最新错误/结果，完整日志落盘并通过 `logFile` 返回路径供按需精准读取。
@@ -207,7 +207,7 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 
 ## 6. 验证与测试矩阵
 
-1. **自动化单元测试（162 / 162 全部通过）**
+1. **自动化单元测试（165 / 165 全部通过）**
    - 其中 `tests/test_compaction_reattach.py` 覆盖 **15 / 15** 核心场景：
      - `gsb-reattach` 参数与环境变量解析、非法 `conv_id`（含换行注入）拦截、权限与符号链接防御；
      - 四态回执解析（`queued` / `sent` / `manual` / `failed`）与超时退出码；

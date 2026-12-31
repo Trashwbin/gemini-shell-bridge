@@ -227,6 +227,52 @@ class WaitForExitAndMcpTests(unittest.TestCase):
         self.assertEqual(r4["output"], "done\n")
         self.assertEqual(r4["nextCursor"], len(full_text))
 
+    def test_coalesce_poll_waits_when_only_incomplete_sequence_buffered(self) -> None:
+        sess = self._make_stub_session()
+        with sess.cond:
+            sess._ring.extend(b"\x1b")
+            sess.total_bytes = 1
+
+        # With only an incomplete ESC buffered, coalesce_on_output should wait for yield_ms
+        # instead of spinning every QUIET_COALESCE_SEC (150ms) with empty output.
+        t0 = time.monotonic()
+        r1 = sess.wait_and_read(
+            yield_ms=350,
+            cursor=0,
+            max_output_chars=20000,
+            coalesce_on_output=True,
+            wait_for_exit=False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r1["output"], "")
+        self.assertEqual(r1["nextCursor"], 0)
+        self.assertGreaterEqual(elapsed, 0.30)
+
+        # Completing the escape sequence + text wakes wait_and_read promptly.
+        def _complete() -> None:
+            time.sleep(0.05)
+            with sess.cond:
+                chunk = b"[32mOK\x1b[0m"
+                sess._ring.extend(chunk)
+                sess.total_bytes += len(chunk)
+                sess.last_output_at = time.monotonic()
+                sess.cond.notify_all()
+
+        t = threading.Thread(target=_complete, daemon=True)
+        t.start()
+        t1 = time.monotonic()
+        r2 = sess.wait_and_read(
+            yield_ms=2000,
+            cursor=0,
+            max_output_chars=20000,
+            coalesce_on_output=True,
+            wait_for_exit=False,
+        )
+        elapsed2 = time.monotonic() - t1
+        t.join(timeout=1.0)
+        self.assertEqual(r2["output"], "OK")
+        self.assertLess(elapsed2, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

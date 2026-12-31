@@ -548,29 +548,6 @@ def truncate_head_tail(
     return (combined[:max_chars], True)
 
 
-def find_safe_utf8_end(buf: bytes, max_bytes: int) -> int:
-    """Return an end index <= max_bytes that does not split a UTF-8 sequence or CSI/OSC tail."""
-    if len(buf) <= max_bytes:
-        return len(buf)
-    end = max_bytes
-    # Back up over UTF-8 continuation bytes (10xxxxxx) and incomplete lead byte.
-    while end > 0 and (buf[end - 1] & 0xC0) == 0x80:
-        end -= 1
-    if end > 0 and (buf[end - 1] & 0x80) != 0:
-        lead = buf[end - 1]
-        expected = 2 if (lead & 0xE0) == 0xC0 else (3 if (lead & 0xF0) == 0xE0 else 4)
-        if end - 1 + expected > max_bytes:
-            end -= 1
-    # Avoid slicing mid-escape sequence near the tail (look back up to 32 bytes for ESC).
-    esc_pos = buf.rfind(b"\x1b", max(0, end - 32), end)
-    if esc_pos != -1:
-        tail = buf[esc_pos:end]
-        if len(tail) == 1 or (tail.startswith(b"\x1b[") and not any(0x40 <= b <= 0x7E for b in tail[2:])):
-            if esc_pos > 0:
-                end = esc_pos
-    return max(1, end) if max_bytes > 0 and len(buf) > 0 else end
-
-
 def find_safe_stream_end(buf: bytes) -> int:
     """Return the largest prefix length of a live PTY byte slice that does not end
     mid-UTF-8 character or mid-ANSI/VT escape sequence (CSI, OSC, DCS/APC/PM/SOS, charset).

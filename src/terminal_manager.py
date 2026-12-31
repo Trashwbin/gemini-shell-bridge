@@ -535,6 +535,17 @@ class TerminalSession:
         except OSError:
             pass
 
+    def _has_deliverable_output_locked(self, start_cursor: int) -> bool:
+        """Return True when the caller can receive new output or a dropped-bytes notice."""
+        if self.total_bytes <= start_cursor:
+            return False
+        if self.status != "running" or (self.emulator is not None and self.emulator.alternate_screen):
+            return True
+        if start_cursor < self.ring_start_offset:
+            return True
+        rel_start = start_cursor - self.ring_start_offset
+        return find_safe_stream_end(bytes(self._ring[rel_start:])) > 0
+
     def wait_and_read(
         self,
         *,
@@ -560,15 +571,15 @@ class TerminalSession:
                             break
                         self.cond.wait(timeout=rem)
                 elif coalesce_on_output:
-                    # Wait for either exit or new output; once output arrives, wait a short quiet window.
-                    got_new = self.total_bytes > start_cursor
+                    # Wait for either exit or new deliverable output; once output arrives, wait a short quiet window.
+                    got_new = self._has_deliverable_output_locked(start_cursor)
                     if not got_new:
-                        while self.status == "running" and self.total_bytes <= start_cursor:
+                        while self.status == "running" and not self._has_deliverable_output_locked(start_cursor):
                             rem = deadline - time.monotonic()
                             if rem <= 0:
                                 break
                             self.cond.wait(timeout=rem)
-                    if self.status == "running" and self.total_bytes > start_cursor:
+                    if self.status == "running" and self._has_deliverable_output_locked(start_cursor):
                         quiet_deadline = min(deadline, time.monotonic() + QUIET_COALESCE_SEC)
                         while self.status == "running":
                             avail = self.total_bytes - max(start_cursor, self.ring_start_offset)

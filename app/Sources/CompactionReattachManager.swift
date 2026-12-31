@@ -106,22 +106,22 @@ final class CompactionReattachManager {
     return Darwin.lstat(tmpRoot + "/reattach.json", &st) == 0
   }
 
-  /// Lightweight pruning of expired or MCP-recovered re-attach attention items,
+  /// Lightweight TTL pruning of expired re-attach attention items,
   /// called on the slower 2s fallback cadence so `hasPendingWork()` stays idle.
+  /// Note: never clears on global `last_mcp_call.json`, because activity in another
+  /// conversation or GSB subagent must not dismiss an unrelated conversation's alert.
   func pruneStaleAttentionIfNeeded() {
     lock.lock()
     let hasAttention = !reattachAttentionAtByConv.isEmpty
     lock.unlock()
     guard hasAttention else { return }
 
-    let tmpRoot = Self.resolveTmpRoot()
     let now = Date().timeIntervalSince1970
-    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
     var staleIds: [String] = []
 
     lock.lock()
     for (cid, upsertAt) in reattachAttentionAtByConv {
-      if lastMcpTs > upsertAt || (now - upsertAt) > Self.reattachAttentionTtlSeconds {
+      if (now - upsertAt) > Self.reattachAttentionTtlSeconds {
         reattachAttentionAtByConv.removeValue(forKey: cid)
         staleIds.append(cid)
       }
@@ -388,16 +388,6 @@ final class CompactionReattachManager {
     backoffOverride: TimeInterval? = nil
   ) {
     let now = Date().timeIntervalSince1970
-    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
-    if lastMcpTs > entry.requestedAt {
-      clearFallbackPrefill(convId: entry.convId)
-      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: entry.convId, clearDismissed: true)
-      if !entry.ackedQueued {
-        Self.writeReattachResult(reqId: entry.reqId, convId: entry.convId, status: "sent", reason: "recovered", tmpRoot: tmpRoot)
-      }
-      fputs("[\(ts())] [reattach] cancelled conv=\(entry.convId) reason=recovered_while_deferred\n", stderr)
-      return
-    }
     let remaining = Self.maxRequestAgeSeconds - (now - entry.requestedAt)
     if remaining <= 0 {
       markPendingFallbackPrefill(convId: entry.convId)
@@ -459,11 +449,9 @@ final class CompactionReattachManager {
     let now = Date().timeIntervalSince1970
     let freshReq = Self.consumePendingRequest(tmpRoot: tmpRoot)
 
-    var recoveredEntries: [(convId: String, reqId: String?, ackedQueued: Bool)] = []
     var expiredEntries: [(convId: String, reqId: String?, reason: String, ackedQueued: Bool)] = []
     var staleAttentionIds: [String] = []
     var candidate: DeferredRequest? = nil
-    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
 
     lock.lock()
     if !pendingFallbackPrefillConvs.isEmpty {
@@ -474,7 +462,7 @@ final class CompactionReattachManager {
     }
     if !reattachAttentionAtByConv.isEmpty {
       for (cid, upsertAt) in reattachAttentionAtByConv {
-        if lastMcpTs > upsertAt || (now - upsertAt) > Self.reattachAttentionTtlSeconds {
+        if (now - upsertAt) > Self.reattachAttentionTtlSeconds {
           reattachAttentionAtByConv.removeValue(forKey: cid)
           staleAttentionIds.append(cid)
         }
@@ -505,10 +493,7 @@ final class CompactionReattachManager {
 
     if !deferredByConv.isEmpty {
       for (cid, entry) in deferredByConv {
-        if lastMcpTs > entry.requestedAt {
-          deferredByConv.removeValue(forKey: cid)
-          recoveredEntries.append((cid, entry.reqId, entry.ackedQueued))
-        } else if (now - entry.requestedAt) > Self.maxRequestAgeSeconds {
+        if (now - entry.requestedAt) > Self.maxRequestAgeSeconds {
           deferredByConv.removeValue(forKey: cid)
           expiredEntries.append((cid, entry.reqId, entry.lastReason.isEmpty ? "expired" : entry.lastReason, entry.ackedQueued))
         }
@@ -529,14 +514,6 @@ final class CompactionReattachManager {
       clearFallbackPrefill(convId: cid)
       TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
     }
-    for item in recoveredEntries {
-      clearFallbackPrefill(convId: item.convId)
-      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.convId, clearDismissed: true)
-      if !item.ackedQueued {
-        Self.writeReattachResult(reqId: item.reqId, convId: item.convId, status: "sent", reason: "recovered", tmpRoot: tmpRoot)
-      }
-      fputs("[\(ts())] [reattach] cancelled conv=\(item.convId) reason=recovered_while_deferred\n", stderr)
-    }
     for item in expiredEntries {
       markPendingFallbackPrefill(convId: item.convId)
       if !item.ackedQueued {
@@ -549,6 +526,7 @@ final class CompactionReattachManager {
 
     guard let entry = candidate else { return }
 
+    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
     let (blockedReason, previousLastAttemptAt) = evaluateAndRecordBreaker(
       convId: entry.convId,
       now: now,
