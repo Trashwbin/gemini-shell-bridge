@@ -395,7 +395,7 @@ final class SafeTurnDispatcher {
     if !allowBackgroundSwitch { return true }
     if AXSupport.isOnSkillEditorPage(window: window) { return true }
     if hasNonEmptyEditableField(in: window) { return true }
-    if secondsSinceLastUserInput() < connectorsIdleGraceSeconds { return true }
+    if geminiFrontmost && secondsSinceLastUserInput() < connectorsIdleGraceSeconds { return true }
     return false
   }
 
@@ -859,12 +859,12 @@ final class SafeTurnDispatcher {
 
     let convDisplayTitle = SessionManager.cleanDisplayTitle(from: convRawLabel)
     guard request.allowBackgroundSwitch else {
-      return .deferred(
+      return bumpCollapsedBackoff(.deferred(
         reason: "background_switch_disallowed",
         detail: "",
         backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
         isTurnInFlight: false
-      )
+      ))
     }
 
     let pressErr = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
@@ -887,22 +887,22 @@ final class SafeTurnDispatcher {
 
     if !request.allowMidTurnDelivery {
       if Self.findStopButton(in: window, composer: composer) != nil {
-        return .deferred(
+        return bumpCollapsedBackoff(.deferred(
           reason: "turn_in_flight",
           detail: "",
           backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
           isTurnInFlight: true
-        )
+        ))
       }
       if request.ackedQueued || request.lastReason == "turn_in_flight" {
         usleep(Self.turnIdleSettleUsec)
         if Self.findStopButton(in: window, composer: composer) != nil {
-          return .deferred(
+          return bumpCollapsedBackoff(.deferred(
             reason: "turn_in_flight",
             detail: "",
             backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds,
             isTurnInFlight: true
-          )
+          ))
         }
       }
     }

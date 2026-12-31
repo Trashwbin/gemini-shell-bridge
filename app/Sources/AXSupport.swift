@@ -1107,14 +1107,7 @@ enum AXSupport {
         }
       }
     }
-    let lexTitle = GeminiLexicon.shared.current
-    let isNewChatTitle: Bool = {
-      if winTitle == "Gemini" { return true }
-      guard winTitle.hasPrefix("Gemini - ") else { return false }
-      let suffix = GeminiLexicon.normalize(String(winTitle.dropFirst("Gemini - ".count)))
-      return lexTitle.sidebarNewChatLabels.contains(suffix)
-    }()
-    if isNewChatTitle
+    if isNewChatWindowTitle(winTitle)
         || findInChatAreaPruned(in: window, maxNodes: 160, matching: { el in
           let id = axId(el)
           return id == "chat-input-mode-ask" || id == "chat-input-mode-assign"
@@ -1122,6 +1115,14 @@ enum AXSupport {
       return .newChat
     }
     return .unknown
+  }
+
+  /// Returns true when a Gemini window title represents a blank / new chat view.
+  static func isNewChatWindowTitle(_ winTitle: String) -> Bool {
+    if winTitle == "Gemini" { return true }
+    guard winTitle.hasPrefix("Gemini - ") else { return false }
+    let suffix = GeminiLexicon.normalize(String(winTitle.dropFirst("Gemini - ".count)))
+    return GeminiLexicon.shared.current.sidebarNewChatLabels.contains(suffix)
   }
 
   static func captureCurrentView(window: AXUIElement) -> (view: SavedGeminiView, didExpandSidebar: Bool) {

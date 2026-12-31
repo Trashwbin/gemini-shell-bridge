@@ -873,7 +873,8 @@ final class HookEventBus {
     reason: String,
     detail: String = "",
     tmpRoot: String,
-    backoffSeconds: TimeInterval
+    backoffSeconds: TimeInterval,
+    expectedClearEpoch: UInt64? = nil
   ) {
     let now = Date().timeIntervalSince1970
     let remaining = entry.ttlSeconds - (now - entry.requestedAt)
@@ -912,8 +913,11 @@ final class HookEventBus {
 
     var evictedByCapacity: DeferredEvent? = nil
     var supersededEntry: DeferredEvent? = nil
+    var cancelledByClear = false
     lock.lock()
-    if let existing = deferredByKey[updated.queueKey], existing.requestedAt >= updated.requestedAt {
+    if let expected = expectedClearEpoch, queueClearEpoch != expected {
+      cancelledByClear = true
+    } else if let existing = deferredByKey[updated.queueKey], existing.requestedAt >= updated.requestedAt {
       supersededEntry = updated
     } else {
       if let replaced = deferredByKey.updateValue(updated, forKey: updated.queueKey) {
@@ -925,6 +929,18 @@ final class HookEventBus {
       }
     }
     lock.unlock()
+
+    if cancelledByClear {
+      notifyTerminalDrop(
+        updated,
+        reason: "cancelled_by_user",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false,
+        notifyAttentionOnAcked: false
+      )
+      return
+    }
 
     if let superseded = supersededEntry {
       notifyTerminalDrop(
@@ -1295,7 +1311,8 @@ final class HookEventBus {
         reason: reason,
         detail: detail,
         tmpRoot: tmpRoot,
-        backoffSeconds: backoffSeconds
+        backoffSeconds: backoffSeconds,
+        expectedClearEpoch: clearEpoch
       )
 
     case .manual(let reason):

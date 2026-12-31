@@ -1861,6 +1861,17 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(started_path.read_text(encoding="utf-8"), "new-turn")
         self.assertFalse(failed_path.exists())
 
+    def test_agent_mcp_first_activity_timeout_schema_allows_zero_and_range(self) -> None:
+        tools = {t["name"]: t for t in agent_mcp.get_agent_tools()}
+        expected_any_of = [
+            {"type": "integer", "minimum": 0, "maximum": 0},
+            {"type": "integer", "minimum": 30, "maximum": 1800},
+        ]
+        for tool_name in ("spawn", "send"):
+            prop = tools[tool_name]["inputSchema"]["properties"]["first_activity_timeout_sec"]
+            self.assertEqual(prop.get("anyOf"), expected_any_of)
+            self.assertNotIn("const", json.dumps(prop))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,9 +15,9 @@
 2. **克制而极简的触发器（只服务 Gemini Mac App）**
    - 其他主流 harness（Claude Code / Codex / OpenCode）自身已有原生后台任务与 hook 能力，不需要这套 UI 投递总线。
    - 因此 `gsb-hook` 只保留最核心的 3 个子命令和最少参数，**自动读取 `GEMINI_WORKSPACE_DIR`**、**唤醒时由 Swift 侧智能自动挂载已启用的预注册 MCP**（含 `@Gemini Shell Bridge`），不在 CLI 上暴露任何内部协议字段。
-3. **不污染 `gsb-agent` 通用接口（撤出 `gsb-agent` 自动唤醒回调）**
+3. **不污染 `gsb-agent` 通用接口（保持最小可组合触发器）**
    - `gsb-agent` MCP 与 `gsb agent` CLI 面向所有外部 harness，不能为了 Gemini 单一调用方塞入 `parent_conv_id` / `wake_parent` / `wake_group` 等字段，以免误导其他调用方。
-   - 此外，Gemini 在沙盒中受 Seatbelt 限制并不会从沙盒直接运行 `gsb agent run`，而沙盒外 MCP 进程又拿不到 `GEMINI_WORKSPACE_DIR`。因此 **`gsb-agent` 保持 100% 纯净（零新增参数）**；未来若要支持“父会话先结束回合、异步等待条件/定时完成后自动唤醒”，直接在沙盒侧的 `gsb-hook` 扩展通用异步等待能力（天然自带 `GEMINI_WORKSPACE_DIR`，且不局限于 `gsb-agent`）。
+   - 同样也不向 `gsb-hook` 添加专用轮询/路径解析参数，而是保持 `gsb-hook` 作为**最小可组合唤醒原语**：需要异步等待长任务（编译、测试、定时条件或并发 `gsb-agent` 子代理）完成后自动唤醒父会话时，由 Agent 直接在宿主机 `shell.exec` 中组合任意脚本，在条件达成后调用 `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv c_<id> --message "..."`，父会话即可安心结束回合等待回调。
 
 ---
 
@@ -181,7 +181,7 @@
 
 ```json
 {
-  "req_id": "37910-1798731228",
+  "req_id": "37910-1798731228-a1b2c3d4",
   "conv_id": "sidebar.conversation.c_3497dda78c1fc00a",
   "kind": "wake",
   "status": "failed",
