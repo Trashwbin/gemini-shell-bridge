@@ -50,7 +50,7 @@ final class ApproverEngine {
   private let initialExecutableIdentity: ExecutableIdentity? = ApproverEngine.captureExecutableIdentity()
   private let axWorkQueue = DispatchQueue(label: "com.gemini-shell-bridge.ax-work", qos: .userInitiated)
   private let bgSweepQueue = DispatchQueue(label: "com.gemini-shell-bridge.bg-sweep", qos: .utility)
-  private let reattachQueue = DispatchQueue(label: "com.gemini-shell-bridge.reattach", qos: .userInitiated)
+  private let hookQueue = DispatchQueue(label: "com.gemini-shell-bridge.hooks", qos: .userInitiated)
   private let stateLock = NSLock()
 
   // All mutable state below is guarded by `stateLock` (or strictly owned by `axWorkQueue` as noted).
@@ -111,10 +111,12 @@ final class ApproverEngine {
   private var modelGuardPendingRestore: [String: String] = [:]
   private var modelGuardRestoreWorkItem: DispatchWorkItem? = nil
   private var modelGuardRestoreTargetConvId: String? = nil
+  // Independent per-conversation sidebar status tracker for HookEventBus circuit-breaker recovery (guarded by stateLock).
+  private var hookBusPrevSidebarStatus: [String: String] = [:]
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
-  private var reattachTimer: DispatchSourceTimer?
+  private var hookTimer: DispatchSourceTimer?
   private var trustRevokedLogged = false
   private var executableInvalidLogged = false
   private var observerRetryState: [pid_t: (failures: Int, nextRetryAt: Date, lastError: Int32)] = [:]
@@ -329,13 +331,13 @@ final class ApproverEngine {
       }
     }
 
-    // Dedicated 0.5s reattach timer on reattachQueue: never blocked by _isScanningAx or bgSweepQueue.
-    let rTimer = DispatchSource.makeTimerSource(queue: reattachQueue)
-    rTimer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
-    rTimer.setEventHandler { [weak self] in
-      self?.reattachTickOnQueue()
+    // Dedicated 0.5s hook bus timer on hookQueue: never blocked by _isScanningAx or bgSweepQueue.
+    let hTimer = DispatchSource.makeTimerSource(queue: hookQueue)
+    hTimer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
+    hTimer.setEventHandler { [weak self] in
+      self?.hookTickOnQueue()
     }
-    rTimer.resume()
+    hTimer.resume()
 
     // Low-frequency 2.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
     let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -344,7 +346,7 @@ final class ApproverEngine {
     RunLoop.main.add(timer, forMode: .common)
     stateLock.lock()
     fallbackTimer = timer
-    reattachTimer = rTimer
+    hookTimer = hTimer
     stateLock.unlock()
   }
 
@@ -363,16 +365,17 @@ final class ApproverEngine {
     modelGuardPrevSidebarStatus.removeAll()
     modelGuardRunningModel.removeAll()
     modelGuardPendingRestore.removeAll()
+    hookBusPrevSidebarStatus.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
-    let rTimerToCancel = reattachTimer
-    reattachTimer = nil
+    let hTimerToCancel = hookTimer
+    hookTimer = nil
     let tokensToRemove = workspaceTokens
     workspaceTokens.removeAll()
     stateLock.unlock()
 
-    rTimerToCancel?.cancel()
+    hTimerToCancel?.cancel()
     for item in scansToCancel {
       item.cancel()
     }
@@ -435,21 +438,21 @@ final class ApproverEngine {
     }
   }
 
-  private func reattachTickOnQueue() {
+  private func hookTickOnQueue() {
     stateLock.lock()
     let isStopped = stopped
     stateLock.unlock()
     guard !isStopped else { return }
-    guard CompactionReattachManager.shared.hasPendingWork() else { return }
+    guard HookEventBus.shared.hasPendingWork() else { return }
     guard isExecutableIdentityValid() else { return }
 
     let livePids = AXIsProcessTrusted() ? findGeminiPIDs() : []
     autoreleasepool {
-      CompactionReattachManager.shared.pollAndHandleIfNeeded(
+      HookEventBus.shared.pollAndHandleIfNeeded(
         livePids: livePids,
         preregisterStore: preregisterStore,
         geminiFrontmost: cachedFrontmostState().geminiFrontmost,
-        queue: reattachQueue
+        queue: hookQueue
       )
     }
   }
@@ -457,7 +460,7 @@ final class ApproverEngine {
   private func fallbackTickOnWorkQueue() {
     heartbeat.beat()
     if isSweepingBg { return }
-    CompactionReattachManager.shared.pruneStaleAttentionIfNeeded()
+    SafeTurnDispatcher.shared.pruneStaleAttentionIfNeeded()
 
     // Local locks already notify TakeoverOverlayController via onLocalLockChange with exact reason;
     // only use lock_poll as a fallback for cross-process CLI locks.
@@ -645,7 +648,8 @@ final class ApproverEngine {
     }
     stateLock.unlock()
     if reason == "user_sent" {
-      CompactionReattachManager.shared.clearFallbackPrefill(convId: cid)
+      SafeTurnDispatcher.shared.clearFallbackPrefill(convId: cid)
+      HookEventBus.shared.recordConversationTurnStarted(convId: cid)
     }
     let excludeKeys: Set<String> = (reason == "user_viewed") ? ["attention.reason.reattach_draft"] : []
     TakeoverOverlayController.shared.removeHumanAttentionItem(
@@ -865,9 +869,9 @@ final class ApproverEngine {
     let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     if case .connectors = activeView { return }
 
-    // One-shot fallback prefill / idle-safe `@MCP` append when compaction re-attach could not auto-send.
+    // One-shot fallback prefill / idle-safe `@MCP` append when a hook delivery could not auto-send.
     if case .conversation(let cid) = activeView,
-       CompactionReattachManager.shared.applyFallbackPrefillIfNeeded(
+       SafeTurnDispatcher.shared.applyFallbackPrefillIfNeeded(
          convId: cid,
          composer: composer,
          preregisterStore: preregisterStore,
@@ -886,7 +890,7 @@ final class ApproverEngine {
     switch snap.mode {
     case .smart:
       // Smart mode: prefill ONLY in New Chat (Task Mode); existing chats stay clean and
-      // long conversations self-heal after compaction via `gsb-reattach`.
+      // long conversations self-heal after compaction via `gsb-hook reattach`.
       guard isNewTaskComposerDescription(desc) else { return }
       if case .conversation = activeView { return }
       guard isTaskModeSelected(window: window, composer: composer) else { return }
@@ -1077,13 +1081,17 @@ final class ApproverEngine {
         } else if primaryWindowForBgSweep == nil, !AXSupport.isOnConnectorsOrDetailPage(window: window) {
           primaryWindowForBgSweep = (window, nil)
         }
-        if modelGuardEnabled && !AXSupport.isOnConnectorsOrDetailPage(window: window) {
-          observeSidebarForModelGuard(
-            pid: pid,
-            window: window,
-            composer: resolvedComposer,
-            modelButton: outcome.modelSelectorButton
-          )
+        if !AXSupport.isOnConnectorsOrDetailPage(window: window) {
+          let sidebarSnap = observeSidebarForHookBus(window: window)
+          if modelGuardEnabled {
+            observeSidebarForModelGuard(
+              pid: pid,
+              window: window,
+              composer: resolvedComposer,
+              modelButton: outcome.modelSelectorButton,
+              preloadedSnap: sidebarSnap
+            )
+          }
         }
       }
 
@@ -1404,6 +1412,54 @@ final class ApproverEngine {
     return "idle"
   }
 
+  /// Dedicated per-conversation sidebar lifecycle observer for `HookEventBus`.
+  /// Runs regardless of `modelGuardEnabled`, selection state, or `modelGuardRunningModel`,
+  /// so background deliveries (`sent_bg`) and Model-Guard-off users still feed turn start/completion
+  /// signals to the per-conversation circuit breaker.
+  @discardableResult
+  private func observeSidebarForHookBus(window: AXUIElement) -> SidebarAttentionSnapshot? {
+    guard !ApproverEngine.externalUiBusy, !isSweepingBg else { return nil }
+    guard AXSupport.isSidebarVisible(in: window) else { return nil }
+
+    let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    guard !snap.visibleItems.isEmpty else { return snap }
+
+    let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
+    var startedIds: [String] = []
+    var completedIds: [String] = []
+
+    stateLock.lock()
+    for item in snap.visibleItems {
+      let cid = item.id
+      let curStatus = classifySidebarRowStatus(item.rawLabel)
+      if activeSubagentIds.contains(cid) {
+        hookBusPrevSidebarStatus[cid] = curStatus
+        continue
+      }
+      let prevStatus = hookBusPrevSidebarStatus[cid]
+      hookBusPrevSidebarStatus[cid] = curStatus
+
+      if curStatus == "working" {
+        if prevStatus != "working" && prevStatus != "attention" {
+          startedIds.append(cid)
+        }
+      } else if curStatus == "idle" {
+        if prevStatus == "working" || prevStatus == "attention" {
+          completedIds.append(cid)
+        }
+      }
+    }
+    stateLock.unlock()
+
+    for cid in completedIds {
+      HookEventBus.shared.recordConversationTurnCompleted(convId: cid)
+    }
+    for cid in startedIds {
+      HookEventBus.shared.recordConversationTurnStarted(convId: cid)
+    }
+    return snap
+  }
+
   /// Watches visible sidebar conversation rows to detect:
   /// 1. A selected non-GSB conversation entering "working" -> reads model ONCE and records it.
   /// 2. That conversation leaving "working" into "idle" -> queues a one-shot pending check.
@@ -1412,12 +1468,17 @@ final class ApproverEngine {
     pid: pid_t,
     window: AXUIElement,
     composer: AXUIElement?,
-    modelButton: AXUIElement?
+    modelButton: AXUIElement?,
+    preloadedSnap: SidebarAttentionSnapshot? = nil
   ) {
     guard modelGuardEnabled, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
-    guard AXSupport.isSidebarVisible(in: window) else { return }
-
-    let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    let snap: SidebarAttentionSnapshot
+    if let preloaded = preloadedSnap {
+      snap = preloaded
+    } else {
+      guard AXSupport.isSidebarVisible(in: window) else { return }
+      snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+    }
     guard !snap.visibleItems.isEmpty else { return }
 
     let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()

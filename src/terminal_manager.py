@@ -544,6 +544,8 @@ class TerminalSession:
         if start_cursor < self.ring_start_offset:
             return True
         rel_start = start_cursor - self.ring_start_offset
+        if len(self._ring) - rel_start >= 512:
+            return True
         return find_safe_stream_end(bytes(self._ring[rel_start:])) > 0
 
     def wait_and_read(

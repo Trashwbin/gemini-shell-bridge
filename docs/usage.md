@@ -35,7 +35,7 @@ MCP 对外提供三个工具：
 
 - **终端 Skill（Terminal Skill）**：仓库内置 `skills/gemini-shell-bridge/SKILL.md`，在菜单栏偏好设置的「通用」页顶部可直接点击「接入 Gemini」，通过无障碍自动化打开 Gemini 客户端「自定义 → Skill」自动创建或更新 `gemini-shell-bridge` 技能，教模型高效使用 `shell.exec` / `shell.write(waitForExit=true)` 与防压缩重挂载。
 - **新任务会话预填（仅任务模式）**：开启自动预注册后，仅在新建「任务模式（Assign）」对话的空输入框内预填带前导空格的 `@MCP` 后缀并将光标停在开头（位置 0），既不触发 `@` 联想弹窗也不污染侧边栏历史预览；已有对话与问答模式保持 100% 干净，手动清空后尊重用户意图。
-- **防压缩自动重挂载（`gsb-reattach`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-reattach` 向菜单栏助手发出定向重挂载信号（携带精确 `conversation_id`）。助手会基于 `last_mcp_call.json` 与结果熔断器，仅在确需恢复且不打断用户草稿的前提下，自动向目标对话一起重挂所有已启用的 `@MCP` 并续跑。
+- **防压缩自动重挂载（`gsb-hook`）**：当长对话触发上下文压缩导致当前轮次丢失本地 MCP 工具挂载时，可通过沙盒内触发或宿主脚本 `/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach` 向菜单栏助手的 `HookEventBus` 发出定向重挂载事件（自动从 `GEMINI_WORKSPACE_DIR` 读取精确 `conv_id`，严禁猜测）。助手会基于按 `conv_id` 隔离的队列与熔断器，仅在目标对话空闲且不打断用户草稿的前提下，自动向目标对话一起重挂所有已启用的 `@MCP` 并续跑；也可通过 `gsb-hook wake --message <text>` 在外部长任务完成后主动唤醒对应会话。
 
 ## URL 编码引用
 
