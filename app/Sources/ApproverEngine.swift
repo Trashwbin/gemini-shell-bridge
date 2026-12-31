@@ -50,7 +50,7 @@ final class ApproverEngine {
   private let initialExecutableIdentity: ExecutableIdentity? = ApproverEngine.captureExecutableIdentity()
   private let axWorkQueue = DispatchQueue(label: "com.gemini-shell-bridge.ax-work", qos: .userInitiated)
   private let bgSweepQueue = DispatchQueue(label: "com.gemini-shell-bridge.bg-sweep", qos: .utility)
-  private let reattachQueue = DispatchQueue(label: "com.gemini-shell-bridge.reattach", qos: .userInitiated)
+  private let hookQueue = DispatchQueue(label: "com.gemini-shell-bridge.hooks", qos: .userInitiated)
   private let stateLock = NSLock()
 
   // All mutable state below is guarded by `stateLock` (or strictly owned by `axWorkQueue` as noted).
@@ -114,7 +114,7 @@ final class ApproverEngine {
 
   private var workspaceTokens: [NSObjectProtocol] = []
   private var fallbackTimer: Timer?
-  private var reattachTimer: DispatchSourceTimer?
+  private var hookTimer: DispatchSourceTimer?
   private var trustRevokedLogged = false
   private var executableInvalidLogged = false
   private var observerRetryState: [pid_t: (failures: Int, nextRetryAt: Date, lastError: Int32)] = [:]
@@ -329,13 +329,13 @@ final class ApproverEngine {
       }
     }
 
-    // Dedicated 0.5s reattach timer on reattachQueue: never blocked by _isScanningAx or bgSweepQueue.
-    let rTimer = DispatchSource.makeTimerSource(queue: reattachQueue)
-    rTimer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
-    rTimer.setEventHandler { [weak self] in
-      self?.reattachTickOnQueue()
+    // Dedicated 0.5s hook bus timer on hookQueue: never blocked by _isScanningAx or bgSweepQueue.
+    let hTimer = DispatchSource.makeTimerSource(queue: hookQueue)
+    hTimer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
+    hTimer.setEventHandler { [weak self] in
+      self?.hookTickOnQueue()
     }
-    rTimer.resume()
+    hTimer.resume()
 
     // Low-frequency 2.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
     let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -344,7 +344,7 @@ final class ApproverEngine {
     RunLoop.main.add(timer, forMode: .common)
     stateLock.lock()
     fallbackTimer = timer
-    reattachTimer = rTimer
+    hookTimer = hTimer
     stateLock.unlock()
   }
 
@@ -366,13 +366,13 @@ final class ApproverEngine {
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
     fallbackTimer = nil
-    let rTimerToCancel = reattachTimer
-    reattachTimer = nil
+    let hTimerToCancel = hookTimer
+    hookTimer = nil
     let tokensToRemove = workspaceTokens
     workspaceTokens.removeAll()
     stateLock.unlock()
 
-    rTimerToCancel?.cancel()
+    hTimerToCancel?.cancel()
     for item in scansToCancel {
       item.cancel()
     }
@@ -435,21 +435,21 @@ final class ApproverEngine {
     }
   }
 
-  private func reattachTickOnQueue() {
+  private func hookTickOnQueue() {
     stateLock.lock()
     let isStopped = stopped
     stateLock.unlock()
     guard !isStopped else { return }
-    guard CompactionReattachManager.shared.hasPendingWork() else { return }
+    guard HookEventBus.shared.hasPendingWork() else { return }
     guard isExecutableIdentityValid() else { return }
 
     let livePids = AXIsProcessTrusted() ? findGeminiPIDs() : []
     autoreleasepool {
-      CompactionReattachManager.shared.pollAndHandleIfNeeded(
+      HookEventBus.shared.pollAndHandleIfNeeded(
         livePids: livePids,
         preregisterStore: preregisterStore,
         geminiFrontmost: cachedFrontmostState().geminiFrontmost,
-        queue: reattachQueue
+        queue: hookQueue
       )
     }
   }
@@ -457,7 +457,7 @@ final class ApproverEngine {
   private func fallbackTickOnWorkQueue() {
     heartbeat.beat()
     if isSweepingBg { return }
-    CompactionReattachManager.shared.pruneStaleAttentionIfNeeded()
+    SafeTurnDispatcher.shared.pruneStaleAttentionIfNeeded()
 
     // Local locks already notify TakeoverOverlayController via onLocalLockChange with exact reason;
     // only use lock_poll as a fallback for cross-process CLI locks.
@@ -645,7 +645,8 @@ final class ApproverEngine {
     }
     stateLock.unlock()
     if reason == "user_sent" {
-      CompactionReattachManager.shared.clearFallbackPrefill(convId: cid)
+      SafeTurnDispatcher.shared.clearFallbackPrefill(convId: cid)
+      HookEventBus.shared.recordConversationTurnStarted(convId: cid)
     }
     let excludeKeys: Set<String> = (reason == "user_viewed") ? ["attention.reason.reattach_draft"] : []
     TakeoverOverlayController.shared.removeHumanAttentionItem(
@@ -865,9 +866,9 @@ final class ApproverEngine {
     let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     if case .connectors = activeView { return }
 
-    // One-shot fallback prefill / idle-safe `@MCP` append when compaction re-attach could not auto-send.
+    // One-shot fallback prefill / idle-safe `@MCP` append when a hook delivery could not auto-send.
     if case .conversation(let cid) = activeView,
-       CompactionReattachManager.shared.applyFallbackPrefillIfNeeded(
+       SafeTurnDispatcher.shared.applyFallbackPrefillIfNeeded(
          convId: cid,
          composer: composer,
          preregisterStore: preregisterStore,
@@ -886,7 +887,7 @@ final class ApproverEngine {
     switch snap.mode {
     case .smart:
       // Smart mode: prefill ONLY in New Chat (Task Mode); existing chats stay clean and
-      // long conversations self-heal after compaction via `gsb-reattach`.
+      // long conversations self-heal after compaction via `gsb-hook reattach`.
       guard isNewTaskComposerDescription(desc) else { return }
       if case .conversation = activeView { return }
       guard isTaskModeSelected(window: window, composer: composer) else { return }
@@ -1481,6 +1482,7 @@ final class ApproverEngine {
     workItemToCancel?.cancel()
 
     for done in completedTransitions {
+      HookEventBus.shared.recordConversationTurnCompleted(convId: done.convId)
       fputs(
         "[\(ts())] [model-guard] turn completed conv=\(done.convId) expected=[\(done.expected)] (pending one-shot check)\n",
         stderr

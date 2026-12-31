@@ -221,14 +221,14 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 
 ## 7. 演进方向：统一 Conversation Hook / 唤醒总线（Hooks 架构）
 
-防压锁（Compaction Reattach）本质上验证了一套 **“外部事件 -> 本地信号文件 / 协议 -> Approver 专用高频队列 -> 目标会话空闲检测 -> 安全注入新回合唤醒”** 的通用底层引擎。
+防压缩（Compaction Reattach）本质上验证了一套 **“外部事件 -> 本地信号文件 / 协议 -> Approver 专用高频队列 -> 目标会话空闲检测 -> 安全注入新回合唤醒”** 的通用底层引擎。
 
-当前 App 中的 **「MCP 预注册」** Tab 仅覆盖了“新建会话前预填 `@MCP`”这一单一钩子，下一步可将其收敛升级为统一的 **Hooks（会话钩子）** 体系，使防压锁、MCP 预注册、GSB 子任务回传唤醒以及未来扩展的事件唤醒共用同一套发送与保护内核：
+当前 App 中的 **「MCP 预注册」** Tab 仅覆盖了“新建会话前预填 `@MCP`”这一单一钩子，下一步可将其收敛升级为统一的 **Hooks（会话钩子）** 体系，使防压缩、MCP 预注册、GSB 子任务回传唤醒以及未来扩展的事件唤醒共用同一套发送与保护内核：
 
 | Hook 类型 | 触发时机 | 复用内核能力 | 典型场景 |
 | --- | --- | --- | --- |
 | **MCP 预注册（子 Tab）** | 新建/首次进入会话 | 输入框安全预填与扩展清单管理 | 开新会话自动带入常用 `@MCP` |
-| **防压锁重连（Compaction Hook）** | 压缩后 MCP 掉线触发 `gsb-reattach` | `0.5s` 队列 + Idle 检测 + `350ms` settle + 熔断器 | 长任务压缩后自动自愈续跑 |
+| **防压缩重连（Compaction Hook）** | 压缩后 MCP 掉线触发 `gsb-reattach` | `0.5s` 队列 + Idle 检测 + `350ms` settle + 熔断器 | 长任务压缩后自动自愈续跑 |
 | **GSB 父会话唤醒（Agent Callback Hook）** | 子任务写出 `result.md` / `DONE` 或异常退出 | 目标 `conv_id` 路由 + Idle 检测 + Fresh Turn 唤醒 | Gemini 派发 GSB 后台任务后，无需人工轮询，完成后自动唤醒父会话汇总 |
 | **外部事件唤醒（Watch / CI Hook）** | 构建完成、测试结束、文件变更或定时触发 | 统一信号目录 + 四态回执 + 熔断/冷却 | 长编译、部署或监控完成自动通知当前会话 |
 

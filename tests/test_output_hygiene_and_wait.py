@@ -182,7 +182,7 @@ class WaitForExitAndMcpTests(unittest.TestCase):
         self.assertTrue(skill_path.is_file())
         content = skill_path.read_text(encoding="utf-8")
         self.assertIn("name: gemini-shell-bridge", content)
-        self.assertIn("gsb-reattach", content)
+        self.assertIn("gsb-hook reattach", content)
         self.assertIn("waitForExit=true", content)
         self.assertLess(len(content.splitlines()), 150)
 
