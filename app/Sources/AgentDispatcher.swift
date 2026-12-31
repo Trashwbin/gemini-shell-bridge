@@ -179,7 +179,6 @@ enum AgentDispatcher {
       while iterations < 48 {
         iterations += 1
         if shouldTry(pos) {
-          triedPositions.append(pos)
           if AXSupport.setSidebarVerticalScrollValue(pos, in: window) {
             scrollSucceededCount += 1
             usleep(45_000)
@@ -189,6 +188,7 @@ enum AgentDispatcher {
               sweepAllScrollsOk = false
               break
             }
+            triedPositions.append(pos)
           } else {
             sweepAllScrollsOk = false
           }

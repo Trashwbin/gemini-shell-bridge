@@ -712,14 +712,15 @@ private final class TakeoverCapsuleView: NSView {
   /// never collapses the notch to the 164pt floor before reaching `maxWidth`.
   func preferredWidth(maxWidth: CGFloat) -> CGFloat {
     let sidePad = (Self.shoulderRadius + 12.0) * 2.0
-    let textWidth = ceil(statusLabel.attributedStringValue.size().width) + 2.0
+    let probe = NSSize(width: CGFloat.greatestFiniteMagnitude, height: 24.0)
+    let textWidth = ceil(statusLabel.sizeThatFits(probe).width) + 4.0
     let contentWidth: CGFloat
     if isInteractive {
-      let countW = max(16.0, ceil(countLabel.attributedStringValue.size().width) + 9.0)
+      let countW = max(16.0, ceil(countLabel.sizeThatFits(probe).width) + 9.0)
       // iconBadge(20) + 6 + countPill + 5 + statusLabel + 4 + chevron(12)
       contentWidth = 20.0 + 6.0 + countW + 5.0 + textWidth + 4.0 + 12.0
     } else {
-      let brandW = ceil(brandLabel.attributedStringValue.size().width) + 1.0
+      let brandW = ceil(brandLabel.sizeThatFits(probe).width) + 2.0
       // iconBadge(20) + 6 + brandLabel + 5 + statusLabel
       contentWidth = 20.0 + 6.0 + brandW + 5.0 + textWidth
     }

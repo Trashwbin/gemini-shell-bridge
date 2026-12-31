@@ -97,7 +97,7 @@ final class SessionStore {
     lock.unlock()
     guard let raw = raw, !raw.isEmpty else { return nil }
     let cleaned = SessionManager.cleanDisplayTitle(from: raw)
-    return cleaned.isEmpty ? nil : cleaned
+    return (cleaned.isEmpty || cleaned == L10n.t("sessions.untitled")) ? nil : cleaned
   }
 
   func replaceFromFullScan(_ result: SessionScanResult) {
@@ -513,7 +513,7 @@ enum SessionManager {
     let prefixes = [
       "已固定，", "已固定,", "已固定：", "已固定:", "已固定 ·", "已固定 ",
       "已置顶，", "已置顶,", "已置顶：", "已置顶:", "已置顶 ·", "已置顶 ",
-      "pinned,", "pinned:", "pinned ·", "pinned ",
+      "pinned,", "pinned:", "pinned ·",
     ]
     var changed = true
     while changed {

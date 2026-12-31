@@ -31,6 +31,15 @@ final class CompactionReattachManager {
   private static let activeTypingGraceSeconds: TimeInterval = 3.0
   private static let deferredLogThrottleSeconds: TimeInterval = 15.0
   private static let maxDeferredRequests: Int = 8
+  private static let retryBackoffSeconds: TimeInterval = 1.5
+  private static let fallbackStateTtlSeconds: TimeInterval = 86400.0
+  private static let reattachAttentionTtlSeconds: TimeInterval = 1800.0
+
+  enum FallbackPrefillOutcome {
+    case injected
+    case alreadyPresent
+    case deferred
+  }
 
   private struct ReattachRequest: Decodable {
     let conv_id: String
@@ -46,6 +55,7 @@ final class CompactionReattachManager {
     let requestedAt: Double
     var lastLogAt: Double
     var lastReason: String
+    var nextRetryAt: Double = 0
   }
 
   private struct LastMcpCallPayload: Decodable {
@@ -60,11 +70,13 @@ final class CompactionReattachManager {
   }
 
   private let lock = NSLock()
+  private let fallbackLock = NSLock()
   private var inFlight = false
   private var breakerByConv: [String: BreakerState] = [:]
   private var deferredByConv: [String: DeferredRequest] = [:]
-  private var pendingFallbackPrefillConvs: Set<String> = []
-  private var fallbackInjectedConvs: Set<String> = []
+  private var pendingFallbackPrefillConvs: [String: Double] = [:]
+  private var fallbackInjectedConvs: [String: Double] = [:]
+  private var reattachAttentionAtByConv: [String: Double] = [:]
 
   private init() {}
 
@@ -254,6 +266,7 @@ final class CompactionReattachManager {
     }
     let remaining = Self.maxRequestAgeSeconds - (now - entry.requestedAt)
     if remaining <= 0 {
+      markPendingFallbackPrefill(convId: entry.convId)
       fputs("[\(ts())] [reattach] dropped conv=\(entry.convId) reason=deferred_timeout(\(reason))\n", stderr)
       return
     }
@@ -266,7 +279,8 @@ final class CompactionReattachManager {
       source: entry.source,
       requestedAt: entry.requestedAt,
       lastLogAt: shouldLog ? now : entry.lastLogAt,
-      lastReason: reason
+      lastReason: reason,
+      nextRetryAt: now + Self.retryBackoffSeconds
     )
 
     lock.lock()
@@ -304,10 +318,25 @@ final class CompactionReattachManager {
 
     var recoveredIds: [String] = []
     var expiredEntries: [(String, String)] = []
+    var staleAttentionIds: [String] = []
     var candidate: DeferredRequest? = nil
     let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
 
     lock.lock()
+    if !pendingFallbackPrefillConvs.isEmpty {
+      pendingFallbackPrefillConvs = pendingFallbackPrefillConvs.filter { (now - $0.value) < Self.fallbackStateTtlSeconds }
+    }
+    if !fallbackInjectedConvs.isEmpty {
+      fallbackInjectedConvs = fallbackInjectedConvs.filter { (now - $0.value) < Self.fallbackStateTtlSeconds }
+    }
+    if !reattachAttentionAtByConv.isEmpty {
+      for (cid, upsertAt) in reattachAttentionAtByConv {
+        if lastMcpTs > upsertAt || (now - upsertAt) > Self.reattachAttentionTtlSeconds {
+          reattachAttentionAtByConv.removeValue(forKey: cid)
+          staleAttentionIds.append(cid)
+        }
+      }
+    }
     if let req = freshReq {
       let reqAt: Double
       if let tsVal = req.ts, tsVal.isFinite && tsVal > 0 && tsVal <= now + 5.0 {
@@ -320,7 +349,8 @@ final class CompactionReattachManager {
         source: req.source ?? "unknown",
         requestedAt: reqAt,
         lastLogAt: 0,
-        lastReason: ""
+        lastReason: "",
+        nextRetryAt: 0
       )
       if deferredByConv.count > Self.maxDeferredRequests,
          let oldestKey = deferredByConv.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key {
@@ -340,13 +370,20 @@ final class CompactionReattachManager {
       }
     }
 
-    if !inFlight, let oldest = deferredByConv.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.value {
+    if !inFlight,
+       let oldest = deferredByConv.values
+         .filter({ $0.nextRetryAt <= now })
+         .min(by: { $0.requestedAt < $1.requestedAt }) {
       deferredByConv.removeValue(forKey: oldest.convId)
       inFlight = true
       candidate = oldest
     }
     lock.unlock()
 
+    for cid in staleAttentionIds {
+      clearFallbackPrefill(convId: cid)
+      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+    }
     for cid in recoveredIds {
       clearFallbackPrefill(convId: cid)
       TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
@@ -530,17 +567,44 @@ final class CompactionReattachManager {
   // MARK: - One-Shot Fallback Prefill / Idle-Safe Append
 
   func markPendingFallbackPrefill(convId: String) {
+    let now = Date().timeIntervalSince1970
     lock.lock()
-    pendingFallbackPrefillConvs.insert(convId)
-    fallbackInjectedConvs.remove(convId)
+    pendingFallbackPrefillConvs[convId] = now
+    fallbackInjectedConvs.removeValue(forKey: convId)
     lock.unlock()
   }
 
   func clearFallbackPrefill(convId: String) {
     lock.lock()
-    pendingFallbackPrefillConvs.remove(convId)
-    fallbackInjectedConvs.remove(convId)
+    pendingFallbackPrefillConvs.removeValue(forKey: convId)
+    fallbackInjectedConvs.removeValue(forKey: convId)
+    reattachAttentionAtByConv.removeValue(forKey: convId)
     lock.unlock()
+  }
+
+  private func upsertReattachAttention(convId: String, title: String, detail: String, scrollHint: Double?) {
+    lock.lock()
+    reattachAttentionAtByConv[convId] = Date().timeIntervalSince1970
+    lock.unlock()
+    TakeoverOverlayController.shared.upsertHumanAttentionItem(
+      convId: convId,
+      title: title,
+      reasonKey: "attention.reason.reattach_draft",
+      detail: detail,
+      scrollHint: scrollHint
+    )
+  }
+
+  private static func hasActiveMarkedText(_ composer: AXUIElement) -> Bool {
+    var rawMarked: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(composer, "AXMarkedTextRange" as CFString, &rawMarked) == .success,
+          let obj = rawMarked,
+          CFGetTypeID(obj) == AXValueGetTypeID() else {
+      return false
+    }
+    let axVal = unsafeBitCast(obj, to: AXValue.self)
+    var range = CFRange(location: 0, length: 0)
+    return AXValueGetType(axVal) == .cfRange && AXValueGetValue(axVal, .cfRange, &range) && range.length > 0
   }
 
   /// When automated re-attach could not send (e.g. draft has attachments, send failed, or circuit breaker),
@@ -555,44 +619,72 @@ final class CompactionReattachManager {
     preregisterStore: McpPreregisterStore,
     geminiFrontmost: Bool
   ) -> Bool {
+    return applyFallbackPrefillDetailed(
+      convId: convId,
+      composer: composer,
+      preregisterStore: preregisterStore,
+      geminiFrontmost: geminiFrontmost,
+      holdingUiLock: false
+    ) == .injected
+  }
+
+  func applyFallbackPrefillDetailed(
+    convId: String,
+    composer: AXUIElement,
+    preregisterStore: McpPreregisterStore,
+    geminiFrontmost: Bool,
+    holdingUiLock: Bool
+  ) -> FallbackPrefillOutcome {
+    fallbackLock.lock()
+    defer { fallbackLock.unlock() }
+
+    if !holdingUiLock && UiAutomationLock.shared.isBusy() {
+      return .deferred
+    }
+
     lock.lock()
-    let shouldRun = pendingFallbackPrefillConvs.contains(convId) && !fallbackInjectedConvs.contains(convId)
+    let isPending = pendingFallbackPrefillConvs[convId] != nil
+    let alreadyDone = fallbackInjectedConvs[convId] != nil
     lock.unlock()
-    guard shouldRun else { return false }
+    if alreadyDone { return .alreadyPresent }
+    guard isPending else { return .deferred }
 
     let (mentions, _) = Self.buildReattachMentions(store: preregisterStore)
-    guard !mentions.isEmpty else { return false }
+    guard !mentions.isEmpty else { return .deferred }
     let targetSuffix = " " + mentions
 
     let currentVal = AXSupport.axValueStr(composer)
     let trimmedVal = currentVal.trimmingCharacters(in: .whitespacesAndNewlines)
 
-    // Already contains local bridge mention — no need to inject again.
-    if trimmedVal.lowercased().contains("@\(Self.localBridgeMcpName.lowercased())") {
+    // Already contains exact local bridge mention (without matching longer names like Remote).
+    let snap = preregisterStore.snapshot()
+    let allNames = snap.mcps.map(\.name) + snap.discoveredRemoteMcps + [Self.localBridgeMcpName]
+    if McpPreregisterStore.textAlreadyMentions(currentVal, mcpName: Self.localBridgeMcpName, allConfiguredNames: allNames) {
       lock.lock()
-      fallbackInjectedConvs.insert(convId)
+      fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
       lock.unlock()
-      return false
+      return .alreadyPresent
     }
 
     // Case A: Composer text is empty (e.g. image-only attachment or cleared draft) -> prefill with caret at 0.
     if trimmedVal.isEmpty {
       let setErr = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, targetSuffix as CFTypeRef)
-      guard setErr == .success else { return false }
+      guard setErr == .success else { return .deferred }
       var zeroRange = CFRange(location: 0, length: 0)
       if let rangeVal = AXValueCreate(.cfRange, &zeroRange) {
         _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, rangeVal)
       }
       lock.lock()
-      fallbackInjectedConvs.insert(convId)
+      fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
       lock.unlock()
       fputs("[\(ts())] [reattach] fallback prefill (empty) conv=\(convId) text=[\(targetSuffix)]\n", stderr)
-      return true
+      return .injected
     }
 
-    // Case B: User already typed text -> wait for keyboard idle (>= 3s) to avoid breaking active IME composition.
-    if geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds {
-      return false
+    // Case B: User already typed text -> wait for keyboard idle (>= 3s) and no active IME composition.
+    if (geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds)
+        || Self.hasActiveMarkedText(composer) {
+      return .deferred
     }
 
     var savedRange: CFRange? = nil
@@ -607,10 +699,17 @@ final class CompactionReattachManager {
       }
     }
 
+    // Re-verify right before writing so a keystroke or IME composition that started mid-check is never clobbered.
+    if (geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds)
+        || Self.hasActiveMarkedText(composer)
+        || AXSupport.axValueStr(composer) != currentVal {
+      return .deferred
+    }
+
     let endsWithWhitespace = currentVal.last?.isWhitespace == true || currentVal.last?.isNewline == true
     let appended = currentVal + (endsWithWhitespace ? mentions : targetSuffix)
     let setErr = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, appended as CFTypeRef)
-    guard setErr == .success else { return false }
+    guard setErr == .success else { return .deferred }
 
     if var r = savedRange {
       let maxLen = appended.utf16.count
@@ -621,10 +720,10 @@ final class CompactionReattachManager {
     }
 
     lock.lock()
-    fallbackInjectedConvs.insert(convId)
+    fallbackInjectedConvs[convId] = Date().timeIntervalSince1970
     lock.unlock()
     fputs("[\(ts())] [reattach] fallback append (draft) conv=\(convId) suffix=[\(targetSuffix)]\n", stderr)
-    return true
+    return .injected
   }
 
   private static func writeComposerAndSend(
@@ -734,16 +833,16 @@ final class CompactionReattachManager {
         if Self.composerHasAttachments(preComposer) {
           rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           markPendingFallbackPrefill(convId: convId)
-          _ = applyFallbackPrefillIfNeeded(
+          _ = applyFallbackPrefillDetailed(
             convId: convId,
             composer: preComposer,
             preregisterStore: preregisterStore,
-            geminiFrontmost: geminiFrontmost
+            geminiFrontmost: geminiFrontmost,
+            holdingUiLock: false
           )
-          TakeoverOverlayController.shared.upsertHumanAttentionItem(
+          upsertReattachAttention(
             convId: convId,
             title: Self.resolveDisplayTitle(for: convId, in: window),
-            reasonKey: "attention.reason.reattach_draft",
             detail: "Draft has attachments",
             scrollHint: SessionStore.shared.scrollHint(for: convId)
           )
@@ -756,20 +855,26 @@ final class CompactionReattachManager {
         if hasMeaningfulDraft && !recentlyTyped {
           rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           markPendingFallbackPrefill(convId: convId)
-          let appended = applyFallbackPrefillIfNeeded(
+          let outcome = applyFallbackPrefillDetailed(
             convId: convId,
             composer: preComposer,
             preregisterStore: preregisterStore,
-            geminiFrontmost: geminiFrontmost
+            geminiFrontmost: geminiFrontmost,
+            holdingUiLock: false
           )
-          TakeoverOverlayController.shared.upsertHumanAttentionItem(
+          let detail: String
+          switch outcome {
+          case .injected: detail = "Appended @MCP to draft"
+          case .alreadyPresent: detail = "Draft ready with @MCP"
+          case .deferred: detail = "Pending manual @MCP"
+          }
+          upsertReattachAttention(
             convId: convId,
             title: Self.resolveDisplayTitle(for: convId, in: window),
-            reasonKey: "attention.reason.reattach_draft",
-            detail: appended ? "Appended @MCP to draft" : "Draft ready with @MCP",
+            detail: detail,
             scrollHint: SessionStore.shared.scrollHint(for: convId)
           )
-          fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended appended=\(appended)\n", stderr)
+          fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended outcome=\(outcome)\n", stderr)
           return
         }
         if hasMeaningfulDraft || recentlyTyped {
@@ -816,16 +921,16 @@ final class CompactionReattachManager {
       if Self.composerHasAttachments(composer) {
         rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
         markPendingFallbackPrefill(convId: convId)
-        _ = applyFallbackPrefillIfNeeded(
+        _ = applyFallbackPrefillDetailed(
           convId: convId,
           composer: composer,
           preregisterStore: preregisterStore,
-          geminiFrontmost: geminiFrontmost
+          geminiFrontmost: geminiFrontmost,
+          holdingUiLock: true
         )
-        TakeoverOverlayController.shared.upsertHumanAttentionItem(
+        upsertReattachAttention(
           convId: convId,
           title: Self.resolveDisplayTitle(for: convId, in: window),
-          reasonKey: "attention.reason.reattach_draft",
           detail: "Draft has attachments",
           scrollHint: SessionStore.shared.scrollHint(for: convId)
         )
@@ -838,20 +943,26 @@ final class CompactionReattachManager {
       if hasMeaningfulDraft && !recentlyTyped {
         rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
         markPendingFallbackPrefill(convId: convId)
-        let appended = applyFallbackPrefillIfNeeded(
+        let outcome = applyFallbackPrefillDetailed(
           convId: convId,
           composer: composer,
           preregisterStore: preregisterStore,
-          geminiFrontmost: geminiFrontmost
+          geminiFrontmost: geminiFrontmost,
+          holdingUiLock: true
         )
-        TakeoverOverlayController.shared.upsertHumanAttentionItem(
+        let detail: String
+        switch outcome {
+        case .injected: detail = "Appended @MCP to draft"
+        case .alreadyPresent: detail = "Draft ready with @MCP"
+        case .deferred: detail = "Pending manual @MCP"
+        }
+        upsertReattachAttention(
           convId: convId,
           title: Self.resolveDisplayTitle(for: convId, in: window),
-          reasonKey: "attention.reason.reattach_draft",
-          detail: appended ? "Appended @MCP to draft" : "Draft ready with @MCP",
+          detail: detail,
           scrollHint: SessionStore.shared.scrollHint(for: convId)
         )
-        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended appended=\(appended)\n", stderr)
+        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended outcome=\(outcome)\n", stderr)
         return
       }
       if hasMeaningfulDraft || recentlyTyped {
@@ -931,10 +1042,9 @@ final class CompactionReattachManager {
     if Self.composerHasAttachments(composer) {
       rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
       markPendingFallbackPrefill(convId: convId)
-      TakeoverOverlayController.shared.upsertHumanAttentionItem(
+      upsertReattachAttention(
         convId: convId,
         title: convDisplayTitle,
-        reasonKey: "attention.reason.reattach_draft",
         detail: "Draft has attachments",
         scrollHint: SessionStore.shared.scrollHint(for: convId)
       )
