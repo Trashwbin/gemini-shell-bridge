@@ -71,10 +71,43 @@
 
 /* Preferences Panel Tabs */
 "tab.general" = "General";
+"tab.hooks" = "Hooks";
 "tab.preregister" = "MCP";
 "tab.sessions" = "Sessions";
 "tab.remote" = "Remote";
 "tab.subagents" = "Agents";
+
+/* Hooks Tab */
+"hooks.seg.preregister" = "MCP Prefill";
+"hooks.seg.automation" = "Auto Dispatch";
+"hooks.seg.logs" = "Activity Log";
+"hooks.master_enable" = "Enable auto-dispatch hooks";
+"hooks.master_enable.subtitle" = "Blocks compaction re-attach & background wake with hook_disabled_by_user (MCP prefill stays independent)";
+"hooks.reattach_enable" = "Compaction auto re-attach";
+"hooks.reattach_enable.subtitle" = "Automatically re-attach enabled MCPs after context compaction";
+"hooks.wake_enable" = "Background task wake";
+"hooks.wake_enable.subtitle" = "Wake idle chats automatically when long commands or subagents finish";
+"hooks.max_auto_turns" = "Consecutive auto-turn cap";
+"hooks.max_auto_turns.subtitle" = "Max consecutive auto-dispatches without human input (persisted across restarts)";
+"hooks.turns_count" = "%d turns";
+"hooks.runtime.title" = "Runtime & Kill Switch";
+"hooks.runtime.disabled" = "Auto-dispatch disabled · MCP prefill remains independent";
+"hooks.runtime.idle" = "Healthy · No pending queue or tripped circuit breakers";
+"hooks.runtime.pending" = "Queued · %d event(s) waiting for target chat idle";
+"hooks.runtime.paused" = "Paused · %d event(s) held in queue";
+"hooks.runtime.summary_tripped" = "%d queued · %d tripped chat(s) waiting for human input or reset";
+"hooks.runtime.tripped_detail" = "Tripped: %@";
+"hooks.action.pause" = "Pause";
+"hooks.action.resume" = "Resume";
+"hooks.action.clear_queue" = "Clear Queue";
+"hooks.action.reset_breakers" = "Reset Breakers";
+"hooks.banner.paused" = "Hook auto-dispatch paused";
+"hooks.banner.resumed" = "Hook auto-dispatch resumed";
+"hooks.banner.cleared_queue" = "Cleared %d pending hook event(s)";
+"hooks.banner.reset_breakers" = "Reset circuit breakers for %d conversation(s)";
+"hooks.logs.title" = "Recent Dispatches & Blocks";
+"hooks.logs.open_approver" = "Open App Log";
+"hooks.logs.empty" = "No hook events recorded yet";
 
 /* General Tab */
 "general.ax" = "Accessibility";

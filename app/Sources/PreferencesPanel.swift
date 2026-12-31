@@ -1743,7 +1743,7 @@ private final class PanelAlertBanner: NSView {
 final class PreferencesPanelController: NSObject, NSWindowDelegate {
   enum Tab: Int, CaseIterable {
     case general = 0
-    case preregister = 1
+    case hooks = 1
     case sessions = 2
     case remote = 3
     case subagents = 4
@@ -1751,7 +1751,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     var title: String {
       switch self {
       case .general: return L10n.t("tab.general")
-      case .preregister: return L10n.t("tab.preregister")
+      case .hooks: return L10n.t("tab.hooks")
       case .sessions: return L10n.t("tab.sessions")
       case .remote: return L10n.t("tab.remote")
       case .subagents: return L10n.t("tab.subagents")
@@ -1766,7 +1766,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private var tabBar: LiquidGlassTabBar!
   private var sharedBanner: PanelAlertBanner!
   private var generalTab: GeneralTabView!
-  private var preregisterTab: McpPreregisterTabView!
+  private var hooksTab: HooksTabView!
   private var sessionTab: SessionManagerTabView!
   private var remoteTab: RemoteMcpTabView!
   private var subagentTab: SubagentTabView!
@@ -1850,7 +1850,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   func refreshAll(refreshAsync: Bool = false) {
     guard window != nil else { return }
     generalTab.reloadUI(refreshAsync: refreshAsync && currentTab == .general)
-    preregisterTab.reloadUI()
+    hooksTab.reloadUI()
     sessionTab.reloadUI()
     remoteTab.reloadUI()
     subagentTab.reloadUI(refreshAsync: refreshAsync && currentTab == .subagents)
@@ -2135,16 +2135,18 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
       onRepairService: { [weak self] in self?.handleBannerAction(.repairService) },
       isRepairingProvider: { [weak self] in self?.isRepairingService ?? false }
     )
-    preregisterTab = McpPreregisterTabView(
-      store: preregisterStore,
+    hooksTab = HooksTabView(
+      preregisterStore: preregisterStore,
+      hooksStore: .shared,
       geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
       onBanner: bannerCallback,
-      onChange: { [weak self] in self?.bridge?.preregisterChangedFromPanel() },
+      onPreregisterChange: { [weak self] in self?.bridge?.preregisterChangedFromPanel() },
       onRequestBringToFront: { [weak self] in
         NSApp.activate()
         self?.window?.makeKeyAndOrderFront(nil)
         self?.window?.orderFrontRegardless()
-      }
+      },
+      onOpenApproverLog: { [weak self] in self?.bridge?.openApproverLogFromPanel() }
     )
     sessionTab = SessionManagerTabView(
       geminiStateProvider: { [weak self] in self?.bridge?.geminiAppState ?? .notRunning },
@@ -2158,7 +2160,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     remoteTab = RemoteMcpTabView(bridge: bridge, onBanner: bannerCallback)
     subagentTab = SubagentTabView(bridge: bridge, onBanner: bannerCallback)
 
-    for v in [generalTab!, preregisterTab!, sessionTab!, remoteTab!, subagentTab!] {
+    for v in [generalTab!, hooksTab!, sessionTab!, remoteTab!, subagentTab!] {
       v.translatesAutoresizingMaskIntoConstraints = false
       contentHost.addSubview(v)
       NSLayoutConstraint.activate([
@@ -2199,7 +2201,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     currentTab = tab
     tabBar.setSelectedIndex(tab.rawValue, animated: animated)
     generalTab.isHidden = (tab != .general)
-    preregisterTab.isHidden = (tab != .preregister)
+    hooksTab.isHidden = (tab != .hooks)
     sessionTab.isHidden = (tab != .sessions)
     remoteTab.isHidden = (tab != .remote)
     subagentTab.isHidden = (tab != .subagents)

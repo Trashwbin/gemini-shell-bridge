@@ -1,9 +1,9 @@
 # 统一会话钩子与唤醒总线（Hooks Architecture）技术设计文档
 
-> **状态**：底座已合并（PR #14 `main`）；PR #15 已完成 Skills 双层等待优化并定稿本篇 `Tab.hooks` UI 面板与 4 项安全加固规范  
+> **状态**：底座已合并（PR #14 `main`）；PR #15 已完成 Skills 双层等待优化，并落地统一 `Tab.hooks` UI 面板与 4 项生产级安全加固  
 > **前置基础**：`docs/compaction-reattach-and-terminal-ux.md`（PR #13 防压缩引擎）、`docs/gsb-agent-design.md`（GSB Subagent 设计）  
 > **核心定位**：**专为 Gemini Mac App 补齐会话级 Hook 与安全唤醒能力**。不向 `gsb-agent` 注入 Gemini 专属参数，避免误导 Claude Code、Codex、OpenCode 等其他调用方；项目尚未发版，**不做任何历史向后兼容**（直接删除 `gsb-reattach`、`reattach.json`、`last_mcp_call.json` 与 `CompactionReattachManager.swift`）。  
-> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`（规划）、`app/Sources/HooksConfigStore.swift`（规划）、`src/bridge_helper.py`、`src/config.py`、`skills/gemini-shell-bridge/SKILL.md`、`skills/gsb-agent/SKILL.md`
+> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`、`app/Sources/HooksConfigStore.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gemini-shell-bridge/SKILL.md`、`skills/gsb-agent/SKILL.md`
 
 ---
 
@@ -241,6 +241,5 @@
 ## 8. 演进路线（克制分步，零冗余）
 
 1. **PR #14（已合并 `main`）**：统一底座 `SafeTurnDispatcher` + `HookEventBus` + `CompactionReattachHook` + 极简 `gsb-hook`（`reattach` / `wake` / `status`）+ `terminal_manager` 短路优化 + 全量单测与真机验证。
-2. **PR #15（当前分支 `feat/skill-hooks-and-yield-defaults`）**：优化 `gemini-shell-bridge` / `gsb-agent` Skills 双层等待策略与默认 `yieldMs=15000`，并在本技术文档定稿统一 `Tab.hooks` UI 面板（收口 `Tab.preregister`）与 4 项安全加固规范。
-3. **PR #16（下一步 UI 与加固实现）**：落地 `HooksConfigStore.swift` + `HooksPanel.swift`（将 `Tab.preregister` 收口为统一 `Tab.hooks`，内置独立子视图与开关）+ 4 项安全加固（持久化连续唤醒熔断、`hook_disabled_by_user` 短路回执、环形日志与一键急停、防递归守卫与休眠 TTL 清理）+ 全量单测。
-4. **后续按需扩展**：若未来需要“Gemini 派发耗时后台任务后先结束回合、等条件或定时满足后自动唤醒”，直接在沙盒侧 `gsb-hook` 扩展通用异步等待原语（自动读取 `GEMINI_WORKSPACE_DIR`，不修改 `gsb-agent` 对外参数）。
+2. **PR #15（当前分支 `feat/skill-hooks-and-yield-defaults`）**：优化 `gemini-shell-bridge` / `gsb-agent` Skills 双层等待策略与默认 `yieldMs=15000`，并落地统一 `Tab.hooks` UI 面板（`HooksConfigStore.swift` + `HooksPanel.swift`，收口 `Tab.preregister`）与 4 项生产级安全加固（持久化连续唤醒熔断、`hook_disabled_by_user` 短路回执、环形日志与一键急停、防递归守卫与休眠 TTL 清理）。
+3. **后续按需扩展**：若未来需要“Gemini 派发耗时后台任务后先结束回合、等条件或定时满足后自动唤醒”，直接在沙盒侧 `gsb-hook` 扩展通用异步等待原语（自动读取 `GEMINI_WORKSPACE_DIR`，不修改 `gsb-agent` 对外参数）。

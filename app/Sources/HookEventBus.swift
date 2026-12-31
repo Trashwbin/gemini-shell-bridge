@@ -4,19 +4,45 @@ import Foundation
 
 // MARK: - Unified Per-Conversation Hook Event Bus
 
+struct HookAuditEntry: Equatable {
+  let ts: Double
+  let reqId: String
+  let convId: String
+  let kind: String
+  let status: String
+  let reason: String
+}
+
+struct HookTrippedConversation: Equatable {
+  let convId: String
+  let consecutiveAutoDispatches: Int
+  let maxAllowed: Int
+  let cooldownRemainingSeconds: Int
+}
+
+struct HooksRuntimeSnapshot: Equatable {
+  let isPaused: Bool
+  let pendingDeferredCount: Int
+  let trippedConversations: [HookTrippedConversation]
+  let recentLogs: [HookAuditEntry]
+}
+
 /// Watches `/tmp/gemini-shell-bridge-<uid>/hooks/pending/*.json` written by `gsb-hook`,
-/// enforces strict per-conversation (`conv_id`) isolation for queues, circuit breakers,
+/// enforces strict per-conversation (`conv_id`) isolation for queues, persistent circuit breakers,
 /// and rate limits, dispatches normalized deliveries through `SafeTurnDispatcher`,
 /// and writes atomic four-state receipts to `/tmp/gemini-shell-bridge-<uid>/hooks/results/<req_id>.json`.
 ///
 /// Key invariants:
 /// - Zero global single-file queue or global timestamp coupling (`reattach.json` and `last_mcp_call.json` are gone).
 /// - Every event file is consumed atomically (symlink-hardened `O_NOFOLLOW`, 16 KB cap, unlinked on observation).
-/// - Evicting an already-`ackedQueued` entry due to queue capacity or replacement always notifies
-///   via `SafeTurnDispatcher.notifyQueuedTerminalFailure` (no silent drops).
-/// - Per-`conv_id` circuit breaker resets only when that exact conversation completes a normal turn cycle.
+/// - Disabled or paused hooks short-circuit immediately with `hook_disabled_by_user` / `paused_by_user` (never mutates SKILL.md).
+/// - Consecutive auto-dispatch counts persist to `hooks-breaker-state.json` (0600) so restarts never reset runaway loops.
+/// - Evicting or cancelling an already-`ackedQueued` entry always notifies via `SafeTurnDispatcher.notifyQueuedTerminalFailure`.
+/// - Per-`conv_id` circuit breaker resets only when that exact conversation receives a genuine human-initiated turn
+///   or explicit user reset in `Tab.hooks`.
 final class HookEventBus {
   static let shared = HookEventBus()
+  static let stateDidChangeNotification = Notification.Name("com.gemini-shell-bridge.hookBusStateDidChange")
 
   private static let maxRequestBytes: Int64 = 16 * 1024
   private static let defaultTtlSeconds: TimeInterval = 90.0
@@ -31,6 +57,8 @@ final class HookEventBus {
   private static let maxDeferredRequests: Int = 16
   private static let receiptRetentionSeconds: TimeInterval = 120.0
   private static let ownSendGraceSeconds: TimeInterval = 10.0
+  private static let maxAuditEntries: Int = 20
+  private static let breakerRetentionSeconds: TimeInterval = 86400.0
 
   struct HookDeliveryPolicy: Decodable {
     let ensure_mcp_mentions: [String]?
@@ -104,13 +132,250 @@ final class HookEventBus {
     var trippedUntil: Double = 0
   }
 
+  private struct PersistedAutoDispatchState: Codable {
+    var consecutiveAutoDispatches: Int
+    var lastAutoDispatchAt: Double
+    var sawCompletedTurnAfterSend: Bool
+    var updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+      case consecutiveAutoDispatches = "consecutive_auto_dispatches"
+      case lastAutoDispatchAt = "last_auto_dispatch_at"
+      case sawCompletedTurnAfterSend = "saw_completed_turn_after_send"
+      case updatedAt = "updated_at"
+    }
+  }
+
+  private struct PersistedBreakerFile: Codable {
+    var version: Int = 1
+    var conversations: [String: PersistedAutoDispatchState]
+  }
+
   private let lock = NSLock()
+  private let breakerStateURL: URL
   private var inFlight = false
+  private var isPaused = false
   private var deferredByKey: [String: DeferredEvent] = [:]
   private var breakerByConv: [String: ReattachBreakerState] = [:]
+  private var autoDispatchByConv: [String: PersistedAutoDispatchState] = [:]
   private var wakeTimestampsByConv: [String: [Double]] = [:]
+  private var recentAuditEntries: [HookAuditEntry] = []
 
-  private init() {}
+  private init(breakerStateURL: URL? = nil) {
+    self.breakerStateURL = breakerStateURL
+      ?? HooksConfigStore.resolveDataDirURL().appendingPathComponent("hooks-breaker-state.json")
+    loadBreakerStateFromDiskLocked()
+  }
+
+  // MARK: - Persistent Consecutive Auto-Dispatch Breaker (0600 Atomic Storage)
+
+  private func loadBreakerStateFromDiskLocked() {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: breakerStateURL.path),
+          let data = try? Data(contentsOf: breakerStateURL),
+          let decoded = try? JSONDecoder().decode(PersistedBreakerFile.self, from: data) else {
+      return
+    }
+    let now = Date().timeIntervalSince1970
+    autoDispatchByConv = decoded.conversations.filter {
+      Self.isValidConvId($0.key) && (now - $0.value.updatedAt) <= Self.breakerRetentionSeconds
+    }
+  }
+
+  private func persistBreakerStateLocked() {
+    let now = Date().timeIntervalSince1970
+    autoDispatchByConv = autoDispatchByConv.filter {
+      (now - $0.value.updatedAt) <= Self.breakerRetentionSeconds && $0.value.consecutiveAutoDispatches > 0
+    }
+    let dir = breakerStateURL.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    let payload = PersistedBreakerFile(version: 1, conversations: autoDispatchByConv)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(payload) else { return }
+
+    let tmpPath = dir.appendingPathComponent(
+      ".hooks-breaker.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString).tmp"
+    ).path
+    let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return }
+    var wroteAll = false
+    data.withUnsafeBytes { buf in
+      guard let base = buf.baseAddress else { return }
+      var total = 0
+      while total < buf.count {
+        let n = Darwin.write(fd, base.advanced(by: total), buf.count - total)
+        if n < 0 {
+          if errno == EINTR { continue }
+          return
+        }
+        total += n
+      }
+      wroteAll = (total == buf.count)
+    }
+    if wroteAll {
+      _ = Darwin.fchmod(fd, 0o600)
+    }
+    Darwin.close(fd)
+    if wroteAll {
+      if Darwin.rename(tmpPath, breakerStateURL.path) != 0 {
+        _ = Darwin.unlink(tmpPath)
+      }
+    } else {
+      _ = Darwin.unlink(tmpPath)
+    }
+  }
+
+  private func notifyStateChanged() {
+    NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
+  }
+
+  private func appendAuditEntry(
+    reqId: String?,
+    convId: String,
+    kind: String,
+    status: String,
+    reason: String,
+    ts: Double = Date().timeIntervalSince1970
+  ) {
+    let entry = HookAuditEntry(
+      ts: ts,
+      reqId: reqId ?? "-",
+      convId: convId,
+      kind: kind,
+      status: status,
+      reason: reason
+    )
+    lock.lock()
+    recentAuditEntries.insert(entry, at: 0)
+    if recentAuditEntries.count > Self.maxAuditEntries {
+      recentAuditEntries.removeLast(recentAuditEntries.count - Self.maxAuditEntries)
+    }
+    lock.unlock()
+    notifyStateChanged()
+  }
+
+  // MARK: - UI Observability & Kill Switch API
+
+  func runtimeSnapshot() -> HooksRuntimeSnapshot {
+    let now = Date().timeIntervalSince1970
+    let maxAllowed = HooksConfigStore.shared.snapshot().maxConsecutiveAutoTurns
+    lock.lock()
+    let paused = isPaused
+    let pendingCount = deferredByKey.count
+    let logs = recentAuditEntries
+
+    var trippedMap: [String: HookTrippedConversation] = [:]
+    for (cid, state) in autoDispatchByConv where state.consecutiveAutoDispatches >= maxAllowed {
+      trippedMap[cid] = HookTrippedConversation(
+        convId: cid,
+        consecutiveAutoDispatches: state.consecutiveAutoDispatches,
+        maxAllowed: maxAllowed,
+        cooldownRemainingSeconds: 0
+      )
+    }
+    for (cid, state) in breakerByConv where state.trippedUntil > now {
+      let rem = Int(ceil(state.trippedUntil - now))
+      let existingCount = trippedMap[cid]?.consecutiveAutoDispatches
+        ?? (autoDispatchByConv[cid]?.consecutiveAutoDispatches ?? 0)
+      trippedMap[cid] = HookTrippedConversation(
+        convId: cid,
+        consecutiveAutoDispatches: existingCount,
+        maxAllowed: maxAllowed,
+        cooldownRemainingSeconds: rem
+      )
+    }
+    lock.unlock()
+
+    let tripped = trippedMap.values.sorted { lhs, rhs in
+      if lhs.consecutiveAutoDispatches != rhs.consecutiveAutoDispatches {
+        return lhs.consecutiveAutoDispatches > rhs.consecutiveAutoDispatches
+      }
+      return lhs.convId < rhs.convId
+    }
+    return HooksRuntimeSnapshot(
+      isPaused: paused,
+      pendingDeferredCount: pendingCount,
+      trippedConversations: tripped,
+      recentLogs: logs
+    )
+  }
+
+  func setPaused(_ paused: Bool) {
+    lock.lock()
+    let changed = (isPaused != paused)
+    isPaused = paused
+    lock.unlock()
+    if changed {
+      fputs("[\(ts())] [hooks] paused=\(paused)\n", stderr)
+      notifyStateChanged()
+    }
+  }
+
+  @discardableResult
+  func clearPendingQueue() -> Int {
+    let tmpRoot = Self.resolveTmpRoot()
+    lock.lock()
+    let drained = Array(deferredByKey.values)
+    deferredByKey.removeAll()
+    lock.unlock()
+
+    for entry in drained {
+      notifyTerminalDrop(
+        entry,
+        reason: "cancelled_by_user",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false
+      )
+    }
+    if !drained.isEmpty {
+      fputs("[\(ts())] [hooks] cleared \(drained.count) pending queued event(s) by user\n", stderr)
+    }
+    notifyStateChanged()
+    return drained.count
+  }
+
+  @discardableResult
+  func resetAllCircuitBreakers() -> Int {
+    lock.lock()
+    let count = Set(breakerByConv.keys).union(autoDispatchByConv.keys).count
+    breakerByConv.removeAll()
+    autoDispatchByConv.removeAll()
+    persistBreakerStateLocked()
+    lock.unlock()
+    fputs("[\(ts())] [hooks] reset all circuit breakers (conversations=\(count))\n", stderr)
+    notifyStateChanged()
+    return count
+  }
+
+  /// Called on `NSWorkspace.didWakeNotification` so stale queued events never fire hours later after sleep.
+  func pruneExpiredOnSystemWake() {
+    let tmpRoot = Self.resolveTmpRoot()
+    let now = Date().timeIntervalSince1970
+    var expired: [DeferredEvent] = []
+    lock.lock()
+    for (key, entry) in deferredByKey {
+      if (now - entry.requestedAt) > entry.ttlSeconds {
+        deferredByKey.removeValue(forKey: key)
+        expired.append(entry)
+      }
+    }
+    lock.unlock()
+    for item in expired {
+      notifyTerminalDrop(
+        item,
+        reason: "expired",
+        tmpRoot: tmpRoot,
+        statusWhenUnacked: "failed",
+        allowFallbackPrefill: false
+      )
+    }
+    if !expired.isEmpty {
+      fputs("[\(ts())] [hooks] pruned \(expired.count) expired event(s) after system wake\n", stderr)
+    }
+  }
 
   // MARK: - Cheap Idle Gate
 
@@ -135,34 +400,56 @@ final class HookEventBus {
     return false
   }
 
-  // MARK: - Per-Conversation Activity Signals (Replaces Global last_mcp_call.json)
+  // MARK: - Per-Conversation Activity Signals (Anti-Recursion Reset Guard)
 
   /// Called by `ApproverEngine` when a specific conversation transitions `working -> idle`.
   func recordConversationTurnCompleted(convId: String) {
     let now = Date().timeIntervalSince1970
     lock.lock()
     defer { lock.unlock() }
-    guard var state = breakerByConv[convId], state.lastSentAt > 0 else { return }
-    if now > state.lastSentAt {
+    if var state = breakerByConv[convId], state.lastSentAt > 0, now > state.lastSentAt {
       state.sawCompletedTurnAfterSend = true
       breakerByConv[convId] = state
     }
+    if var autoState = autoDispatchByConv[convId], autoState.lastAutoDispatchAt > 0, now > autoState.lastAutoDispatchAt {
+      autoState.sawCompletedTurnAfterSend = true
+      autoDispatchByConv[convId] = autoState
+    }
   }
 
-  /// Called by `ApproverEngine` when a specific conversation starts a new user-initiated turn (`working`).
-  /// Resets that conversation's re-attach breaker ONLY if it is a fresh turn after the prior auto-send
-  /// (ignoring the immediate `working` transition caused by our own re-attach message).
+  /// Called by `ApproverEngine` when a specific conversation starts a new turn (`working`).
+  /// Resets that conversation's circuit breakers ONLY if it is a genuine human-initiated turn
+  /// after our prior auto-dispatch completed and outside the `ownSendGraceSeconds` (10s) window.
   func recordConversationTurnStarted(convId: String) {
     let now = Date().timeIntervalSince1970
+    var didResetAutoBreaker = false
     lock.lock()
-    defer { lock.unlock() }
-    guard var state = breakerByConv[convId], state.lastAttemptAt > 0 else { return }
-    let pastOwnSendGrace = (state.lastSentAt == 0) || ((now - state.lastSentAt) >= Self.ownSendGraceSeconds)
-    if state.sawCompletedTurnAfterSend || pastOwnSendGrace {
-      state.consecutiveUnrecovered = 0
-      state.trippedUntil = 0
-      state.sawCompletedTurnAfterSend = false
-      breakerByConv[convId] = state
+    if var state = breakerByConv[convId], state.lastAttemptAt > 0 {
+      let pastOwnSendGrace = (state.lastSentAt == 0) || ((now - state.lastSentAt) >= Self.ownSendGraceSeconds)
+      if state.sawCompletedTurnAfterSend && pastOwnSendGrace {
+        state.consecutiveUnrecovered = 0
+        state.trippedUntil = 0
+        state.sawCompletedTurnAfterSend = false
+        breakerByConv[convId] = state
+      } else if state.lastSentAt == 0 {
+        state.consecutiveUnrecovered = 0
+        state.trippedUntil = 0
+        breakerByConv[convId] = state
+      }
+    }
+    if let autoState = autoDispatchByConv[convId], autoState.consecutiveAutoDispatches > 0 {
+      let pastOwnSendGrace = (autoState.lastAutoDispatchAt == 0)
+        || ((now - autoState.lastAutoDispatchAt) >= Self.ownSendGraceSeconds)
+      if autoState.sawCompletedTurnAfterSend && pastOwnSendGrace {
+        autoDispatchByConv.removeValue(forKey: convId)
+        persistBreakerStateLocked()
+        didResetAutoBreaker = true
+      }
+    }
+    lock.unlock()
+    if didResetAutoBreaker {
+      fputs("[\(ts())] [hooks] reset consecutive auto-dispatch counter for conv=\(convId) (human turn started)\n", stderr)
+      notifyStateChanged()
     }
   }
 
@@ -322,11 +609,11 @@ final class HookEventBus {
     }
   }
 
-  private static func consumePendingEvents(tmpRoot: String) -> [HookEventEnvelope] {
-    guard verifyPrivateDirectory(tmpRoot) else { return [] }
+  private func consumePendingEvents(tmpRoot: String, defaultWakeTtl: Double) -> [HookEventEnvelope] {
+    guard Self.verifyPrivateDirectory(tmpRoot) else { return [] }
     let hooksDir = tmpRoot + "/hooks"
     let pendingDir = hooksDir + "/pending"
-    guard verifyPrivateDirectory(hooksDir), verifyPrivateDirectory(pendingDir) else { return [] }
+    guard Self.verifyPrivateDirectory(hooksDir), Self.verifyPrivateDirectory(pendingDir) else { return [] }
 
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: pendingDir) else {
       return []
@@ -354,7 +641,7 @@ final class HookEventBus {
         fputs("[\(ts())] [hooks] rejected unsafe pending file=\(name)\n", stderr)
         continue
       }
-      guard let data = readOwnedRegularFile(fullPath, maxBytes: maxRequestBytes) else {
+      guard let data = Self.readOwnedRegularFile(fullPath, maxBytes: Self.maxRequestBytes) else {
         fputs("[\(ts())] [hooks] ignored empty or oversized pending file=\(name)\n", stderr)
         continue
       }
@@ -362,15 +649,18 @@ final class HookEventBus {
         fputs("[\(ts())] [hooks] ignored malformed pending file=\(name)\n", stderr)
         continue
       }
-      guard isValidConvId(env.conv_id) else {
+      guard Self.isValidConvId(env.conv_id) else {
         fputs("[\(ts())] [hooks] rejected invalid conv_id=[\(env.conv_id)] file=\(name)\n", stderr)
-        writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "invalid_conv_id", tmpRoot: tmpRoot)
+        Self.writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "invalid_conv_id", tmpRoot: tmpRoot)
+        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "invalid_conv_id", ts: now)
         continue
       }
-      let ttl = min(maxTtlSeconds, max(10.0, env.ttl_seconds ?? defaultTtlSeconds))
+      let fallbackTtl = (env.kind == "wake") ? defaultWakeTtl : Self.defaultTtlSeconds
+      let ttl = min(Self.maxTtlSeconds, max(10.0, env.ttl_seconds ?? fallbackTtl))
       if let reqTs = env.ts, reqTs > 0, (now - reqTs) > ttl {
         fputs("[\(ts())] [hooks] ignored stale event kind=\(env.kind) conv=\(env.conv_id) age=\(Int(now - reqTs))s\n", stderr)
-        writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "stale_event", tmpRoot: tmpRoot)
+        Self.writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "stale_event", tmpRoot: tmpRoot)
+        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "stale_event", ts: now)
         continue
       }
       envelopes.append(env)
@@ -381,6 +671,39 @@ final class HookEventBus {
 
   // MARK: - Per-Conversation Circuit Breakers & Rate Limits
 
+  private func checkConsecutiveAutoDispatchLimit(convId: String, maxAllowed: Int) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let count = autoDispatchByConv[convId]?.consecutiveAutoDispatches ?? 0
+    if count >= maxAllowed {
+      return "circuit_breaker_tripped"
+    }
+    return nil
+  }
+
+  private func recordAutoDispatchSent(convId: String, isCompaction: Bool, sentAt: Double) {
+    lock.lock()
+    if isCompaction {
+      var state = breakerByConv[convId] ?? ReattachBreakerState()
+      state.lastSentAt = sentAt
+      state.sawCompletedTurnAfterSend = false
+      breakerByConv[convId] = state
+    }
+    var autoState = autoDispatchByConv[convId] ?? PersistedAutoDispatchState(
+      consecutiveAutoDispatches: 0,
+      lastAutoDispatchAt: 0,
+      sawCompletedTurnAfterSend: false,
+      updatedAt: sentAt
+    )
+    autoState.consecutiveAutoDispatches += 1
+    autoState.lastAutoDispatchAt = sentAt
+    autoState.sawCompletedTurnAfterSend = false
+    autoState.updatedAt = sentAt
+    autoDispatchByConv[convId] = autoState
+    persistBreakerStateLocked()
+    lock.unlock()
+  }
+
   private func evaluateAndRecordCompactionBreaker(
     convId: String,
     now: Double
@@ -389,7 +712,7 @@ final class HookEventBus {
     defer { lock.unlock() }
 
     if breakerByConv.count > 200 {
-      breakerByConv = breakerByConv.filter { now - $0.value.lastAttemptAt < 86400.0 }
+      breakerByConv = breakerByConv.filter { now - $0.value.lastAttemptAt < Self.breakerRetentionSeconds }
     }
 
     var state = breakerByConv[convId] ?? ReattachBreakerState()
@@ -399,7 +722,6 @@ final class HookEventBus {
       return ("circuit_open(\(rem)s_remaining)", state.lastAttemptAt)
     }
     if state.trippedUntil > 0 && state.trippedUntil <= now {
-      // Cooldown elapsed: half-open recovery allows one fresh attempt.
       state.trippedUntil = 0
       state.consecutiveUnrecovered = 0
     }
@@ -436,15 +758,6 @@ final class HookEventBus {
     guard var state = breakerByConv[convId], state.lastAttemptAt == attemptAt else { return }
     state.consecutiveUnrecovered = max(0, state.consecutiveUnrecovered - 1)
     state.lastAttemptAt = previousLastAttemptAt
-    breakerByConv[convId] = state
-  }
-
-  private func recordCompactionSent(convId: String, sentAt: Double) {
-    lock.lock()
-    defer { lock.unlock() }
-    var state = breakerByConv[convId] ?? ReattachBreakerState()
-    state.lastSentAt = sentAt
-    state.sawCompletedTurnAfterSend = false
     breakerByConv[convId] = state
   }
 
@@ -517,6 +830,13 @@ final class HookEventBus {
         fallbackPrefill: shouldPrefill
       )
     }
+    appendAuditEntry(
+      reqId: entry.reqId,
+      convId: entry.convId,
+      kind: entry.kind,
+      status: statusWhenUnacked,
+      reason: reason
+    )
     fputs("[\(ts())] [hooks] dropped kind=\(entry.kind) conv=\(entry.convId) reason=\(reason)\n", stderr)
   }
 
@@ -532,7 +852,7 @@ final class HookEventBus {
     if remaining <= 0 {
       notifyTerminalDrop(
         entry,
-        reason: "deferred_timeout(\(reason))",
+        reason: "expired",
         tmpRoot: tmpRoot,
         statusWhenUnacked: (entry.kind == CompactionReattachHook.kind && entry.fallbackPrefill) ? "manual" : "failed"
       )
@@ -565,7 +885,6 @@ final class HookEventBus {
     var supersededEntry: DeferredEvent? = nil
     lock.lock()
     if let existing = deferredByKey[updated.queueKey], existing.requestedAt > updated.requestedAt {
-      // A newer event for the same (convId, kind[, taskId]) arrived while we were running.
       supersededEntry = updated
     } else {
       deferredByKey[updated.queueKey] = updated
@@ -596,6 +915,7 @@ final class HookEventBus {
         stderr
       )
     }
+    notifyStateChanged()
   }
 
   // MARK: - Polling Entrypoint (Called from ApproverEngine on hookQueue)
@@ -608,9 +928,10 @@ final class HookEventBus {
   ) {
     let tmpRoot = Self.resolveTmpRoot()
     let now = Date().timeIntervalSince1970
+    let cfg = HooksConfigStore.shared.snapshot()
     SafeTurnDispatcher.shared.pruneExpiredState(now: now)
 
-    let freshEvents = Self.consumePendingEvents(tmpRoot: tmpRoot)
+    let freshEvents = consumePendingEvents(tmpRoot: tmpRoot, defaultWakeTtl: Double(cfg.wakeTtlSeconds))
 
     var expiredEntries: [DeferredEvent] = []
     var evictedEntries: [DeferredEvent] = []
@@ -618,14 +939,45 @@ final class HookEventBus {
     var candidate: DeferredEvent? = nil
 
     lock.lock()
+    let pausedNow = isPaused
+    lock.unlock()
+
     for env in freshEvents {
+      if !cfg.isKindEnabled(env.kind) {
+        fputs("[\(ts())] [hooks] rejected disabled kind=\(env.kind) conv=\(env.conv_id) reason=hook_disabled_by_user\n", stderr)
+        Self.writeHookResult(
+          reqId: env.req_id,
+          convId: env.conv_id,
+          kind: env.kind,
+          status: "failed",
+          reason: "hook_disabled_by_user",
+          tmpRoot: tmpRoot
+        )
+        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "hook_disabled_by_user", ts: now)
+        continue
+      }
+      if pausedNow {
+        fputs("[\(ts())] [hooks] rejected paused kind=\(env.kind) conv=\(env.conv_id) reason=paused_by_user\n", stderr)
+        Self.writeHookResult(
+          reqId: env.req_id,
+          convId: env.conv_id,
+          kind: env.kind,
+          status: "failed",
+          reason: "paused_by_user",
+          tmpRoot: tmpRoot
+        )
+        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "paused_by_user", ts: now)
+        continue
+      }
+
       let reqAt: Double
       if let tsVal = env.ts, tsVal.isFinite && tsVal > 0 && tsVal <= now + 5.0 {
         reqAt = tsVal
       } else {
         reqAt = now
       }
-      let ttl = min(Self.maxTtlSeconds, max(10.0, env.ttl_seconds ?? Self.defaultTtlSeconds))
+      let fallbackTtl = (env.kind == "wake") ? Double(cfg.wakeTtlSeconds) : Self.defaultTtlSeconds
+      let ttl = min(Self.maxTtlSeconds, max(10.0, env.ttl_seconds ?? fallbackTtl))
       let item = DeferredEvent(
         uniqueId: UUID().uuidString,
         reqId: env.req_id,
@@ -644,6 +996,8 @@ final class HookEventBus {
         nextRetryAt: 0,
         ackedQueued: false
       )
+
+      lock.lock()
       if let existing = deferredByKey[item.queueKey], existing.requestedAt > item.requestedAt {
         supersededEntries.append(item)
       } else if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey) {
@@ -654,8 +1008,10 @@ final class HookEventBus {
             let removed = deferredByKey.removeValue(forKey: oldestKey) {
         evictedEntries.append(removed)
       }
+      lock.unlock()
     }
 
+    lock.lock()
     if !deferredByKey.isEmpty {
       for (key, entry) in deferredByKey {
         if (now - entry.requestedAt) > entry.ttlSeconds {
@@ -665,7 +1021,7 @@ final class HookEventBus {
       }
     }
 
-    if !inFlight,
+    if !inFlight && !isPaused,
        let oldest = deferredByKey.values
          .filter({ $0.nextRetryAt <= now })
          .min(by: { $0.requestedAt < $1.requestedAt }) {
@@ -688,10 +1044,9 @@ final class HookEventBus {
       notifyTerminalDrop(dropped, reason: "evicted_queue_capacity", tmpRoot: tmpRoot, statusWhenUnacked: "failed")
     }
     for item in expiredEntries {
-      let reason = item.lastReason.isEmpty ? "expired" : item.lastReason
       notifyTerminalDrop(
         item,
-        reason: "deferred_timeout(\(reason))",
+        reason: "expired",
         tmpRoot: tmpRoot,
         statusWhenUnacked: (item.kind == CompactionReattachHook.kind && item.fallbackPrefill) ? "manual" : "failed"
       )
@@ -699,7 +1054,24 @@ final class HookEventBus {
 
     guard let entry = candidate else { return }
 
-    // Validate kind & build delivery request before acquiring breaker/rate-limit slots.
+    // Re-verify user toggle right before dispatch in case the user disabled the hook while queued.
+    if !cfg.isKindEnabled(entry.kind) {
+      lock.lock()
+      inFlight = false
+      lock.unlock()
+      notifyTerminalDrop(entry, reason: "hook_disabled_by_user", tmpRoot: tmpRoot, statusWhenUnacked: "failed", allowFallbackPrefill: false)
+      return
+    }
+
+    // Hardening 1: Persistent consecutive auto-dispatch circuit breaker (reattach + wake combined per conv_id).
+    if let breakerErr = checkConsecutiveAutoDispatchLimit(convId: entry.convId, maxAllowed: cfg.maxConsecutiveAutoTurns) {
+      lock.lock()
+      inFlight = false
+      lock.unlock()
+      notifyTerminalDrop(entry, reason: breakerErr, tmpRoot: tmpRoot, statusWhenUnacked: "failed", allowFallbackPrefill: false)
+      return
+    }
+
     let deliveryReq: SafeTurnDispatcher.DeliveryRequest
     var previousCompactionAttemptAt: Double = 0
 
@@ -790,9 +1162,11 @@ final class HookEventBus {
           preregisterStore: preregisterStore,
           geminiFrontmost: geminiFrontmost,
           onBeforeUnlockSent: { _ in
-            if isCompaction {
-              self.recordCompactionSent(convId: entry.convId, sentAt: Date().timeIntervalSince1970)
-            }
+            self.recordAutoDispatchSent(
+              convId: entry.convId,
+              isCompaction: isCompaction,
+              sentAt: Date().timeIntervalSince1970
+            )
           }
         )
         self.handleDeliveryOutcome(
@@ -839,6 +1213,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
+      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "sent", reason: mode)
 
     case .deferred(let reason, let detail, let backoffSeconds, let isTurnInFlight):
       rollbackQuota()
@@ -852,6 +1227,7 @@ final class HookEventBus {
           reason: "waiting_for_turn_idle",
           tmpRoot: tmpRoot
         )
+        appendAuditEntry(reqId: nextEntry.reqId, convId: nextEntry.convId, kind: nextEntry.kind, status: "queued", reason: "waiting_for_turn_idle")
         nextEntry.ackedQueued = true
       }
       deferForRetry(
@@ -874,6 +1250,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
+      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "manual", reason: reason)
 
     case .failed(let reason, let title):
       if entry.ackedQueued {
@@ -894,6 +1271,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
+      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "failed", reason: reason)
     }
   }
 }

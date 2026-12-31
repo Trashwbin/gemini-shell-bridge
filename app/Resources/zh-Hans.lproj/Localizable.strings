@@ -71,10 +71,43 @@
 
 /* Preferences Panel Tabs */
 "tab.general" = "通用";
+"tab.hooks" = "Hooks";
 "tab.preregister" = "MCP 预注册";
 "tab.sessions" = "会话管理";
 "tab.remote" = "远程终端";
 "tab.subagents" = "子代理";
+
+/* Hooks Tab */
+"hooks.seg.preregister" = "MCP 预注册";
+"hooks.seg.automation" = "防压缩与唤醒";
+"hooks.seg.logs" = "运行日志";
+"hooks.master_enable" = "启用自动派发钩子";
+"hooks.master_enable.subtitle" = "关闭后将拦截防压缩重连与后台唤醒（不影响 MCP 预注册），并返回 hook_disabled_by_user";
+"hooks.reattach_enable" = "防压缩自动重连（reattach）";
+"hooks.reattach_enable.subtitle" = "上下文压缩后自动续接并重新挂载已启用的 MCP";
+"hooks.wake_enable" = "后台任务自动唤醒（wake）";
+"hooks.wake_enable.subtitle" = "长耗时命令或子代理完工后，在对话空闲时自动发送唤醒消息";
+"hooks.max_auto_turns" = "连续自动唤醒上限";
+"hooks.max_auto_turns.subtitle" = "无人类新消息介入时最多连续自动派发次数（持久化防重启清零）";
+"hooks.turns_count" = "%d 次";
+"hooks.runtime.title" = "运行状态与一键急停";
+"hooks.runtime.disabled" = "自动派发已关闭 · 仅保留 MCP 预注册";
+"hooks.runtime.idle" = "运行正常 · 当前无待派发或熔断会话";
+"hooks.runtime.pending" = "排队中 · 当前有 %d 条事件等待目标会话空闲";
+"hooks.runtime.paused" = "已暂停派发 · 队列中保留 %d 条事件";
+"hooks.runtime.summary_tripped" = "排队 %d 条 · %d 个会话已触发熔断（等待人工发消息或手动重置）";
+"hooks.runtime.tripped_detail" = "熔断会话：%@";
+"hooks.action.pause" = "暂停派发";
+"hooks.action.resume" = "恢复派发";
+"hooks.action.clear_queue" = "清空待派发队列";
+"hooks.action.reset_breakers" = "重置全部熔断";
+"hooks.banner.paused" = "已暂停 Hook 自动派发";
+"hooks.banner.resumed" = "已恢复 Hook 自动派发";
+"hooks.banner.cleared_queue" = "已清空 %d 条待派发事件";
+"hooks.banner.reset_breakers" = "已重置 %d 个会话的熔断状态";
+"hooks.logs.title" = "最近派发与拦截记录";
+"hooks.logs.open_approver" = "打开运行日志";
+"hooks.logs.empty" = "暂无 Hook 派发或拦截记录";
 
 /* General Tab */
 "general.ax" = "辅助功能";
