@@ -163,10 +163,11 @@ MCP_SERVER_INSTRUCTIONS = (
     "Unsandboxed local macOS terminal outside Gemini's Seatbelt sandbox (runs as the current user, not root). "
     "Use `shell.exec` to start a fresh session (no persisted cd/env; use `/bin/zsh -lc` for shell syntax; do not use trailing `&` to background) "
     "and `shell.write` to send input, wait, resize, or terminate. "
-    "There are NO automatic completion push notifications: when a finite task required for the user's goal returns `status='running'` "
-    "(builds, tests, installs, scripts, `gsb agent`), do NOT end your turn asking the user to wait—call "
-    "`shell.write(sessionId, waitForExit=true, yieldMs=50000)` repeatedly until `status != 'running'`. "
-    "Only reply while `running` for intentional persistent services (dev servers/watchers) once confirmed ready. "
+    "For short finite tasks (~<=60s: builds, tests, installs, scripts) returning `status='running'`, wait with "
+    "`shell.write(sessionId, waitForExit=true, yieldMs=15000)` until `status != 'running'` (15s stays safely under ~20s client tool timeouts). "
+    "For multi-minute background jobs or waiting on `gsb agent` tasks, attach `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv <conv_id> --message '...'` "
+    "(or `gsb agent run --on-done`) and yield the turn cleanly so HookEventBus wakes this conversation when done. "
+    "Leave intentional persistent services (dev servers/watchers) `running` once confirmed ready. "
     "If output is truncated, read `logFile` instead of re-running the command. "
     f"URLs: {_ENCODED_URL_RULE}"
 )
@@ -232,7 +233,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                 "- Exec vs shell: pass executable in `command` and argv in `args`; for pipes/redirects/shell syntax use `command='/bin/zsh'`, `args=['-lc', '<script>']`. "
                 "Do NOT use trailing `&` to background—start foreground and let `yieldMs` return `status='running'` + `sessionId`.\n"
                 "- Waiting: `yieldMs` (default 10000, max 55000) only caps this call's wait and never kills the process (`timeoutMs` is the optional hard kill timeout). "
-                "If a finite task returns `running`, wait with `shell.write(sessionId, waitForExit=true, yieldMs=50000)` rather than ending your turn or running `sleep`.\n"
+                "For short finite tasks (~<=60s) returning `running`, poll with `shell.write(sessionId, waitForExit=true, yieldMs=15000)`; for multi-minute jobs, hook `gsb-hook wake --conv <conv_id>` and yield the turn instead of spin-polling.\n"
                 "- Output & files: returns cleaned head+tail output (or rendered screen for full-screen TUIs) plus `logFile` when truncated (read `logFile` instead of re-running). "
                 f"Use `returnFiles` to stage files under {MEDIA_TMP_DIR}/ and attach images (<=5MB)."
             ),
@@ -318,8 +319,8 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "name": "shell.write",
             "description": (
                 "Continue a running session from `shell.exec`: wait for completion, send input, resize, or signal.\n"
-                "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 50000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
-                "Repeat until `status != 'running'`—do NOT end your turn asking the user to wait, and do NOT run `sleep` in `shell.exec`. "
+                "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 15000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
+                "For short tasks (~<=60s), repeat until `status != 'running'`; for multi-minute jobs, attach `gsb-hook wake --conv <conv_id>` and end the turn instead of spin-polling or running `sleep`. "
                 "If several polls stay `running` with growing `idleMs` and no new output, inspect recent output for an interactive prompt before sending input or `signal='interrupt'`.\n"
                 "- Streaming / interactive input: leave `waitForExit=false` to return shortly after new output arrives; pass `chars` to type (`\\r`/`\\n` Enter, `\\u0003` Ctrl-C, `\\u0004` Ctrl-D), "
                 "`signal` ('interrupt', 'terminate', 'kill'), or `resize` ({cols, rows})."
@@ -347,7 +348,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 55000,
-                        "description": "Max ms to wait (default 300 with `chars`, 50000 with `waitForExit=true`, 10000 otherwise; max 55000).",
+                        "description": "Max ms to wait (default 300 with `chars`, 15000 with `waitForExit=true`, 10000 otherwise; max 55000).",
                     },
                     "cursor": {
                         "type": "integer",
