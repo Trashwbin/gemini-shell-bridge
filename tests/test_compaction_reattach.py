@@ -117,7 +117,8 @@ class CompactionReattachTests(unittest.TestCase):
             text=True,
         )
         elapsed_wait1 = time.monotonic() - t1
-        self.assertEqual(proc_wait1.returncode, 0, msg=proc_wait1.stderr)
+        self.assertEqual(proc_wait1.returncode, 1, msg=proc_wait1.stdout)
+        self.assertIn("status=failed reason=timeout_unconsumed", proc_wait1.stderr)
         self.assertGreaterEqual(elapsed_wait1, 0.8)
 
         proc_bad_wait = subprocess.run(
@@ -165,45 +166,73 @@ class CompactionReattachTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, msg=f"expected symlink rejection for {candidate!r}")
             self.assertFalse((real_dir / "reattach.json").exists())
 
-    def test_script_clamps_huge_wait_and_exits_early_when_consumed(self) -> None:
+    def test_script_clamps_huge_wait_and_exits_early_on_receipt(self) -> None:
         import threading
         import time
 
         script = bridge_helper.ensure_reattach_script(tmp_root=self.tmp_root)
         req_path = self.tmp_root / "reattach.json"
-        stop = threading.Event()
 
-        def consume() -> None:
-            deadline = time.monotonic() + 3.0
-            while not stop.is_set() and time.monotonic() < deadline:
-                if req_path.exists():
-                    time.sleep(0.05)
-                    try:
-                        req_path.unlink()
-                    except FileNotFoundError:
-                        pass
-                    return
-                time.sleep(0.02)
+        for status, reason, expected_rc in (
+            ("sent", "sent_active", 0),
+            ("manual", "draft_appended", 0),
+            ("failed", "ax_untrusted", 1),
+        ):
+            stop = threading.Event()
+            seen_req_id: list[str] = []
 
-        t = threading.Thread(target=consume, daemon=True)
-        t.start()
-        try:
-            t0 = time.monotonic()
-            proc = subprocess.run(
-                [str(script), "c_hugewait99", "--wait", "99999999999999999999999999999"],
-                env={"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)},
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            elapsed = time.monotonic() - t0
-        finally:
-            stop.set()
-            t.join(timeout=1.0)
+            def consume_and_reply(st: str = status, rsn: str = reason) -> None:
+                deadline = time.monotonic() + 3.0
+                while not stop.is_set() and time.monotonic() < deadline:
+                    if req_path.exists():
+                        time.sleep(0.05)
+                        try:
+                            req_data = json.loads(req_path.read_text(encoding="utf-8"))
+                            req_path.unlink()
+                        except (FileNotFoundError, json.JSONDecodeError):
+                            continue
+                        req_id = req_data["req_id"]
+                        seen_req_id.append(req_id)
+                        res_path = self.tmp_root / f"reattach-result.{req_id}.json"
+                        res_path.write_text(
+                            json.dumps(
+                                {
+                                    "req_id": req_id,
+                                    "conv_id": req_data["conv_id"],
+                                    "status": st,
+                                    "reason": rsn,
+                                    "ts": int(time.time()),
+                                },
+                                separators=(",", ":"),
+                            ),
+                            encoding="utf-8",
+                        )
+                        return
+                    time.sleep(0.02)
 
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertLess(elapsed, 2.5)
-        self.assertFalse(req_path.exists())
+            t = threading.Thread(target=consume_and_reply, daemon=True)
+            t.start()
+            try:
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [str(script), "c_hugewait99", "--wait", "99999999999999999999999999999"],
+                    env={"PATH": "/usr/bin:/bin", "GSB_MEDIA_TMP_ROOT": str(self.tmp_root)},
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                elapsed = time.monotonic() - t0
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+
+            self.assertEqual(proc.returncode, expected_rc, msg=f"{status}: stdout={proc.stdout} stderr={proc.stderr}")
+            self.assertLess(elapsed, 2.5)
+            self.assertFalse(req_path.exists())
+            self.assertIn(f'"status":"{status}"', proc.stdout)
+            self.assertIn(f'"reason":"{reason}"', proc.stdout)
+            self.assertTrue(seen_req_id)
+            self.assertFalse((self.tmp_root / f"reattach-result.{seen_req_id[0]}.json").exists())
 
     def test_ensure_reattach_script_embeds_custom_media_tmp_root(self) -> None:
         custom_root = self.tmp_root / "custom-gsb-root"
@@ -262,6 +291,8 @@ class CompactionReattachTests(unittest.TestCase):
         self.assertIn("reattachAttentionAtByConv", reattach_src)
         self.assertIn("fallbackLock", reattach_src)
         self.assertIn("reason=active_draft_appended", reattach_src)
+        self.assertIn("writeReattachResult(", reattach_src)
+        self.assertIn("isValidReqId(", reattach_src)
         self.assertIn('"已固定，"', session_src)
         self.assertIn('L10n.t("sessions.untitled")', session_src)
 

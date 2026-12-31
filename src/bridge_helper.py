@@ -210,13 +210,15 @@ fi
 
 CONV_ID="sidebar.conversation.$RAW_CONV"
 TS="$(/bin/date +%s)"
+REQ_ID="$$-$TS"
 TMP_FILE="$ROOT/.reattach.$$.$TS.tmp"
 DST_FILE="$ROOT/reattach.json"
+RES_FILE="$ROOT/reattach-result.$REQ_ID.json"
 trap 'rm -f "$TMP_FILE"' EXIT
 
 umask 077
-printf '{{"conv_id":"%s","raw_conv_id":"%s","ts":%s,"pid":%s,"source":"%s"}}\\n' \\
-  "$CONV_ID" "$RAW_CONV" "$TS" "$$" "$SOURCE" > "$TMP_FILE"
+printf '{{"req_id":"%s","conv_id":"%s","raw_conv_id":"%s","ts":%s,"pid":%s,"source":"%s"}}\\n' \\
+  "$REQ_ID" "$CONV_ID" "$RAW_CONV" "$TS" "$$" "$SOURCE" > "$TMP_FILE"
 /bin/mv -f "$TMP_FILE" "$DST_FILE"
 TMP_FILE=""
 
@@ -224,10 +226,24 @@ trap 'exit 0' INT TERM
 echo "gsb-reattach: queued MCP re-attach for $CONV_ID" || true
 if [ "$WAIT_SECS" -gt 0 ]; then
   TICKS=$((WAIT_SECS * 4))
-  while [ "$TICKS" -gt 0 ] && [ -e "$DST_FILE" ]; do
+  while [ "$TICKS" -gt 0 ]; do
+    if [ -f "$RES_FILE" ] && [ ! -L "$RES_FILE" ]; then
+      RES_LINE="$(/bin/cat "$RES_FILE" 2>/dev/null || true)"
+      /bin/rm -f "$RES_FILE" || true
+      echo "gsb-reattach: result $RES_LINE" || true
+      case "$RES_LINE" in
+        *'"status":"failed"'*|*'"status": "failed"'*) exit 1 ;;
+        *) exit 0 ;;
+      esac
+    fi
     /bin/sleep 0.25
     TICKS=$((TICKS - 1))
   done
+  if [ -e "$DST_FILE" ]; then
+    echo "gsb-reattach: status=failed reason=timeout_unconsumed" >&2 || true
+    exit 1
+  fi
+  echo "gsb-reattach: status=manual reason=pending" || true
 fi
 """
 
