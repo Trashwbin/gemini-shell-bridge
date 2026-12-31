@@ -31,17 +31,25 @@ final class HookEventBus {
   private static let maxDeferredRequests: Int = 16
   private static let receiptRetentionSeconds: TimeInterval = 120.0
   private static let ownSendGraceSeconds: TimeInterval = 10.0
+  private static let defaultAgentWakeBatchWindowSeconds: TimeInterval = 5.0
+  private static let maxBatchWindowSeconds: TimeInterval = 30.0
+  private static let seenWakeTtlSeconds: TimeInterval = 86400.0
 
   struct HookDeliveryPolicy: Decodable {
     let ensure_mcp_mentions: [String]?
     let allow_background_switch: Bool?
     let fallback_prefill: Bool?
+    let batch_window_seconds: Double?
   }
 
   struct HookEventMeta: Decodable {
     let task_id: String?
     let role: String?
     let result_path: String?
+    let turn: Int?
+    let wake_group: String?
+    let task_status: String?
+    let task_outcome: String?
   }
 
   struct HookEventEnvelope: Decodable {
@@ -99,11 +107,21 @@ final class HookEventBus {
     var trippedUntil: Double = 0
   }
 
+  private struct PendingAgentWakeBatch {
+    let convId: String
+    let flushAt: Double
+    let requestedAt: Double
+    let ttlSeconds: Double
+    var items: [AgentWakeupHook.WakeItem]
+  }
+
   private let lock = NSLock()
   private var inFlight = false
   private var deferredByKey: [String: DeferredEvent] = [:]
   private var breakerByConv: [String: ReattachBreakerState] = [:]
   private var wakeTimestampsByConv: [String: [Double]] = [:]
+  private var agentWakeBatchesByConv: [String: PendingAgentWakeBatch] = [:]
+  private var seenAgentWakeKeys: [String: Double] = [:]
 
   private init() {}
 
@@ -112,7 +130,7 @@ final class HookEventBus {
   /// Cheap lock + directory check so the 0.5s dedicated timer does zero AX work when idle.
   func hasPendingWork() -> Bool {
     lock.lock()
-    let hasDeferred = !deferredByKey.isEmpty
+    let hasDeferred = !deferredByKey.isEmpty || !agentWakeBatchesByConv.isEmpty
     lock.unlock()
     if hasDeferred { return true }
 
@@ -565,9 +583,14 @@ final class HookEventBus {
     var expiredEntries: [DeferredEvent] = []
     var evictedEntries: [DeferredEvent] = []
     var supersededEntries: [DeferredEvent] = []
+    var immediateReceipts: [(reqId: String?, convId: String, kind: String, status: String, reason: String)] = []
     var candidate: DeferredEvent? = nil
 
     lock.lock()
+    if seenAgentWakeKeys.count > 500 {
+      seenAgentWakeKeys = seenAgentWakeKeys.filter { (now - $0.value) < Self.seenWakeTtlSeconds }
+    }
+
     for env in freshEvents {
       let reqAt: Double
       if let tsVal = env.ts, tsVal.isFinite && tsVal > 0 && tsVal <= now + 5.0 {
@@ -576,30 +599,136 @@ final class HookEventBus {
         reqAt = now
       }
       let ttl = min(Self.maxTtlSeconds, max(10.0, env.ttl_seconds ?? Self.defaultTtlSeconds))
-      let item = DeferredEvent(
-        reqId: env.req_id,
-        kind: env.kind,
-        convId: env.conv_id,
-        source: env.source ?? "gsb-hook",
-        message: env.message,
-        ensureMcpMentions: env.delivery?.ensure_mcp_mentions ?? [],
-        allowBackgroundSwitch: env.delivery?.allow_background_switch ?? true,
-        fallbackPrefill: env.delivery?.fallback_prefill ?? (env.kind == CompactionReattachHook.kind),
-        taskId: env.meta?.task_id,
-        requestedAt: reqAt,
-        ttlSeconds: ttl,
-        lastLogAt: 0,
-        lastReason: "",
-        nextRetryAt: 0,
-        ackedQueued: false
-      )
-      if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey), !replaced.ackedQueued {
-        supersededEntries.append(replaced)
+
+      if env.kind == AgentWakeupHook.kind {
+        let taskId = (env.meta?.task_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let turn = max(1, env.meta?.turn ?? 1)
+        if !taskId.isEmpty {
+          let dedupKey = "\(env.conv_id)|\(taskId)|\(turn)"
+          if let prevAt = seenAgentWakeKeys[dedupKey], (now - prevAt) < Self.seenWakeTtlSeconds {
+            immediateReceipts.append((env.req_id, env.conv_id, env.kind, "sent", "duplicate_ignored"))
+            continue
+          }
+          seenAgentWakeKeys[dedupKey] = now
+        }
+        let wakeItem = AgentWakeupHook.WakeItem(
+          reqId: env.req_id,
+          taskId: taskId,
+          turn: turn,
+          role: (env.meta?.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+          resultPath: (env.meta?.result_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+          taskStatus: (env.meta?.task_status ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+          taskOutcome: (env.meta?.task_outcome ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+          wakeGroup: (env.meta?.wake_group ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+          message: env.message ?? "",
+          ensureMcpMentions: env.delivery?.ensure_mcp_mentions ?? [SafeTurnDispatcher.localBridgeMcpName],
+          allowBackgroundSwitch: env.delivery?.allow_background_switch ?? true,
+          fallbackPrefill: env.delivery?.fallback_prefill ?? true,
+          source: env.source ?? "gsb_agent"
+        )
+        let batchWindow = min(
+          Self.maxBatchWindowSeconds,
+          max(0.0, env.delivery?.batch_window_seconds ?? Self.defaultAgentWakeBatchWindowSeconds)
+        )
+        if batchWindow > 0 {
+          if var existing = agentWakeBatchesByConv[env.conv_id] {
+            existing.items.append(wakeItem)
+            agentWakeBatchesByConv[env.conv_id] = existing
+          } else {
+            agentWakeBatchesByConv[env.conv_id] = PendingAgentWakeBatch(
+              convId: env.conv_id,
+              flushAt: now + batchWindow,
+              requestedAt: reqAt,
+              ttlSeconds: ttl,
+              items: [wakeItem]
+            )
+          }
+          immediateReceipts.append((env.req_id, env.conv_id, env.kind, "queued", "batched_with_window"))
+          continue
+        }
+        let singleMsg = AgentWakeupHook.buildCombinedMessage(items: [wakeItem])
+        let singleMentions = AgentWakeupHook.combinedMentions(items: [wakeItem])
+        let item = DeferredEvent(
+          reqId: env.req_id,
+          kind: env.kind,
+          convId: env.conv_id,
+          source: wakeItem.source,
+          message: singleMsg,
+          ensureMcpMentions: singleMentions,
+          allowBackgroundSwitch: wakeItem.allowBackgroundSwitch,
+          fallbackPrefill: wakeItem.fallbackPrefill,
+          taskId: taskId.isEmpty ? nil : taskId,
+          requestedAt: reqAt,
+          ttlSeconds: ttl,
+          lastLogAt: 0,
+          lastReason: "",
+          nextRetryAt: 0,
+          ackedQueued: false
+        )
+        if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey), !replaced.ackedQueued {
+          supersededEntries.append(replaced)
+        }
+      } else {
+        let item = DeferredEvent(
+          reqId: env.req_id,
+          kind: env.kind,
+          convId: env.conv_id,
+          source: env.source ?? "gsb-hook",
+          message: env.message,
+          ensureMcpMentions: env.delivery?.ensure_mcp_mentions ?? [],
+          allowBackgroundSwitch: env.delivery?.allow_background_switch ?? true,
+          fallbackPrefill: env.delivery?.fallback_prefill ?? (env.kind == CompactionReattachHook.kind),
+          taskId: env.meta?.task_id,
+          requestedAt: reqAt,
+          ttlSeconds: ttl,
+          lastLogAt: 0,
+          lastReason: "",
+          nextRetryAt: 0,
+          ackedQueued: false
+        )
+        if let replaced = deferredByKey.updateValue(item, forKey: item.queueKey), !replaced.ackedQueued {
+          supersededEntries.append(replaced)
+        }
       }
       while deferredByKey.count > Self.maxDeferredRequests,
             let oldestKey = deferredByKey.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key,
             let removed = deferredByKey.removeValue(forKey: oldestKey) {
         evictedEntries.append(removed)
+      }
+    }
+
+    // Flush any `gsb_task_done` batch windows whose deadline has elapsed.
+    if !agentWakeBatchesByConv.isEmpty {
+      for (cid, batch) in agentWakeBatchesByConv where now >= batch.flushAt {
+        agentWakeBatchesByConv.removeValue(forKey: cid)
+        let msg = AgentWakeupHook.buildCombinedMessage(items: batch.items)
+        let mentions = AgentWakeupHook.combinedMentions(items: batch.items)
+        let allowBg = batch.items.allSatisfy(\.allowBackgroundSwitch)
+        let fallback = batch.items.contains(where: \.fallbackPrefill)
+        let batchKeyId = "batch-\(Int(now))-\(batch.items.count)"
+        let item = DeferredEvent(
+          reqId: nil,
+          kind: AgentWakeupHook.kind,
+          convId: cid,
+          source: batch.items.first?.source ?? "gsb_agent",
+          message: msg,
+          ensureMcpMentions: mentions,
+          allowBackgroundSwitch: allowBg,
+          fallbackPrefill: fallback,
+          taskId: batchKeyId,
+          requestedAt: batch.requestedAt,
+          ttlSeconds: batch.ttlSeconds,
+          lastLogAt: 0,
+          lastReason: "",
+          nextRetryAt: 0,
+          ackedQueued: true
+        )
+        deferredByKey[item.queueKey] = item
+        while deferredByKey.count > Self.maxDeferredRequests,
+              let oldestKey = deferredByKey.min(by: { $0.value.requestedAt < $1.value.requestedAt })?.key,
+              let removed = deferredByKey.removeValue(forKey: oldestKey) {
+          evictedEntries.append(removed)
+        }
       }
     }
 
@@ -622,6 +751,16 @@ final class HookEventBus {
     }
     lock.unlock()
 
+    for rec in immediateReceipts {
+      Self.writeHookResult(
+        reqId: rec.reqId,
+        convId: rec.convId,
+        kind: rec.kind,
+        status: rec.status,
+        reason: rec.reason,
+        tmpRoot: tmpRoot
+      )
+    }
     for superseded in supersededEntries {
       Self.writeHookResult(
         reqId: superseded.reqId,
@@ -669,7 +808,35 @@ final class HookEventBus {
         preregisterStore: preregisterStore
       )
 
-    case "wake", "gsb_task_done", "custom_wakeup":
+    case AgentWakeupHook.kind:
+      let rawMsg = (entry.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !rawMsg.isEmpty else {
+        lock.lock()
+        inFlight = false
+        lock.unlock()
+        notifyTerminalDrop(entry, reason: "empty_wake_message", tmpRoot: tmpRoot, statusWhenUnacked: "failed")
+        return
+      }
+      if let rateErr = checkAndRecordWakeRateLimit(convId: entry.convId, now: now) {
+        lock.lock()
+        inFlight = false
+        lock.unlock()
+        notifyTerminalDrop(entry, reason: rateErr, tmpRoot: tmpRoot, statusWhenUnacked: "failed")
+        return
+      }
+      deliveryReq = AgentWakeupHook.buildDelivery(
+        convId: entry.convId,
+        source: entry.source,
+        messageText: rawMsg,
+        mentionNames: entry.ensureMcpMentions,
+        allowBackgroundSwitch: entry.allowBackgroundSwitch,
+        fallbackPrefill: entry.fallbackPrefill,
+        ackedQueued: entry.ackedQueued,
+        lastReason: entry.lastReason,
+        preregisterStore: preregisterStore
+      )
+
+    case "wake", "custom_wakeup":
       let rawMsg = (entry.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !rawMsg.isEmpty else {
         lock.lock()

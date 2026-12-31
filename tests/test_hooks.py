@@ -186,6 +186,11 @@ class TestHookBusAndCli(unittest.TestCase):
                 "--task-id", "task_001",
                 "--role", "reviewer",
                 "--result-path", "/tmp/out/result.md",
+                "--turn", "2",
+                "--wake-group", "pr-batch",
+                "--task-status", "completed",
+                "--task-outcome", "ok",
+                "--batch-window", "0",
                 "--ttl", "180",
                 "--no-bg-switch",
                 "--no-wait",
@@ -204,9 +209,39 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(env_obj["delivery"]["ensure_mcp_mentions"], ["Gemini Shell Bridge", "Keenable Web Search"])
         self.assertFalse(env_obj["delivery"]["allow_background_switch"])
         self.assertFalse(env_obj["delivery"]["fallback_prefill"])
+        self.assertEqual(env_obj["delivery"]["batch_window_seconds"], 0)
         self.assertEqual(env_obj["meta"]["task_id"], "task_001")
         self.assertEqual(env_obj["meta"]["role"], "reviewer")
         self.assertEqual(env_obj["meta"]["result_path"], "/tmp/out/result.md")
+        self.assertEqual(env_obj["meta"]["turn"], 2)
+        self.assertEqual(env_obj["meta"]["wake_group"], "pr-batch")
+        self.assertEqual(env_obj["meta"]["task_status"], "completed")
+        self.assertEqual(env_obj["meta"]["task_outcome"], "ok")
+
+        # --batch-window > 30 clamps to 30; non-numeric --batch-window and --turn fail fast with rc=2
+        r_clamp_bw = self._run_hook(
+            script,
+            ["wake", "--conv", "c_clamp99", "--message", "hi", "--batch-window", "31", "--no-wait"],
+        )
+        self.assertEqual(r_clamp_bw.returncode, 0, msg=r_clamp_bw.stderr)
+        clamp_files = [
+            p for p in (self.tmp_root / "hooks" / "pending").glob("*.json")
+            if "c_clamp99" in p.name
+        ]
+        self.assertEqual(len(clamp_files), 1)
+        clamp_obj = json.loads(clamp_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(clamp_obj["delivery"]["batch_window_seconds"], 30)
+
+        r_bad_bw = self._run_hook(
+            script,
+            ["wake", "--conv", "c_parent99", "--message", "hi", "--batch-window", "nope", "--no-wait"],
+        )
+        self.assertEqual(r_bad_bw.returncode, 2)
+        r_bad_turn = self._run_hook(
+            script,
+            ["wake", "--conv", "c_parent99", "--message", "hi", "--turn", "abc", "--no-wait"],
+        )
+        self.assertEqual(r_bad_turn.returncode, 2)
 
     def test_status_subcommand(self) -> None:
         script = bridge_helper.ensure_hook_script(tmp_root=self.tmp_root)
@@ -245,24 +280,32 @@ class TestHookBusAndCli(unittest.TestCase):
         dispatcher_src = (sources / "SafeTurnDispatcher.swift").read_text(encoding="utf-8")
         bus_src = (sources / "HookEventBus.swift").read_text(encoding="utf-8")
         hook_src = (sources / "CompactionReattachHook.swift").read_text(encoding="utf-8")
+        wakeup_src = (sources / "AgentWakeupHook.swift").read_text(encoding="utf-8")
         approver_src = (sources / "ApproverEngine.swift").read_text(encoding="utf-8")
         skill_src = (repo / "skills" / "gemini-shell-bridge" / "SKILL.md").read_text(encoding="utf-8")
+        agent_skill_src = (repo / "skills" / "gsb-agent" / "SKILL.md").read_text(encoding="utf-8")
 
         # SafeTurnDispatcher invariants
         self.assertIn("UiAutomationLock.shared.acquire", dispatcher_src)
         self.assertIn("notifyQueuedTerminalFailure", dispatcher_src)
         self.assertIn("applyFallbackPrefillIfNeeded", dispatcher_src)
 
-        # HookEventBus invariants: per-conv isolation + capacity eviction notification + zero global timestamp file
+        # HookEventBus invariants: per-conv isolation + batching/dedup + capacity eviction + zero global timestamp file
         self.assertIn("recordConversationTurnCompleted", bus_src)
         self.assertIn("recordConversationTurnStarted", bus_src)
+        self.assertIn("PendingAgentWakeBatch", bus_src)
+        self.assertIn("seenAgentWakeKeys", bus_src)
+        self.assertIn("batch_window_seconds", bus_src)
         self.assertIn("evicted_queue_capacity", bus_src)
         self.assertIn("superseded_by_newer", bus_src)
         self.assertNotIn("/last_mcp_call.json", bus_src)
         self.assertNotIn("/reattach.json", bus_src)
 
-        # CompactionReattachHook plugin
+        # Hook plugins
         self.assertIn('static let kind = "compaction_reattach"', hook_src)
+        self.assertIn('static let kind = "gsb_task_done"', wakeup_src)
+        self.assertIn("buildCombinedMessage", wakeup_src)
+        self.assertIn("buildDelivery", wakeup_src)
 
         # ApproverEngine wiring
         self.assertIn("HookEventBus.shared.pollAndHandleIfNeeded", approver_src)
@@ -280,6 +323,9 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertIn("/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach", skill_src)
         self.assertNotIn("gsb-reattach", skill_src)
         self.assertNotIn("$(", skill_src)
+        self.assertIn("parent_conv_id", agent_skill_src)
+        self.assertIn("wake_group", agent_skill_src)
+        self.assertNotIn("$(", agent_skill_src)
 
 
 if __name__ == "__main__":

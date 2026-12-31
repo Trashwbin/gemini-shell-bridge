@@ -2270,6 +2270,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
             cleanup=getattr(args, "cleanup", None),
             timeout_min=getattr(args, "timeout_min", None),
             on_done=getattr(args, "on_done", "") or "",
+            parent_conv_id=getattr(args, "parent_conv_id", None),
+            wake_parent=getattr(args, "wake_parent", None),
+            wake_group=getattr(args, "wake_group", None),
         )
         if res.get("ok") and bool(getattr(args, "wait", False)):
             res = agent_runner.wait_for_task(str(res["task_id"]))
@@ -2302,6 +2305,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
             message=msg,
             timeout_min=getattr(args, "timeout_min", None),
             on_done=getattr(args, "on_done", "") or "",
+            parent_conv_id=getattr(args, "parent_conv_id", None),
+            wake_parent=getattr(args, "wake_parent", None),
+            wake_group=getattr(args, "wake_group", None),
         )
         if res.get("ok") and bool(getattr(args, "wait", False)):
             res = agent_runner.wait_for_task(tid)
@@ -2670,6 +2676,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_arun.add_argument("--mcps", default=None, help="Comma-separated MCP names to @-mention (always includes Gemini Shell Bridge).")
     p_arun.add_argument("--cleanup", default=None, help="Cleanup policy: auto, after_done, keep, or ttl:<dur> (default ttl:30m).")
     p_arun.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Hard timeout in minutes (default 15).")
+    p_arun.add_argument("--parent-conv", dest="parent_conv_id", default=None, help="Parent Gemini conversation ID (c_<id> or sidebar.conversation.c_<id>) to wake on completion.")
+    p_arun.add_argument("--wake-parent", dest="wake_parent", action="store_true", default=None, help="Enable parent conversation auto-wakeup (default when --parent-conv is set).")
+    p_arun.add_argument("--no-wake-parent", dest="wake_parent", action="store_false", help="Disable parent conversation auto-wakeup even when --parent-conv is recorded.")
+    p_arun.add_argument("--wake-group", dest="wake_group", default=None, help="Barrier group name shared across parallel subagents for a single combined wakeup.")
     p_arun.add_argument("--wait", action="store_true", help="Block until the subagent finishes and print result.")
     p_arun.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run when the task finishes.")
     p_arun.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")
@@ -2679,6 +2689,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_asend.add_argument("message", nargs="?", default="", help="Follow-up message text (or use --prompt-file).")
     p_asend.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read follow-up message from a file.")
     p_asend.add_argument("--timeout-min", dest="timeout_min", type=int, default=None, help="Timeout override in minutes.")
+    p_asend.add_argument("--parent-conv", dest="parent_conv_id", default=None, help="Override parent Gemini conversation ID for this turn.")
+    p_asend.add_argument("--wake-parent", dest="wake_parent", action="store_true", default=None, help="Enable parent auto-wakeup for this turn.")
+    p_asend.add_argument("--no-wake-parent", dest="wake_parent", action="store_false", help="Disable parent auto-wakeup for this turn.")
+    p_asend.add_argument("--wake-group", dest="wake_group", default=None, help="Override wake-group barrier for this turn.")
     p_asend.add_argument("--wait", action="store_true", help="Block until this turn finishes.")
     p_asend.add_argument("--on-done", dest="on_done", default="", help="Optional shell command to run on completion.")
     p_asend.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON output.")

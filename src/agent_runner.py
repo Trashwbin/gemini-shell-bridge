@@ -53,12 +53,15 @@ INLINE_RESULT_MAX_BYTES = 24 * 1024
 TRUNCATED_RESULT_BYTES = 16 * 1024
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled", "cleaned"})
+WAKEABLE_TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out"})
 MAX_CLEANED_LEDGER_ENTRIES = 200
 _SPAWNED_PROCS_LOCK = threading.Lock()
 _SPAWNED_PROCS: list[subprocess.Popen] = []
 DONE_SENTINEL_RE = re.compile(r"^DONE$")
 STATUS_HEADER_RE = re.compile(r"^status:\s*(ok|partial|blocked)\b", re.IGNORECASE)
 DURATION_RE = re.compile(r"^(\d+)\s*([smhd]?)$", re.IGNORECASE)
+PARENT_CONV_ID_RE = re.compile(r"^c_[A-Za-z0-9_-]{1,128}$")
+WAKE_GROUP_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -138,6 +141,32 @@ def compute_delete_after(policy: str, finished_at: float) -> float | None:
     if canonical == "keep" or ttl_secs is None:
         return None
     return finished_at + float(ttl_secs)
+
+
+def normalize_parent_conv_id(raw: str | None) -> str:
+    """Validate and normalize parent conversation ID to `sidebar.conversation.c_...` (or '' if unset)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("sidebar.conversation."):
+        text = text[len("sidebar.conversation."):]
+    if not PARENT_CONV_ID_RE.fullmatch(text):
+        raise ValueError(
+            f"invalid parent_conv_id {raw!r}; expected 'c_<id>' or 'sidebar.conversation.c_<id>'"
+        )
+    return f"sidebar.conversation.{text}"
+
+
+def normalize_wake_group(raw: str | None) -> str:
+    """Validate optional parallel wake-group barrier identifier."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if not WAKE_GROUP_RE.fullmatch(text):
+        raise ValueError(
+            f"invalid wake_group {raw!r}; allowed 1..64 chars matching [A-Za-z0-9_.-]"
+        )
+    return text
 
 
 # MARK: - Private Atomic JSON & Cross-Process Locking
@@ -725,6 +754,9 @@ def spawn_task(
     timeout_min: int | None = None,
     first_activity_timeout_sec: int | None = None,
     on_done: str = "",
+    parent_conv_id: str | None = None,
+    wake_parent: bool | None = None,
+    wake_group: str | None = None,
     start_monitor: bool = True,
 ) -> dict[str, Any]:
     """Create a fresh Gemini subagent conversation asynchronously (~3s return)."""
@@ -733,6 +765,14 @@ def spawn_task(
     resolved_dir = str(Path(workspace_dir).expanduser().resolve())
     if not os.path.isdir(resolved_dir):
         raise ValueError(f"workspace directory does not exist: {resolved_dir}")
+
+    norm_parent_conv = normalize_parent_conv_id(parent_conv_id)
+    norm_wake_group = normalize_wake_group(wake_group)
+    eff_wake_parent = bool(norm_parent_conv) if wake_parent is None else bool(wake_parent)
+    if eff_wake_parent and not norm_parent_conv:
+        raise ValueError("wake_parent=True requires a valid parent_conv_id")
+    if norm_wake_group and not eff_wake_parent:
+        raise ValueError("wake_group requires wake_parent=True and a valid parent_conv_id")
 
     cfg = load_agent_config()
     policy, _ = normalize_cleanup_policy(cleanup, default_policy=cfg["default_cleanup"])
@@ -781,6 +821,7 @@ def spawn_task(
         "role": role.strip(),
         "model": eff_model,
         "status": "dispatching",
+        "terminal_status": None,
         "outcome": None,
         "reason": None,
         "started": False,
@@ -799,6 +840,12 @@ def spawn_task(
         "brief_path": str(brief_path),
         "runner_pid": None,
         "error": None,
+        "parent_conv_id": norm_parent_conv,
+        "wake_parent": eff_wake_parent,
+        "wake_group": norm_wake_group,
+        "parent_wake_turn": None,
+        "parent_wake_sent_at": None,
+        "parent_wake_blocked_reason": None,
     }
     mutate_ledger(lambda tasks: tasks.__setitem__(task_id, dict(entry)))
 
@@ -818,6 +865,7 @@ def spawn_task(
         def _mark_fail(tasks: dict[str, Any]) -> None:
             t = tasks.get(task_id, dict(entry))
             t["status"] = "failed"
+            t["terminal_status"] = "failed"
             t["error"] = err_msg
             t["finished_at"] = fail_ts
             t["last_active_at"] = fail_ts
@@ -851,6 +899,7 @@ def spawn_task(
             pass
     started_ts = time.time()
 
+    self_wake_blocked = bool(eff_wake_parent and norm_parent_conv and conv_id and norm_parent_conv == conv_id)
     runner_pid: int | None = None
     def _mark_running(tasks: dict[str, Any]) -> None:
         t = tasks.get(task_id, dict(entry))
@@ -860,6 +909,9 @@ def spawn_task(
         t["model_note"] = model_note
         t["status"] = "running"
         t["last_active_at"] = started_ts
+        if self_wake_blocked:
+            t["wake_parent"] = False
+            t["parent_wake_blocked_reason"] = "self_wake_blocked"
         tasks[task_id] = t
     mutate_ledger(_mark_running)
 
@@ -871,7 +923,7 @@ def spawn_task(
     final_entry = load_ledger()["tasks"].get(task_id, entry)
     _write_private_json_atomic(meta_path, final_entry)
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "status": "running",
         "task_id": task_id,
@@ -883,8 +935,14 @@ def spawn_task(
         "injected_mcps": injected_mcps,
         "model_note": model_note,
         "result_path": str(result_path),
+        "parent_conv_id": norm_parent_conv,
+        "wake_parent": bool(final_entry.get("wake_parent", False)),
+        "wake_group": norm_wake_group,
         "suggested_poll_seconds": SUGGESTED_POLL_SECONDS,
     }
+    if final_entry.get("parent_wake_blocked_reason"):
+        out["parent_wake_blocked_reason"] = final_entry["parent_wake_blocked_reason"]
+    return out
 
 
 def send_followup(
@@ -894,6 +952,9 @@ def send_followup(
     timeout_min: int | None = None,
     first_activity_timeout_sec: int | None = None,
     on_done: str = "",
+    parent_conv_id: str | None = None,
+    wake_parent: bool | None = None,
+    wake_group: str | None = None,
     start_monitor: bool = True,
 ) -> dict[str, Any]:
     """Send a follow-up message to an existing uncleaned subagent conversation asynchronously."""
@@ -914,6 +975,31 @@ def send_followup(
     conv_id = str(task.get("conv_id") or "")
     if not conv_id.startswith("sidebar.conversation."):
         return {"ok": False, "status": "error", "task_id": task_id, "error": "task has no valid conv_id"}
+
+    norm_parent_conv = (
+        normalize_parent_conv_id(parent_conv_id)
+        if parent_conv_id is not None
+        else str(task.get("parent_conv_id") or "")
+    )
+    if wake_parent is not None:
+        eff_wake_parent = bool(wake_parent)
+    elif parent_conv_id is not None:
+        eff_wake_parent = bool(norm_parent_conv)
+    else:
+        eff_wake_parent = bool(task.get("wake_parent", False))
+    norm_wake_group = (
+        normalize_wake_group(wake_group)
+        if wake_group is not None
+        else (str(task.get("wake_group") or "") if eff_wake_parent else "")
+    )
+    if eff_wake_parent and not norm_parent_conv:
+        raise ValueError("wake_parent=True requires a valid parent_conv_id")
+    if norm_wake_group and not eff_wake_parent:
+        raise ValueError("wake_group requires wake_parent=True and a valid parent_conv_id")
+    blocked_reason: str | None = None
+    if eff_wake_parent and norm_parent_conv == conv_id:
+        eff_wake_parent = False
+        blocked_reason = "self_wake_blocked"
 
     eff_timeout = int(timeout_min if timeout_min is not None else (task.get("timeout_min") or DEFAULT_TIMEOUT_MIN))
     if eff_timeout < 1 or eff_timeout > 120:
@@ -1016,6 +1102,7 @@ def send_followup(
         if not t:
             return
         t["status"] = "running"
+        t["terminal_status"] = None
         t["outcome"] = None
         t["reason"] = None
         t["started"] = False
@@ -1030,6 +1117,10 @@ def send_followup(
         t["delete_after"] = None
         t["last_active_at"] = now
         t["runner_pid"] = None
+        t["parent_conv_id"] = norm_parent_conv
+        t["wake_parent"] = eff_wake_parent
+        t["wake_group"] = norm_wake_group
+        t["parent_wake_blocked_reason"] = blocked_reason
     mutate_ledger(_reset_running)
 
     if start_monitor:
@@ -1037,15 +1128,21 @@ def send_followup(
         if runner_pid:
             mutate_ledger(lambda tasks: tasks[task_id].__setitem__("runner_pid", runner_pid) if task_id in tasks else None)
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "status": "running",
         "task_id": task_id,
         "conv_id": conv_id,
         "turn": next_turn,
         "result_path": str(result_path),
+        "parent_conv_id": norm_parent_conv,
+        "wake_parent": eff_wake_parent,
+        "wake_group": norm_wake_group,
         "suggested_poll_seconds": SUGGESTED_POLL_SECONDS,
     }
+    if blocked_reason:
+        out["parent_wake_blocked_reason"] = blocked_reason
+    return out
 
 
 def _enrich_task_view(task: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
@@ -1389,6 +1486,212 @@ def _run_on_done_hook(on_done_cmd: str, task: dict[str, Any]) -> None:
         pass
 
 
+def _resolve_hook_script() -> Path | None:
+    script = config.HOOK_SCRIPT_PATH
+    if script.is_file() and os.access(script, os.X_OK):
+        return script
+    try:
+        from src import bridge_helper
+        ensured = bridge_helper.ensure_hook_script()
+        if ensured.is_file():
+            return ensured
+    except Exception:
+        pass
+    return None
+
+
+def _build_single_wake_message(task: dict[str, Any], terminal_status: str) -> str:
+    tid = str(task.get("task_id") or "")
+    role = str(task.get("role") or "").strip()
+    role_part = f" [{role}]" if role else ""
+    outcome = str(task.get("outcome") or "").strip()
+    outcome_part = f" (outcome={outcome})" if outcome else ""
+    rpath = str(task.get("result_path") or "").strip()
+    err = str(task.get("error") or "").strip()
+    lines = [
+        f"Subagent task {tid}{role_part} finished: status={terminal_status}{outcome_part}.",
+    ]
+    if rpath:
+        lines.append(f"Result file: {rpath}")
+    if err and terminal_status != "completed":
+        lines.append(f"Error: {err}")
+    lines.append("Inspect the result and continue the task.")
+    return "\n".join(lines)
+
+
+def _build_group_wake_message(wake_group: str, members: list[dict[str, Any]]) -> str:
+    lines = [f"Subagent batch '{wake_group}' ({len(members)} tasks) finished:"]
+    for m in members:
+        tid = str(m.get("task_id") or "")
+        role = str(m.get("role") or "").strip()
+        role_part = f" [{role}]" if role else ""
+        st = str(m.get("terminal_status") or m.get("status") or "completed")
+        outcome = str(m.get("outcome") or "").strip()
+        outcome_part = f"/{outcome}" if outcome else ""
+        rpath = str(m.get("result_path") or "").strip()
+        lines.append(f"- {tid}{role_part}: {st}{outcome_part} -> {rpath}")
+    lines.append("Inspect all results and continue the task.")
+    return "\n".join(lines)
+
+
+def _invoke_parent_wake_hook(
+    *,
+    parent_conv_id: str,
+    task_id: str,
+    role: str,
+    result_path: str,
+    turn: int,
+    task_status: str,
+    task_outcome: str,
+    wake_group: str,
+    message: str,
+    batch_window: int | None = None,
+) -> tuple[bool, str]:
+    hook_script = _resolve_hook_script()
+    if hook_script is None:
+        return False, "gsb-hook script unavailable"
+    cmd = [
+        str(hook_script),
+        "wake",
+        "--kind", "gsb_task_done",
+        "--source", "gsb_agent",
+        "--conv", parent_conv_id,
+        "--task-id", task_id,
+        "--turn", str(turn),
+        "--task-status", task_status,
+        "--mentions", config.SERVER_NAME,
+        "--fallback",
+        "--no-wait",
+        "--message", message,
+    ]
+    if role:
+        cmd.extend(["--role", role])
+    if result_path:
+        cmd.extend(["--result-path", result_path])
+    if task_outcome:
+        cmd.extend(["--task-outcome", task_outcome])
+    if wake_group:
+        cmd.extend(["--wake-group", wake_group])
+    if batch_window is not None:
+        cmd.extend(["--batch-window", str(batch_window)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+        if proc.returncode == 0:
+            return True, (proc.stdout or "").strip()
+        return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _maybe_wake_parent(*, task_id: str, terminal_status: str) -> dict[str, Any] | None:
+    """Atomically check per-turn dedup & optional wake_group barrier, then enqueue a `gsb_task_done` hook."""
+    if terminal_status not in WAKEABLE_TERMINAL_STATUSES:
+        return None
+
+    now = time.time()
+    wake_job: dict[str, Any] | None = None
+
+    with ledger_lock():
+        ledger = _read_ledger_unlocked(strict=True)
+        tasks = ledger["tasks"]
+        task = tasks.get(task_id)
+        if not isinstance(task, dict):
+            return None
+        if not bool(task.get("wake_parent")):
+            return None
+        parent_conv = str(task.get("parent_conv_id") or "").strip()
+        if not parent_conv.startswith("sidebar.conversation."):
+            return None
+        conv_id = str(task.get("conv_id") or "").strip()
+        if conv_id and parent_conv == conv_id:
+            task["wake_parent"] = False
+            task["parent_wake_blocked_reason"] = "self_wake_blocked"
+            _write_private_json_atomic(config.AGENT_TASKS_FILE, ledger)
+            return {"ok": False, "skipped": "self_wake_blocked"}
+
+        cur_turn = int(task.get("turn") or 1)
+        if task.get("parent_wake_turn") == cur_turn:
+            return {"ok": True, "skipped": "already_woken"}
+
+        wake_group = str(task.get("wake_group") or "").strip()
+        if wake_group:
+            group_members = [
+                t
+                for t in tasks.values()
+                if isinstance(t, dict)
+                and str(t.get("parent_conv_id") or "").strip() == parent_conv
+                and str(t.get("wake_group") or "").strip() == wake_group
+                and bool(t.get("wake_parent"))
+                and str(t.get("conv_id") or "").strip() != parent_conv
+            ]
+            # Atomic barrier: wait if any member is still active.
+            if any(str(m.get("status") or "") in {"queued", "dispatching", "running"} for m in group_members):
+                return {"ok": True, "skipped": "waiting_for_group"}
+            unwoken = [
+                m
+                for m in group_members
+                if m.get("parent_wake_turn") != int(m.get("turn") or 1)
+                and str(m.get("terminal_status") or m.get("status") or "") != "cancelled"
+            ]
+            if not unwoken:
+                return {"ok": True, "skipped": "already_woken"}
+            unwoken.sort(key=lambda m: (float(m.get("created_at") or 0.0), str(m.get("task_id") or "")))
+            for m in unwoken:
+                m["parent_wake_turn"] = int(m.get("turn") or 1)
+                m["parent_wake_sent_at"] = now
+            _write_private_json_atomic(config.AGENT_TASKS_FILE, ledger)
+            wake_job = {
+                "parent_conv_id": parent_conv,
+                "task_id": task_id,
+                "role": str(task.get("role") or "").strip(),
+                "result_path": str(task.get("result_path") or "").strip(),
+                "turn": cur_turn,
+                "task_status": terminal_status,
+                "task_outcome": str(task.get("outcome") or "").strip(),
+                "wake_group": wake_group,
+                "message": _build_group_wake_message(wake_group, unwoken),
+                "batch_window": 0,
+                "woken_task_ids": [str(m.get("task_id") or "") for m in unwoken],
+            }
+        else:
+            task["parent_wake_turn"] = cur_turn
+            task["parent_wake_sent_at"] = now
+            _write_private_json_atomic(config.AGENT_TASKS_FILE, ledger)
+            wake_job = {
+                "parent_conv_id": parent_conv,
+                "task_id": task_id,
+                "role": str(task.get("role") or "").strip(),
+                "result_path": str(task.get("result_path") or "").strip(),
+                "turn": cur_turn,
+                "task_status": terminal_status,
+                "task_outcome": str(task.get("outcome") or "").strip(),
+                "wake_group": "",
+                "message": _build_single_wake_message(task, terminal_status),
+                "batch_window": None,
+                "woken_task_ids": [task_id],
+            }
+
+    ok, detail = _invoke_parent_wake_hook(
+        parent_conv_id=wake_job["parent_conv_id"],
+        task_id=wake_job["task_id"],
+        role=wake_job["role"],
+        result_path=wake_job["result_path"],
+        turn=wake_job["turn"],
+        task_status=wake_job["task_status"],
+        task_outcome=wake_job["task_outcome"],
+        wake_group=wake_job["wake_group"],
+        message=wake_job["message"],
+        batch_window=wake_job["batch_window"],
+    )
+    return {
+        "ok": ok,
+        "detail": detail,
+        "parent_conv_id": wake_job["parent_conv_id"],
+        "wake_group": wake_job["wake_group"],
+        "woken_task_ids": wake_job["woken_task_ids"],
+    }
+
+
 def _finalize_monitor_terminal(
     *,
     task_id: str,
@@ -1402,7 +1705,7 @@ def _finalize_monitor_terminal(
     started: bool | None = None,
 ) -> None:
     """Unified terminal finalizer for `_monitor`: updates ledger, executes L1 after_done deletion,
-    writes meta.json, and fires optional CLI `--on-done` callback."""
+    writes meta.json, fires optional CLI `--on-done` callback, and wakes parent conversation if configured."""
     now = time.time()
 
     def _set_terminal(tasks: dict[str, Any]) -> dict[str, Any] | None:
@@ -1413,6 +1716,7 @@ def _finalize_monitor_terminal(
             t["runner_pid"] = None
             return dict(t)
         t["status"] = status
+        t["terminal_status"] = status
         if outcome is not None:
             t["outcome"] = outcome
         if error is not None:
@@ -1473,6 +1777,7 @@ def _finalize_monitor_terminal(
     refreshed = load_ledger()["tasks"].get(task_id, final_task)
     _write_private_json_atomic(meta_path, refreshed)
     _run_on_done_hook(on_done_cmd, refreshed)
+    _maybe_wake_parent(task_id=task_id, terminal_status=status)
 
 
 def _is_prevent_sleep_enabled() -> bool:

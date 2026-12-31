@@ -128,7 +128,7 @@ usage() {{
   cat <<'EOF'
 usage:
   gsb-hook reattach [c_<id> | sidebar.conversation.c_<id> | --conv <id>] [--wait <secs> | --no-wait]
-  gsb-hook wake --conv <id> (--message <text> | --message-file <path>) [--kind <wake|gsb_task_done|custom_wakeup>] [--source <src>] [--mentions <csv>] [--task-id <id>] [--role <role>] [--result-path <path>] [--ttl <secs>] [--no-bg-switch] [--no-fallback] [--wait <secs> | --no-wait]
+  gsb-hook wake --conv <id> (--message <text> | --message-file <path>) [--kind <wake|gsb_task_done|custom_wakeup>] [--source <src>] [--mentions <csv>] [--task-id <id>] [--role <role>] [--result-path <path>] [--turn <n>] [--wake-group <id>] [--task-status <st>] [--task-outcome <out>] [--batch-window <secs>] [--ttl <secs>] [--no-bg-switch] [--no-fallback|--fallback] [--wait <secs> | --no-wait]
   gsb-hook status <req_id>
 EOF
 }}
@@ -373,6 +373,11 @@ case "$SUBCMD" in
     TASK_ID=""
     ROLE_VAL=""
     RESULT_PATH=""
+    TURN_NUM=""
+    WAKE_GROUP=""
+    TASK_STATUS=""
+    TASK_OUTCOME=""
+    BATCH_WINDOW=""
     TTL_SECS="90"
     ALLOW_BG="true"
     FALLBACK_PREFILL="false"
@@ -450,6 +455,46 @@ case "$SUBCMD" in
           ;;
         --result-path=*)
           RESULT_PATH="${{1#--result-path=}}"
+          ;;
+        --turn)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --turn" >&2; exit 2; }}
+          TURN_NUM="$1"
+          ;;
+        --turn=*)
+          TURN_NUM="${{1#--turn=}}"
+          ;;
+        --wake-group)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --wake-group" >&2; exit 2; }}
+          WAKE_GROUP="$1"
+          ;;
+        --wake-group=*)
+          WAKE_GROUP="${{1#--wake-group=}}"
+          ;;
+        --task-status)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --task-status" >&2; exit 2; }}
+          TASK_STATUS="$1"
+          ;;
+        --task-status=*)
+          TASK_STATUS="${{1#--task-status=}}"
+          ;;
+        --task-outcome)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --task-outcome" >&2; exit 2; }}
+          TASK_OUTCOME="$1"
+          ;;
+        --task-outcome=*)
+          TASK_OUTCOME="${{1#--task-outcome=}}"
+          ;;
+        --batch-window)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --batch-window" >&2; exit 2; }}
+          BATCH_WINDOW="$1"
+          ;;
+        --batch-window=*)
+          BATCH_WINDOW="${{1#--batch-window=}}"
           ;;
         --ttl)
           shift
@@ -529,18 +574,32 @@ case "$SUBCMD" in
     MSG_ESC="$(json_escape "$MSG_TEXT")"
     SRC_ESC="$(json_escape "$SOURCE_VAL")"
     MENTIONS_JSON="$(build_mentions_json "$MENTIONS_CSV")"
+    DELIVERY_EXTRA=""
+    if [ -n "$BATCH_WINDOW" ]; then
+      BW_NORM="$(normalize_int "$BATCH_WINDOW" "batch window seconds" 30)"
+      DELIVERY_EXTRA=",\\"batch_window_seconds\\":$BW_NORM"
+    fi
     META_JSON=""
-    if [ -n "$TASK_ID" ] || [ -n "$ROLE_VAL" ] || [ -n "$RESULT_PATH" ]; then
+    if [ -n "$TASK_ID" ] || [ -n "$ROLE_VAL" ] || [ -n "$RESULT_PATH" ] || [ -n "$TURN_NUM" ] || [ -n "$WAKE_GROUP" ] || [ -n "$TASK_STATUS" ] || [ -n "$TASK_OUTCOME" ]; then
       T_ESC="$(json_escape "$TASK_ID")"
       R_ESC="$(json_escape "$ROLE_VAL")"
       P_ESC="$(json_escape "$RESULT_PATH")"
-      META_JSON=",\\"meta\\":{{\\"task_id\\":\\"$T_ESC\\",\\"role\\":\\"$R_ESC\\",\\"result_path\\":\\"$P_ESC\\"}}"
+      WG_ESC="$(json_escape "$WAKE_GROUP")"
+      TS_ESC="$(json_escape "$TASK_STATUS")"
+      TO_ESC="$(json_escape "$TASK_OUTCOME")"
+      TURN_JSON=""
+      if [ -n "$TURN_NUM" ]; then
+        TURN_NORM="$(normalize_int "$TURN_NUM" "turn" 999)"
+        [ "$TURN_NORM" -ge 1 ] || TURN_NORM=1
+        TURN_JSON=",\\"turn\\":$TURN_NORM"
+      fi
+      META_JSON=",\\"meta\\":{{\\"task_id\\":\\"$T_ESC\\",\\"role\\":\\"$R_ESC\\",\\"result_path\\":\\"$P_ESC\\",\\"wake_group\\":\\"$WG_ESC\\",\\"task_status\\":\\"$TS_ESC\\",\\"task_outcome\\":\\"$TO_ESC\\"$TURN_JSON}}"
     fi
 
     umask 077
     set -C
-    printf '{{"schema_version":1,"req_id":"%s","kind":"%s","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":%s,"message":"%s","delivery":{{"ensure_mcp_mentions":%s,"allow_background_switch":%s,"fallback_prefill":%s}}%s}}\n' \
-      "$REQ_ID" "$KIND" "$SRC_ESC" "$CONV_ID" "$TS" "$TTL_SECS" "$MSG_ESC" "$MENTIONS_JSON" "$ALLOW_BG" "$FALLBACK_PREFILL" "$META_JSON" > "$TMP_FILE"
+    printf '{{"schema_version":1,"req_id":"%s","kind":"%s","source":"%s","conv_id":"%s","ts":%s,"ttl_seconds":%s,"message":"%s","delivery":{{"ensure_mcp_mentions":%s,"allow_background_switch":%s,"fallback_prefill":%s%s}}%s}}\n' \
+      "$REQ_ID" "$KIND" "$SRC_ESC" "$CONV_ID" "$TS" "$TTL_SECS" "$MSG_ESC" "$MENTIONS_JSON" "$ALLOW_BG" "$FALLBACK_PREFILL" "$DELIVERY_EXTRA" "$META_JSON" > "$TMP_FILE"
     set +C
     /bin/mv -f "$TMP_FILE" "$DST_FILE"
     TMP_FILE=""
