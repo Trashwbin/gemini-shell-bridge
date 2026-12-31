@@ -441,10 +441,9 @@ final class ApproverEngine {
     stateLock.unlock()
     guard !isStopped else { return }
     guard CompactionReattachManager.shared.hasPendingWork() else { return }
-    guard isExecutableIdentityValid(), AXIsProcessTrusted() else { return }
+    guard isExecutableIdentityValid() else { return }
 
-    let livePids = findGeminiPIDs()
-    guard !livePids.isEmpty else { return }
+    let livePids = AXIsProcessTrusted() ? findGeminiPIDs() : []
     autoreleasepool {
       CompactionReattachManager.shared.pollAndHandleIfNeeded(
         livePids: livePids,
@@ -458,6 +457,7 @@ final class ApproverEngine {
   private func fallbackTickOnWorkQueue() {
     heartbeat.beat()
     if isSweepingBg { return }
+    CompactionReattachManager.shared.pruneStaleAttentionIfNeeded()
 
     // Local locks already notify TakeoverOverlayController via onLocalLockChange with exact reason;
     // only use lock_poll as a fallback for cross-process CLI locks.

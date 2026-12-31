@@ -34,6 +34,7 @@ final class CompactionReattachManager {
   private static let maxDeferredRequests: Int = 8
   private static let retryBackoffSeconds: TimeInterval = 1.5
   private static let turnInFlightRetryBackoffSeconds: TimeInterval = 0.5
+  private static let backgroundTurnInFlightRetryBackoffSeconds: TimeInterval = 2.5
   private static let turnIdleSettleUsec: useconds_t = 350_000
   private static let fallbackStateTtlSeconds: TimeInterval = 86400.0
   private static let reattachAttentionTtlSeconds: TimeInterval = 1800.0
@@ -98,20 +99,54 @@ final class CompactionReattachManager {
   func hasPendingWork() -> Bool {
     let tmpRoot = Self.resolveTmpRoot()
     lock.lock()
-    let hasInMemory = !deferredByConv.isEmpty || !reattachAttentionAtByConv.isEmpty
+    let hasDeferred = !deferredByConv.isEmpty
     lock.unlock()
-    if hasInMemory { return true }
+    if hasDeferred { return true }
     var st = Darwin.stat()
     return Darwin.lstat(tmpRoot + "/reattach.json", &st) == 0
+  }
+
+  /// Lightweight pruning of expired or MCP-recovered re-attach attention items,
+  /// called on the slower 2s fallback cadence so `hasPendingWork()` stays idle.
+  func pruneStaleAttentionIfNeeded() {
+    lock.lock()
+    let hasAttention = !reattachAttentionAtByConv.isEmpty
+    lock.unlock()
+    guard hasAttention else { return }
+
+    let tmpRoot = Self.resolveTmpRoot()
+    let now = Date().timeIntervalSince1970
+    let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
+    var staleIds: [String] = []
+
+    lock.lock()
+    for (cid, upsertAt) in reattachAttentionAtByConv {
+      if lastMcpTs > upsertAt || (now - upsertAt) > Self.reattachAttentionTtlSeconds {
+        reattachAttentionAtByConv.removeValue(forKey: cid)
+        staleIds.append(cid)
+      }
+    }
+    lock.unlock()
+
+    for cid in staleIds {
+      clearFallbackPrefill(convId: cid)
+      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: cid, clearDismissed: true)
+    }
   }
 
   // MARK: - Hardened Runtime Path Helpers
 
   private static func resolveTmpRoot() -> String {
+    var root: String
     if let custom = ProcessInfo.processInfo.environment["GSB_MEDIA_TMP_ROOT"], !custom.isEmpty {
-      return custom
+      root = custom
+    } else {
+      root = "/tmp/gemini-shell-bridge-\(getuid())"
     }
-    return "/tmp/gemini-shell-bridge-\(getuid())"
+    while root.count > 1 && root.hasSuffix("/") {
+      root.removeLast()
+    }
+    return root
   }
 
   private static func verifyPrivateDirectory(_ path: String) -> Bool {
@@ -119,6 +154,7 @@ final class CompactionReattachManager {
     guard Darwin.lstat(path, &st) == 0 else { return false }
     guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
     guard st.st_uid == getuid() else { return false }
+    guard (st.st_mode & 0o077) == 0 else { return false }
     return true
   }
 
@@ -348,7 +384,8 @@ final class CompactionReattachManager {
     _ entry: DeferredRequest,
     reason: String,
     detail: String = "",
-    tmpRoot: String
+    tmpRoot: String,
+    backoffOverride: TimeInterval? = nil
   ) {
     let now = Date().timeIntervalSince1970
     let lastMcpTs = Self.readLastMcpCallTimestamp(tmpRoot: tmpRoot)
@@ -366,6 +403,8 @@ final class CompactionReattachManager {
       markPendingFallbackPrefill(convId: entry.convId)
       if !entry.ackedQueued {
         Self.writeReattachResult(reqId: entry.reqId, convId: entry.convId, status: "manual", reason: "deferred_timeout(\(reason))", tmpRoot: tmpRoot)
+      } else {
+        notifyQueuedTerminalFailure(convId: entry.convId, reason: "deferred_timeout(\(reason))")
       }
       fputs("[\(ts())] [reattach] dropped conv=\(entry.convId) reason=deferred_timeout(\(reason))\n", stderr)
       return
@@ -374,7 +413,8 @@ final class CompactionReattachManager {
     let shouldLog = entry.lastLogAt == 0
       || entry.lastReason != reason
       || (now - entry.lastLogAt) >= Self.deferredLogThrottleSeconds
-    let backoff = (reason == "turn_in_flight") ? Self.turnInFlightRetryBackoffSeconds : Self.retryBackoffSeconds
+    let backoff = backoffOverride
+      ?? ((reason == "turn_in_flight") ? Self.turnInFlightRetryBackoffSeconds : Self.retryBackoffSeconds)
     let updated = DeferredRequest(
       reqId: entry.reqId,
       convId: entry.convId,
@@ -501,6 +541,8 @@ final class CompactionReattachManager {
       markPendingFallbackPrefill(convId: item.convId)
       if !item.ackedQueued {
         Self.writeReattachResult(reqId: item.reqId, convId: item.convId, status: "manual", reason: "deferred_timeout(\(item.reason))", tmpRoot: tmpRoot)
+      } else {
+        notifyQueuedTerminalFailure(convId: item.convId, reason: "deferred_timeout(\(item.reason))")
       }
       fputs("[\(ts())] [reattach] dropped conv=\(item.convId) reason=deferred_timeout(\(item.reason))\n", stderr)
     }
@@ -519,6 +561,8 @@ final class CompactionReattachManager {
       markPendingFallbackPrefill(convId: entry.convId)
       if !entry.ackedQueued {
         Self.writeReattachResult(reqId: entry.reqId, convId: entry.convId, status: "failed", reason: blockedReason, tmpRoot: tmpRoot)
+      } else {
+        notifyQueuedTerminalFailure(convId: entry.convId, reason: blockedReason)
       }
       fputs("[\(ts())] [reattach] skipped conv=\(entry.convId) reason=\(blockedReason)\n", stderr)
       return
@@ -575,25 +619,44 @@ final class CompactionReattachManager {
     }
   }
 
-  private static func findStopButton(in window: AXUIElement) -> AXUIElement? {
-    AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
-      guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
-      let id = AXSupport.axId(el).lowercased()
-      if id.contains("stop") && id != "tab_stop_model_selector" {
+  private static func isStopButtonElement(_ el: AXUIElement) -> Bool {
+    guard AXSupport.axRole(el) == (kAXButtonRole as String) else { return false }
+    guard AXSupport.axEnabled(el) else { return false }
+    let id = AXSupport.axId(el).lowercased()
+    if !id.isEmpty && !id.hasPrefix("tab_stop_") && id.contains("stop") {
+      return true
+    }
+    let lbl = AXSupport.axLabel(el).lowercased()
+    return lbl == "停止" || lbl == "停止回答" || lbl == "停止生成"
+      || lbl == "停止回應" || lbl == "停止產生"
+      || lbl == "stop" || lbl == "stop generating" || lbl == "stop response"
+  }
+
+  private static func findStopButton(in window: AXUIElement, composer: AXUIElement? = nil) -> AXUIElement? {
+    let resolvedComposer = composer ?? findComposer(in: window)
+    if let comp = resolvedComposer, let container = AgentDispatcher.composerContainer(for: comp) {
+      var found: AXUIElement? = nil
+      AXSupport.walkWithInfo(root: container, maxNodes: 90, pruneOutline: true, pruneToolbar: true, pruneCells: true) { el, _, _ in
+        if isStopButtonElement(el) {
+          found = el
+          return false
+        }
         return true
       }
-      let lbl = AXSupport.axLabel(el).lowercased()
-      return lbl == "停止" || lbl == "停止回答" || lbl == "停止生成"
-        || lbl == "stop" || lbl == "stop generating" || lbl == "stop response"
+      return found
+    }
+    return AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
+      isStopButtonElement(el)
     }
   }
 
   private static func isConversationGenerating(
     convId: String,
     in window: AXUIElement,
-    isActive: Bool
+    isActive: Bool,
+    composer: AXUIElement? = nil
   ) -> Bool {
-    if isActive, findStopButton(in: window) != nil {
+    if isActive, findStopButton(in: window, composer: composer) != nil {
       return true
     }
     if let btn = AgentDispatcher.findConversationButton(
@@ -611,7 +674,8 @@ final class CompactionReattachManager {
     entry: DeferredRequest,
     attemptAt: Double,
     previousLastAttemptAt: Double,
-    tmpRoot: String
+    tmpRoot: String,
+    backoffSeconds: TimeInterval = CompactionReattachManager.turnInFlightRetryBackoffSeconds
   ) {
     rollbackAttemptIfUnmodified(
       convId: entry.convId,
@@ -629,7 +693,7 @@ final class CompactionReattachManager {
       )
       nextEntry.ackedQueued = true
     }
-    deferForRetry(nextEntry, reason: "turn_in_flight", tmpRoot: tmpRoot)
+    deferForRetry(nextEntry, reason: "turn_in_flight", tmpRoot: tmpRoot, backoffOverride: backoffSeconds)
   }
 
   /// Conservatively detect whether the composer currently holds image/file attachment chips.
@@ -763,6 +827,31 @@ final class CompactionReattachManager {
       reasonKey: "attention.reason.reattach_draft",
       detail: detail,
       scrollHint: scrollHint
+    )
+  }
+
+  private func notifyQueuedTerminalFailure(
+    convId: String,
+    reason: String,
+    window: AXUIElement? = nil,
+    title: String? = nil
+  ) {
+    markPendingFallbackPrefill(convId: convId)
+    let resolvedTitle: String
+    if let t = title, !t.isEmpty {
+      resolvedTitle = t
+    } else if let win = window {
+      resolvedTitle = Self.resolveDisplayTitle(for: convId, in: win)
+    } else if let cached = SessionStore.shared.title(for: convId), !cached.isEmpty {
+      resolvedTitle = cached
+    } else {
+      resolvedTitle = convId.replacingOccurrences(of: "sidebar.conversation.", with: "")
+    }
+    upsertReattachAttention(
+      convId: convId,
+      title: resolvedTitle,
+      detail: "Auto re-attach failed (\(reason))",
+      scrollHint: SessionStore.shared.scrollHint(for: convId)
     )
   }
 
@@ -907,7 +996,7 @@ final class CompactionReattachManager {
       return false
     }
 
-    // Gemini Task Mode displays/enables send_button immediately even while generating (no need to wait for Stop).
+    // Wait briefly for send_button to become enabled after setting the composer value (turn-idle gating runs earlier).
     guard let sendBtn = AXSupport.waitFor(timeout: 2.5, pollMs: 60, { () -> AXUIElement? in
       guard let btn = findSendButton(in: window), AXSupport.axEnabled(btn) else { return nil }
       return btn
@@ -953,6 +1042,135 @@ final class CompactionReattachManager {
     return convId.replacingOccurrences(of: "sidebar.conversation.", with: "")
   }
 
+  private func executeActiveConversationReattach(
+    entry: DeferredRequest,
+    attemptAt: Double,
+    previousLastAttemptAt: Double,
+    tmpRoot: String,
+    window: AXUIElement,
+    preregisterStore: McpPreregisterStore,
+    geminiFrontmost: Bool,
+    defaultPrefix: String,
+    defaultSuffix: String,
+    didSettleInPreCheck: Bool,
+    emitFinalReceipt: (String, String) -> Void,
+    handleTerminalFailure: (String, String, AXUIElement?, String?) -> Void
+  ) {
+    let convId = entry.convId
+    let source = entry.source
+    let initialComposer = Self.findComposer(in: window)
+    if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: initialComposer) {
+      deferForTurnInFlight(
+        entry: entry,
+        attemptAt: attemptAt,
+        previousLastAttemptAt: previousLastAttemptAt,
+        tmpRoot: tmpRoot,
+        backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds
+      )
+      return
+    }
+    if !didSettleInPreCheck && (entry.ackedQueued || entry.lastReason == "turn_in_flight") {
+      usleep(Self.turnIdleSettleUsec)
+      let settledComposer = Self.findComposer(in: window)
+      if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: settledComposer) {
+        deferForTurnInFlight(
+          entry: entry,
+          attemptAt: attemptAt,
+          previousLastAttemptAt: previousLastAttemptAt,
+          tmpRoot: tmpRoot,
+          backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds
+        )
+        return
+      }
+    }
+    guard let composer = Self.findComposer(in: window) else {
+      handleTerminalFailure("failed", "composer_not_found", window, nil)
+      fputs("[\(ts())] [reattach] failed conv=\(convId) reason=composer_not_found\n", stderr)
+      return
+    }
+    if Self.composerHasAttachments(composer) {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+      markPendingFallbackPrefill(convId: convId)
+      _ = applyFallbackPrefillDetailed(
+        convId: convId,
+        composer: composer,
+        preregisterStore: preregisterStore,
+        geminiFrontmost: geminiFrontmost,
+        holdingUiLock: true
+      )
+      upsertReattachAttention(
+        convId: convId,
+        title: Self.resolveDisplayTitle(for: convId, in: window),
+        detail: "Draft has attachments",
+        scrollHint: SessionStore.shared.scrollHint(for: convId)
+      )
+      emitFinalReceipt("manual", "draft_has_attachments")
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_has_attachments\n", stderr)
+      return
+    }
+    let curDraft = AXSupport.axValueStr(composer).trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
+    let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
+    let hasIme = Self.hasActiveMarkedText(composer)
+    if hasMeaningfulDraft && !recentlyTyped && !hasIme {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+      markPendingFallbackPrefill(convId: convId)
+      let outcome = applyFallbackPrefillDetailed(
+        convId: convId,
+        composer: composer,
+        preregisterStore: preregisterStore,
+        geminiFrontmost: geminiFrontmost,
+        holdingUiLock: true
+      )
+      let detail: String
+      let receiptReason: String
+      switch outcome {
+      case .injected:
+        detail = "Appended @MCP to draft"
+        receiptReason = "draft_appended"
+      case .alreadyPresent:
+        detail = "Draft ready with @MCP"
+        receiptReason = "draft_ready"
+      case .deferred:
+        detail = "Pending manual @MCP"
+        receiptReason = "draft_pending"
+      }
+      upsertReattachAttention(
+        convId: convId,
+        title: Self.resolveDisplayTitle(for: convId, in: window),
+        detail: detail,
+        scrollHint: SessionStore.shared.scrollHint(for: convId)
+      )
+      emitFinalReceipt("manual", receiptReason)
+      fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended outcome=\(outcome)\n", stderr)
+      return
+    }
+    if hasMeaningfulDraft || recentlyTyped || hasIme {
+      rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
+      deferForRetry(
+        entry,
+        reason: "user_editing_active_chat",
+        detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped) ime=\(hasIme)",
+        tmpRoot: tmpRoot
+      )
+      return
+    }
+
+    let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
+    let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
+    if sent {
+      clearFallbackPrefill(convId: convId)
+      TakeoverOverlayController.shared.removeHumanAttentionItem(convId: convId, clearDismissed: true)
+      TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: "compaction_reattach")
+      emitFinalReceipt("sent", "sent_active")
+      fputs("[\(ts())] [reattach] sent (active) conv=\(convId) source=\(source) mcps=\(entries.map(\.name))\n", stderr)
+    } else {
+      markPendingFallbackPrefill(convId: convId)
+      handleTerminalFailure("failed", "send_failed", window, nil)
+      fputs("[\(ts())] [reattach] failed (active) conv=\(convId) reason=send_failed\n", stderr)
+    }
+  }
+
   private func executeReattach(
     entry: DeferredRequest,
     attemptAt: Double,
@@ -970,8 +1188,15 @@ final class CompactionReattachManager {
         Self.writeReattachResult(reqId: reqId, convId: convId, status: status, reason: reason, tmpRoot: tmpRoot)
       }
     }
+    let handleTerminalFailure: (String, String, AXUIElement?, String?) -> Void = { status, reason, win, title in
+      if entry.ackedQueued {
+        self.notifyQueuedTerminalFailure(convId: convId, reason: reason, window: win, title: title)
+      } else {
+        Self.writeReattachResult(reqId: reqId, convId: convId, status: status, reason: reason, tmpRoot: tmpRoot)
+      }
+    }
     guard AXIsProcessTrusted() else {
-      emitFinalReceipt("failed", "ax_untrusted")
+      handleTerminalFailure("failed", "ax_untrusted", nil, nil)
       fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=ax_untrusted\n", stderr)
       return
     }
@@ -987,7 +1212,7 @@ final class CompactionReattachManager {
       resolvedWindow = found.window
     }
     guard let window = resolvedWindow else {
-      emitFinalReceipt("failed", "no_gemini_window")
+      handleTerminalFailure("failed", "no_gemini_window", nil, nil)
       fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=no_gemini_window\n", stderr)
       return
     }
@@ -996,6 +1221,7 @@ final class CompactionReattachManager {
 
     let defaultPrefix = preregisterStore.activeDefaultPrefix().trimmingCharacters(in: .whitespacesAndNewlines)
     let defaultSuffix = preregisterStore.activeDefaultSuffix().trimmingCharacters(in: .whitespacesAndNewlines)
+    var didSettleActiveInPreCheck = false
 
     // Pre-check read-only conditions BEFORE acquiring UiAutomationLock so deferred/skipped
     // re-attach attempts never flash the Takeover Overlay. Skip pre-check when another
@@ -1013,16 +1239,33 @@ final class CompactionReattachManager {
       } else {
         preIsActive = false
       }
-      if Self.isConversationGenerating(convId: convId, in: window, isActive: preIsActive) {
+      var preComposer = preIsActive ? Self.findComposer(in: window) : nil
+      if Self.isConversationGenerating(convId: convId, in: window, isActive: preIsActive, composer: preComposer) {
         deferForTurnInFlight(
           entry: entry,
           attemptAt: attemptAt,
           previousLastAttemptAt: previousLastAttemptAt,
-          tmpRoot: tmpRoot
+          tmpRoot: tmpRoot,
+          backoffSeconds: Self.turnInFlightRetryBackoffSeconds
         )
         return
       }
-      if preIsActive, let preComposer = Self.findComposer(in: window) {
+      if preIsActive && (entry.ackedQueued || entry.lastReason == "turn_in_flight") {
+        usleep(Self.turnIdleSettleUsec)
+        preComposer = Self.findComposer(in: window)
+        if Self.isConversationGenerating(convId: convId, in: window, isActive: true, composer: preComposer) {
+          deferForTurnInFlight(
+            entry: entry,
+            attemptAt: attemptAt,
+            previousLastAttemptAt: previousLastAttemptAt,
+            tmpRoot: tmpRoot,
+            backoffSeconds: Self.turnInFlightRetryBackoffSeconds
+          )
+          return
+        }
+        didSettleActiveInPreCheck = true
+      }
+      if preIsActive, let preComposer = preComposer {
         if Self.composerHasAttachments(preComposer) {
           rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           markPendingFallbackPrefill(convId: convId)
@@ -1046,7 +1289,8 @@ final class CompactionReattachManager {
         let curDraft = AXSupport.axValueStr(preComposer).trimmingCharacters(in: .whitespacesAndNewlines)
         let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
         let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
-        if hasMeaningfulDraft && !recentlyTyped {
+        let hasIme = Self.hasActiveMarkedText(preComposer)
+        if hasMeaningfulDraft && !recentlyTyped && !hasIme {
           rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           markPendingFallbackPrefill(convId: convId)
           let outcome = applyFallbackPrefillDetailed(
@@ -1079,12 +1323,12 @@ final class CompactionReattachManager {
           fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended outcome=\(outcome)\n", stderr)
           return
         }
-        if hasMeaningfulDraft || recentlyTyped {
+        if hasMeaningfulDraft || recentlyTyped || hasIme {
           rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
           deferForRetry(
             entry,
             reason: "user_editing_active_chat",
-            detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)",
+            detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped) ime=\(hasIme)",
             tmpRoot: tmpRoot
           )
           return
@@ -1116,112 +1360,20 @@ final class CompactionReattachManager {
 
     // Case 1: Target conversation is already the active view.
     if isTargetCurrentlyActive {
-      if Self.isConversationGenerating(convId: convId, in: window, isActive: true) {
-        deferForTurnInFlight(
-          entry: entry,
-          attemptAt: attemptAt,
-          previousLastAttemptAt: previousLastAttemptAt,
-          tmpRoot: tmpRoot
-        )
-        return
-      }
-      if entry.ackedQueued || entry.lastReason == "turn_in_flight" {
-        usleep(Self.turnIdleSettleUsec)
-        if Self.isConversationGenerating(convId: convId, in: window, isActive: true) {
-          deferForTurnInFlight(
-            entry: entry,
-            attemptAt: attemptAt,
-            previousLastAttemptAt: previousLastAttemptAt,
-            tmpRoot: tmpRoot
-          )
-          return
-        }
-      }
-      guard let composer = Self.findComposer(in: window) else {
-        emitFinalReceipt("failed", "composer_not_found")
-        fputs("[\(ts())] [reattach] failed conv=\(convId) reason=composer_not_found\n", stderr)
-        return
-      }
-      if Self.composerHasAttachments(composer) {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
-        markPendingFallbackPrefill(convId: convId)
-        _ = applyFallbackPrefillDetailed(
-          convId: convId,
-          composer: composer,
-          preregisterStore: preregisterStore,
-          geminiFrontmost: geminiFrontmost,
-          holdingUiLock: true
-        )
-        upsertReattachAttention(
-          convId: convId,
-          title: Self.resolveDisplayTitle(for: convId, in: window),
-          detail: "Draft has attachments",
-          scrollHint: SessionStore.shared.scrollHint(for: convId)
-        )
-        emitFinalReceipt("manual", "draft_has_attachments")
-        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_has_attachments\n", stderr)
-        return
-      }
-      let curDraft = AXSupport.axValueStr(composer).trimmingCharacters(in: .whitespacesAndNewlines)
-      let hasMeaningfulDraft = !curDraft.isEmpty && curDraft != defaultPrefix && curDraft != defaultSuffix
-      let recentlyTyped = geminiFrontmost && Self.secondsSinceLastKeyInput() < Self.activeTypingGraceSeconds
-      if hasMeaningfulDraft && !recentlyTyped {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
-        markPendingFallbackPrefill(convId: convId)
-        let outcome = applyFallbackPrefillDetailed(
-          convId: convId,
-          composer: composer,
-          preregisterStore: preregisterStore,
-          geminiFrontmost: geminiFrontmost,
-          holdingUiLock: true
-        )
-        let detail: String
-        let receiptReason: String
-        switch outcome {
-        case .injected:
-          detail = "Appended @MCP to draft"
-          receiptReason = "draft_appended"
-        case .alreadyPresent:
-          detail = "Draft ready with @MCP"
-          receiptReason = "draft_ready"
-        case .deferred:
-          detail = "Pending manual @MCP"
-          receiptReason = "draft_pending"
-        }
-        upsertReattachAttention(
-          convId: convId,
-          title: Self.resolveDisplayTitle(for: convId, in: window),
-          detail: detail,
-          scrollHint: SessionStore.shared.scrollHint(for: convId)
-        )
-        emitFinalReceipt("manual", receiptReason)
-        fputs("[\(ts())] [reattach] skipped conv=\(convId) reason=active_draft_appended outcome=\(outcome)\n", stderr)
-        return
-      }
-      if hasMeaningfulDraft || recentlyTyped {
-        rollbackAttemptIfUnmodified(convId: convId, attemptAt: attemptAt, previousLastAttemptAt: previousLastAttemptAt)
-        deferForRetry(
-          entry,
-          reason: "user_editing_active_chat",
-          detail: "hasDraft=\(hasMeaningfulDraft) recentKey=\(recentlyTyped)",
-          tmpRoot: tmpRoot
-        )
-        return
-      }
-
-      let (msgText, entries) = Self.buildReattachMessage(store: preregisterStore)
-      let sent = Self.writeComposerAndSend(window: window, composer: composer, text: msgText)
-      if sent {
-        clearFallbackPrefill(convId: convId)
-        TakeoverOverlayController.shared.removeHumanAttentionItem(convId: convId, clearDismissed: true)
-        TakeoverOverlayController.shared.triggerPulse(duration: 2.0, reason: "compaction_reattach")
-        emitFinalReceipt("sent", "sent_active")
-        fputs("[\(ts())] [reattach] sent (active) conv=\(convId) source=\(source) mcps=\(entries.map(\.name))\n", stderr)
-      } else {
-        markPendingFallbackPrefill(convId: convId)
-        emitFinalReceipt("failed", "send_failed")
-        fputs("[\(ts())] [reattach] failed (active) conv=\(convId) reason=send_failed\n", stderr)
-      }
+      executeActiveConversationReattach(
+        entry: entry,
+        attemptAt: attemptAt,
+        previousLastAttemptAt: previousLastAttemptAt,
+        tmpRoot: tmpRoot,
+        window: window,
+        preregisterStore: preregisterStore,
+        geminiFrontmost: geminiFrontmost,
+        defaultPrefix: defaultPrefix,
+        defaultSuffix: defaultSuffix,
+        didSettleInPreCheck: didSettleActiveInPreCheck,
+        emitFinalReceipt: emitFinalReceipt,
+        handleTerminalFailure: handleTerminalFailure
+      )
       return
     }
 
@@ -1251,7 +1403,7 @@ final class CompactionReattachManager {
       scrollHint: SessionStore.shared.scrollHint(for: convId),
       allowScrollSearch: true
     ) else {
-      emitFinalReceipt("failed", "conv_not_found_in_sidebar")
+      handleTerminalFailure("failed", "conv_not_found_in_sidebar", window, nil)
       fputs("[\(ts())] [reattach] failed conv=\(convId) reason=conv_not_found_in_sidebar\n", stderr)
       return
     }
@@ -1261,7 +1413,28 @@ final class CompactionReattachManager {
         entry: entry,
         attemptAt: attemptAt,
         previousLastAttemptAt: previousLastAttemptAt,
-        tmpRoot: tmpRoot
+        tmpRoot: tmpRoot,
+        backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds
+      )
+      return
+    }
+
+    // If the sidebar was collapsed, `savedView` was `.unknown` even when `convId` is the active chat.
+    // Route already-selected rows through the active-conversation path (typing grace, IME guard, draft-append).
+    if AXSupport.isConversationRowSelected(convBtn) {
+      executeActiveConversationReattach(
+        entry: entry,
+        attemptAt: attemptAt,
+        previousLastAttemptAt: previousLastAttemptAt,
+        tmpRoot: tmpRoot,
+        window: window,
+        preregisterStore: preregisterStore,
+        geminiFrontmost: geminiFrontmost,
+        defaultPrefix: defaultPrefix,
+        defaultSuffix: defaultSuffix,
+        didSettleInPreCheck: false,
+        emitFinalReceipt: emitFinalReceipt,
+        handleTerminalFailure: handleTerminalFailure
       )
       return
     }
@@ -1269,7 +1442,7 @@ final class CompactionReattachManager {
 
     let pressErr = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
     if pressErr != .success && pressErr.rawValue != -25200 && pressErr.rawValue != -25205 {
-      emitFinalReceipt("failed", "select_conv_err(\(pressErr.rawValue))")
+      handleTerminalFailure("failed", "select_conv_err(\(pressErr.rawValue))", window, convDisplayTitle)
       fputs("[\(ts())] [reattach] failed conv=\(convId) reason=select_conv_err(\(pressErr.rawValue))\n", stderr)
       return
     }
@@ -1282,28 +1455,30 @@ final class CompactionReattachManager {
       }
       return Self.findComposer(in: window)
     }) else {
-      emitFinalReceipt("failed", "target_composer_timeout")
+      handleTerminalFailure("failed", "target_composer_timeout", window, convDisplayTitle)
       fputs("[\(ts())] [reattach] failed conv=\(convId) reason=target_composer_timeout\n", stderr)
       return
     }
 
-    if Self.findStopButton(in: window) != nil {
+    if Self.findStopButton(in: window, composer: composer) != nil {
       deferForTurnInFlight(
         entry: entry,
         attemptAt: attemptAt,
         previousLastAttemptAt: previousLastAttemptAt,
-        tmpRoot: tmpRoot
+        tmpRoot: tmpRoot,
+        backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds
       )
       return
     }
     if entry.ackedQueued || entry.lastReason == "turn_in_flight" {
       usleep(Self.turnIdleSettleUsec)
-      if Self.findStopButton(in: window) != nil {
+      if Self.findStopButton(in: window, composer: composer) != nil {
         deferForTurnInFlight(
           entry: entry,
           attemptAt: attemptAt,
           previousLastAttemptAt: previousLastAttemptAt,
-          tmpRoot: tmpRoot
+          tmpRoot: tmpRoot,
+          backoffSeconds: Self.backgroundTurnInFlightRetryBackoffSeconds
         )
         return
       }
@@ -1355,7 +1530,7 @@ final class CompactionReattachManager {
         )
       }
       markPendingFallbackPrefill(convId: convId)
-      emitFinalReceipt("failed", "send_failed")
+      handleTerminalFailure("failed", "send_failed", window, convDisplayTitle)
       fputs("[\(ts())] [reattach] failed (bg) conv=\(convId) reason=send_failed\n", stderr)
     }
   }
