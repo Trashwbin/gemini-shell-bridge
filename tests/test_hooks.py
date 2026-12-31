@@ -291,7 +291,7 @@ class TestHookBusAndCli(unittest.TestCase):
         self.assertEqual(arg_obj["schema_version"], 1)
         self.assertEqual(arg_obj["kind"], "wake")
         self.assertEqual(arg_obj["source"], "arg")
-        self.assertEqual(arg_obj["ttl_seconds"], 90)
+        self.assertEqual(arg_obj["ttl_seconds"], 600)
         self.assertEqual(arg_obj["message"], tricky_msg)
         self.assertEqual(arg_obj["delivery"]["ensure_mcp_mentions"], [])
         self.assertTrue(arg_obj["delivery"]["allow_background_switch"])

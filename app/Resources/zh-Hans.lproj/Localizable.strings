@@ -93,7 +93,7 @@
 "hooks.logs.open_approver" = "查看日志";
 "hooks.logs.empty" = "暂无记录";
 "hooks.action.clear_queue" = "清空队列 (%d)";
-"hooks.action.reset_breakers" = "重置限制 (%d)";
+"hooks.action.reset_breakers" = "重置上限 (%d)";
 "hooks.banner.cleared_queue" = "已清空 %d 条待发送任务";
 "hooks.banner.reset_breakers" = "已重置 %d 个会话的唤醒限制";
 "hooks.kind.reattach" = "防压缩重连";

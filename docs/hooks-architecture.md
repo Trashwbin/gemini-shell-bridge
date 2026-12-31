@@ -171,7 +171,7 @@
 | `reattach_enabled` | `Bool` | `true` | 防压缩自动重连（`compaction_reattach`）独立开关 |
 | `wake_enabled` | `Bool` | `true` | 后台任务 / 子代理完工自动唤醒（`wake`）独立开关 |
 | `max_consecutive_auto_turns` | `Int` | `5` | 单会话无人类新输入时的连续自动派发硬上限（可调范围 `1...20`） |
-| `wake_ttl_seconds` | `Int` | `90` | 排队等待的 `wake` 默认最大存活时长（上限 `600s`） |
+| `wake_ttl_seconds` | `Int` | `600` | 排队等待的 `wake` 默认最大存活时长（10 分钟，上限 `1800s`） |
 
 ### 6.3 运行时拒收契约（绝不动态改写 `SKILL.md`）
 
@@ -235,7 +235,7 @@
 - **风险背景**：自动唤醒触发的新 turn 若被误判为“人类新输入”，会清零熔断计数造成链式递归；此外，Mac 休眠或用户长时间离开后，陈旧的 `wake` 若延迟补发会突然打断当前上下文。
 - **实现规范**：
   - **自动派发溯源守卫**：`HookEventBus` 按 `conv_id` 记录 `lastAutoDispatchAt[convId]`，并与 `ApproverEngine` 会话状态变更联动——在 `ownSendGraceSeconds`（`10s`）宽限期内由本总线触发的 `working` 跃迁**绝不**视作人类新输入，不复位 `consecutiveAutoDispatches`；避免“自动唤醒 → 再次挂钩 → 清零计数”的递归绕过。
-  - **严格 TTL 过期丢弃 + 休眠唤醒清理**：在入队消费、每次 deferred 重试前，以及监听到 `NSWorkspace.didWakeNotification` 系统唤醒时，统一校验 `now - requestedAt > ttlSeconds`（默认 `90s`，上限 `600s`），超期立即以 `{"status":"failed","reason":"expired"}` 终结丢弃，绝不补发跨时段陈旧唤醒。
+  - **严格 TTL 过期丢弃 + 休眠唤醒清理**：在入队消费、每次 deferred 重试前，以及监听到 `NSWorkspace.didWakeNotification` 系统唤醒时，统一校验 `now - requestedAt > ttlSeconds`（默认 `600s` / 10 分钟，上限 `1800s`），超期立即以 `{"status":"failed","reason":"expired(<lastReason>)"}` 终结丢弃，绝不补发跨时段陈旧唤醒；若停留在 Connectors/Skills 页且非技能编辑态、超过 `10s` 无键鼠操作，自动返回目标对话完成投递。
 
 ---
 

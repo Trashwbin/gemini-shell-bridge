@@ -416,18 +416,19 @@ final class HooksTabView: NSView {
     case "manual":
       return (L10n.t("hooks.status.manual"), .systemOrange)
     default:
-      switch reason {
-      case "hook_disabled_by_user", "paused_by_user":
+      if reason == "hook_disabled_by_user" || reason == "paused_by_user" {
         return (L10n.t("hooks.status.disabled"), .tertiaryLabelColor)
-      case "circuit_breaker_tripped":
-        return (L10n.t("hooks.status.tripped"), .systemOrange)
-      case "expired", "stale_event":
-        return (L10n.t("hooks.status.expired"), .secondaryLabelColor)
-      case "cancelled_by_user":
-        return (L10n.t("hooks.status.cancelled"), .secondaryLabelColor)
-      default:
-        return (L10n.t("hooks.status.failed"), .systemRed)
       }
+      if reason == "circuit_breaker_tripped" {
+        return (L10n.t("hooks.status.tripped"), .systemOrange)
+      }
+      if reason == "expired" || reason.hasPrefix("expired(") || reason == "stale_event" {
+        return (L10n.t("hooks.status.expired"), .secondaryLabelColor)
+      }
+      if reason == "cancelled_by_user" {
+        return (L10n.t("hooks.status.cancelled"), .secondaryLabelColor)
+      }
+      return (L10n.t("hooks.status.failed"), .systemRed)
     }
   }
 
@@ -471,7 +472,9 @@ final class HooksTabView: NSView {
       row.spacing = 8
       row.translatesAutoresizingMaskIntoConstraints = false
       logsStack.addArrangedSubview(row)
-      row.widthAnchor.constraint(equalTo: logsStack.widthAnchor, constant: -4).isActive = true
+      let widthConstraint = row.widthAnchor.constraint(equalTo: logsStack.widthAnchor, constant: -4)
+      widthConstraint.priority = .defaultHigh
+      widthConstraint.isActive = true
     }
   }
 

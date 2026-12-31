@@ -45,8 +45,8 @@ final class HookEventBus {
   static let stateDidChangeNotification = Notification.Name("com.gemini-shell-bridge.hookBusStateDidChange")
 
   private static let maxRequestBytes: Int64 = 16 * 1024
-  private static let defaultTtlSeconds: TimeInterval = 90.0
-  private static let maxTtlSeconds: TimeInterval = 600.0
+  private static let defaultTtlSeconds: TimeInterval = 600.0
+  private static let maxTtlSeconds: TimeInterval = 1800.0
   private static let rapidTriggerWindowSeconds: TimeInterval = 30.0
   private static let rapidCooldownSeconds: TimeInterval = 180.0
   private static let unrecoveredLimit: Int = 2
@@ -364,9 +364,10 @@ final class HookEventBus {
     }
     lock.unlock()
     for item in expired {
+      let expiredReason = item.lastReason.isEmpty ? "expired" : "expired(\(item.lastReason))"
       notifyTerminalDrop(
         item,
-        reason: "expired",
+        reason: expiredReason,
         tmpRoot: tmpRoot,
         statusWhenUnacked: "failed",
         allowFallbackPrefill: false
@@ -850,9 +851,10 @@ final class HookEventBus {
     let now = Date().timeIntervalSince1970
     let remaining = entry.ttlSeconds - (now - entry.requestedAt)
     if remaining <= 0 {
+      let expiredReason = reason.isEmpty ? "expired" : "expired(\(reason))"
       notifyTerminalDrop(
         entry,
-        reason: "expired",
+        reason: expiredReason,
         tmpRoot: tmpRoot,
         statusWhenUnacked: (entry.kind == CompactionReattachHook.kind && entry.fallbackPrefill) ? "manual" : "failed"
       )
@@ -1044,9 +1046,10 @@ final class HookEventBus {
       notifyTerminalDrop(dropped, reason: "evicted_queue_capacity", tmpRoot: tmpRoot, statusWhenUnacked: "failed")
     }
     for item in expiredEntries {
+      let expiredReason = item.lastReason.isEmpty ? "expired" : "expired(\(item.lastReason))"
       notifyTerminalDrop(
         item,
-        reason: "expired",
+        reason: expiredReason,
         tmpRoot: tmpRoot,
         statusWhenUnacked: (item.kind == CompactionReattachHook.kind && item.fallbackPrefill) ? "manual" : "failed"
       )

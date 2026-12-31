@@ -20,6 +20,7 @@ final class SafeTurnDispatcher {
 
   static let localBridgeMcpName = "Gemini Shell Bridge"
   static let activeTypingGraceSeconds: TimeInterval = 3.0
+  static let connectorsIdleGraceSeconds: TimeInterval = 10.0
   static let retryBackoffSeconds: TimeInterval = 1.5
   static let turnInFlightRetryBackoffSeconds: TimeInterval = 0.5
   static let backgroundTurnInFlightRetryBackoffSeconds: TimeInterval = 2.5
@@ -360,6 +361,30 @@ final class SafeTurnDispatcher {
     return best == .greatestFiniteMagnitude ? 999.0 : best
   }
 
+  private static func secondsSinceLastUserInput() -> TimeInterval {
+    let types: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .scrollWheel]
+    var best = TimeInterval.greatestFiniteMagnitude
+    for t in types {
+      let dt = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t)
+      if dt.isFinite && dt >= 0 && dt < best {
+        best = dt
+      }
+    }
+    return best == .greatestFiniteMagnitude ? 999.0 : best
+  }
+
+  private static func shouldDeferOnConnectorsPage(
+    window: AXUIElement,
+    geminiFrontmost: Bool,
+    allowBackgroundSwitch: Bool
+  ) -> Bool {
+    guard AXSupport.isOnConnectorsOrDetailPage(window: window) else { return false }
+    if !allowBackgroundSwitch { return true }
+    if AXSupport.isOnSkillEditorPage(window: window) { return true }
+    if geminiFrontmost && secondsSinceLastUserInput() < connectorsIdleGraceSeconds { return true }
+    return false
+  }
+
   private static func hasActiveMarkedText(_ composer: AXUIElement) -> Bool {
     var rawMarked: CFTypeRef?
     guard AXUIElementCopyAttributeValue(composer, "AXMarkedTextRange" as CFString, &rawMarked) == .success,
@@ -602,7 +627,7 @@ final class SafeTurnDispatcher {
     // Lockless read-only pre-check BEFORE acquiring UiAutomationLock so deferred/skipped
     // deliveries never flash the Takeover Overlay.
     if !UiAutomationLock.shared.isBusy() {
-      if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+      if Self.shouldDeferOnConnectorsPage(window: window, geminiFrontmost: geminiFrontmost, allowBackgroundSwitch: request.allowBackgroundSwitch) {
         return .deferred(reason: "on_connectors_page", detail: "", backoffSeconds: Self.retryBackoffSeconds, isTurnInFlight: false)
       }
       let preSavedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
@@ -656,7 +681,7 @@ final class SafeTurnDispatcher {
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
-    if AXSupport.isOnConnectorsOrDetailPage(window: window) {
+    if Self.shouldDeferOnConnectorsPage(window: window, geminiFrontmost: geminiFrontmost, allowBackgroundSwitch: request.allowBackgroundSwitch) {
       return .deferred(reason: "on_connectors_page", detail: "", backoffSeconds: Self.retryBackoffSeconds, isTurnInFlight: false)
     }
 
@@ -682,7 +707,12 @@ final class SafeTurnDispatcher {
       )
     }
 
-    // Path 2: Background target (or collapsed sidebar where savedView == .unknown).
+    // Path 2: Background target (or collapsed sidebar / idle Connectors page where savedView == .unknown).
+    if AXSupport.isOnConnectorsOrDetailPage(window: window),
+       let backBtn = AXSupport.findBackButton(in: window) {
+      _ = AXSupport.press(backBtn)
+      _ = AXSupport.waitFor(timeout: 1.8, pollMs: 60) { AXSupport.findBackButton(in: window) == nil ? true : nil }
+    }
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)

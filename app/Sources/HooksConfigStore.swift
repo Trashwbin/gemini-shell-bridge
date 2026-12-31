@@ -7,9 +7,9 @@ struct HooksConfig: Codable, Equatable {
   static let defaultMaxConsecutiveAutoTurns = 5
   static let minConsecutiveAutoTurns = 1
   static let maxConsecutiveAutoTurns = 20
-  static let defaultWakeTtlSeconds = 90
+  static let defaultWakeTtlSeconds = 600
   static let minWakeTtlSeconds = 10
-  static let maxWakeTtlSeconds = 600
+  static let maxWakeTtlSeconds = 1800
 
   var version: Int
   var hooksEnabled: Bool

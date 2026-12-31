@@ -900,6 +900,12 @@ enum AXSupport {
     return found
   }
 
+  static func isOnSkillEditorPage(window: AXUIElement) -> Bool {
+    findInChatAreaPruned(in: window, maxNodes: 150, matching: { el in
+      axId(el) == "skill_editor.save_button"
+    }) != nil
+  }
+
   static func isOnConnectorsOrDetailPage(window: AXUIElement) -> Bool {
     findInChatAreaPruned(in: window, maxNodes: 150, matching: { el in
       let id = axId(el)
