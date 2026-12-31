@@ -9,11 +9,11 @@ Coordinate local macOS terminal tasks through `shell.exec`, `shell.write`, and `
 
 ## 1. Reconnecting After Context Compaction
 
-Before starting local work after a long conversation compacts, check whether `shell.exec` and `shell.write` are listed in the available tools. If they are absent:
+Before starting local work after a long conversation compacts, check both directly declared tools and deferred tools (expand `shell.exec`, `shell.write`, and `system.info` via tool expansion if they appear in deferred tools). Do **not** treat a "computer disconnected" / `client:*` unavailable notice (e.g. when continuing from mobile/web or across a transient device drop) as proof that `gemini-shell-bridge` is offline—MCP tools (`shell.exec`, `shell.write`, `system.info`, local or remote) operate independently of `client:*` and should be expanded and verified first. Only if they are genuinely absent from both declared and deferred tools:
 
 1. Ask the local menu bar app to reconnect by running the `gsb-reattach` helper once (stored in the per-user bridge temp directory `/tmp/gemini-shell-bridge-<uid>/gsb-reattach`, where `<uid>` is the current numeric macOS user ID).
 2. Stop after one attempt in the same turn; never retry `gsb-reattach` in a loop.
-3. Once reconnected, call `system.info` to inspect any still-running `sessionId`s before starting duplicate commands.
+3. Once reconnected, expand `shell.exec` / `shell.write` / `system.info` if deferred, then call `system.info` to inspect any still-running `sessionId`s before starting duplicate commands.
 
 ## 2. Polling Finite Commands to Completion
 
