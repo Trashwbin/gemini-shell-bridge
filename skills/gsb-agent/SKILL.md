@@ -35,8 +35,8 @@ Every subagent starts fresh with zero parent history. Each `spawn` prompt must b
   - One-shot review, research, or verification -> `cleanup: "after_done"` (auto-deletes sidebar chat right after `result.md` completes).
   - Multi-turn dev work that may need `send` -> omit `cleanup` (defaults to `ttl:30m`).
   - Once results are reviewed and no follow-up is needed, call `close(task_id)` promptly (preserves `~/.gsb/tasks/<task_id>/result.md` by default), or `cleanup(all_done=true)` after a parallel batch.
-- **Blocked / `stuck_at_start` recovery**:
-  - If a task exits with `outcome: "blocked"` (`stuck_at_start`), check `gsb status` and restart `approver` (`launchctl kickstart -k gui/$(id -u)/com.gemini-shell-bridge.approver`, required after rebuilding `GeminiShellBridge.app`) before retrying; pass `--cleanup keep` temporarily if you need to inspect where the subagent stalled.
+- **Blocked tasks**:
+  - If a task finishes with `outcome: "blocked"` (e.g. `stuck_at_start`), stop retrying in a loop and ask the user to check Gemini Mac App or `gsb status` (temporarily pass `cleanup: "keep"` if they need to inspect the stalled chat).
 
 ## 5. Integration Responsibility
 - **Subagents own** localized implementation or analysis, scoped verification, and writing a concise report to `result.md`.
