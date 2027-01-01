@@ -576,13 +576,20 @@ def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
     try:
         s.connect(str(config.SOCKET_PATH))
         s.sendall(b'{"id":"ping","op":"info"}\n')
-        data = s.recv(65536)
-        if not data:
+        buf = bytearray()
+        while len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        if not buf:
             return False
-        first_line = data.splitlines()[0]
+        first_line = bytes(buf).splitlines()[0]
         resp = json.loads(first_line.decode("utf-8"))
         return bool(isinstance(resp, dict) and resp.get("ok"))
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     finally:
         s.close()

@@ -1120,16 +1120,13 @@ enum AgentDispatcher {
       }
       return nil
     }
-    func pressSucceeded(_ err: AXError) -> Bool {
-      err == .success || err.rawValue == -25200 || err.rawValue == -25205
-    }
     var triggeredNewChat = false
     if let newBtn = newChatBtn {
-      triggeredNewChat = pressSucceeded(AXUIElementPerformAction(newBtn, kAXPressAction as CFString))
+      triggeredNewChat = AXUIElementPerformAction(newBtn, kAXPressAction as CFString) == .success
     }
     if !triggeredNewChat, let menuNewChat = findNewChatMenuItem(pid: pid) {
       AXUIElementSetMessagingTimeout(menuNewChat, 0.8)
-      triggeredNewChat = pressSucceeded(AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString))
+      triggeredNewChat = AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString) == .success
     }
     if !triggeredNewChat {
       return AgentDispatchResult(

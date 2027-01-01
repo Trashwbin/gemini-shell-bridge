@@ -1370,19 +1370,27 @@ def cmd_stop() -> int:
     elif _is_approver_lock_held():
         pid = config.read_approver_lock_pid()
         if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-            deadline = time.monotonic() + 2.5
-            while time.monotonic() < deadline:
-                if not _is_approver_lock_held():
-                    break
-                time.sleep(0.08)
-            if not _is_approver_lock_held():
-                print("approver : stopped (standalone)")
+            ps_res = run(["ps", "-p", str(pid), "-o", "command="])
+            cmd_line = (ps_res.stdout or "").strip() if ps_res.returncode == 0 else ""
+            if "GeminiShellBridge" not in cmd_line:
+                print(f"approver : skipped stop (pid={pid} does not match GeminiShellBridge)")
             else:
-                print(f"approver : still running (pid={pid})")
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except PermissionError:
+                    print(f"approver : permission denied stopping pid={pid}")
+                except OSError:
+                    pass
+                else:
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        if not _is_approver_lock_held():
+                            break
+                        time.sleep(0.08)
+                    if not _is_approver_lock_held():
+                        print("approver : stopped (standalone)")
+                    else:
+                        print(f"approver : still running (pid={pid})")
         else:
             print("approver : running (standalone, pid unknown)")
     else:

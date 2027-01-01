@@ -470,14 +470,25 @@ def is_approver_lock_held() -> bool:
 
 
 def read_approver_lock_pid() -> int | None:
-    if not is_approver_lock_held():
-        return None
     lock_path = DATA_DIR / "approver.lock"
+    if not lock_path.exists():
+        return None
+    fd = -1
     try:
-        raw = lock_path.read_text(encoding="utf-8").strip()
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        except BlockingIOError:
+            pass
+        raw = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
         pid = int(raw)
         if pid > 1 and pid != os.getpid():
             return pid
     except (OSError, ValueError):
         pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return None

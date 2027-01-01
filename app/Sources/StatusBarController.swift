@@ -356,6 +356,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
               Self.spawnDetachedStandaloneRelaunch(bundlePath: bundlePath)
             }
           }
+          fflush(stderr)
           Darwin._exit(3)
         }
       }
@@ -2480,6 +2481,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     var childPid: pid_t = 0
-    _ = posix_spawn(&childPid, "/bin/sh", &fileActions, &attr, &cArgs, &cEnv)
+    let rc = posix_spawn(&childPid, "/bin/sh", &fileActions, &attr, &cArgs, &cEnv)
+    if rc != 0 {
+      fputs("[\(ts())] watchdog: posix_spawn relaunch failed rc=\(rc)\n", stderr)
+    }
   }
 }

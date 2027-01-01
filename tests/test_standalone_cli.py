@@ -1083,15 +1083,22 @@ class TestStandaloneAppAndCli(unittest.TestCase):
             legacy_plist = Path(tmp) / "legacy.plist"
             lock_states = iter([True, False])
             buf = io.StringIO()
+            ps_ok = mock.Mock(
+                returncode=0,
+                stdout="/Applications/GeminiShellBridge.app/Contents/MacOS/GeminiShellBridge\n",
+                stderr="",
+            )
             with mock.patch.object(config, "LEGACY_APPROVER_PLIST", legacy_plist), \
                  mock.patch.object(cli, "agent_loaded", return_value=False), \
                  mock.patch.object(cli, "_is_approver_lock_held", side_effect=lambda: next(lock_states, False)), \
                  mock.patch.object(config, "read_approver_lock_pid", return_value=424242), \
+                 mock.patch.object(cli, "run", return_value=ps_ok) as m_ps, \
                  mock.patch.object(cli.os, "kill") as m_kill, \
                  mock.patch.object(cli.registrar, "inspect_registration", return_value=None), \
                  redirect_stdout(buf):
                 rc = cli.cmd_stop()
             self.assertEqual(rc, 0)
+            m_ps.assert_called_once_with(["ps", "-p", "424242", "-o", "command="])
             m_kill.assert_called_once_with(424242, signal.SIGTERM)
             self.assertIn("approver : stopped (standalone)", buf.getvalue())
 
