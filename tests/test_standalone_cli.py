@@ -946,6 +946,46 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         self.assertIn("reason      : stuck_at_start", plain_text)
         self.assertIn("error       : stuck at start", plain_text)
 
+    def test_resolve_cli_link_target_source_vs_bundled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_cli = root / "repo-gsb"
+            app_cli = root / "app-gsb"
+            for p in (repo_cli, app_cli):
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+                p.chmod(0o755)
+            with mock.patch.object(config, "CLI_ENTRYPOINT", repo_cli), \
+                 mock.patch.object(config, "APP_CLI_ENTRYPOINT", app_cli):
+                with mock.patch.object(config, "IS_BUNDLED_APP", False):
+                    self.assertEqual(cli.resolve_cli_link_target(), repo_cli)
+                with mock.patch.object(config, "IS_BUNDLED_APP", True):
+                    self.assertEqual(cli.resolve_cli_link_target(), app_cli)
+
+    def test_ensure_local_mcp_registered_drift_fail_closed_and_restart_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            fake_health = {
+                "gemini_store_exists": True,
+                "connector_ready": False,
+                "connector": {
+                    "readonly_auto_allow": True,
+                    "readonly_consistent": False,
+                },
+            }
+            with mock.patch.object(config, "DATA_DIR", data_dir), \
+                 mock.patch.object(cli, "inspect_connector_health", return_value=fake_health), \
+                 mock.patch.object(cli.registrar, "register", return_value={"name": "GSB", "action": "updated"}) as m_reg, \
+                 mock.patch.object(cli.registrar, "gemini_pids", return_value=[4242]), \
+                 mock.patch.object(cli, "_process_start_time", return_value="Sat Jan 2 02:00:00 2027"):
+                res = cli.ensure_local_mcp_registered()
+                self.assertTrue(res["needs_gemini_restart"])
+                self.assertEqual(m_reg.call_args.kwargs["readonly_auto_allow"], False)
+                self.assertTrue(cli._is_mcp_restart_pending([4242]))
+                with mock.patch.object(cli, "_process_start_time", return_value="Sun Jan 3 09:00:00 2027"):
+                    self.assertFalse(cli._is_mcp_restart_pending([4242]))
+                cli._clear_mcp_restart_pending()
+                self.assertFalse(cli._is_mcp_restart_pending([4242]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -655,6 +655,67 @@ def inspect_connector_health(
     }
 
 
+def _mcp_restart_pending_path() -> Path:
+    return config.DATA_DIR / "mcp-restart-pending.json"
+
+
+def _process_start_time(pid: int) -> str:
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        return " ".join(proc.stdout.split())
+    except OSError:
+        return ""
+
+
+def _write_mcp_restart_pending(pids: list[int]) -> None:
+    if not pids:
+        return
+    payload = {"pids": {str(pid): _process_start_time(pid) for pid in pids}}
+    path = _mcp_restart_pending_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _clear_mcp_restart_pending() -> None:
+    try:
+        _mcp_restart_pending_path().unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _is_mcp_restart_pending(running_pids: list[int]) -> bool:
+    if not running_pids:
+        return False
+    path = _mcp_restart_pending_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    recorded = data.get("pids") if isinstance(data, dict) else None
+    if not isinstance(recorded, dict):
+        return False
+    for pid in running_pids:
+        key = str(pid)
+        if key not in recorded:
+            continue
+        expected_start = str(recorded.get(key) or "")
+        if not expected_start or _process_start_time(pid) == expected_start:
+            return True
+    return False
+
+
 def ensure_local_mcp_registered(
     *,
     store_path: Path | None = None,
@@ -670,20 +731,32 @@ def ensure_local_mcp_registered(
         }
     reg = health["connector"]
     if health["connector_ready"]:
+        if store_path is None and not registrar.gemini_running():
+            _clear_mcp_restart_pending()
         return {
             "status": "up_to_date",
             "changed": False,
             "needs_gemini_restart": False,
             "connector": reg,
         }
-    existing_readonly = bool(reg.get("readonly_auto_allow")) if reg else False
+    existing_readonly = (
+        bool(reg.get("readonly_auto_allow")) and bool(reg.get("readonly_consistent", True))
+        if reg
+        else False
+    )
     res = registrar.register(
         force=True,
         readonly_auto_allow=existing_readonly,
         store_path=store_path,
         backup_dir=backup_dir,
     )
-    needs_restart = registrar.gemini_running() if store_path is None else False
+    running_pids = registrar.gemini_pids() if store_path is None else []
+    needs_restart = bool(running_pids)
+    if store_path is None:
+        if needs_restart:
+            _write_mcp_restart_pending(running_pids)
+        else:
+            _clear_mcp_restart_pending()
     return {
         "status": "registered",
         "changed": True,
@@ -1156,15 +1229,22 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
         )
         mode_tag = "full access, readonly-auto-allow" if desired_readonly else "full access"
         gemini_was_running = registrar.gemini_running()
-        if mcp_up_to_date:
+        running_pids = registrar.gemini_pids() if gemini_was_running else []
+        restart_pending = gemini_was_running and _is_mcp_restart_pending(running_pids)
+        if mcp_up_to_date and not restart_pending:
             print(f"  mcp      : up to date ({config.SERVER_NAME}, {mode_tag})")
+        elif mcp_up_to_date and restart_pending:
+            quit_gemini()
+            _clear_mcp_restart_pending()
+            print(f"  mcp      : restart pending from prior online update ({config.SERVER_NAME}, {mode_tag})")
         else:
             quit_gemini()
             res = registrar.register(force=True, readonly_auto_allow=desired_readonly)
+            _clear_mcp_restart_pending()
             registered_readonly = desired_readonly
             print(f"  mcp      : {res['name']} ({res['action']}, {mode_tag})")
 
-        if mcp_up_to_date and gemini_was_running:
+        if mcp_up_to_date and gemini_was_running and not restart_pending:
             print("  gemini   : already running (no restart needed)")
         else:
             open_res = None
@@ -1176,6 +1256,7 @@ def cmd_start(dangerous: bool = False, full_disk_access: bool = False) -> int:
             if open_res is None or open_res.returncode != 0:
                 err = (open_res.stderr.strip() if open_res else "") or "open -a Gemini failed"
                 raise RuntimeError(f"failed to launch Gemini Mac App: {err}")
+            _clear_mcp_restart_pending()
             print("  gemini   : launched")
         return 0
     except Exception:
@@ -1273,8 +1354,8 @@ def cmd_stop() -> int:
 
 
 def resolve_cli_link_target() -> Path:
-    """Prefer the self-contained bundled gsb entrypoint inside GeminiShellBridge.app when present."""
-    if config.APP_CLI_ENTRYPOINT.is_file() and os.access(config.APP_CLI_ENTRYPOINT, os.X_OK):
+    """Link to the bundled app entrypoint only when installed from a bundled .app; keep source checkouts pointing at repo bin/gsb."""
+    if config.IS_BUNDLED_APP and config.APP_CLI_ENTRYPOINT.is_file() and os.access(config.APP_CLI_ENTRYPOINT, os.X_OK):
         return config.APP_CLI_ENTRYPOINT
     return config.CLI_ENTRYPOINT
 
@@ -2437,7 +2518,13 @@ def cmd_agent(args: argparse.Namespace) -> int:
             mcps = [m.strip() for m in str(raw_mcps).split(",") if m.strip()]
         extra_dirs: list[str] = []
         for item in (getattr(args, "dirs", None) or []):
-            for part in str(item).split(","):
+            raw_item = str(item).strip()
+            if not raw_item:
+                continue
+            if "," in raw_item and Path(raw_item).expanduser().is_dir():
+                extra_dirs.append(raw_item)
+                continue
+            for part in raw_item.split(","):
                 part = part.strip()
                 if part:
                     extra_dirs.append(part)
@@ -2804,7 +2891,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="audit",
         help="Log source (default: audit).",
     )
-    sub.add_parser("panel", help="Open the native GeminiShellBridge 3-tab preferences panel.")
+    sub.add_parser("panel", help="Open the native GeminiShellBridge 5-tab preferences panel.")
     p_icli = sub.add_parser("install-cli", help="Symlink the companion 'gsb' CLI into ~/.local/bin (or --dir).")
     p_icli.add_argument("--dir", dest="cli_dir", default=None, help="Target bin directory (default: ~/.local/bin).")
     p_icli.add_argument("--json", dest="json_out", action="store_true", help="Emit machine-readable JSON result.")

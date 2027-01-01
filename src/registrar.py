@@ -20,13 +20,22 @@ from src import config  # noqa: E402
 MAX_BACKUPS = 10
 
 
-def gemini_running() -> bool:
+def gemini_pids() -> list[int]:
     proc = subprocess.run(
         ["pgrep", "-u", str(os.getuid()), "-f", config.GEMINI_PROC_PATTERN],
         capture_output=True,
         text=True,
     )
-    return bool(proc.stdout.strip())
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        raw = line.strip()
+        if raw.isdigit():
+            pids.append(int(raw))
+    return pids
+
+
+def gemini_running() -> bool:
+    return bool(gemini_pids())
 
 
 def backup_store(
