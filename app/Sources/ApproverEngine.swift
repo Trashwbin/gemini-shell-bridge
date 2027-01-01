@@ -1302,8 +1302,10 @@ final class ApproverEngine {
               clicked = true
               TakeoverOverlayController.shared.triggerPulse(duration: 2.2, reason: "auto_approve")
               let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+              let streak = clickStreak(dedupeKey)
+              let backoffNote = (!isShortcut && streak >= 2) ? " backoff=60s" : ""
               fputs(
-                "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\(backoffNote)\n",
                 stderr
               )
               return
@@ -2041,7 +2043,7 @@ final class ApproverEngine {
     }
 
     // In foreground mode, still run lightweight session merge + edge-triggered unpark above,
-    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<8s).
+    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<4.5s).
     guard foregroundAllowsSwitch else {
       return
     }

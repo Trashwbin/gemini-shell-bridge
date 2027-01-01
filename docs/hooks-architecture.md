@@ -3,7 +3,7 @@
 > **状态**：底座（PR #14）、统一 `Tab.hooks` 面板与 4 项安全加固（PR #15）均已合并 `main`；当前分支完成双路审查发现的稳定性加固与 Skills 可组合唤醒重构  
 > **前置基础**：`docs/compaction-reattach-and-terminal-ux.md`（PR #13 防压缩引擎）、`docs/gsb-agent-design.md`（GSB Subagent 设计）  
 > **核心定位**：**专为 Gemini Mac App 补齐会话级 Hook 与安全唤醒能力**。不向 `gsb-agent` 注入 Gemini 专属参数，避免误导 Claude Code、Codex、OpenCode 等其他调用方；项目尚未发版，**不做任何历史向后兼容**（直接删除 `gsb-reattach`、`reattach.json`、`last_mcp_call.json` 与 `CompactionReattachManager.swift`）。  
-> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`、`app/Sources/HooksConfigStore.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gemini-shell-bridge/SKILL.md`、`skills/gsb-agent/SKILL.md`
+> **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`、`app/Sources/HooksConfigStore.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gsb/SKILL.md`、`skills/gsb-agent/SKILL.md`
 
 ---
 
