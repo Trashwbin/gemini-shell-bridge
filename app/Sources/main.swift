@@ -103,7 +103,7 @@ enum ApproverInstanceLock {
     let fd = open(lockPath(), O_RDONLY | O_CLOEXEC)
     guard fd >= 0 else { return false }
     defer { close(fd) }
-    if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+    if flock(fd, LOCK_SH | LOCK_NB) == 0 {
       _ = flock(fd, LOCK_UN)
       return false
     }
@@ -113,7 +113,7 @@ enum ApproverInstanceLock {
 
 // MARK: - Entrypoint dispatch
 
-let cliArgs = Array(CommandLine.arguments.dropFirst())
+let cliArgs = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
 
 if cliArgs.contains("--check") {
   let trusted = AXIsProcessTrusted()
@@ -195,7 +195,18 @@ case "agent-models":
 case "ax-dump":
   runAxDumpMode(args: Array(cliArgs.dropFirst()))
 case "approver":
-  runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
+  let isLaunchd = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "com.gemini-shell-bridge.approver"
+  runApproverMode(
+    openPanelOnLaunch: cliArgs.contains("--open-panel"),
+    takeoverExisting: true,
+    isLaunchdManaged: isLaunchd
+  )
+case "--background":
+  // Silent standalone relaunch (e.g. watchdog self-recovery): exit quietly if another instance already took over.
+  if ApproverInstanceLock.isAnotherInstanceRunning() {
+    exit(0)
+  }
+  runApproverMode(openPanelOnLaunch: false, defaultAutoApproveIfUnset: false)
 case nil:
   // Standalone .app launch (Finder double-click / `open -a` / `gsb panel`):
   // If the menubar assistant is already running, ask it to reveal the 3-tab panel and exit cleanly.

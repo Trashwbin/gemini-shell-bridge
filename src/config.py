@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import plistlib
@@ -14,7 +15,7 @@ APP_BUNDLE_ID = "com.gemini-shell-bridge.app"
 SERVER_ID = "gemini-shell-bridge"
 SERVER_NAME = "Gemini Shell Bridge"
 REMOTE_SERVER_NAME = "Gemini Shell Bridge Remote"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 SERVER_VERSION = APP_VERSION
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_MCP_PROTOCOL_VERSIONS = (
@@ -77,6 +78,7 @@ BIN_LAUNCHER_BIN = REPO_DIR / "bin" / PTY_LAUNCHER_NAME
 APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 
 DATA_DIR = Path(os.environ.get("GSB_DATA_DIR") or (Path.home() / "Library/Application Support" / APP_NAME))
+APPROVER_LOCK_FILE = DATA_DIR / "approver.lock"
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = Path(os.environ.get("GSB_SOCKET_PATH") or (DATA_DIR / "exec.sock"))
 REMOTE_CONFIG_FILE = DATA_DIR / "remote-config.json"
@@ -446,3 +448,47 @@ def encode_ns_string_array(items: list[str] | None = None) -> bytes:
         "$objects": objects,
     }
     return plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
+
+
+def is_approver_lock_held() -> bool:
+    lock_path = DATA_DIR / "approver.lock"
+    if not lock_path.exists():
+        return False
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_approver_lock_pid() -> int | None:
+    lock_path = DATA_DIR / "approver.lock"
+    if not lock_path.exists():
+        return None
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        except BlockingIOError:
+            pass
+        raw = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
+        pid = int(raw)
+        if pid > 1 and pid != os.getpid():
+            return pid
+    except (OSError, ValueError):
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None

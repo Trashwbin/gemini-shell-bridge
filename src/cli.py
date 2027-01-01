@@ -25,6 +25,7 @@ import os
 import plistlib
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -1314,7 +1315,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
             if not require_approver_accessibility():
                 return 1
             approver_started_here = not approver_was_loaded
-        elif not agent_running(config.APPROVER_LABEL):
+        elif not (agent_running(config.APPROVER_LABEL) or _is_approver_lock_held()):
             set_assistant_pref("GSBAutoApproveEnabled", False)
             started_mb, _ = try_start_menubar_assistant()
             approver_started_here = started_mb
@@ -1332,7 +1333,7 @@ def cmd_new(dangerous: bool = False, full_disk_access: bool = False) -> int:
 
         if dangerous:
             print("  assistant: ACTIVE in menu bar (auto-prefill + auto-approve)")
-        elif agent_running(config.APPROVER_LABEL):
+        elif agent_running(config.APPROVER_LABEL) or _is_approver_lock_held():
             print("  assistant: ACTIVE in menu bar (toggle auto-prefill / auto-approve anytime)")
         else:
             print("  assistant: off (grant Accessibility to GeminiShellBridge.app for menu bar auto-prefill/auto-approve)")
@@ -1366,6 +1367,32 @@ def cmd_stop() -> int:
     if agent_loaded(config.APPROVER_LABEL):
         bootout_agent(config.APPROVER_LABEL)
         print("approver : stopped")
+    elif _is_approver_lock_held():
+        pid = config.read_approver_lock_pid()
+        if pid:
+            ps_res = run(["ps", "-p", str(pid), "-o", "command="])
+            cmd_line = (ps_res.stdout or "").strip() if ps_res.returncode == 0 else ""
+            if "GeminiShellBridge" not in cmd_line:
+                print(f"approver : skipped stop (pid={pid} does not match GeminiShellBridge)")
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except PermissionError:
+                    print(f"approver : permission denied stopping pid={pid}")
+                except OSError:
+                    pass
+                else:
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        if not _is_approver_lock_held():
+                            break
+                        time.sleep(0.08)
+                    if not _is_approver_lock_held():
+                        print("approver : stopped (standalone)")
+                    else:
+                        print(f"approver : still running (pid={pid})")
+        else:
+            print("approver : running (standalone, pid unknown)")
     else:
         print("approver : already stopped")
     reg = registrar.inspect_registration()
@@ -1496,24 +1523,7 @@ def cmd_uninstall_cli(target_dir: str | None = None, *, as_json: bool = False) -
 
 
 def _is_approver_lock_held() -> bool:
-    import fcntl
-
-    lock_path = config.DATA_DIR / "approver.lock"
-    if not lock_path.exists():
-        return False
-    fd = -1
-    try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    except BlockingIOError:
-        return True
-    except OSError:
-        return False
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    return config.is_approver_lock_held()
 
 
 def cmd_panel() -> int:
@@ -1521,7 +1531,7 @@ def cmd_panel() -> int:
     if not config.APP_BUNDLE.exists() or not config.APP_BIN.exists():
         print(f"error: {config.APP_BUNDLE_NAME} not built; run 'gsb install' first", file=sys.stderr)
         return 1
-    if not agent_running(config.APPROVER_LABEL) and config.APPROVER_PLIST.exists():
+    if not (agent_running(config.APPROVER_LABEL) or _is_approver_lock_held()) and config.APPROVER_PLIST.exists():
         try:
             bootstrap_agent(config.APPROVER_LABEL, config.APPROVER_PLIST)
             # Wait for launchd's approver instance to acquire approver.lock before sending wake-up.
@@ -1543,7 +1553,7 @@ def cmd_status(*, as_json: bool = False) -> int:
     reg = registrar.inspect_registration()
     connector_health = inspect_connector_health(reg=reg)
     helper_ok = agent_running(config.HELPER_LABEL)
-    approver_ok = agent_running(config.APPROVER_LABEL)
+    approver_ok = agent_running(config.APPROVER_LABEL) or _is_approver_lock_held()
     ping = ping_helper()
     sock_ok = bool(ping and ping.get("ok"))
     fda = (ping.get("info") or {}).get("fullDiskAccess") if sock_ok else None
@@ -2320,9 +2330,11 @@ def cmd_doctor() -> int:
         ),
     )
     trusted = latest_approver_log_trust()
-    approver_active = agent_running(config.APPROVER_LABEL)
+    launchd_approver = agent_running(config.APPROVER_LABEL)
+    approver_active = launchd_approver or _is_approver_lock_held()
     if trusted is True:
-        check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
+        via = "launchd" if launchd_approver else ("standalone approver" if approver_active else "approver.log")
+        check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via {via})")
     elif approver_active and bool(reg and reg.get("readonly_auto_allow")):
         check("accessibility", False, f"full-access auto-approve is active but not trusted for {config.APP_BUNDLE}")
     elif approver_active:

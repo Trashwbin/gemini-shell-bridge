@@ -2578,10 +2578,61 @@ func axObserverCallback(
   }
 }
 
+/// When launched standalone via LaunchServices (Finder double-click / `open -a`), macOS binds
+/// stdout & stderr to `/dev/null`. Redirect them to `~/Library/Logs/gemini-shell-bridge/approver.log`
+/// so logs, trust status, and `rotateApproverLogIfNeeded()` behave identically to launchd mode.
+private func redirectNullStdioToApproverLogIfNeeded() {
+  let nullFd = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+  guard nullFd >= 0 else { return }
+  var nullStat = Darwin.stat()
+  let nullStatOk = Darwin.fstat(nullFd, &nullStat) == 0
+  Darwin.close(nullFd)
+  var errStat = Darwin.stat()
+  guard nullStatOk,
+        Darwin.fstat(STDERR_FILENO, &errStat) == 0,
+        errStat.st_dev == nullStat.st_dev,
+        errStat.st_ino == nullStat.st_ino else {
+    return
+  }
+  let logDir: String
+  if let custom = ProcessInfo.processInfo.environment["GSB_LOG_DIR"], custom.hasPrefix("/") {
+    logDir = custom
+  } else {
+    logDir = NSHomeDirectory() + "/Library/Logs/gemini-shell-bridge"
+  }
+  try? FileManager.default.createDirectory(
+    atPath: logDir,
+    withIntermediateDirectories: true,
+    attributes: [.posixPermissions: 0o700]
+  )
+  let logPath = logDir + "/approver.log"
+  let fd = Darwin.open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+  guard fd >= 0 else { return }
+  guard Darwin.dup2(fd, STDERR_FILENO) >= 0 else {
+    if fd != STDERR_FILENO && fd != STDOUT_FILENO {
+      Darwin.close(fd)
+    }
+    return
+  }
+  var outStat = Darwin.stat()
+  if Darwin.fstat(STDOUT_FILENO, &outStat) == 0,
+     outStat.st_dev == nullStat.st_dev,
+     outStat.st_ino == nullStat.st_ino {
+    if Darwin.dup2(fd, STDOUT_FILENO) >= 0 {
+      setbuf(stdout, nil)
+    }
+  }
+  if fd != STDERR_FILENO && fd != STDOUT_FILENO {
+    Darwin.close(fd)
+  }
+  setbuf(stderr, nil)
+}
+
 func runApproverMode(
   openPanelOnLaunch: Bool = false,
   defaultAutoApproveIfUnset: Bool = true,
-  takeoverExisting: Bool = false
+  takeoverExisting: Bool = false,
+  isLaunchdManaged: Bool = false
 ) -> Never {
   if !ApproverInstanceLock.acquireWithTakeoverIfNeeded(takeover: takeoverExisting) {
     if openPanelOnLaunch {
@@ -2595,6 +2646,8 @@ func runApproverMode(
     }
     exit(0)
   }
+
+  redirectNullStdioToApproverLogIfNeeded()
 
   let trusted = AXIsProcessTrusted()
   fputs("[\(ts())] approver_trust=\(trusted)\n", stderr)
@@ -2618,7 +2671,8 @@ func runApproverMode(
     autoApproveEnabled: autoApprove,
     modelGuardEnabled: modelGuard,
     axTrusted: trusted,
-    openPanelOnLaunch: openPanelOnLaunch
+    openPanelOnLaunch: openPanelOnLaunch,
+    isLaunchdManaged: isLaunchdManaged
   )
   app.delegate = statusBar
 

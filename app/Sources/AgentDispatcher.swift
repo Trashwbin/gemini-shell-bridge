@@ -413,6 +413,46 @@ enum AgentDispatcher {
     return extractModelName(from: btn)
   }
 
+  private static func findNewChatMenuItem(pid: pid_t) -> AXUIElement? {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+    var menuBarRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+          let barRef = menuBarRef,
+          CFGetTypeID(barRef) == AXUIElementGetTypeID() else {
+      return nil
+    }
+    let menuBar = unsafeBitCast(barRef, to: AXUIElement.self)
+    let lex = GeminiLexicon.shared.current
+    let deadline = Date().addingTimeInterval(1.5)
+
+    var queue: [(el: AXUIElement, depth: Int)] = [(menuBar, 0)]
+    var head = 0
+    var visited = 0
+    let maxNodes = 420
+    let maxDepth = 6
+
+    while head < queue.count && visited < maxNodes && Date() < deadline {
+      let (cur, depth) = queue[head]
+      head += 1
+      visited += 1
+      AXUIElementSetMessagingTimeout(cur, 0.4)
+
+      let title = AXSupport.axTitle(cur)
+      if AXSupport.axRole(cur) == (kAXMenuItemRole as String) &&
+         AXSupport.axEnabled(cur) &&
+         !title.isEmpty &&
+         GeminiLexicon.matchesButtonLabel(title, in: lex.sidebarNewChatLabels) {
+        return cur
+      }
+      guard depth < maxDepth else { continue }
+      for child in AXSupport.axChildren(cur) {
+        queue.append((child, depth + 1))
+      }
+    }
+    return nil
+  }
+
   private static func findNextModelMenuItem(pid: pid_t) -> AXUIElement? {
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 0.8)
@@ -1067,12 +1107,31 @@ enum AgentDispatcher {
     let existingIds = AXSupport.collectVisibleConversationIds(in: window)
 
     // Open a brand-new clean conversation (zero folder dialog, zero slot reuse).
-    if let newBtn = AXSupport.findNewChatButton(in: window) {
-      _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
-    } else {
+    // Retry briefly while SwiftUI finishes laying out sidebar/toolbar after scroll or view switch,
+    // then fall back to Gemini's native File -> New Chat menu item via AXMenuBar.
+    var newChatMisses = 0
+    let newChatBtn = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { () -> AXUIElement? in
+      if let btn = AXSupport.findNewChatButton(in: window) {
+        return btn
+      }
+      newChatMisses += 1
+      if newChatMisses == 2 && AXSupport.isSidebarVisible(in: window) {
+        AXSupport.scrollSidebarOutlineToTopSilently(window: window)
+      }
+      return nil
+    }
+    var triggeredNewChat = false
+    if let newBtn = newChatBtn {
+      triggeredNewChat = AXUIElementPerformAction(newBtn, kAXPressAction as CFString) == .success
+    }
+    if !triggeredNewChat, let menuNewChat = findNewChatMenuItem(pid: pid) {
+      AXUIElementSetMessagingTimeout(menuNewChat, 0.8)
+      triggeredNewChat = AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString) == .success
+    }
+    if !triggeredNewChat {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",
-        message: "Could not locate Gemini 'New chat' button via AX"
+        message: "Failed to trigger Gemini 'New chat' action via AX"
       )
     }
 
