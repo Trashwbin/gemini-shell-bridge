@@ -468,7 +468,7 @@ enum SessionManager {
 
   static func knownMcpMentionTokens() -> [String] {
     let snap = McpPreregisterStore.shared.snapshot()
-    var knownNames = Set<String>(["Gemini Shell Bridge", "Gemini Shell Bridge Remote", "gemini-shell-bridge"])
+    var knownNames = Set<String>(["Gemini Shell Bridge", "Gemini Shell Bridge Remote", "gemini-shell-bridge", "gsb"])
     for entry in snap.mcps {
       let clean = McpPreregisterStore.cleanMcpName(entry.name)
       if !clean.isEmpty { knownNames.insert(clean) }

@@ -238,10 +238,10 @@ class WaitForExitAndMcpTests(unittest.TestCase):
         self.assertEqual(write_props["yieldMs"]["maximum"], 55000)
         self.assertEqual(write_props["waitForExit"]["type"], "boolean")
 
-        skill_path = config.REPO_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md"
+        skill_path = config.REPO_DIR / "skills" / "gsb" / "SKILL.md"
         self.assertTrue(skill_path.is_file())
         content = skill_path.read_text(encoding="utf-8")
-        self.assertIn("name: gemini-shell-bridge", content)
+        self.assertIn("name: gsb", content)
         self.assertIn("gsb-hook reattach", content)
         self.assertIn("waitForExit=true", content)
         self.assertLess(len(content.splitlines()), 150)

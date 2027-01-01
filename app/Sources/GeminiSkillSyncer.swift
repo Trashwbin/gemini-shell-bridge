@@ -28,7 +28,7 @@ struct GeminiSkillSyncResult: Codable {
 }
 
 enum GeminiSkillSyncer {
-  static let defaultSkillName = "gemini-shell-bridge"
+  static let defaultSkillName = "gsb"
 
   static func isValidSkillName(_ skillName: String) -> Bool {
     guard !skillName.isEmpty, skillName != ".", skillName != "..", !skillName.contains("..") else {

@@ -238,13 +238,13 @@ final class ApproverEngine {
     return Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
   }
 
-  /// Seconds since the most recent physical keyboard, mouse, or scroll HID event.
+  /// Seconds since the most recent intentional keyboard, click, drag, or scroll HID event
+  /// (deliberately excludes passive `.mouseMoved` cursor drift so background approvals don't stall).
   private static func secondsSinceLastUserInput() -> TimeInterval {
     let types: [CGEventType] = [
       .keyDown,
       .keyUp,
       .flagsChanged,
-      .mouseMoved,
       .leftMouseDown,
       .leftMouseUp,
       .leftMouseDragged,
@@ -268,7 +268,7 @@ final class ApproverEngine {
        let parsed = Double(raw), parsed >= 0 {
       return parsed
     }
-    return 8.0
+    return 4.5
   }
 
   func refreshPrefillState() {
@@ -355,8 +355,8 @@ final class ApproverEngine {
     }
     hTimer.resume()
 
-    // Low-frequency 2.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
-    let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+    // 1.0s fallback timer on main RunLoop: ONLY beats watchdog and dispatches to axWorkQueue.
+    let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
       self?.fallbackTickOnMain()
     }
     RunLoop.main.add(timer, forMode: .common)
@@ -1119,7 +1119,7 @@ final class ApproverEngine {
         }
       }
 
-      // Only run lightweight visible-rows background sweep on the 2.0s timer (never inside AXObserver
+      // Only run lightweight visible-rows background sweep on the 1.0s timer (never inside AXObserver
       // layout callbacks), skipping Connectors/Settings pages.
       if allowBgSweep,
          autoApproveEnabled,
@@ -1127,7 +1127,7 @@ final class ApproverEngine {
          !ApproverEngine.externalUiBusy,
          let primary = primaryWindowForBgSweep {
         stateLock.lock()
-        let dueForBgSweep = now.timeIntervalSince(lastBgSweep) >= 1.8
+        let dueForBgSweep = now.timeIntervalSince(lastBgSweep) >= 0.9
         if dueForBgSweep {
           lastBgSweep = now
         }
@@ -1295,15 +1295,17 @@ final class ApproverEngine {
           let dedupeKey = "\(pid)|\(card.title)|\(targetLabel)"
           if isInCooldown(dedupeKey, bareLabel: !isShortcut) {
             skippedCooldown = true
-          } else if isAlways || isShortcut {
+          } else if isAlways || isShortcut || !allowPrefill {
             let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
             if err == .success {
               let countNow = recordClick(dedupeKey)
               clicked = true
               TakeoverOverlayController.shared.triggerPulse(duration: 2.2, reason: "auto_approve")
               let elapsedMs = Int(Date().timeIntervalSince(scanStart) * 1000)
+              let streak = clickStreak(dedupeKey)
+              let backoffNote = (!isShortcut && streak >= 2) ? " backoff=60s" : ""
               fputs(
-                "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\n",
+                "[\(ts())] [\(countNow)] \(prefixTag)approved pid=\(pid) title=[\(card.title.prefix(80))] btn=[\(targetLabel.prefix(40))] detail=\(card.detail) cancel=\(card.cancel) nodes=\(visited) ms=\(elapsedMs) err=0\(backoffNote)\n",
                 stderr
               )
               return
@@ -2041,7 +2043,7 @@ final class ApproverEngine {
     }
 
     // In foreground mode, still run lightweight session merge + edge-triggered unpark above,
-    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<8s).
+    // but never switch chats or auto-scroll while the user has a draft or interacted recently (<4.5s).
     guard foregroundAllowsSwitch else {
       return
     }
@@ -2303,7 +2305,7 @@ final class ApproverEngine {
           let minHumanInputWindow: TimeInterval = 0.35
 
           while Date() < pollDeadline {
-            usleep(Date() < fastPhaseEnd ? 70_000 : 110_000)
+            usleep(Date() < fastPhaseEnd ? 45_000 : 90_000)
             self.heartbeat.beat()
             if !self.autoApproveEnabled { break }
             if UiAutomationLock.shared.hasOtherWaiters() {
@@ -2332,7 +2334,7 @@ final class ApproverEngine {
               approved = true
               lastClassification = .approved
               AgentDispatcher.markTaskStartedIfTracked(convId: item.id)
-              usleep(120_000)
+              usleep(80_000)
               break
             }
             if res.hasFailedTurnError {

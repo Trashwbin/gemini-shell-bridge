@@ -1,0 +1,1669 @@
+{
+  "capturedAt": "2027-01-01T00:00:00Z",
+  "convId": "sidebar.conversation.c_0000000000000002",
+  "maxDepth": 36,
+  "maxNodes": 4000,
+  "nodeCount": 167,
+  "pruneSidebar": true,
+  "root": {
+    "actions": [
+      "AXRaise"
+    ],
+    "childCount": 5,
+    "children": [
+      {
+        "childCount": 1,
+        "children": [
+          {
+            "childCount": 3,
+            "children": [
+              {
+                "childCount": 6,
+                "children": [
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "搜索",
+                    "enabled": true,
+                    "identifier": "sidebar_header_search",
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "打开/关闭边栏",
+                    "enabled": true,
+                    "identifier": "sidebar_toggle",
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "Gemini",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "发起新对话",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXScrollLeftByPage",
+                      "AXScrollRightByPage",
+                      "AXScrollUpByPage",
+                      "AXScrollDownByPage"
+                    ],
+                    "childCount": 1,
+                    "children": [
+                      {
+                        "childCount": 0,
+                        "description": "边栏",
+                        "enabled": true,
+                        "pruned": true,
+                        "role": "AXOutline",
+                        "usedVisibleChildren": false,
+                        "visibleChildCount": 0
+                      }
+                    ],
+                    "enabled": true,
+                    "role": "AXScrollArea",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXShowMenu"
+                    ],
+                    "childCount": 0,
+                    "description": "账号和设置",
+                    "enabled": true,
+                    "role": "AXMenuButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  }
+                ],
+                "enabled": true,
+                "role": "AXGroup",
+                "subrole": "AXHostingView",
+                "usedVisibleChildren": false,
+                "visibleChildCount": 0
+              },
+              {
+                "childCount": 0,
+                "enabled": false,
+                "role": "AXSplitter",
+                "usedVisibleChildren": false,
+                "visibleChildCount": 0
+              },
+              {
+                "childCount": 9,
+                "children": [
+                  {
+                    "actions": [
+                      "AXIncrement",
+                      "AXDecrement"
+                    ],
+                    "childCount": 0,
+                    "description": "对话轮次导航，57 轮",
+                    "enabled": true,
+                    "identifier": "chat.turnNavigationScrubber",
+                    "role": "AXUnknown",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXScrollLeftByPage",
+                      "AXScrollRightByPage",
+                      "AXScrollUpByPage",
+                      "AXScrollDownByPage"
+                    ],
+                    "childCount": 1,
+                    "children": [
+                      {
+                        "actions": [
+                          "AXShowMenu"
+                        ],
+                        "childCount": 0,
+                        "description": "接下来做什么？",
+                        "enabled": true,
+                        "role": "AXTextArea",
+                        "usedVisibleChildren": false,
+                        "visibleChildCount": 0
+                      }
+                    ],
+                    "enabled": true,
+                    "role": "AXScrollArea",
+                    "usedVisibleChildren": false,
+                    "value": "接下来做什么？",
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "附加",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress",
+                      "Name:移除\nTarget:0x0\nSelector:(null)"
+                    ],
+                    "childCount": 0,
+                    "description": "移除",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "gemini-shell-bridge",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "共享屏幕",
+                    "enabled": true,
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress",
+                      "Name:Neon\nTarget:0x0\nSelector:(null)"
+                    ],
+                    "childCount": 0,
+                    "description": "Neon，选择模型",
+                    "enabled": true,
+                    "identifier": "tab_stop_model_selector",
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXPress"
+                    ],
+                    "childCount": 0,
+                    "description": "停止回答",
+                    "enabled": true,
+                    "identifier": "stop_button",
+                    "role": "AXButton",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  },
+                  {
+                    "actions": [
+                      "AXScrollLeftByPage",
+                      "AXScrollRightByPage",
+                      "AXScrollUpByPage",
+                      "AXScrollDownByPage"
+                    ],
+                    "childCount": 2,
+                    "children": [
+                      {
+                        "childCount": 7,
+                        "children": [
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 1,
+                                "children": [
+                                  {
+                                    "childCount": 1,
+                                    "children": [
+                                      {
+                                        "actions": [
+                                          "Name:显示菜单\nTarget:0x0\nSelector:(null)"
+                                        ],
+                                        "childCount": 0,
+                                        "description": "修复这个问题，然后@Gemini Shell Bridge Remote 这能用吗",
+                                        "enabled": true,
+                                        "role": "AXHeading",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      }
+                                    ],
+                                    "enabled": true,
+                                    "role": "AXGroup",
+                                    "subrole": "AXHostingView",
+                                    "usedVisibleChildren": false,
+                                    "visibleChildCount": 0
+                                  }
+                                ],
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          },
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 1,
+                                "children": [
+                                  {
+                                    "childCount": 4,
+                                    "children": [
+                                      {
+                                        "actions": [
+                                          "AXPress"
+                                        ],
+                                        "childCount": 0,
+                                        "description": "打包应用程序文件用于本地开发",
+                                        "enabled": true,
+                                        "role": "AXButton",
+                                        "usedVisibleChildren": false,
+                                        "value": "已展开",
+                                        "visibleChildCount": 0
+                                      },
+                                      {
+                                        "childCount": 16,
+                                        "children": [
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "确认 StatusBarController.swift 精确行号以便修改",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "规范化 StatusBarController 中的进程启动时间空白字符比对",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "检查应用中的空格空白以修复问题",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "测试命令输出以验证远程桥接功能",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "正在修改StatusBarController文件中的进程启动时间方法",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 3,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 6,
+                                                    "children": [
+                                                      {
+                                                        "childCount": 0,
+                                                        "description": "Gemini Shell Bridge Remote",
+                                                        "enabled": true,
+                                                        "role": "AXHeading",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "childCount": 0,
+                                                        "enabled": true,
+                                                        "role": "AXStaticText",
+                                                        "usedVisibleChildren": false,
+                                                        "value": "要允许 Gemini 使用“system.info”吗？",
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "childCount": 1,
+                                                        "children": [
+                                                          {
+                                                            "childCount": 0,
+                                                            "description": "查看权限",
+                                                            "enabled": false,
+                                                            "identifier": "https://support.google.com/gemini?p=lm_task_permissions",
+                                                            "role": "AXLink",
+                                                            "usedVisibleChildren": false,
+                                                            "visibleChildCount": 0
+                                                          }
+                                                        ],
+                                                        "enabled": true,
+                                                        "role": "AXStaticText",
+                                                        "usedVisibleChildren": false,
+                                                        "value": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限",
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "不允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_不允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "允许一次",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_允许一次",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "始终允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_始终允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      }
+                                                    ],
+                                                    "description": "Gemini Shell Bridge Remote",
+                                                    "enabled": true,
+                                                    "role": "AXGroup",
+                                                    "usedVisibleChildren": false,
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 0,
+                                                "enabled": true,
+                                                "role": "AXStaticText",
+                                                "usedVisibleChildren": false,
+                                                "value": "允许一次",
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge：Shell exec",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "测试您的 Mac 远程桥接助手连接",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "排查你当前工具连接问题",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 3,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 6,
+                                                    "children": [
+                                                      {
+                                                        "childCount": 0,
+                                                        "description": "Gemini Shell Bridge Remote",
+                                                        "enabled": true,
+                                                        "role": "AXHeading",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "要允许 Gemini 使用“shell.exec”吗？",
+                                                        "enabled": true,
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "childCount": 1,
+                                                        "children": [
+                                                          {
+                                                            "childCount": 0,
+                                                            "description": "查看权限",
+                                                            "enabled": false,
+                                                            "identifier": "https://support.google.com/gemini?p=lm_task_permissions",
+                                                            "role": "AXLink",
+                                                            "usedVisibleChildren": false,
+                                                            "visibleChildCount": 0
+                                                          }
+                                                        ],
+                                                        "enabled": true,
+                                                        "role": "AXStaticText",
+                                                        "usedVisibleChildren": false,
+                                                        "value": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限",
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "不允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_不允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "允许一次",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_允许一次",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "始终允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_始终允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      }
+                                                    ],
+                                                    "description": "Gemini Shell Bridge Remote",
+                                                    "enabled": true,
+                                                    "role": "AXGroup",
+                                                    "usedVisibleChildren": false,
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 0,
+                                                "enabled": true,
+                                                "role": "AXStaticText",
+                                                "usedVisibleChildren": false,
+                                                "value": "允许一次",
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 3,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 6,
+                                                    "children": [
+                                                      {
+                                                        "childCount": 0,
+                                                        "description": "Gemini Shell Bridge Remote",
+                                                        "enabled": true,
+                                                        "role": "AXHeading",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "要允许 Gemini 使用“shell.write”吗？",
+                                                        "enabled": true,
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "childCount": 1,
+                                                        "children": [
+                                                          {
+                                                            "childCount": 0,
+                                                            "description": "查看权限",
+                                                            "enabled": false,
+                                                            "identifier": "https://support.google.com/gemini?p=lm_task_permissions",
+                                                            "role": "AXLink",
+                                                            "usedVisibleChildren": false,
+                                                            "visibleChildCount": 0
+                                                          }
+                                                        ],
+                                                        "enabled": true,
+                                                        "role": "AXStaticText",
+                                                        "usedVisibleChildren": false,
+                                                        "value": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限",
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "不允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_不允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "允许一次",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_允许一次",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "始终允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_始终允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      }
+                                                    ],
+                                                    "description": "Gemini Shell Bridge Remote",
+                                                    "enabled": true,
+                                                    "role": "AXGroup",
+                                                    "usedVisibleChildren": false,
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 0,
+                                                "enabled": true,
+                                                "role": "AXStaticText",
+                                                "usedVisibleChildren": false,
+                                                "value": "始终允许",
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "等待程序运行结果以确认编译状态",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "打包应用程序文件用于本地开发",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 3,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 6,
+                                                    "children": [
+                                                      {
+                                                        "childCount": 0,
+                                                        "description": "Gemini Shell Bridge Remote",
+                                                        "enabled": true,
+                                                        "role": "AXHeading",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "要允许 Gemini 使用“shell.exec”吗？",
+                                                        "enabled": true,
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "childCount": 1,
+                                                        "children": [
+                                                          {
+                                                            "childCount": 0,
+                                                            "description": "查看权限",
+                                                            "enabled": false,
+                                                            "identifier": "https://support.google.com/gemini?p=lm_task_permissions",
+                                                            "role": "AXLink",
+                                                            "usedVisibleChildren": false,
+                                                            "visibleChildCount": 0
+                                                          }
+                                                        ],
+                                                        "enabled": true,
+                                                        "role": "AXStaticText",
+                                                        "usedVisibleChildren": false,
+                                                        "value": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限",
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "不允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_不允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "允许一次",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_允许一次",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      },
+                                                      {
+                                                        "actions": [
+                                                          "AXPress"
+                                                        ],
+                                                        "childCount": 0,
+                                                        "description": "始终允许",
+                                                        "enabled": false,
+                                                        "identifier": "tab_stop_始终允许",
+                                                        "role": "AXButton",
+                                                        "usedVisibleChildren": false,
+                                                        "visibleChildCount": 0
+                                                      }
+                                                    ],
+                                                    "description": "Gemini Shell Bridge Remote",
+                                                    "enabled": true,
+                                                    "role": "AXGroup",
+                                                    "usedVisibleChildren": false,
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              },
+                                              {
+                                                "childCount": 0,
+                                                "enabled": true,
+                                                "role": "AXStaticText",
+                                                "usedVisibleChildren": false,
+                                                "value": "始终允许",
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 0,
+                                            "enabled": true,
+                                            "role": "AXStaticText",
+                                            "usedVisibleChildren": false,
+                                            "value": "完成",
+                                            "visibleChildCount": 0
+                                          }
+                                        ],
+                                        "enabled": true,
+                                        "role": "AXGroup",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      },
+                                      {
+                                        "childCount": 1,
+                                        "children": [
+                                          {
+                                            "actions": [
+                                              "AXShowMenu"
+                                            ],
+                                            "childCount": 0,
+                                            "enabled": true,
+                                            "role": "AXTextArea",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          }
+                                        ],
+                                        "enabled": true,
+                                        "role": "AXGroup",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      },
+                                      {
+                                        "childCount": 4,
+                                        "children": [
+                                          {
+                                            "actions": [
+                                              "AXPress"
+                                            ],
+                                            "childCount": 0,
+                                            "description": "答得好",
+                                            "enabled": true,
+                                            "identifier": "thumb-up-unselected",
+                                            "role": "AXButton",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "actions": [
+                                              "AXPress"
+                                            ],
+                                            "childCount": 0,
+                                            "description": "答得不好",
+                                            "enabled": true,
+                                            "identifier": "thumb-down-unselected",
+                                            "role": "AXButton",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "actions": [
+                                              "AXPress"
+                                            ],
+                                            "childCount": 0,
+                                            "description": "复制回答",
+                                            "enabled": true,
+                                            "identifier": "copy-button",
+                                            "role": "AXButton",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "actions": [
+                                              "AXPress"
+                                            ],
+                                            "childCount": 0,
+                                            "description": "更多操作",
+                                            "enabled": true,
+                                            "role": "AXButton",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          }
+                                        ],
+                                        "enabled": true,
+                                        "role": "AXGroup",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      }
+                                    ],
+                                    "enabled": true,
+                                    "role": "AXGroup",
+                                    "subrole": "AXHostingView",
+                                    "usedVisibleChildren": false,
+                                    "visibleChildCount": 0
+                                  }
+                                ],
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 1
+                          },
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 1,
+                                "children": [
+                                  {
+                                    "childCount": 1,
+                                    "children": [
+                                      {
+                                        "actions": [
+                                          "Name:显示菜单\nTarget:0x0\nSelector:(null)"
+                                        ],
+                                        "childCount": 0,
+                                        "description": "这咋后台不自动审批呢？你把我们当前会话的 ax 树裁切下来，目前很有价值",
+                                        "enabled": true,
+                                        "role": "AXHeading",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      }
+                                    ],
+                                    "enabled": true,
+                                    "role": "AXGroup",
+                                    "subrole": "AXHostingView",
+                                    "usedVisibleChildren": false,
+                                    "visibleChildCount": 0
+                                  }
+                                ],
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 1
+                          },
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 1,
+                                "children": [
+                                  {
+                                    "childCount": 2,
+                                    "children": [
+                                      {
+                                        "actions": [
+                                          "AXPress"
+                                        ],
+                                        "childCount": 0,
+                                        "description": "正在深入思考",
+                                        "enabled": true,
+                                        "role": "AXButton",
+                                        "usedVisibleChildren": false,
+                                        "value": "已收起",
+                                        "visibleChildCount": 0
+                                      },
+                                      {
+                                        "childCount": 3,
+                                        "children": [
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "Gemini Shell Bridge Remote",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "检测您设备的辅助功能权限以启用桥接程序",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          },
+                                          {
+                                            "childCount": 1,
+                                            "children": [
+                                              {
+                                                "childCount": 1,
+                                                "children": [
+                                                  {
+                                                    "childCount": 0,
+                                                    "enabled": true,
+                                                    "role": "AXStaticText",
+                                                    "usedVisibleChildren": false,
+                                                    "value": "查看日志排查构建时间记录",
+                                                    "visibleChildCount": 0
+                                                  }
+                                                ],
+                                                "enabled": true,
+                                                "role": "AXGroup",
+                                                "usedVisibleChildren": false,
+                                                "visibleChildCount": 0
+                                              }
+                                            ],
+                                            "enabled": true,
+                                            "role": "AXGroup",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          }
+                                        ],
+                                        "enabled": true,
+                                        "role": "AXGroup",
+                                        "usedVisibleChildren": false,
+                                        "visibleChildCount": 0
+                                      }
+                                    ],
+                                    "enabled": true,
+                                    "role": "AXGroup",
+                                    "subrole": "AXHostingView",
+                                    "usedVisibleChildren": false,
+                                    "visibleChildCount": 0
+                                  }
+                                ],
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 1
+                          },
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 1,
+                                "children": [
+                                  {
+                                    "childCount": 2,
+                                    "children": [
+                                      {
+                                        "childCount": 0,
+                                        "enabled": true,
+                                        "role": "AXStaticText",
+                                        "usedVisibleChildren": false,
+                                        "value": "info",
+                                        "visibleChildCount": 0
+                                      },
+                                      {
+                                        "actions": [
+                                          "AXShowMenu"
+                                        ],
+                                        "childCount": 1,
+                                        "children": [
+                                          {
+                                            "actions": [
+                                              "AXPress"
+                                            ],
+                                            "childCount": 0,
+                                            "enabled": true,
+                                            "role": "AXLink",
+                                            "subrole": "AXTextLink",
+                                            "title": "查看备份",
+                                            "usedVisibleChildren": false,
+                                            "visibleChildCount": 0
+                                          }
+                                        ],
+                                        "enabled": true,
+                                        "role": "AXTextArea",
+                                        "usedVisibleChildren": false,
+                                        "value": "已为本次任务备份关联文件夹中的文件。备份最多保留 24 小时，但发送下一条提示词后将不再可用。查看备份",
+                                        "visibleChildCount": 0
+                                      }
+                                    ],
+                                    "enabled": true,
+                                    "role": "AXGroup",
+                                    "subrole": "AXHostingView",
+                                    "usedVisibleChildren": false,
+                                    "visibleChildCount": 0
+                                  }
+                                ],
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 1
+                          },
+                          {
+                            "childCount": 1,
+                            "children": [
+                              {
+                                "childCount": 0,
+                                "enabled": true,
+                                "role": "AXCell",
+                                "usedVisibleChildren": false,
+                                "visibleChildCount": 0
+                              }
+                            ],
+                            "enabled": true,
+                            "role": "AXRow",
+                            "subrole": "AXTableRow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 1
+                          },
+                          {
+                            "childCount": 0,
+                            "enabled": true,
+                            "identifier": "content",
+                            "role": "AXColumn",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          }
+                        ],
+                        "enabled": true,
+                        "role": "AXGroup",
+                        "usedVisibleChildren": false,
+                        "visibleChildCount": 7
+                      },
+                      {
+                        "childCount": 5,
+                        "children": [
+                          {
+                            "childCount": 0,
+                            "enabled": true,
+                            "role": "AXValueIndicator",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          },
+                          {
+                            "actions": [
+                              "AXPress"
+                            ],
+                            "childCount": 0,
+                            "enabled": true,
+                            "role": "AXButton",
+                            "subrole": "AXIncrementArrow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          },
+                          {
+                            "actions": [
+                              "AXPress"
+                            ],
+                            "childCount": 0,
+                            "enabled": true,
+                            "role": "AXButton",
+                            "subrole": "AXDecrementArrow",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          },
+                          {
+                            "actions": [
+                              "AXPress"
+                            ],
+                            "childCount": 0,
+                            "enabled": true,
+                            "role": "AXButton",
+                            "subrole": "AXIncrementPage",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          },
+                          {
+                            "actions": [
+                              "AXPress"
+                            ],
+                            "childCount": 0,
+                            "enabled": true,
+                            "role": "AXButton",
+                            "subrole": "AXDecrementPage",
+                            "usedVisibleChildren": false,
+                            "visibleChildCount": 0
+                          }
+                        ],
+                        "enabled": true,
+                        "role": "AXScrollBar",
+                        "usedVisibleChildren": false,
+                        "visibleChildCount": 0
+                      }
+                    ],
+                    "enabled": true,
+                    "role": "AXScrollArea",
+                    "usedVisibleChildren": false,
+                    "visibleChildCount": 0
+                  }
+                ],
+                "enabled": true,
+                "role": "AXGroup",
+                "subrole": "AXHostingView",
+                "usedVisibleChildren": false,
+                "visibleChildCount": 0
+              }
+            ],
+            "enabled": true,
+            "role": "AXSplitGroup",
+            "usedVisibleChildren": false,
+            "visibleChildCount": 0
+          }
+        ],
+        "enabled": true,
+        "role": "AXGroup",
+        "subrole": "AXHostingView",
+        "usedVisibleChildren": false,
+        "visibleChildCount": 0
+      },
+      {
+        "actions": [
+          "AXShowMenu"
+        ],
+        "childCount": 2,
+        "children": [
+          {
+            "actions": [
+              "AXIncrement",
+              "AXDecrement",
+              "AXDelete",
+              "AXShowMenu",
+              "AXCancel",
+              "AXPress",
+              "Name:移到上一项\nTarget:0x0\nSelector:(null)",
+              "Name:移到下一项\nTarget:0x0\nSelector:(null)",
+              "Name:从工具栏移除\nTarget:0x0\nSelector:(null)"
+            ],
+            "childCount": 0,
+            "description": "更多操作",
+            "enabled": true,
+            "identifier": "more_button",
+            "role": "AXButton",
+            "usedVisibleChildren": false,
+            "visibleChildCount": 0
+          },
+          {
+            "actions": [
+              "AXIncrement",
+              "AXDecrement",
+              "AXDelete",
+              "AXShowMenu",
+              "AXCancel",
+              "AXPress",
+              "Name:移到上一项\nTarget:0x0\nSelector:(null)",
+              "Name:从工具栏移除\nTarget:0x0\nSelector:(null)"
+            ],
+            "childCount": 0,
+            "description": "概览面板",
+            "enabled": true,
+            "identifier": "omnichatOverviewButton",
+            "role": "AXButton",
+            "usedVisibleChildren": false,
+            "visibleChildCount": 0
+          }
+        ],
+        "enabled": true,
+        "role": "AXToolbar",
+        "usedVisibleChildren": false,
+        "visibleChildCount": 0
+      },
+      {
+        "actions": [
+          "AXPress"
+        ],
+        "childCount": 0,
+        "enabled": true,
+        "role": "AXButton",
+        "subrole": "AXCloseButton",
+        "usedVisibleChildren": false,
+        "visibleChildCount": 0
+      },
+      {
+        "actions": [
+          "AXPress",
+          "AXZoomWindow",
+          "AXShowMenu"
+        ],
+        "childCount": 1,
+        "children": [
+          {
+            "childCount": 1,
+            "children": [
+              {
+                "childCount": 0,
+                "enabled": true,
+                "role": "AXGroup",
+                "usedVisibleChildren": false,
+                "visibleChildCount": 0
+              }
+            ],
+            "enabled": true,
+            "role": "AXGroup",
+            "usedVisibleChildren": false,
+            "visibleChildCount": 0
+          }
+        ],
+        "enabled": true,
+        "role": "AXButton",
+        "subrole": "AXFullScreenButton",
+        "usedVisibleChildren": false,
+        "visibleChildCount": 0
+      },
+      {
+        "actions": [
+          "AXPress"
+        ],
+        "childCount": 0,
+        "enabled": true,
+        "role": "AXButton",
+        "subrole": "AXMinimizeButton",
+        "usedVisibleChildren": false,
+        "visibleChildCount": 0
+      }
+    ],
+    "enabled": true,
+    "role": "AXWindow",
+    "subrole": "AXStandardWindow",
+    "title": "Gemini - demo-project",
+    "usedVisibleChildren": false,
+    "visibleChildCount": 0
+  },
+  "schemaVersion": 1,
+  "truncated": false,
+  "windowTitle": "Gemini - demo-project"
+}

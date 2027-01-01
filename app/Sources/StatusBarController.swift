@@ -710,6 +710,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     return !url.isEmpty && (!token.isEmpty || !tunnel.isEmpty)
   }
 
+  private static func normalizeProcessStartTime(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let normalized = raw
+      .components(separatedBy: .whitespacesAndNewlines)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+    return normalized.isEmpty ? nil : normalized
+  }
+
   private func fetchProcessStartTime(pid: pid_t) -> String? {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -722,8 +731,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       proc.waitUntilExit()
       guard proc.terminationStatus == 0 else { return nil }
       let data = pipe.fileHandleForReading.readDataToEndOfFile()
-      let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return str.isEmpty ? nil : str
+      return Self.normalizeProcessStartTime(String(data: data, encoding: .utf8))
     } catch {
       return nil
     }
@@ -789,9 +797,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         let pid = pid_t(pidNum)
         guard kill(pid, 0) == 0 || errno == EPERM else { return }
-        let expectedStart = (obj["pid_start_time"] as? String)?
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let expected = expectedStart, !expected.isEmpty {
+        let expectedStart = Self.normalizeProcessStartTime(obj["pid_start_time"] as? String)
+        if let expected = expectedStart {
           if prevVerifiedPid != pid || prevVerifiedStart != expected {
             if let actual = self.fetchProcessStartTime(pid: pid), actual != expected {
               return
@@ -1530,7 +1537,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  /// Auto-relay terminal Skill (`gemini-shell-bridge/SKILL.md`) to Gemini Mac App on startup,
+  /// Auto-relay terminal Skill (`gsb/SKILL.md`) to Gemini Mac App on startup,
   /// Gemini launch, or when opening the Preferences panel if missing or outdated, and silently
   /// refresh `gsb-agent/SKILL.md` if the user has already installed it in Gemini Mac App.
   private func autoSyncShellSkillIfNeeded(trigger: String) {
@@ -1607,7 +1614,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       if runShell {
         let r = GeminiSkillSyncer.syncToGeminiApp(skillName: GeminiSkillSyncer.defaultSkillName, timeoutSeconds: 40.0)
         shellResult = r
-        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gemini-shell-bridge ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
+        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gsb ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
       }
       if runAgent {
         let r = GeminiSkillSyncer.syncToGeminiApp(skillName: "gsb-agent", timeoutSeconds: 40.0)

@@ -169,8 +169,8 @@
 "general.skill_installing" = "正在通过 Gemini 客户端「自定义 → Skill」接入终端 Skill…";
 "general.skill_installed_ok" = "已将终端 Skill 同步到 Gemini 客户端";
 "general.skill_up_to_date" = "Gemini 客户端中的终端 Skill 已是最新";
-"general.skill_copied" = "已复制 gemini-shell-bridge SKILL.md 内容到剪贴板";
-"general.skill_missing" = "未找到 gemini-shell-bridge SKILL.md 文件";
+"general.skill_copied" = "已复制 gsb SKILL.md 内容到剪贴板";
+"general.skill_missing" = "未找到 gsb SKILL.md 文件";
 "skill.err.need_ax" = "需要辅助功能权限才能自动接入 Gemini Skill";
 "skill.err.open_skills" = "无法打开 Gemini 的「自定义 → Skill」页面";
 "skill.err.no_create_btn" = "未找到 Skill 页面的「创建」按钮";
@@ -201,8 +201,8 @@
 "prereg.mode.always" = "每轮预填";
 "prereg.mode.smart_desc" = "仅在新建「任务模式」会话预填 @MCP，长会话压缩后自动重挂（默认）";
 "prereg.mode.always_desc" = "每次空输入框（含已有会话）均预填 @MCP，适合每轮都需显式挂载的场景";
-"prereg.prefill_shell_skill" = "同时预填终端 Skill（@gemini-shell-bridge）";
-"prereg.prefill_shell_skill_desc" = "随 MCP 一起附带 @gemini-shell-bridge，让 AI 立即加载终端工作流规范";
+"prereg.prefill_shell_skill" = "同时预填终端 Skill（@gsb）";
+"prereg.prefill_shell_skill_desc" = "随 MCP 一起附带 @gsb，让 AI 立即加载终端工作流规范";
 "prereg.prefill_shell_skill_not_synced" = "尚未接入终端 Skill，请先在「通用」页点击接入 Gemini 后自动生效";
 "prereg.list_title" = "Gemini 自定义 MCP";
 "prereg.scan_remote" = "扫描远端";

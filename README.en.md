@@ -38,18 +38,19 @@ Gemini for macOS runs Task Mode commands inside a Seatbelt sandbox with restrict
 
 ## What it can do
 
-- **Unsandboxed local terminal** — Execute commands, access local directories, and reach the network as your macOS user. Persistent PTY sessions (`shell.exec` / `shell.write`) support interactive CLIs, dev servers, and full-screen TUIs.
-- **One-click auto-approval** — Automatically detects and confirms Gemini tool approval cards from the menu bar, and can be paused or resumed anytime.
-- **Auto-attached MCP & Model Guard** — Automatically attaches selected MCP tools when sending prompts, then monitors the model selector after send and restores your original model if Gemini silently falls back during peak load.
-- **Remote terminal access** — Exposes the local terminal over HTTPS via Cloudflare Tunnel (quick tunnel or fixed domain with Bearer Token auth) so you can control your Mac from Gemini web or mobile.
+- **5-Tab native menu bar panel** — Manage permissions, auto-approval, the Hooks event bus, conversation cleanup, remote tunnels, keep-awake (`SleepAssertionController`), and command audit logs (`gsb logs` / `audit.jsonl`) across **General / Hooks / Sessions / Remote / Subagents**.
+- **Unsandboxed local terminal & auto-synced Terminal Skill** — Execute commands, access local directories, and reach the network as your macOS user via persistent PTY sessions (`shell.exec` / `shell.write`); automatically syncs the bundled `gsb` Terminal Skill into Gemini so the model mounts native folders and follows long-task workflows.
+- **One-click auto-approval & Model Guard** — Automatically detects and confirms Gemini tool approval cards (pause or resume anytime), and monitors the model selector after send to restore your original model if Gemini silently falls back during peak load.
+- **Hooks event bus (compaction re-attach & proactive wake)** — Per-conversation `HookEventBus` with circuit breaking: prefills `@MCP` in new Task Mode chats, automatically re-attaches MCPs after context compaction via `gsb-hook reattach`, and wakes idle conversations when long commands finish via `gsb-hook wake`.
+- **Remote terminal access** — Exposes the local terminal as a Streamable HTTP MCP over Cloudflare Tunnel (quick tunnel or fixed Cloudflare Named Tunnel domain), protected by a 256-bit random path secret (`/<secret>/mcp`), so you can control your Mac from Gemini web or mobile.
 - **Conversation manager** — Scan, search, jump to, and batch-delete historical Gemini conversations from a dedicated panel.
-- **Subagent dispatch (`gsb agent`)** — Use the local Gemini Mac app as a scriptable background subagent from Claude Code, Codex, Cursor, or your own CLI, with popup-free model selection and automatic model restoration after dispatch.
+- **Subagent dispatch (`gsb agent`)** — Use the local Gemini Mac app as a scriptable background subagent with Turn 1 native folder mounting (`dirs` / `client:connect_folders`) and popup-free model selection/restoration; one-click detection and setup for 12 mainstream AI tools (including Gemini Mac App `gsb-agent` Skill sync, Claude Code, Codex, OpenCode, Cursor, Antigravity, ZCode, DeepSeek Harness, CodeBuddy, Qwen Code, Kimi Code, and Trae).
 
 ## How it works
 
-- **Host-side MCP server** — A standalone Python MCP server manages real `pty` sessions on the host, so restarting or upgrading the menu bar UI does not interrupt running commands.
-- **macOS Accessibility API** — Watches approval cards, prompt sends, and the model menu through standard AX APIs without injecting into or modifying the Gemini app binary.
-- **Cloudflare Tunnel bridge** — Remote mode starts `cloudflared` with Bearer Token authentication to expose the same host terminal to web and mobile clients.
+- **Host-side MCP server & audit log** — A standalone Python MCP server manages real `pty` sessions on the host so restarting or upgrading the menu bar UI does not interrupt running commands, records structured command history in `audit.jsonl` (queryable via `gsb logs`), and holds sleep assertions while active.
+- **macOS Accessibility API & Hooks bus** — Watches approval cards, prompt sends, and the model menu through standard AX APIs while `HookEventBus` coordinates compaction re-attach and background wakeups, without injecting into or modifying the Gemini app binary.
+- **Cloudflare Tunnel bridge** — Remote mode runs `cloudflared` (using Cloudflare Named Tunnel's `--token` / `TUNNEL_TOKEN` in fixed-domain mode) and authenticates requests via a 256-bit random path secret `/<secret>/mcp` (all other paths return `404`), exposing the same host terminal to web and mobile clients.
 - **Update check & permission reconciliation** — Checks GitHub Releases for updates, resets stale Accessibility entries when the app version or signature changes, and guides re-granting permissions.
 
 ## Requirements
@@ -92,6 +93,8 @@ To package a local DMG installer (written to `dist/`):
 | Document | Contents |
 | --- | --- |
 | [docs/usage.md](docs/usage.md) | `gsb` CLI commands, terminal tool reference, URL encoding, Cloudflare Tunnel, and subagent usage (Chinese) |
+| [docs/hooks-architecture.md](docs/hooks-architecture.md) | Hooks event bus, compaction re-attach (`gsb-hook reattach`), and proactive wake (`gsb-hook wake`) architecture (Chinese) |
+| [docs/compaction-reattach-and-terminal-ux.md](docs/compaction-reattach-and-terminal-ux.md) | Context compaction auto re-attach and terminal output hygiene design (Chinese) |
 | [docs/terminal-session-design.md](docs/terminal-session-design.md) | Persistent PTY terminal session and concurrency design (Chinese) |
 | [docs/gsb-agent-design.md](docs/gsb-agent-design.md) | `gsb agent` subagent orchestration and model switching (Chinese) |
 | [docs/gemini-app-mcp-reverse-analysis.md](docs/gemini-app-mcp-reverse-analysis.md) | Analysis of Gemini Mac app MCP integration (Chinese) |

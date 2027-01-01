@@ -388,7 +388,7 @@ class TestHookBusAndCli(unittest.TestCase):
         bus_src = (sources / "HookEventBus.swift").read_text(encoding="utf-8")
         hook_src = (sources / "CompactionReattachHook.swift").read_text(encoding="utf-8")
         approver_src = (sources / "ApproverEngine.swift").read_text(encoding="utf-8")
-        skill_src = (repo / "skills" / "gemini-shell-bridge" / "SKILL.md").read_text(encoding="utf-8")
+        skill_src = (repo / "skills" / "gsb" / "SKILL.md").read_text(encoding="utf-8")
 
         # SafeTurnDispatcher invariants
         self.assertIn("UiAutomationLock.shared.acquire", dispatcher_src)

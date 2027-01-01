@@ -16,6 +16,7 @@ import Darwin
 //   GeminiShellBridge agent-delete           Delete a tracked subagent conversation via AXShowMenu [--respect-idle]
 //   GeminiShellBridge agent-probe            Read-only probe of a sidebar conversation's status
 //   GeminiShellBridge agent-stop             Stop an active subagent generation
+//   GeminiShellBridge ax-dump                Dump Gemini Mac App AX tree as JSON for offline scanner tests
 //   GeminiShellBridge --check                Report Accessibility trust status and exit
 
 setbuf(stderr, nil)
@@ -191,6 +192,8 @@ case "agent-stop":
   runAgentStopMode(args: Array(cliArgs.dropFirst()))
 case "agent-models":
   runAgentModelsMode(args: Array(cliArgs.dropFirst()))
+case "ax-dump":
+  runAxDumpMode(args: Array(cliArgs.dropFirst()))
 case "approver":
   runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
 case nil:
@@ -210,7 +213,7 @@ case nil:
   runApproverMode(openPanelOnLaunch: true, defaultAutoApproveIfUnset: false)
 default:
   fputs(
-    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | sync-skill [--skill <name>] | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | agent-models | --check]\n",
+    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | sync-skill [--skill <name>] | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | agent-models | ax-dump | --check]\n",
     stderr
   )
   exit(2)
