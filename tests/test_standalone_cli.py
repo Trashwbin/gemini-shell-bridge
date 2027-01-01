@@ -1054,6 +1054,96 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertEqual(rc_d, 0, msg=buf_doc.getvalue())
                 self.assertIn("menu bar assistant running in degraded mode", buf_doc.getvalue())
 
+    def test_cmd_panel_skips_bootstrap_when_standalone_lock_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "GeminiShellBridge.app"
+            bin_path = bundle / "Contents/MacOS/GeminiShellBridge"
+            bin_path.parent.mkdir(parents=True)
+            bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+            plist = root / "com.gemini-shell-bridge.approver.plist"
+            plist.write_text("<plist/>", encoding="utf-8")
+
+            with mock.patch.object(config, "APP_BUNDLE", bundle), \
+                 mock.patch.object(config, "APP_BIN", bin_path), \
+                 mock.patch.object(config, "APPROVER_PLIST", plist), \
+                 mock.patch.object(cli, "agent_running", return_value=False), \
+                 mock.patch.object(cli, "_is_approver_lock_held", return_value=True), \
+                 mock.patch.object(cli, "bootstrap_agent") as m_boot, \
+                 mock.patch.object(cli, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
+                rc = cli.cmd_panel()
+            self.assertEqual(rc, 0)
+            m_boot.assert_not_called()
+            m_run.assert_called_once_with(["open", "-n", "-a", str(bundle)])
+
+    def test_cmd_stop_stops_standalone_approver_via_lock_pid(self) -> None:
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_plist = Path(tmp) / "legacy.plist"
+            lock_states = iter([True, False])
+            buf = io.StringIO()
+            with mock.patch.object(config, "LEGACY_APPROVER_PLIST", legacy_plist), \
+                 mock.patch.object(cli, "agent_loaded", return_value=False), \
+                 mock.patch.object(cli, "_is_approver_lock_held", side_effect=lambda: next(lock_states, False)), \
+                 mock.patch.object(config, "read_approver_lock_pid", return_value=424242), \
+                 mock.patch.object(cli.os, "kill") as m_kill, \
+                 mock.patch.object(cli.registrar, "inspect_registration", return_value=None), \
+                 redirect_stdout(buf):
+                rc = cli.cmd_stop()
+            self.assertEqual(rc, 0)
+            m_kill.assert_called_once_with(424242, signal.SIGTERM)
+            self.assertIn("approver : stopped (standalone)", buf.getvalue())
+
+    def test_cmd_doctor_standalone_accessibility_wording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_bundle = root / "GeminiShellBridge.app"
+            app_bin = app_bundle / "Contents/MacOS/GeminiShellBridge"
+            app_bin.parent.mkdir(parents=True)
+            app_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            helper_plist = root / "helper.plist"
+            helper_plist.write_text("<plist/>", encoding="utf-8")
+            approver_plist = root / "approver.plist"
+            approver_plist.write_text("<plist/>", encoding="utf-8")
+            store = root / "store.json"
+            store.write_text("{}", encoding="utf-8")
+            log_dir = root / "logs"
+
+            reg = {
+                "name": "gemini-shell-bridge",
+                "full_access": True,
+                "tools": ["shell.exec"],
+                "readonly_auto_allow": False,
+                "readonly_consistent": True,
+            }
+            buf = io.StringIO()
+            with mock.patch.object(config, "APP_BUNDLE", app_bundle), \
+                 mock.patch.object(config, "APP_BIN", app_bin), \
+                 mock.patch.object(config, "HELPER_PLIST", helper_plist), \
+                 mock.patch.object(config, "APPROVER_PLIST", approver_plist), \
+                 mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "LOG_DIR", log_dir), \
+                 mock.patch.object(cli.registrar, "inspect_registration", return_value=reg), \
+                 mock.patch.object(cli, "inspect_connector_health", return_value={"connector_ready": True}), \
+                 mock.patch.object(cli, "agent_running", side_effect=lambda lbl: lbl == config.HELPER_LABEL), \
+                 mock.patch.object(cli, "_is_approver_lock_held", return_value=True), \
+                 mock.patch.object(cli, "plist_matches_repo", return_value=True), \
+                 mock.patch.object(cli, "app_update_reason", return_value=None), \
+                 mock.patch.object(
+                     cli,
+                     "ping_helper",
+                     return_value={"ok": True, "info": {"sandboxed": False, "activeSessions": 0, "fullDiskAccess": True}},
+                 ), \
+                 mock.patch.object(cli, "latest_approver_log_trust", return_value=True), \
+                 redirect_stdout(buf):
+                rc = cli.cmd_doctor()
+            self.assertEqual(rc, 0, msg=buf.getvalue())
+            acc_lines = [line for line in buf.getvalue().splitlines() if "accessibility:" in line]
+            self.assertEqual(len(acc_lines), 1, msg=buf.getvalue())
+            self.assertIn("verified via standalone approver", acc_lines[0])
+            self.assertNotIn("verified via launchd", acc_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

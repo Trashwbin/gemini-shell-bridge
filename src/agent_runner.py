@@ -565,22 +565,7 @@ def compose_followup_prompt(*, message: str, result_path: Path, started_path: Pa
 # MARK: - Native App AX Bridge Invocation
 
 def _is_approver_lock_held() -> bool:
-    lock_path = config.DATA_DIR / "approver.lock"
-    if not lock_path.exists():
-        return False
-    fd = -1
-    try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    except BlockingIOError:
-        return True
-    except OSError:
-        return False
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    return config.is_approver_lock_held()
 
 
 def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
@@ -590,8 +575,14 @@ def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
     s.settimeout(timeout)
     try:
         s.connect(str(config.SOCKET_PATH))
-        return True
-    except OSError:
+        s.sendall(b'{"id":"ping","op":"info"}\n')
+        data = s.recv(65536)
+        if not data:
+            return False
+        first_line = data.splitlines()[0]
+        resp = json.loads(first_line.decode("utf-8"))
+        return bool(isinstance(resp, dict) and resp.get("ok"))
+    except (OSError, ValueError, json.JSONDecodeError):
         return False
     finally:
         s.close()

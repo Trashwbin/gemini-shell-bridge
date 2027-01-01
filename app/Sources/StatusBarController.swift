@@ -353,18 +353,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           } else {
             fputs("[\(ts())] watchdog: AX stalled >15s, relaunching standalone app in background\n", stderr)
             if bundlePath.hasSuffix(".app") {
-              let proc = Process()
-              proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-              proc.arguments = [
-                "-c",
-                "sleep 0.6; /usr/bin/open -g -a \"$1\" --args --background",
-                "_",
-                bundlePath,
-              ]
-              proc.standardInput = FileHandle.nullDevice
-              proc.standardOutput = FileHandle.nullDevice
-              proc.standardError = FileHandle.nullDevice
-              try? proc.run()
+              Self.spawnDetachedStandaloneRelaunch(bundlePath: bundlePath)
             }
           }
           Darwin._exit(3)
@@ -372,6 +361,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
     }
     watchdog.start()
+
+    // Helper for watchdog standalone relaunch is defined below.
 
     let eng = ApproverEngine(
       heartbeat: hb,
@@ -2448,5 +2439,47 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".gsb/tasks")
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     NSWorkspace.shared.open(dir)
+  }
+
+  private static func spawnDetachedStandaloneRelaunch(bundlePath: String) {
+    var attr: posix_spawnattr_t?
+    guard posix_spawnattr_init(&attr) == 0 else { return }
+    defer { posix_spawnattr_destroy(&attr) }
+    _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+
+    var fileActions: posix_spawn_file_actions_t?
+    guard posix_spawn_file_actions_init(&fileActions) == 0 else { return }
+    defer { posix_spawn_file_actions_destroy(&fileActions) }
+    _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+    _ = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+    _ = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+    let argvStrings = [
+      "/bin/sh",
+      "-c",
+      "sleep 0.6; exec /usr/bin/open -g -n -a \"$1\" --args --background",
+      "_",
+      bundlePath,
+    ]
+    var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+    cArgs.append(nil)
+    defer {
+      for ptr in cArgs where ptr != nil {
+        free(ptr)
+      }
+    }
+
+    var cEnv: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment.map {
+      strdup("\($0.key)=\($0.value)")
+    }
+    cEnv.append(nil)
+    defer {
+      for ptr in cEnv where ptr != nil {
+        free(ptr)
+      }
+    }
+
+    var childPid: pid_t = 0
+    _ = posix_spawn(&childPid, "/bin/sh", &fileActions, &attr, &cArgs, &cEnv)
   }
 }

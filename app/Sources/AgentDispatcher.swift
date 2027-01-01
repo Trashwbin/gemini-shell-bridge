@@ -418,11 +418,13 @@ enum AgentDispatcher {
     AXUIElementSetMessagingTimeout(axApp, 0.8)
     var menuBarRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-          let barRef = menuBarRef else {
+          let barRef = menuBarRef,
+          CFGetTypeID(barRef) == AXUIElementGetTypeID() else {
       return nil
     }
-    let menuBar = barRef as! AXUIElement
+    let menuBar = unsafeBitCast(barRef, to: AXUIElement.self)
     let lex = GeminiLexicon.shared.current
+    let deadline = Date().addingTimeInterval(1.5)
 
     var queue: [(el: AXUIElement, depth: Int)] = [(menuBar, 0)]
     var head = 0
@@ -430,13 +432,17 @@ enum AgentDispatcher {
     let maxNodes = 420
     let maxDepth = 6
 
-    while head < queue.count && visited < maxNodes {
+    while head < queue.count && visited < maxNodes && Date() < deadline {
       let (cur, depth) = queue[head]
       head += 1
       visited += 1
+      AXUIElementSetMessagingTimeout(cur, 0.4)
 
       let title = AXSupport.axTitle(cur)
-      if !title.isEmpty && GeminiLexicon.matchesButtonLabel(title, in: lex.sidebarNewChatLabels) {
+      if AXSupport.axRole(cur) == (kAXMenuItemRole as String) &&
+         AXSupport.axEnabled(cur) &&
+         !title.isEmpty &&
+         GeminiLexicon.matchesButtonLabel(title, in: lex.sidebarNewChatLabels) {
         return cur
       }
       guard depth < maxDepth else { continue }
@@ -1114,15 +1120,21 @@ enum AgentDispatcher {
       }
       return nil
     }
+    func pressSucceeded(_ err: AXError) -> Bool {
+      err == .success || err.rawValue == -25200 || err.rawValue == -25205
+    }
+    var triggeredNewChat = false
     if let newBtn = newChatBtn {
-      _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
-    } else if let menuNewChat = findNewChatMenuItem(pid: pid) {
+      triggeredNewChat = pressSucceeded(AXUIElementPerformAction(newBtn, kAXPressAction as CFString))
+    }
+    if !triggeredNewChat, let menuNewChat = findNewChatMenuItem(pid: pid) {
       AXUIElementSetMessagingTimeout(menuNewChat, 0.8)
-      _ = AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString)
-    } else {
+      triggeredNewChat = pressSucceeded(AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString))
+    }
+    if !triggeredNewChat {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",
-        message: "Could not locate Gemini 'New chat' button via AX"
+        message: "Failed to trigger Gemini 'New chat' action via AX"
       )
     }
 

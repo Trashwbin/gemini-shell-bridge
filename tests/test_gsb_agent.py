@@ -2302,6 +2302,114 @@ class TestDispatchServicePreflight(_IsolatedAgentEnvMixin, unittest.TestCase):
             self.assertTrue(res4["ok"])
             self.assertEqual(m_run.call_count, 2)
 
+    def test_is_approver_lock_held_real_flock(self) -> None:
+        import fcntl
+
+        lock_path = config.DATA_DIR / "approver.lock"
+        self.assertFalse(agent_runner._is_approver_lock_held())
+        self.assertIsNone(config.read_approver_lock_pid())
+
+        lock_path.write_text("999999\n", encoding="utf-8")
+        self.assertFalse(agent_runner._is_approver_lock_held())
+        self.assertIsNone(config.read_approver_lock_pid())
+
+        fd = os.open(str(lock_path), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(agent_runner._is_approver_lock_held())
+            self.assertEqual(config.read_approver_lock_pid(), 999999)
+
+            # Shared-lock probe must not interfere with an unlocked reader or block
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            self.assertFalse(agent_runner._is_approver_lock_held())
+            self.assertIsNone(config.read_approver_lock_pid())
+
+            # Shared-lock probe succeeds concurrently with another shared lock
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertFalse(agent_runner._is_approver_lock_held())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def test_is_helper_socket_reachable_real_unix_socket(self) -> None:
+        import socket
+        import threading
+
+        sock_path = config.DATA_DIR / "exec.sock"
+        with mock.patch.object(config, "SOCKET_PATH", sock_path):
+            # 1) Missing socket
+            self.assertFalse(agent_runner._is_helper_socket_reachable(timeout=0.2))
+
+            sock_path.write_text("", encoding="utf-8")
+
+            # 2) Stale socket (connect raises ConnectionRefusedError)
+            fake_stale = mock.MagicMock()
+            fake_stale.connect.side_effect = ConnectionRefusedError("stale")
+            with mock.patch.object(agent_runner.socket, "socket", return_value=fake_stale):
+                self.assertFalse(agent_runner._is_helper_socket_reachable(timeout=0.2))
+            fake_stale.close.assert_called_once()
+
+            class _PairedClientSocket:
+                def __init__(self, sock: socket.socket) -> None:
+                    self._sock = sock
+
+                def settimeout(self, t: float) -> None:
+                    self._sock.settimeout(t)
+
+                def connect(self, _addr: str) -> None:
+                    return None
+
+                def sendall(self, data: bytes) -> None:
+                    self._sock.sendall(data)
+
+                def recv(self, bufsize: int) -> bytes:
+                    return self._sock.recv(bufsize)
+
+                def close(self) -> None:
+                    self._sock.close()
+
+            # 3) Responding ping server over real AF_UNIX socketpair
+            c_ok, s_ok = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                def _serve_ok() -> None:
+                    try:
+                        with s_ok:
+                            req = s_ok.recv(4096)
+                            if b'"op":"info"' in req:
+                                s_ok.sendall(b'{"id":"ping","ok":true,"info":{"sandboxed":false}}\n')
+                    except OSError:
+                        pass
+
+                t_ok = threading.Thread(target=_serve_ok, daemon=True)
+                t_ok.start()
+                with mock.patch.object(agent_runner.socket, "socket", return_value=_PairedClientSocket(c_ok)):
+                    self.assertTrue(agent_runner._is_helper_socket_reachable(timeout=0.5))
+                t_ok.join(timeout=1.0)
+            finally:
+                c_ok.close()
+                s_ok.close()
+
+            # 4) Hung / non-responding server times out and returns False
+            c_hung, s_hung = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            release = threading.Event()
+            try:
+                def _serve_hung() -> None:
+                    try:
+                        with s_hung:
+                            release.wait(timeout=1.0)
+                    except OSError:
+                        pass
+
+                t_hung = threading.Thread(target=_serve_hung, daemon=True)
+                t_hung.start()
+                with mock.patch.object(agent_runner.socket, "socket", return_value=_PairedClientSocket(c_hung)):
+                    self.assertFalse(agent_runner._is_helper_socket_reachable(timeout=0.15))
+                release.set()
+                t_hung.join(timeout=1.0)
+            finally:
+                c_hung.close()
+                s_hung.close()
+
 
 if __name__ == "__main__":
     unittest.main()
