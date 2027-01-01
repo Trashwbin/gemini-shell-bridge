@@ -2354,11 +2354,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
             msg = errs.joined(separator: "；")
           }
-        } else if remove && client == "gemini_app",
-                  let clients = obj["clients"] as? [String: [String: Any]],
-                  let note = clients["gemini_app"]?["skill"] as? String,
-                  !note.isEmpty {
-          msg = note
         }
       }
       if !ok && msg.isEmpty {
