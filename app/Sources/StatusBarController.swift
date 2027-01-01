@@ -1489,7 +1489,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           let nowReady = afterStatus?.connectorReady ?? false
           self.setLastKnownConnectorReadyOnMain(nowReady)
           let geminiActive = !findGeminiPIDs().isEmpty
-          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (stampChanged && geminiStoreExists))
+          let versionBumped = (prevVersion != nil && prevVersion != currentVersion)
+          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (versionBumped && geminiStoreExists))
           DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if shouldPromptRestart {
