@@ -31,9 +31,9 @@ ALWAYS_ALLOW_LABELS = {"始终允许", "always allow", "allow always"}
 ALLOW_LABELS = {"允许", "允许一次", "仅允许一次", "allow", "allow once"} | ALWAYS_ALLOW_LABELS
 CANCEL_LABELS = {"取消", "拒绝", "不允许", "cancel", "deny", "don't allow", "do not allow"}
 SKIP_LABELS = {"跳过", "skip"}
-SUBMIT_LABELS = {"提交", "submit", "继续", "continue"}
-HUMAN_INPUT_TERMS = ("等待你的输入", "waiting for your input", "needs your input")
-LOADING_TERMS = ("加载中", "正在加载", "loading", "hydrating")
+SUBMIT_LABELS = {"提交", "确认", "submit", "confirm"}
+HUMAN_INPUT_TERMS = ("正在等待输入", "需要输入内容", "需要您的输入", "waiting for input", "waiting for your input")
+LOADING_TERMS = ("正在加载", "加载中", "loading", "connecting")
 
 
 def _node_texts(node: dict, include_value: bool = False) -> list[str]:
@@ -58,13 +58,17 @@ def _should_prune(node: dict) -> bool:
 
 
 def _matches_label(text: str, targets: set[str]) -> bool:
-    low = text.strip().lower()
-    if not low or len(low) > 80:
+    norm = text.strip().replace("’", "'").lower()
+    if not norm or len(norm) > 80:
         return False
-    for sep in ("，", "、", ","):
-        if sep in low:
-            low = low.split(sep, 1)[0].strip()
-    return low in targets
+    for candidate in targets:
+        if norm == candidate:
+            return True
+        if norm.startswith(candidate):
+            rest = norm[len(candidate):]
+            if rest.startswith((",", "，", "、", "(", " (")):
+                return True
+    return False
 
 
 def _is_always_allow_label(text: str) -> bool:
@@ -92,6 +96,19 @@ def _is_consent_prompt(text: str) -> bool:
         or low.startswith(("run ", "allow ", "use ", "execute "))
         or "on your machine" in low
         or any(tok in text for tok in ("运行", "执行", "允许", "权限"))
+    )
+
+
+def _is_consent_detail(text: str) -> bool:
+    if not text or len(text) > 400:
+        return False
+    return (
+        "Command:" in text
+        or "Args:" in text
+        or text == "Details"
+        or "详情" in text
+        or "参数" in text
+        or "命令" in text
     )
 
 
@@ -143,6 +160,7 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
         if (parent.get("role") or "") in stop_roles:
             break
         has_cancel = False
+        has_detail = False
         prompts: list[str] = []
         always_shortcut_btn: tuple[dict, list[dict]] | None = None
         always_bare_btn: tuple[dict, list[dict]] | None = None
@@ -150,7 +168,7 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
         card_visited = 0
 
         def scan_card(el: dict, el_ancestors: list[dict], depth: int) -> None:
-            nonlocal has_cancel, always_shortcut_btn, always_bare_btn, shortcut_allow_btn, card_visited
+            nonlocal has_cancel, has_detail, always_shortcut_btn, always_bare_btn, shortcut_allow_btn, card_visited
             if card_visited >= 80 or depth > 8:
                 return
             card_visited += 1
@@ -174,6 +192,8 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
                     for t in texts:
                         if _is_consent_prompt(t) and t not in prompts:
                             prompts.append(t)
+                        if _is_consent_detail(t):
+                            has_detail = True
             next_anc = el_ancestors + [el]
             for child in reversed(el.get("children") or []):
                 if card_visited >= 80:
@@ -181,13 +201,13 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
                 scan_card(child, next_anc, depth + 1)
 
         scan_card(parent, parent_ancestors, 0)
-        if has_cancel or prompts:
+        if has_cancel or (prompts and has_detail):
             preferred = always_shortcut_btn or always_bare_btn or shortcut_allow_btn
             if preferred is not None:
                 target = _promote_outer_allow_button(preferred[0], preferred[1])
             else:
                 target = _promote_outer_allow_button(btn, ancestors)
-            return {"button": target, "has_cancel": has_cancel, "prompts": prompts}
+            return {"button": target, "has_cancel": has_cancel, "has_detail": has_detail, "prompts": prompts}
     return None
 
 

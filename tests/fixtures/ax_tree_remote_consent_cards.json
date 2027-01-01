@@ -1659,7 +1659,7 @@
     "enabled": true,
     "role": "AXWindow",
     "subrole": "AXStandardWindow",
-    "title": "Gemini - gemini-shell-bridge",
+    "title": "Gemini - demo-project",
     "usedVisibleChildren": false,
     "visibleChildCount": 0
   },

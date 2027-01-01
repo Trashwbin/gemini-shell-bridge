@@ -121,8 +121,13 @@ func runAxDumpMode(args: [String]) -> Never {
     fputs("error: GeminiShellBridge does not have Accessibility permission\n", stderr)
     exit(1)
   }
-  guard let pid = findGeminiPIDs().first,
-        let window = AgentDispatcher.findMainWindow(for: pid) else {
+  guard let pid = findGeminiPIDs().first else {
+    fputs("error: Gemini Mac App window not found\n", stderr)
+    exit(1)
+  }
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  guard let window = AgentDispatcher.findMainWindow(for: pid) else {
     fputs("error: Gemini Mac App window not found\n", stderr)
     exit(1)
   }
@@ -171,8 +176,6 @@ func runAxDumpMode(args: [String]) -> Never {
     }
   }
 
-  let axApp = AXUIElementCreateApplication(pid)
-  AXUIElementSetMessagingTimeout(axApp, 2.0)
   let windowTitle = AXSupport.axTitle(window)
 
   var count = 0
@@ -195,6 +198,7 @@ func runAxDumpMode(args: [String]) -> Never {
       role == (kAXOutlineRole as String)
         || identifier.hasPrefix("sidebar.")
         || desc == "边栏"
+        || desc.caseInsensitiveCompare("sidebar") == .orderedSame
         || role == (kAXMenuBarRole as String)
     )
     if isSidebarNode {
