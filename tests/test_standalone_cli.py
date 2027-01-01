@@ -846,6 +846,78 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         cli.ensure_gemini_shell_skill_synced(bad)
 
+    def test_cmd_agent_wait_exit_code_reflects_outcome(self) -> None:
+        import argparse
+
+        base_args = {
+            "json_out": True,
+            "prompt": "Audit repo",
+            "prompt_file": None,
+            "dir": "/tmp",
+            "dirs": None,
+            "role": "Reviewer",
+            "model": None,
+            "mcps": None,
+            "cleanup": "after_done",
+            "timeout_min": 5,
+            "on_done": "",
+            "wait": True,
+        }
+        # 1) run --wait with outcome="ok" -> exit 0
+        out_ok = io.StringIO()
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_ok"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={"ok": True, "task_id": "t_ok", "status": "completed", "outcome": "ok"},
+             ), \
+             redirect_stdout(out_ok):
+            rc_ok = cli.cmd_agent(argparse.Namespace(agent_action="run", **base_args))
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(json.loads(out_ok.getvalue())["outcome"], "ok")
+
+        # 2) run --wait with outcome="blocked" (stuck_at_start) -> exit 1 while still printing JSON
+        out_blk = io.StringIO()
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_blk"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={
+                     "ok": True,
+                     "task_id": "t_blk",
+                     "status": "cleaned",
+                     "outcome": "blocked",
+                     "reason": "stuck_at_start",
+                 },
+             ), \
+             redirect_stdout(out_blk):
+            rc_blk = cli.cmd_agent(argparse.Namespace(agent_action="run", **base_args))
+        self.assertEqual(rc_blk, 1)
+        self.assertEqual(json.loads(out_blk.getvalue())["reason"], "stuck_at_start")
+
+        # 3) send --wait with status="timeout" -> exit 1
+        out_to = io.StringIO()
+        send_args = argparse.Namespace(
+            agent_action="send",
+            json_out=True,
+            task_id="t_to",
+            message="Continue",
+            prompt_file=None,
+            timeout_min=5,
+            on_done="",
+            wait=True,
+        )
+        with mock.patch.object(cli.agent_runner, "send_followup", return_value={"ok": True, "task_id": "t_to"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={"ok": True, "task_id": "t_to", "status": "timeout", "outcome": "timeout"},
+             ), \
+             redirect_stdout(out_to):
+            rc_to = cli.cmd_agent(send_args)
+        self.assertEqual(rc_to, 1)
+        self.assertEqual(json.loads(out_to.getvalue())["status"], "timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

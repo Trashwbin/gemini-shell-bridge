@@ -25,12 +25,14 @@ binary_supports_host() {
 
 COMPILE=0
 UPDATE_PREBUILT=0
+RESTART_APPROVER=0
 for arg in "$@"; do
   case "$arg" in
     --compile) COMPILE=1 ;;
     --update-prebuilt) COMPILE=1; UPDATE_PREBUILT=1 ;;
+    --restart) RESTART_APPROVER=1 ;;
     *)
-      echo "usage: $0 [--compile] [--update-prebuilt]" >&2
+      echo "usage: $0 [--compile] [--update-prebuilt] [--restart]" >&2
       exit 2
       ;;
   esac
@@ -283,5 +285,9 @@ fi
 rm -rf "$OLD_APP"
 echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12}, signed=$SIGN_DESC)"
 if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/com.gemini-shell-bridge.approver" 2>/dev/null | grep -q "state = running"; then
-  echo "note: com.gemini-shell-bridge.approver is running with the old bundle; restart it to avoid stale TCC / CGEventTap lockout: launchctl kickstart -k gui/$(id -u)/com.gemini-shell-bridge.approver" >&2
+  if [ "$RESTART_APPROVER" = "1" ]; then
+    launchctl kickstart -k "gui/$(id -u)/com.gemini-shell-bridge.approver" >/dev/null 2>&1 && echo "restarted com.gemini-shell-bridge.approver"
+  else
+    echo "note: com.gemini-shell-bridge.approver is running with the old bundle; restart it (or pass --restart) to avoid stale TCC / CGEventTap lockout: launchctl kickstart -k gui/$(id -u)/com.gemini-shell-bridge.approver" >&2
+  fi
 fi

@@ -2397,6 +2397,18 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     return 2
 
 
+def _agent_wait_succeeded(res: dict, waited: bool) -> bool:
+    if not res.get("ok"):
+        return False
+    if waited:
+        outcome = res.get("outcome")
+        if outcome is not None and outcome != "ok":
+            return False
+        if res.get("status") in {"failed", "timeout", "cancelled", "blocked"}:
+            return False
+    return True
+
+
 def cmd_agent(args: argparse.Namespace) -> int:
     action = getattr(args, "agent_action", None) or "status"
     as_json = bool(getattr(args, "json_out", False))
@@ -2440,7 +2452,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             timeout_min=getattr(args, "timeout_min", None),
             on_done=getattr(args, "on_done", "") or "",
         )
-        if res.get("ok") and bool(getattr(args, "wait", False)):
+        waited = bool(getattr(args, "wait", False))
+        if res.get("ok") and waited:
             res = agent_runner.wait_for_task(str(res["task_id"]))
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2455,7 +2468,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print(f"result_path : {res.get('result_path')}")
             if res.get("result"):
                 print("\n" + str(res["result"]))
-        return 0 if res.get("ok") else 1
+        return 0 if _agent_wait_succeeded(res, waited) else 1
 
     if action == "send":
         tid = getattr(args, "task_id", "")
@@ -2472,7 +2485,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             timeout_min=getattr(args, "timeout_min", None),
             on_done=getattr(args, "on_done", "") or "",
         )
-        if res.get("ok") and bool(getattr(args, "wait", False)):
+        waited = bool(getattr(args, "wait", False))
+        if res.get("ok") and waited:
             res = agent_runner.wait_for_task(tid)
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2486,7 +2500,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print(f"result_path : {res.get('result_path')}")
             if res.get("result"):
                 print("\n" + str(res["result"]))
-        return 0 if res.get("ok") else 1
+        return 0 if _agent_wait_succeeded(res, waited) else 1
 
     if action == "status":
         tid = getattr(args, "task_id", None)
