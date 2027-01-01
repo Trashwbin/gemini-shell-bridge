@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import os
 import plistlib
+import sys
 from pathlib import Path
+
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
 
 APP_NAME = "gemini-shell-bridge"
 APP_BUNDLE_NAME = "GeminiShellBridge.app"
@@ -77,7 +82,17 @@ PREBUILT_LAUNCHER_BIN = REPO_DIR / "app" / "prebuilt" / PTY_LAUNCHER_NAME
 BIN_LAUNCHER_BIN = REPO_DIR / "bin" / PTY_LAUNCHER_NAME
 APP_BUILD_SCRIPT = REPO_DIR / "app" / "build.sh"
 
-DATA_DIR = Path(os.environ.get("GSB_DATA_DIR") or (Path.home() / "Library/Application Support" / APP_NAME))
+if sys.platform == "win32":
+    from src import platform_win as _platform_win
+
+    DATA_DIR = _platform_win.get_data_dir(APP_NAME)
+    MEDIA_TMP_ROOT = _platform_win.get_media_tmp_root(APP_NAME)
+    LOG_DIR = _platform_win.get_log_dir(DATA_DIR)
+else:
+    DATA_DIR = Path(os.environ.get("GSB_DATA_DIR") or (Path.home() / "Library/Application Support" / APP_NAME))
+    MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
+    LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / APP_NAME))
+
 APPROVER_LOCK_FILE = DATA_DIR / "approver.lock"
 BACKUP_DIR = DATA_DIR / "backups"
 SOCKET_PATH = Path(os.environ.get("GSB_SOCKET_PATH") or (DATA_DIR / "exec.sock"))
@@ -89,15 +104,12 @@ AGENT_TASKS_FILE = DATA_DIR / "agent-tasks.json"
 AGENT_CONFIG_FILE = DATA_DIR / "agent-config.json"
 AGENT_TASKS_ROOT = Path(os.environ.get("GSB_AGENT_TASKS_DIR") or (Path.home() / ".gsb" / "tasks"))
 REMOTE_ICON_PNG = REPO_DIR / "src" / "assets" / "icon.png"
-MEDIA_TMP_ROOT = Path(os.environ.get("GSB_MEDIA_TMP_ROOT") or f"/tmp/{APP_NAME}-{os.getuid()}")
 MEDIA_TMP_DIR = MEDIA_TMP_ROOT / "media"
 SESSION_LOG_DIR = MEDIA_TMP_ROOT / "sessions"
 HOOK_SCRIPT_PATH = MEDIA_TMP_ROOT / "gsb-hook"
 HOOKS_DIR = MEDIA_TMP_ROOT / "hooks"
 HOOKS_PENDING_DIR = HOOKS_DIR / "pending"
 HOOKS_RESULTS_DIR = HOOKS_DIR / "results"
-
-LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / APP_NAME))
 HELPER_LOG = LOG_DIR / "helper.log"
 MCP_LOG = LOG_DIR / "mcp.log"
 APPROVER_LOG = LOG_DIR / "approver.log"
@@ -451,6 +463,10 @@ def encode_ns_string_array(items: list[str] | None = None) -> bytes:
 
 
 def is_approver_lock_held() -> bool:
+    if sys.platform == "win32":
+        from src import platform_win
+
+        return platform_win.is_approver_lock_held(DATA_DIR)
     lock_path = DATA_DIR / "approver.lock"
     if not lock_path.exists():
         return False
@@ -470,6 +486,10 @@ def is_approver_lock_held() -> bool:
 
 
 def read_approver_lock_pid() -> int | None:
+    if sys.platform == "win32":
+        from src import platform_win
+
+        return platform_win.read_approver_lock_pid(DATA_DIR)
     lock_path = DATA_DIR / "approver.lock"
     if not lock_path.exists():
         return None

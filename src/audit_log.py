@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections import Counter, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import gzip
 import hashlib
 import json
@@ -26,8 +25,16 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
+
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 from typing import Any, Iterable, Iterator
 
 from src import config
@@ -159,22 +166,24 @@ def ensure_private_log_dir(path: Path | None = None) -> Path:
     st = os.lstat(target)
     if not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"log path is not a directory: {target}")
-    if st.st_uid != os.getuid():
-        raise PermissionError(f"log directory owned by unexpected uid {st.st_uid}: {target}")
-    os.chmod(target, 0o700)
+    if sys.platform != "win32":
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"log directory owned by unexpected uid {st.st_uid}: {target}")
+        os.chmod(target, 0o700)
     return target
 
 
 def open_private_append(path: Path) -> int:
     """Open a log file for append with O_NOFOLLOW and enforce 0600 permissions."""
     ensure_private_log_dir(path.parent)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW
     fd = os.open(str(path), flags, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-    except Exception:
-        os.close(fd)
-        raise
+    if sys.platform != "win32":
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            os.close(fd)
+            raise
     return fd
 
 
@@ -183,18 +192,28 @@ def _file_flock(path: Path) -> Iterator[None]:
     """Acquire an advisory cross-process flock on `<path>.lock` (0600, O_NOFOLLOW)."""
     ensure_private_log_dir(path.parent)
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if sys.platform != "win32":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            from src import platform_win
+
+            platform_win.lock_fd_exclusive(fd, nonblocking=False)
         try:
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if sys.platform != "win32":
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    from src import platform_win
+
+                    platform_win.unlock_fd(fd)
             except OSError:
                 pass
     finally:
@@ -208,7 +227,7 @@ def _rotated_path(base: Path, index: int, compress: bool) -> Path:
 
 def _compress_to_private_gz(src: Path, dst: Path) -> None:
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as raw_out:
             with gzip.GzipFile(fileobj=raw_out, mode="wb", compresslevel=4) as gz_out:
@@ -407,6 +426,8 @@ def inspect_log_permissions(log_dir: Path | None = None) -> tuple[bool, list[str
         return False, [f"cannot stat {target}: {exc}"]
     if not stat.S_ISDIR(st.st_mode):
         return False, [f"{target} is not a directory"]
+    if sys.platform == "win32":
+        return True, []
     if st.st_uid != os.getuid():
         issues.append(f"{target} owned by uid {st.st_uid} (expected {os.getuid()})")
     dir_mode = stat.S_IMODE(st.st_mode)

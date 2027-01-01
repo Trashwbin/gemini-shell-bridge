@@ -493,11 +493,14 @@ esac
 def ensure_hook_script(tmp_root: Path | None = None) -> Path:
     """Create or refresh /tmp/gemini-shell-bridge-<uid>/gsb-hook and hooks/{pending,results} with 0700 hardening."""
     root = tmp_root or config.MEDIA_TMP_ROOT
-    default_root = Path(f"/tmp/{config.APP_NAME}-{os.getuid()}")
     ensure_private_dir(root)
     ensure_private_dir(root / "hooks")
     ensure_private_dir(root / "hooks" / "pending")
     ensure_private_dir(root / "hooks" / "results")
+    if sys.platform == "win32":
+        return root / "hooks"
+
+    default_root = Path(f"/tmp/{config.APP_NAME}-{os.getuid()}")
 
     # Zero backward compatibility: best-effort remove legacy pre-release reattach artifacts.
     for legacy_name in ("gsb-reattach", "reattach.json", "last_mcp_call.json"):
@@ -520,7 +523,7 @@ def ensure_hook_script(tmp_root: Path | None = None) -> Path:
         pass
 
     tmp_path = root / f".gsb-hook.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(content)
@@ -537,6 +540,8 @@ def ensure_hook_script(tmp_root: Path | None = None) -> Path:
 
 def maybe_heal_hook_script(tmp_root: Path | None = None) -> bool:
     """Fast lstat check that recreates gsb-hook and hooks/{pending,results} if removed or tampered with."""
+    if sys.platform == "win32":
+        return False
     root = tmp_root or config.MEDIA_TMP_ROOT
     script_path = root / "gsb-hook"
     uid = os.getuid()
@@ -594,7 +599,7 @@ def is_owned_in_media_dir(path: str) -> str | None:
         if not real.startswith(media_real + os.sep):
             return None
         st = os.lstat(real)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+        if stat.S_ISREG(st.st_mode) and (sys.platform == "win32" or st.st_uid == os.getuid()):
             return real
     except OSError:
         return None
@@ -611,7 +616,7 @@ def unique_tmp_path(stem: str, ext: str) -> Path:
 
 def copy_to_private_tmp(src: str, stem: str, ext: str) -> str:
     dest = unique_tmp_path(stem, ext)
-    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as dst_f, open(src, "rb") as src_f:
             shutil.copyfileobj(src_f, dst_f, length=65536)
@@ -770,18 +775,23 @@ def handle_request(
 
     if op == "info":
         snap = mgr.info_snapshot()
+        extra_platform: dict = {}
+        if sys.platform == "win32":
+            from src import platform_win
+
+            extra_platform = platform_win.windows_system_info()
         return {
             "id": rid,
             "ok": True,
             "info": {
                 "host": socket.gethostname(),
                 "cwd": os.getcwd(),
-                "uid": os.getuid(),
-                "user": os.environ.get("USER"),
+                "uid": os.getuid() if hasattr(os, "getuid") else 0,
+                "user": os.environ.get("USER") or os.environ.get("USERNAME"),
                 "helper": config.HELPER_LABEL,
                 "version": config.SERVER_VERSION,
                 "sandboxed": False,
-                "fullDiskAccess": has_full_disk_access(),
+                "fullDiskAccess": True if sys.platform == "win32" else has_full_disk_access(),
                 "mediaTmpDir": str(config.MEDIA_TMP_DIR),
                 "capabilities": {
                     "shell": True,
@@ -795,6 +805,7 @@ def handle_request(
                     "encodedUrls": True,
                 },
                 "path": config.default_path(),
+                **extra_platform,
                 **snap,
             },
         }
@@ -1049,7 +1060,12 @@ def handle_request(
         return _audit_exec_fail(f"{type(e).__name__}: {e}")
 
 
-def serve_connection(conn: socket.socket, manager: TerminalManager | None = None) -> None:
+def serve_connection(
+    conn: socket.socket,
+    manager: TerminalManager | None = None,
+    *,
+    ipc_token: str | None = None,
+) -> None:
     buf = bytearray()
     peer_pid = get_peer_pid(conn)
     try:
@@ -1079,6 +1095,8 @@ def serve_connection(conn: socket.socket, manager: TerminalManager | None = None
                 else:
                     if not isinstance(req, dict):
                         reply = {"ok": False, "error": "request must be a JSON object"}
+                    elif ipc_token is not None and not secrets.compare_digest(str(req.pop("_ipcToken", "")), ipc_token):
+                        reply = {"id": req.get("id"), "ok": False, "error": "unauthorized local ipc request"}
                     else:
                         reply = handle_request(req, manager=manager, peer_pid=peer_pid)
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -1111,23 +1129,33 @@ def main() -> int:
         return 1
 
     sock_path = str(config.SOCKET_PATH)
-    if os.path.exists(sock_path) or os.path.islink(sock_path):
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
+    ipc_token: str | None = None
+    sock_ino: int | None = None
+    if sys.platform == "win32":
+        from src import platform_win
 
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o177)
-    try:
-        srv.bind(sock_path)
-    finally:
-        os.umask(old_umask)
-    os.chmod(sock_path, 0o600)
-    sock_ino = os.lstat(sock_path).st_ino
-    srv.listen(MAX_CONCURRENT_CONNS)
-    srv.settimeout(0.5)
-    log(f"listening {sock_path} pid={os.getpid()} boot={TERMINAL_MANAGER.boot_id} ino={sock_ino}")
+        srv, ipc_token, port = platform_win.bind_local_ipc_server(config.SOCKET_PATH)
+        srv.listen(MAX_CONCURRENT_CONNS)
+        srv.settimeout(0.5)
+        log(f"listening 127.0.0.1:{port} ({sock_path}) pid={os.getpid()} boot={TERMINAL_MANAGER.boot_id}")
+    else:
+        if os.path.exists(sock_path) or os.path.islink(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(sock_path)
+        finally:
+            os.umask(old_umask)
+        os.chmod(sock_path, 0o600)
+        sock_ino = os.lstat(sock_path).st_ino
+        srv.listen(MAX_CONCURRENT_CONNS)
+        srv.settimeout(0.5)
+        log(f"listening {sock_path} pid={os.getpid()} boot={TERMINAL_MANAGER.boot_id} ino={sock_ino}")
 
     stop_event = threading.Event()
     stop_signal: list[int] = []
@@ -1173,7 +1201,12 @@ def main() -> int:
                     pass
                 conn.close()
                 continue
-            threading.Thread(target=serve_connection, args=(conn, TERMINAL_MANAGER), daemon=True).start()
+            threading.Thread(
+                target=serve_connection,
+                args=(conn, TERMINAL_MANAGER),
+                kwargs={"ipc_token": ipc_token},
+                daemon=True,
+            ).start()
     finally:
         if stop_signal:
             log(f"received signal {stop_signal[0]}, shutting down")
@@ -1181,11 +1214,16 @@ def main() -> int:
         try:
             srv.close()
         finally:
-            try:
-                if os.lstat(sock_path).st_ino == sock_ino:
-                    os.unlink(sock_path)
-            except OSError:
-                pass
+            if sys.platform == "win32" and ipc_token is not None:
+                from src import platform_win
+
+                platform_win.cleanup_local_ipc(config.SOCKET_PATH, ipc_token)
+            elif sock_ino is not None:
+                try:
+                    if os.lstat(sock_path).st_ino == sock_ino:
+                        os.unlink(sock_path)
+                except OSError:
+                    pass
     return 0
 
 

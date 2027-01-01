@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import threading
 from typing import Callable
 
@@ -22,10 +23,20 @@ def call_helper(
     active_socks: set[socket.socket] | None = None,
     active_lock: threading.Lock | None = None,
 ) -> dict:
-    """Send one JSON request to the single host bridge_helper.py over Unix socket."""
+    """Send one JSON request to the single host bridge_helper.py over local IPC."""
     wire_payload = {"bridgeProtocol": config.HELPER_PROTOCOL_VERSION, **payload}
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    if sys.platform == "win32":
+        from src import platform_win
+
+        if shutdown_event is not None and shutdown_event.is_set():
+            return {"ok": False, "error": "mcp server shutting down"}
+        sock, ipc_token = platform_win.connect_local_ipc(config.SOCKET_PATH, timeout=timeout)
+        wire_payload["_ipcToken"] = ipc_token
+        need_connect = False
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        need_connect = True
 
     if active_lock is not None and active_socks is not None:
         with active_lock:
@@ -38,7 +49,8 @@ def call_helper(
         return {"ok": False, "error": "mcp server shutting down"}
 
     try:
-        sock.connect(str(config.SOCKET_PATH))
+        if need_connect:
+            sock.connect(str(config.SOCKET_PATH))
         if shutdown_event is not None and shutdown_event.is_set():
             return {"ok": False, "error": "mcp server shutting down"}
         sock.sendall((json.dumps(wire_payload, ensure_ascii=False) + "\n").encode("utf-8"))

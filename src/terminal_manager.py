@@ -10,21 +10,30 @@ Manages:
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import os
-import pty
 import secrets
 import select
 import signal
 import stat
 import struct
 import subprocess
-import termios
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable
+
+if sys.platform != "win32":
+    import fcntl
+    import pty
+    import termios
+else:
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 from src import audit_log, config
 from src.terminal_vt import (
@@ -88,14 +97,15 @@ def ensure_private_dir(path: Path) -> None:
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"not a directory: {path}")
-    if st.st_uid != os.getuid():
-        raise PermissionError(f"directory owned by unexpected uid {st.st_uid}: {path}")
-    os.chmod(path, 0o700)
+    if sys.platform != "win32":
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"directory owned by unexpected uid {st.st_uid}: {path}")
+        os.chmod(path, 0o700)
 
 
 def get_process_identity(pid: int) -> tuple[str, int] | None:
     """Return (lstart_str, pgid) for a live process, or None if not running."""
-    if pid <= 1:
+    if pid <= 1 or sys.platform == "win32":
         return None
     try:
         res = subprocess.run(
@@ -774,9 +784,14 @@ class TerminalManager:
         ensure_private_dir(self.session_log_dir.parent)
         ensure_private_dir(self.session_log_dir)
 
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if sys.platform == "win32":
+                from src import platform_win
+
+                platform_win.lock_fd_exclusive(fd, nonblocking=True)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(fd)
             raise RuntimeError(f"another helper instance holds {self.lock_file}") from exc
@@ -844,7 +859,7 @@ class TerminalManager:
                 "sessions": sessions_meta,
             }
             tmp_path = self.data_dir / f".helper-state.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(payload, f, separators=(",", ":"))
@@ -912,7 +927,7 @@ class TerminalManager:
         ensure_private_dir(self.session_log_dir)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = self.session_log_dir / f"{stamp}-{session_id}.log"
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
         return path, fd
 
     def _resolve_launcher(self) -> Path:
@@ -991,7 +1006,7 @@ class TerminalManager:
         if timeout_ms is not None:
             timeout_ms = max(MIN_TIMEOUT_MS, min(MAX_TIMEOUT_MS, int(timeout_ms)))
 
-        launcher = self._resolve_launcher()
+        launcher = None if sys.platform == "win32" else self._resolve_launcher()
         self._prune_session_logs()
 
         with self._lock:
@@ -1019,6 +1034,44 @@ class TerminalManager:
         registered = False
 
         try:
+            if sys.platform == "win32":
+                from src.terminal_win import WinConPtySession
+
+                log_path, log_fd = self._open_session_log(session_id)
+                launch_env = dict(env)
+                for env_key, env_val in NON_INTERACTIVE_DEFAULT_ENV.items():
+                    launch_env.setdefault(env_key, env_val)
+                sess = WinConPtySession(
+                    session_id=session_id,
+                    argv=argv,
+                    cwd=cwd,
+                    env=launch_env,
+                    cols=cols,
+                    rows=rows,
+                    log_path=log_path,
+                    log_fd=log_fd,
+                    ring_bytes=self.ring_bytes,
+                    session_log_bytes=self.session_log_bytes,
+                    timeout_ms=timeout_ms,
+                    return_files=return_files or [],
+                    stage_files_fn=self._stage_files_fn,
+                    on_exit_fn=self._on_session_exit,
+                    cmd_display=display_command,
+                    origin_meta=origin_meta,
+                )
+                with self._lock:
+                    self._sessions[session_id] = sess
+                    self._pending_sessions = max(0, self._pending_sessions - 1)
+                    registered = True
+                self._write_state_file()
+                if stdin_text:
+                    sess.write_input(stdin_text)
+                return sess.wait_and_read(
+                    yield_ms=yield_ms,
+                    cursor=0,
+                    max_output_chars=max_output_chars,
+                    coalesce_on_output=False,
+                )
             master_fd, slave_fd = pty.openpty()
             try:
                 _set_winsize(master_fd, cols, rows)
@@ -1221,7 +1274,10 @@ class TerminalManager:
             running = [s for s in sessions if s.status == "running"]
         for sess in running:
             try:
-                os.killpg(sess.pgid, signal.SIGTERM)
+                if sys.platform == "win32":
+                    sess.terminate_for_shutdown()
+                else:
+                    os.killpg(sess.pgid, signal.SIGTERM)
             except OSError:
                 pass
         if running:
@@ -1233,7 +1289,10 @@ class TerminalManager:
             for sess in running:
                 if sess.status == "running":
                     try:
-                        os.killpg(sess.pgid, signal.SIGKILL)
+                        if sys.platform == "win32":
+                            sess.send_signal("kill")
+                        else:
+                            os.killpg(sess.pgid, signal.SIGKILL)
                     except OSError:
                         pass
         # Exit callbacks run after the status flip in _waiter_loop. Join them
@@ -1254,7 +1313,12 @@ class TerminalManager:
             pass
         if self._lock_fd is not None:
             try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                if sys.platform == "win32":
+                    from src import platform_win
+
+                    platform_win.unlock_fd(self._lock_fd)
+                else:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
                 os.close(self._lock_fd)
             except OSError:
                 pass
