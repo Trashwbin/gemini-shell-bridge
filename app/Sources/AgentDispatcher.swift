@@ -1467,20 +1467,33 @@ enum AgentDispatcher {
       return ("skipped_locked", "Screen is locked; deferred background delete")
     }
     let frontApp = AXSupport.runOnMainSync { NSWorkspace.shared.frontmostApplication }
-    if let front = frontApp {
-      if let gPid = geminiPid, front.processIdentifier == gPid {
-        return ("skipped_foreground", "Gemini is frontmost; deferred background delete")
-      }
-      if front.bundleIdentifier == "com.google.GeminiMacOS" {
-        return ("skipped_foreground", "Gemini is frontmost; deferred background delete")
-      }
-    }
     let effectiveMinIdle = minIdleSeconds ?? readCleanupIdleSeconds()
+    let idleSeconds = CGEventSource.secondsSinceLastEventType(
+      .combinedSessionState,
+      eventType: CGEventType(rawValue: ~0)!
+    )
+    let geminiFrontmost: Bool = {
+      guard let front = frontApp else { return false }
+      if let gPid = geminiPid, front.processIdentifier == gPid { return true }
+      return front.bundleIdentifier == "com.google.GeminiMacOS"
+    }()
+    if geminiFrontmost {
+      // Allow GC while Gemini is frontmost once the user has been idle past the configured threshold
+      // (e.g. overnight / stepped away without locking screen); active selected chats remain protected.
+      let foregroundIdleThreshold = effectiveMinIdle > 0 ? effectiveMinIdle : 60.0
+      if idleSeconds < foregroundIdleThreshold {
+        return (
+          "skipped_foreground",
+          String(
+            format: "Gemini is frontmost and user active (idle %.1fs < %.1fs); deferred background delete",
+            idleSeconds,
+            foregroundIdleThreshold
+          )
+        )
+      }
+      return nil
+    }
     if effectiveMinIdle > 0 {
-      let idleSeconds = CGEventSource.secondsSinceLastEventType(
-        .combinedSessionState,
-        eventType: CGEventType(rawValue: ~0)!
-      )
       if idleSeconds < effectiveMinIdle {
         return (
           "skipped_user_active",

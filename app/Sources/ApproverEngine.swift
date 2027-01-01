@@ -530,13 +530,11 @@ final class ApproverEngine {
     }
   }
 
-  /// L3 background GC: every 60 seconds (only when Gemini is NOT frontmost and anti-disturbance gates pass),
-  /// silently delete expired terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
+  /// L3 background GC: every 60 seconds (when anti-disturbance gates pass — including when Gemini
+  /// is frontmost but the user has been idle past `cleanup_idle_seconds`), silently delete expired
+  /// terminal `gsb agent` sidebar conversations recorded in `agent-tasks.json`.
   private func maybeRunAgentGc(livePids: [pid_t]) {
     guard !livePids.isEmpty, !ApproverEngine.externalUiBusy, !isSweepingBg else { return }
-    if cachedFrontmostState().geminiFrontmost {
-      return
-    }
     let now = Date()
     let interval: TimeInterval
     if let raw = ProcessInfo.processInfo.environment["GSB_AGENT_GC_INTERVAL"],
