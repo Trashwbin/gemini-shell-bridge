@@ -333,7 +333,7 @@ func matchConsentCard(
           && matchedAllowLabel(el, role: node.role, texts: node.texts) == nil
         {
           for text in node.texts {
-            if isConsentPrompt(text) {
+            if !matchesAllowLabel(text) && !matchesCancelLabel(text) && isConsentPrompt(text) {
               if questionTitle.isEmpty && (text.hasSuffix("?") || text.hasSuffix("？")) {
                 questionTitle = text
               } else if title.isEmpty {
