@@ -1109,7 +1109,7 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(payload["delete_status"], "scheduled")
         self.assertNotIn("t_cls_gate", server._watched_tasks)
 
-    def test_opencode_jsonc_v1_v2_and_gemini_cli_setup_and_inspect(self) -> None:
+    def test_opencode_jsonc_v1_v2_setup_and_inspect(self) -> None:
         fake_home = self.root / "home_multi"
         # OpenCode v1 with JSONC comments & trailing comma
         oc_dir = fake_home / ".config" / "opencode"
@@ -1119,21 +1119,16 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
             "// user comment\n{\n  \"mcp\": {\n    // keep this\n    \"existing\": { \"type\": \"local\", \"command\": [\"echo\", \"hi\"], \"enabled\": true, },\n  },\n}\n",
             encoding="utf-8",
         )
-        # Gemini CLI
-        (fake_home / ".gemini").mkdir(parents=True)
-        gem_file = fake_home / ".gemini" / "settings.json"
-        gem_file.write_text('{"theme": "Default"}', encoding="utf-8")
 
         before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
         by_id = {h["id"]: h for h in before["harnesses"]}
         self.assertTrue(by_id["opencode"]["detected"])
         self.assertFalse(by_id["opencode"]["registered"])
-        self.assertTrue(by_id["gemini_cli"]["detected"])
-        self.assertFalse(by_id["gemini_cli"]["registered"])
+        self.assertNotIn("gemini_cli", by_id)
         self.assertFalse(by_id["cursor"]["detected"])
 
         res = agent_runner.setup_harnesses(
-            clients=["opencode", "gemini_cli"],
+            clients=["opencode"],
             remove=False,
             home_dir=fake_home,
             gsb_command="/usr/local/bin/gsb",
@@ -1148,18 +1143,13 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertTrue(oc_parsed["mcp"]["gsb-agent"]["enabled"])
         self.assertIn("existing", oc_parsed["mcp"])
 
-        gem_parsed = json.loads(gem_file.read_text(encoding="utf-8"))
-        self.assertEqual(gem_parsed["theme"], "Default")
-        self.assertEqual(gem_parsed["mcpServers"]["gsb-agent"]["args"], ["agent", "mcp"])
-
         after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
         by_id2 = {h["id"]: h for h in after["harnesses"]}
         self.assertTrue(by_id2["opencode"]["registered"])
-        self.assertTrue(by_id2["gemini_cli"]["registered"])
 
         # Remove cleanly
         rem = agent_runner.setup_harnesses(
-            clients=["opencode", "gemini_cli"],
+            clients=["opencode"],
             remove=True,
             home_dir=fake_home,
             gsb_command="/usr/local/bin/gsb",
@@ -1170,7 +1160,6 @@ class TestReviewRegressionFixes(_IsolatedAgentEnvMixin, unittest.TestCase):
         oc_after = agent_runner._parse_jsonc(oc_after_text)
         self.assertNotIn("gsb-agent", oc_after["mcp"])
         self.assertIn("existing", oc_after["mcp"])
-        self.assertNotIn("gsb-agent", json.loads(gem_file.read_text(encoding="utf-8")).get("mcpServers", {}))
 
         # OpenCode v2 schema (mcp.servers.<name>)
         oc_v2 = fake_home / ".config" / "opencode" / "opencode.jsonc"
@@ -1861,16 +1850,148 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(started_path.read_text(encoding="utf-8"), "new-turn")
         self.assertFalse(failed_path.exists())
 
-    def test_agent_mcp_first_activity_timeout_schema_allows_zero_and_range(self) -> None:
+    def test_agent_mcp_slimmed_spawn_and_send_schemas(self) -> None:
         tools = {t["name"]: t for t in agent_mcp.get_agent_tools()}
-        expected_any_of = [
-            {"type": "integer", "minimum": 0, "maximum": 0},
-            {"type": "integer", "minimum": 30, "maximum": 1800},
+        spawn_props = tools["spawn"]["inputSchema"]["properties"]
+        self.assertEqual(set(spawn_props.keys()), {"dir", "dirs", "prompt", "role", "cleanup", "timeout_min"})
+        self.assertEqual(spawn_props["dirs"]["type"], "array")
+        self.assertEqual(spawn_props["dirs"]["items"]["type"], "string")
+        for removed in ("model", "mcps", "first_activity_timeout_sec"):
+            self.assertNotIn(removed, spawn_props)
+
+        send_props = tools["send"]["inputSchema"]["properties"]
+        self.assertEqual(set(send_props.keys()), {"task_id", "message", "timeout_min"})
+        self.assertNotIn("first_activity_timeout_sec", send_props)
+
+    def test_spawn_extra_dirs_dedup_validation_and_connect_folders_prompt(self) -> None:
+        ws2 = self.root / "ws2"
+        ws3 = self.root / "ws3"
+        ws2.mkdir()
+        ws3.mkdir()
+
+        fake_dispatch = {
+            "ok": True,
+            "conv_id": "sidebar.conversation.c_dirs1",
+            "title": "Multi-dir task",
+            "injected_mcps": ["Gemini Shell Bridge"],
+            "model_note": "",
+            "message": "dispatched",
+        }
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", return_value=fake_dispatch):
+            res = agent_runner.spawn_task(
+                workspace_dir=str(self.ws),
+                extra_dirs=[str(ws2), str(self.ws), str(ws3), str(ws2), ""],
+                prompt="Cross-repo refactor",
+                start_monitor=False,
+            )
+        self.assertTrue(res["ok"])
+        expected_dirs = [
+            str(self.ws.resolve()),
+            str(ws2.resolve()),
+            str(ws3.resolve()),
         ]
-        for tool_name in ("spawn", "send"):
-            prop = tools[tool_name]["inputSchema"]["properties"]["first_activity_timeout_sec"]
-            self.assertEqual(prop.get("anyOf"), expected_any_of)
-            self.assertNotIn("const", json.dumps(prop))
+        self.assertEqual(res["dirs"], expected_dirs)
+        entry = agent_runner.load_ledger()["tasks"][res["task_id"]]
+        self.assertEqual(entry["dirs"], expected_dirs)
+
+        brief_text = Path(entry["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn(f"client:connect_folders(Paths={json.dumps(expected_dirs, ensure_ascii=False)})", brief_text)
+        self.assertIn("Additional directories:", brief_text)
+        self.assertIn("view_file", brief_text)
+
+        # Non-existent extra directory must fail fast with ValueError.
+        with self.assertRaises(ValueError):
+            agent_runner.spawn_task(
+                workspace_dir=str(self.ws),
+                extra_dirs=[str(self.root / "missing_dir")],
+                prompt="Fail fast",
+                start_monitor=False,
+            )
+
+        # CLI --dirs (repeatable + comma-separated) forwards extra_dirs cleanly.
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch.object(agent_runner, "spawn_task", return_value=res) as m_spawn, \
+             redirect_stdout(buf):
+            rc = cli.main([
+                "agent", "run",
+                "--dir", str(self.ws),
+                "--dirs", f"{ws2},{ws3}",
+                "--dirs", str(ws2),
+                "--json",
+                "Cross-repo CLI",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_spawn.call_args.kwargs["extra_dirs"], [str(ws2), str(ws3), str(ws2)])
+
+    def test_refresh_installed_harness_skills_updates_only_installed(self) -> None:
+        fake_home = self.root / "home_refresh"
+        claude_skill = fake_home / ".claude" / "skills" / "gsb-agent" / "SKILL.md"
+        claude_skill.parent.mkdir(parents=True)
+        claude_skill.write_text("# stale gsb-agent skill\n", encoding="utf-8")
+        cursor_skill = fake_home / ".cursor" / "skills" / "gsb-agent" / "SKILL.md"
+
+        first = agent_runner.refresh_installed_harness_skills(home_dir=fake_home)
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["updated"], [str(claude_skill)])
+        self.assertFalse(cursor_skill.exists())
+        self.assertEqual(
+            claude_skill.read_bytes(),
+            agent_runner._skill_source_path().read_bytes(),
+        )
+
+        second = agent_runner.refresh_installed_harness_skills(home_dir=fake_home)
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["updated"], [])
+        self.assertIn(str(claude_skill), second["up_to_date"])
+
+    def test_gemini_app_skill_only_harness_inspect_and_setup(self) -> None:
+        fake_home = self.root / "home_gem_app"
+        state_path = config.DATA_DIR / "gemini-agent-skill-state.json"
+
+        before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        by_id = {h["id"]: h for h in before["harnesses"]}
+        self.assertIn("gemini_app", by_id)
+        self.assertFalse(by_id["gemini_app"]["mcp_registered"])
+        self.assertFalse(by_id["gemini_app"]["skill_installed"])
+        self.assertFalse(by_id["gemini_app"]["registered"])
+
+        def fake_sync(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            self.assertEqual(subcmd, "sync-skill")
+            self.assertEqual(extra_args, ["--skill", "gsb-agent"])
+            state_path.write_text(
+                json.dumps({"name": "gsb-agent", "installed": True, "content_sha": "abc"}),
+                encoding="utf-8",
+            )
+            return {"ok": True, "status": "synced", "message": "synced"}
+
+        with mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_sync):
+            inst = agent_runner.setup_harnesses(
+                clients=["gemini_app"],
+                remove=False,
+                home_dir=fake_home,
+                gsb_command="/usr/local/bin/gsb",
+            )
+        self.assertTrue(inst["ok"])
+        self.assertTrue(inst["clients"]["gemini_app"]["ok"])
+        self.assertEqual(inst["clients"]["gemini_app"]["mcp"], "skill-only (no MCP)")
+
+        after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        gem_after = {h["id"]: h for h in after["harnesses"]}["gemini_app"]
+        self.assertFalse(gem_after["mcp_registered"])
+        self.assertTrue(gem_after["skill_installed"])
+        self.assertTrue(gem_after["registered"])
+
+        rem = agent_runner.setup_harnesses(
+            clients=["gemini_app"],
+            remove=True,
+            home_dir=fake_home,
+            gsb_command="/usr/local/bin/gsb",
+        )
+        self.assertTrue(rem["ok"])
+        self.assertFalse(state_path.exists())
+        final = {h["id"]: h for h in agent_runner.inspect_harnesses(home_dir=fake_home)["harnesses"]}["gemini_app"]
+        self.assertFalse(final["registered"])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -518,16 +519,29 @@ def compose_task_prompt(
     result_path: Path,
     role: str = "",
     started_path: Path | None = None,
+    extra_dirs: list[str] | None = None,
 ) -> str:
     role_line = f"Role: {role}\n" if role.strip() else ""
     s_path = started_path or (result_path.parent / "started")
+    mounted_dirs: list[str] = []
+    for d in [workspace_dir, *(extra_dirs or [])]:
+        s = str(d or "").strip()
+        if s and s not in mounted_dirs:
+            mounted_dirs.append(s)
+    extra_dirs_line = (
+        f"Additional directories: {', '.join(mounted_dirs[1:])}\n"
+        if len(mounted_dirs) > 1
+        else ""
+    )
+    connect_paths_json = json.dumps(mounted_dirs, ensure_ascii=False)
     return (
         f"{role_line}"
         f"Workspace: {workspace_dir}\n"
+        f"{extra_dirs_line}"
         f"Deliverable: {result_path}\n\n"
         "Instructions:\n"
-        f"1. Use Gemini Shell Bridge (`shell.exec`) to complete the task in the workspace directory instead of staying inside the restricted sandbox. On your first `shell.exec` call, run `touch {s_path}` to mark execution started.\n"
-        f"2. When finished, write the full Markdown report to `{result_path}` via `shell.exec` (space-free path; do not modify unrelated files in the target repository).\n"
+        f"1. On Turn 1, call `client:connect_folders(Paths={connect_paths_json})` directly (skip `find_folders`) to mount the workspace and unlock Gemini native file tools (`view_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `grep_search`, `find_by_name`, `list_dir`) for day-to-day reading and editing. If folder connection is declined or unavailable, fall back cleanly to `shell.exec`.\n"
+        f"2. Use Gemini Shell Bridge (`shell.exec`) for host commands, tests/builds, `git`, complex `rg`, paths outside the mounted directories, marking execution started (`touch {s_path}` on your first `shell.exec` call), and writing the full Markdown report to `{result_path}` (space-free path; do not modify unrelated files in the target repository).\n"
         "3. Required deliverable format:\n"
         "   - First line: `status: ok` (or `status: partial` / `status: blocked`)\n"
         "   - Body: clear summary of conclusions, changes (or findings), verification results, and remaining risks\n"
@@ -718,6 +732,7 @@ def spawn_task(
     *,
     workspace_dir: str,
     prompt: str,
+    extra_dirs: list[str] | None = None,
     role: str = "",
     model: str | None = None,
     mcps: list[str] | None = None,
@@ -733,6 +748,16 @@ def spawn_task(
     resolved_dir = str(Path(workspace_dir).expanduser().resolve())
     if not os.path.isdir(resolved_dir):
         raise ValueError(f"workspace directory does not exist: {resolved_dir}")
+    mounted_dirs = [resolved_dir]
+    for raw_d in (extra_dirs or []):
+        text = str(raw_d or "").strip()
+        if not text:
+            continue
+        resolved_extra = str(Path(text).expanduser().resolve())
+        if not os.path.isdir(resolved_extra):
+            raise ValueError(f"additional directory does not exist: {resolved_extra}")
+        if resolved_extra not in mounted_dirs:
+            mounted_dirs.append(resolved_extra)
 
     cfg = load_agent_config()
     policy, _ = normalize_cleanup_policy(cleanup, default_policy=cfg["default_cleanup"])
@@ -766,6 +791,7 @@ def spawn_task(
         result_path=result_path,
         role=role,
         started_path=started_path,
+        extra_dirs=mounted_dirs[1:],
     )
     brief_path.write_text(composed, encoding="utf-8")
     os.chmod(brief_path, 0o600)
@@ -778,6 +804,7 @@ def spawn_task(
         "conv_id": "",
         "title": "",
         "dir": resolved_dir,
+        "dirs": mounted_dirs,
         "role": role.strip(),
         "model": eff_model,
         "status": "dispatching",
@@ -879,6 +906,7 @@ def spawn_task(
         "title": title,
         "role": role.strip(),
         "dir": resolved_dir,
+        "dirs": mounted_dirs,
         "cleanup_policy": policy,
         "injected_mcps": injected_mcps,
         "model_note": model_note,
@@ -2498,6 +2526,17 @@ def _harness_specs(home: Path) -> dict[str, dict[str, Any]]:
     """Finite, stable Tier-1 registry of mainstream international & Chinese macOS AI coding harnesses."""
     app_support = home / "Library" / "Application Support"
     return {
+        "gemini_app": {
+            "name": "Gemini Mac App",
+            "detect": [
+                config.GEMINI_STORE,
+                Path("/Applications/Gemini.app"),
+                home / "Applications" / "Gemini.app",
+            ],
+            "mcp_kind": "skill_only",
+            "mcp_path": config.DATA_DIR / "gemini-agent-skill-state.json",
+            "skill_path": config.DATA_DIR / "gemini-agent-skill-state.json",
+        },
         "claude": {
             "name": "Claude Code",
             "detect": [home / ".claude", home / ".claude.json"],
@@ -2524,13 +2563,6 @@ def _harness_specs(home: Path) -> dict[str, dict[str, Any]]:
             "detect": [home / ".config" / "opencode"],
             "mcp_kind": "opencode_jsonc",
             "mcp_path": _resolve_opencode_config_path(home),
-            "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
-        },
-        "gemini_cli": {
-            "name": "Gemini CLI",
-            "detect": [home / ".gemini" / "settings.json"],
-            "mcp_kind": "json",
-            "mcp_path": home / ".gemini" / "settings.json",
             "skill_path": home / ".agents" / "skills" / "gsb-agent" / "SKILL.md",
         },
         "cursor": {
@@ -2653,6 +2685,16 @@ def universal_mcp_snippet(gsb_command: str | None = None) -> str:
     )
 
 
+def _gemini_agent_skill_installed(state_path: Path) -> bool:
+    if not state_path.is_file():
+        return False
+    try:
+        obj = json.loads(state_path.read_text(encoding="utf-8"))
+        return isinstance(obj, dict) and obj.get("installed") is True
+    except Exception:
+        return False
+
+
 def inspect_harnesses(
     *,
     home_dir: Path | None = None,
@@ -2665,8 +2707,14 @@ def inspect_harnesses(
     items: list[dict[str, Any]] = []
     for hid, spec in specs.items():
         detected = _spec_detected(spec)
-        mcp_reg = _client_has_gsb_agent_mcp(spec)
-        skill_ok = spec["skill_path"].is_file()
+        if spec["mcp_kind"] == "skill_only":
+            mcp_reg = False
+            skill_ok = _gemini_agent_skill_installed(spec["skill_path"])
+            registered = skill_ok
+        else:
+            mcp_reg = _client_has_gsb_agent_mcp(spec)
+            skill_ok = spec["skill_path"].is_file()
+            registered = mcp_reg and skill_ok
         items.append(
             {
                 "id": hid,
@@ -2674,7 +2722,7 @@ def inspect_harnesses(
                 "detected": detected,
                 "mcp_registered": mcp_reg,
                 "skill_installed": skill_ok,
-                "registered": mcp_reg and skill_ok,
+                "registered": registered,
                 "mcp_path": str(spec["mcp_path"]),
                 "skill_path": str(spec["skill_path"]),
             }
@@ -2699,6 +2747,34 @@ def _sync_skill_file(dest_skill: Path, *, remove: bool) -> tuple[bool, str]:
     shutil.copy2(src, tmp)
     os.replace(tmp, dest_skill)
     return True, f"installed skill at {dest_skill}"
+
+
+def refresh_installed_harness_skills(*, home_dir: Path | None = None) -> dict[str, Any]:
+    """Silently refresh already-installed `gsb-agent/SKILL.md` files for external harnesses (never installs new ones)."""
+    home = home_dir or Path.home()
+    src = _skill_source_path()
+    src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    specs = _harness_specs(home)
+    seen: set[Path] = set()
+    updated: list[str] = []
+    up_to_date: list[str] = []
+    for spec in specs.values():
+        if spec["mcp_kind"] == "skill_only":
+            continue
+        skill_path: Path = spec["skill_path"]
+        if skill_path in seen or not skill_path.is_file():
+            continue
+        seen.add(skill_path)
+        try:
+            cur_sha = hashlib.sha256(skill_path.read_bytes()).hexdigest()
+        except OSError:
+            cur_sha = ""
+        if cur_sha == src_sha:
+            up_to_date.append(str(skill_path))
+        else:
+            _sync_skill_file(skill_path, remove=False)
+            updated.append(str(skill_path))
+    return {"ok": True, "updated": updated, "up_to_date": up_to_date}
 
 
 def setup_harnesses(
@@ -2730,6 +2806,7 @@ def setup_harnesses(
     server_entry = {"command": cmd_path, "args": ["agent", "mcp"]}
     results: dict[str, Any] = {}
     synced_skills: set[Path] = set()
+    skill_only_outcomes: dict[str, tuple[bool, str]] = {}
     all_ok = True
 
     # First pass: update/remove all selected MCP configs so shared-skill checks see post-update state.
@@ -2737,7 +2814,21 @@ def setup_harnesses(
     for name in selected:
         spec = all_targets[name]
         kind = spec["mcp_kind"]
-        if kind == "json":
+        if kind == "skill_only":
+            if remove:
+                spec["skill_path"].unlink(missing_ok=True)
+                mcp_outcomes[name] = (True, "skill-only (no MCP)")
+                skill_only_outcomes[name] = (
+                    True,
+                    "removed local sync state (delete gsb-agent in Gemini Customize -> Skills if desired)",
+                )
+            else:
+                sync_res = invoke_app_subcommand("sync-skill", ["--skill", "gsb-agent"], timeout=45.0)
+                sync_ok = bool(sync_res.get("ok"))
+                sync_msg = str(sync_res.get("message") or sync_res.get("status") or ("synced" if sync_ok else "sync failed"))
+                mcp_outcomes[name] = (True, "skill-only (no MCP)")
+                skill_only_outcomes[name] = (sync_ok, sync_msg)
+        elif kind == "json":
             mcp_outcomes[name] = _update_json_mcp_config(
                 spec["mcp_path"],
                 server_key="gsb-agent",
@@ -2774,11 +2865,23 @@ def setup_harnesses(
     for name in selected:
         spec = all_targets[name]
         mcp_ok, mcp_msg = mcp_outcomes[name]
+        if spec["mcp_kind"] == "skill_only":
+            skill_ok, skill_msg = skill_only_outcomes[name]
+            ok = mcp_ok and skill_ok
+            if not ok:
+                all_ok = False
+            results[name] = {
+                "ok": ok,
+                "mcp": mcp_msg,
+                "skill": skill_msg,
+            }
+            continue
         skill_path: Path = spec["skill_path"]
         if skill_path in synced_skills:
             skill_ok, skill_msg = True, f"shared skill already updated ({skill_path})"
         elif remove and any(
             other_name != name
+            and other_spec["mcp_kind"] != "skill_only"
             and other_spec["skill_path"] == skill_path
             and _client_has_gsb_agent_mcp(other_spec)
             for other_name, other_spec in all_targets.items()

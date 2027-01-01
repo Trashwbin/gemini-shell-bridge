@@ -57,7 +57,12 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "dir": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute path to the workspace directory the subagent operates in.",
+                        "description": "Absolute path to the primary workspace directory the subagent operates in.",
+                    },
+                    "dirs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional additional workspace directories to mount alongside `dir` for Gemini native file tools.",
                     },
                     "prompt": {
                         "type": "string",
@@ -67,15 +72,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "role": {
                         "type": "string",
                         "description": "Optional short role label (e.g. 'Security Reviewer', 'Test Author', 'Docs Specialist').",
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional Gemini model name (e.g. 'Neon', 'Hydrogen'); omit to keep the current model.",
-                    },
-                    "mcps": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional explicit MCP names to `@`-mention; always includes Gemini Shell Bridge.",
                     },
                     "cleanup": {
                         "type": "string",
@@ -89,13 +85,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "minimum": 1,
                         "maximum": 120,
                         "description": "Hard timeout in minutes before marking timed_out (default 15).",
-                    },
-                    "first_activity_timeout_sec": {
-                        "anyOf": [
-                            {"type": "integer", "minimum": 0, "maximum": 0},
-                            {"type": "integer", "minimum": 30, "maximum": 1800},
-                        ],
-                        "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 30-1800, or 0 to disable).",
                     },
                 },
                 "required": ["dir", "prompt"],
@@ -127,13 +116,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "minimum": 1,
                         "maximum": 120,
                         "description": "Optional timeout override in minutes for this turn.",
-                    },
-                    "first_activity_timeout_sec": {
-                        "anyOf": [
-                            {"type": "integer", "minimum": 0, "maximum": 0},
-                            {"type": "integer", "minimum": 30, "maximum": 1800},
-                        ],
-                        "description": "Optional first-activity timeout override in seconds for this turn (30-1800, or 0 to disable).",
                     },
                 },
                 "required": ["task_id", "message"],
@@ -434,6 +416,7 @@ class AgentMcpServer:
         if name == "spawn":
             res = agent_runner.spawn_task(
                 workspace_dir=str(args.get("dir") or ""),
+                extra_dirs=args.get("dirs") if isinstance(args.get("dirs"), list) else None,
                 prompt=str(args.get("prompt") or ""),
                 role=str(args.get("role") or ""),
                 model=args.get("model"),

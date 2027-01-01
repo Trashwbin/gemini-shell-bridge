@@ -18,7 +18,8 @@ Use `gsb-agent` MCP (`spawn`, `send`, `status`, `close`, `cleanup`)—or `gsb ag
 
 ## 3. Explicit Ownership & Self-Contained Briefs
 Every subagent starts fresh with zero parent history. Each `spawn` prompt must be self-contained:
-- **Goal & workspace**: absolute `dir`, short `role`, and concrete objective.
+- **Goal & workspaces**: absolute primary `dir`, optional `dirs` (additional directories to mount alongside `dir` for cross-repo or monorepo tasks), short `role`, and concrete objective.
+- **Automatic native file tools**: the subagent automatically mounts `dir` (plus any `dirs`) on Turn 1 via `client:connect_folders` to unlock Gemini's native file tools (`view_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `grep_search`, `find_by_name`, `list_dir`) for reading and editing, while using `shell.exec` for host commands, tests/builds, `git`, and writing `result.md`.
 - **File ownership**: explicit read/write boundaries; parallel writers MUST receive strictly disjoint file sets so they never clobber each other.
 - **Verification**: exact test, lint, or build commands the subagent must run and report.
 - **Artifact handoff**: reference workspace files or prior `~/.gsb/tasks/<task_id>/result.md` paths instead of pasting long transcripts into prompts.
@@ -47,8 +48,8 @@ Every subagent starts fresh with zero parent history. Each `spawn` prompt must b
 
 | Tool | Role | Key Discipline |
 |---|---|---|
-| `spawn` | Start isolated subagent (~3s async) | Parallel fan-out; disjoint write scopes; `after_done` vs default `ttl:30m` |
-| `send` | Async follow-up in same chat (~3s) | Iterate on same slice; refreshes TTL; use fresh `spawn` for unbiased review |
+| `spawn` | Start isolated subagent (~3s async) | Params: `dir`, `prompt`, optional `dirs`, `role`, `cleanup`, `timeout_min`; parallel fan-out with disjoint write scopes |
+| `send` | Async follow-up in same chat (~3s) | Params: `task_id`, `message`, optional `timeout_min`; iterate on same slice; use fresh `spawn` for unbiased review |
 | `status` | Non-blocking poll / task list | Avoid spin-polling; for multi-minute waits, pair a host watcher in `shell.exec` with `gsb-hook wake` and yield |
 | `close` | Stop & delete one sidebar chat | Call once reviewed; keeps `result.md` on disk unless `purge_files=true` |
 | `cleanup` | Batch-remove finished sidebar chats | Strictly ledger-whitelisted; use `all_done=true` after parallel batches |

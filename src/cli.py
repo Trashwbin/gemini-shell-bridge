@@ -48,8 +48,8 @@ def uid() -> int:
     return os.getuid()
 
 
-def run(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+def run(cmd: list[str], check: bool = False, timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
 
 
 def launchctl_print(label: str) -> subprocess.CompletedProcess:
@@ -692,11 +692,19 @@ def ensure_local_mcp_registered(
     }
 
 
-def _bundled_shell_skill_sha256() -> str | None:
-    """Compute canonical SHA-256 of skills/gemini-shell-bridge/SKILL.md matching GeminiSkillSyncer.swift."""
+def _gemini_skill_state_path(skill_name: str = "gemini-shell-bridge") -> Path:
+    if skill_name == "gemini-shell-bridge":
+        return config.DATA_DIR / "gemini-skill-state.json"
+    if skill_name == "gsb-agent":
+        return config.DATA_DIR / "gemini-agent-skill-state.json"
+    return config.DATA_DIR / f"gemini-skill-{skill_name}-state.json"
+
+
+def _bundled_skill_sha256(skill_name: str = "gemini-shell-bridge") -> str | None:
+    """Compute canonical SHA-256 of skills/<skill_name>/SKILL.md matching GeminiSkillSyncer.swift."""
     candidates = [
-        config.APP_RUNTIME_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md",
-        config.REPO_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md",
+        config.APP_RUNTIME_DIR / "skills" / skill_name / "SKILL.md",
+        config.REPO_DIR / "skills" / skill_name / "SKILL.md",
     ]
     skill_path = next((p for p in candidates if p.is_file()), None)
     if skill_path is None:
@@ -708,7 +716,7 @@ def _bundled_shell_skill_sha256() -> str | None:
     if not raw:
         return None
     normalized = raw.replace("\r\n", "\n")
-    name = "gemini-shell-bridge"
+    name = skill_name
     description = ""
     instructions = normalized.strip()
     if normalized.startswith("---\n"):
@@ -735,21 +743,36 @@ def _bundled_shell_skill_sha256() -> str | None:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def ensure_gemini_shell_skill_synced() -> dict:
-    """Best-effort sync of skills/gemini-shell-bridge/SKILL.md into Gemini Mac App during install."""
+def _bundled_shell_skill_sha256() -> str | None:
+    return _bundled_skill_sha256("gemini-shell-bridge")
+
+
+def ensure_gemini_shell_skill_synced(
+    skill_name: str = "gemini-shell-bridge",
+    *,
+    only_if_installed: bool = False,
+) -> dict:
+    """Best-effort sync of skills/<skill_name>/SKILL.md into Gemini Mac App during install."""
     if not config.GEMINI_STORE.exists():
         return {"status": "store_missing", "changed": False}
     if not config.APP_BIN.exists():
         return {"status": "skipped", "changed": False, "reason": "companion app missing"}
-    expected_sha = _bundled_shell_skill_sha256()
-    state_path = config.DATA_DIR / "gemini-skill-state.json"
-    if expected_sha and state_path.is_file():
+    expected_sha = _bundled_skill_sha256(skill_name)
+    state_path = _gemini_skill_state_path(skill_name)
+    installed = False
+    saved_sha = ""
+    if state_path.is_file():
         try:
             obj = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict) and obj.get("installed") is True and obj.get("content_sha") == expected_sha:
-                return {"status": "up_to_date", "changed": False}
+            if isinstance(obj, dict) and obj.get("installed") is True:
+                installed = True
+                saved_sha = str(obj.get("content_sha") or "")
         except Exception:
             pass
+    if only_if_installed and not installed:
+        return {"status": "not_installed", "changed": False}
+    if expected_sha and installed and saved_sha == expected_sha:
+        return {"status": "up_to_date", "changed": False}
     if not registrar.gemini_running():
         return {
             "status": "skipped",
@@ -766,8 +789,11 @@ def ensure_gemini_shell_skill_synced() -> dict:
             "changed": False,
             "reason": "Accessibility not granted yet; will auto-sync once authorized",
         }
+    sync_cmd = [str(config.APP_BIN), "sync-skill"]
+    if skill_name != "gemini-shell-bridge":
+        sync_cmd.extend(["--skill", skill_name])
     try:
-        res = run([str(config.APP_BIN), "sync-skill"], timeout=45.0)
+        res = run(sync_cmd, timeout=45.0)
     except Exception as exc:
         return {"status": "skipped", "changed": False, "reason": str(exc)}
     payload: dict = {}
@@ -911,6 +937,16 @@ def cmd_install(
         else:
             reason = skill_sync.get("reason") or "deferred"
             print(f"skill    : skipped ({reason})")
+        agent_gem_sync = ensure_gemini_shell_skill_synced("gsb-agent", only_if_installed=True)
+        if agent_gem_sync.get("status") == "synced":
+            print("skill    : gsb-agent (refreshed in Gemini Mac App)")
+    try:
+        ext_refresh = agent_runner.refresh_installed_harness_skills()
+        updated_paths = ext_refresh.get("updated") or []
+        if updated_paths:
+            print(f"skills   : refreshed gsb-agent ({len(updated_paths)} installed harness path(s))")
+    except Exception:
+        pass
     _restore_remote_after_install(prev_remote)
     cli_link = config.DEFAULT_CLI_LINK_DIR / "gsb"
     if cli_link.exists() and not cli_link.is_symlink():
@@ -2369,8 +2405,15 @@ def cmd_agent(args: argparse.Namespace) -> int:
         raw_mcps = getattr(args, "mcps", None)
         if raw_mcps:
             mcps = [m.strip() for m in str(raw_mcps).split(",") if m.strip()]
+        extra_dirs: list[str] = []
+        for item in (getattr(args, "dirs", None) or []):
+            for part in str(item).split(","):
+                part = part.strip()
+                if part:
+                    extra_dirs.append(part)
         res = agent_runner.spawn_task(
             workspace_dir=getattr(args, "dir", None) or os.getcwd(),
+            extra_dirs=extra_dirs or None,
             prompt=prompt_text,
             role=getattr(args, "role", "") or "",
             model=getattr(args, "model", None),
@@ -2773,6 +2816,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_arun.add_argument("prompt", nargs="?", default="", help="Task prompt text (or use --prompt-file).")
     p_arun.add_argument("--prompt-file", dest="prompt_file", default=None, help="Read task prompt from a file.")
     p_arun.add_argument("--dir", default=None, help="Target workspace directory (default: current directory).")
+    p_arun.add_argument("--dirs", action="append", default=None, help="Additional workspace directories to mount alongside --dir (repeatable or comma-separated).")
     p_arun.add_argument("--role", default="", help="Short role label (e.g. 'Code Reviewer').")
     p_arun.add_argument("--model", default=None, help="Optional Gemini model name (e.g. Neon, Hydrogen).")
     p_arun.add_argument("--mcps", default=None, help="Comma-separated MCP names to @-mention (always includes Gemini Shell Bridge).")
@@ -2830,7 +2874,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="clients",
         action="append",
         choices=[
-            "claude", "codex", "antigravity", "opencode", "gemini_cli", "cursor",
+            "gemini_app", "claude", "codex", "antigravity", "opencode", "cursor",
             "zcode", "dsh", "codebuddy", "qwen_code", "kimi_code", "trae", "all",
         ],
         help="Target harness client(s); omit to auto-detect installed harnesses.",

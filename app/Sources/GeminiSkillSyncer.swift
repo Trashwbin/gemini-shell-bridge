@@ -38,36 +38,43 @@ enum GeminiSkillSyncer {
       .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
   }
 
-  private static var stateFileURL: URL {
-    dataDirURL().appendingPathComponent("gemini-skill-state.json")
+  static func stateFileURL(for skillName: String = defaultSkillName) -> URL {
+    switch skillName {
+    case defaultSkillName:
+      return dataDirURL().appendingPathComponent("gemini-skill-state.json")
+    case "gsb-agent":
+      return dataDirURL().appendingPathComponent("gemini-agent-skill-state.json")
+    default:
+      return dataDirURL().appendingPathComponent("gemini-skill-\(skillName)-state.json")
+    }
   }
 
-  static func resolveSkillFileURL() -> URL? {
+  static func resolveSkillFileURL(skillName: String = defaultSkillName) -> URL? {
     let fm = FileManager.default
     var candidates: [URL] = []
     if let res = Bundle.main.resourceURL {
-      candidates.append(res.appendingPathComponent("runtime/skills/gemini-shell-bridge/SKILL.md"))
+      candidates.append(res.appendingPathComponent("runtime/skills/\(skillName)/SKILL.md"))
     }
     if let custom = ProcessInfo.processInfo.environment["GSB_REPO_DIR"], !custom.isEmpty {
-      candidates.append(URL(fileURLWithPath: custom).appendingPathComponent("skills/gemini-shell-bridge/SKILL.md"))
+      candidates.append(URL(fileURLWithPath: custom).appendingPathComponent("skills/\(skillName)/SKILL.md"))
     }
     candidates.append(
       Bundle.main.bundleURL
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-        .appendingPathComponent("skills/gemini-shell-bridge/SKILL.md")
+        .appendingPathComponent("skills/\(skillName)/SKILL.md")
     )
     return candidates.first { fm.fileExists(atPath: $0.path) }
   }
 
-  static func loadBundledSkillSpec() -> GeminiSkillSpec? {
-    guard let url = resolveSkillFileURL(),
+  static func loadBundledSkillSpec(skillName: String = defaultSkillName) -> GeminiSkillSpec? {
+    guard let url = resolveSkillFileURL(skillName: skillName),
           let raw = try? String(contentsOf: url, encoding: .utf8),
           !raw.isEmpty else {
       return nil
     }
     let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
-    var name = defaultSkillName
+    var name = skillName
     var description = ""
     var instructions = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -112,10 +119,11 @@ enum GeminiSkillSyncer {
     return s
   }
 
-  static func readLocalState() -> GeminiSkillLocalState {
-    let bundled = loadBundledSkillSpec()
+  static func readLocalState(skillName: String = defaultSkillName) -> GeminiSkillLocalState {
+    let bundled = loadBundledSkillSpec(skillName: skillName)
     let expectedSha = bundled?.sha256 ?? ""
-    guard let data = try? Data(contentsOf: stateFileURL),
+    let targetURL = stateFileURL(for: skillName)
+    guard let data = try? Data(contentsOf: targetURL),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let installed = obj["installed"] as? Bool,
           installed else {
@@ -123,34 +131,35 @@ enum GeminiSkillSyncer {
         installed: false,
         upToDate: false,
         syncedAt: nil,
-        skillName: bundled?.name ?? defaultSkillName
+        skillName: bundled?.name ?? skillName
       )
     }
     let savedSha = (obj["content_sha"] as? String) ?? ""
     let syncedAt = obj["synced_at"] as? String
-    let skillName = (obj["name"] as? String) ?? (bundled?.name ?? defaultSkillName)
+    let savedName = (obj["name"] as? String) ?? (bundled?.name ?? skillName)
     let upToDate = !expectedSha.isEmpty && savedSha == expectedSha
     return GeminiSkillLocalState(
       installed: true,
       upToDate: upToDate,
       syncedAt: syncedAt,
-      skillName: skillName
+      skillName: savedName
     )
   }
 
   /// Fast local-only check (no SKILL.md hashing) returning the synced skill name if installed.
-  static func installedSkillName() -> String? {
-    guard let data = try? Data(contentsOf: stateFileURL),
+  static func installedSkillName(skillName: String = defaultSkillName) -> String? {
+    let targetURL = stateFileURL(for: skillName)
+    guard let data = try? Data(contentsOf: targetURL),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let installed = obj["installed"] as? Bool,
           installed else {
       return nil
     }
     let raw = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return raw.isEmpty ? defaultSkillName : raw
+    return raw.isEmpty ? skillName : raw
   }
 
-  private static func saveLocalState(spec: GeminiSkillSpec) {
+  private static func saveLocalState(spec: GeminiSkillSpec, skillName: String) {
     let iso = ISO8601DateFormatter().string(from: Date())
     let payload: [String: Any] = [
       "name": spec.name,
@@ -162,7 +171,8 @@ enum GeminiSkillSyncer {
       return
     }
     let fm = FileManager.default
-    let dir = stateFileURL.deletingLastPathComponent()
+    let targetURL = stateFileURL(for: skillName)
+    let dir = targetURL.deletingLastPathComponent()
     try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let tmpURL = dir.appendingPathComponent(".gemini-skill-state.\(getpid()).\(UUID().uuidString).tmp")
     let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -182,7 +192,7 @@ enum GeminiSkillSyncer {
       }
       return true
     }
-    if wrote, Darwin.rename(tmpURL.path, stateFileURL.path) == 0 {
+    if wrote, Darwin.rename(tmpURL.path, targetURL.path) == 0 {
       ok = true
     }
   }
@@ -527,9 +537,9 @@ enum GeminiSkillSyncer {
 
   // MARK: - Main Sync Entrypoint
 
-  static func syncToGeminiApp(timeoutSeconds: TimeInterval = 40.0) -> GeminiSkillSyncResult {
+  static func syncToGeminiApp(skillName: String = defaultSkillName, timeoutSeconds: TimeInterval = 40.0) -> GeminiSkillSyncResult {
     return autoreleasepool {
-      guard let spec = loadBundledSkillSpec() else {
+      guard let spec = loadBundledSkillSpec(skillName: skillName) else {
         return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("general.skill_missing"))
       }
       guard AXIsProcessTrusted() else {
@@ -629,7 +639,7 @@ enum GeminiSkillSyncer {
           && curDesc == spec.description.trimmingCharacters(in: .whitespacesAndNewlines)
           && curInstr == spec.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
           && isSaveButtonSaved(saveBtn) {
-        saveLocalState(spec: spec)
+        saveLocalState(spec: spec, skillName: skillName)
         fputs("[\(ts())] [skill-sync] \(spec.name) already up to date in Gemini Mac App\n", stderr)
         return GeminiSkillSyncResult(ok: true, status: "up_to_date", message: L10n.t("general.skill_up_to_date"))
       }
@@ -713,7 +723,7 @@ enum GeminiSkillSyncer {
         }
       }
 
-      saveLocalState(spec: spec)
+      saveLocalState(spec: spec, skillName: skillName)
       fputs("[\(ts())] [skill-sync] synced \(spec.name) into Gemini Mac App (existing=\(isUpdatingExisting))\n", stderr)
       return GeminiSkillSyncResult(ok: true, status: "synced", message: L10n.t("general.skill_installed_ok"))
     }
