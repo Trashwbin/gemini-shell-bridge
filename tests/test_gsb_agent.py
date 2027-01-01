@@ -1924,6 +1924,22 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(m_spawn.call_args.kwargs["extra_dirs"], [str(ws2), str(ws3), str(ws2)])
 
+        # Existing directory whose name contains a comma must not be split.
+        comma_dir = self.root / "Work, 2027"
+        comma_dir.mkdir()
+        buf_comma = io.StringIO()
+        with mock.patch.object(agent_runner, "spawn_task", return_value=res) as m_spawn_comma, \
+             redirect_stdout(buf_comma):
+            rc_comma = cli.main([
+                "agent", "run",
+                "--dir", str(self.ws),
+                "--dirs", str(comma_dir),
+                "--json",
+                "Comma dir CLI",
+            ])
+        self.assertEqual(rc_comma, 0)
+        self.assertEqual(m_spawn_comma.call_args.kwargs["extra_dirs"], [str(comma_dir)])
+
     def test_refresh_installed_harness_skills_updates_only_installed(self) -> None:
         fake_home = self.root / "home_refresh"
         claude_skill = fake_home / ".claude" / "skills" / "gsb-agent" / "SKILL.md"

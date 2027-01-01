@@ -29,6 +29,8 @@ final class ApproverEngine {
 
   private struct WindowScanOutcome {
     let clicked: Bool
+    let skippedCooldown: Bool
+    let skippedCooldownSeconds: TimeInterval
     let composer: AXUIElement?
     let sendButton: AXUIElement?
     let sendButtonEnabled: Bool
@@ -114,6 +116,7 @@ final class ApproverEngine {
   // Independent per-conversation sidebar status tracker for HookEventBus circuit-breaker recovery (guarded by stateLock).
   private var hookBusPrevSidebarStatus: [String: String] = [:]
   private var hookBusLastActiveConvIdByWindow: [String: String] = [:]
+  private var hookBusLastActiveTitleByWindow: [String: String] = [:]
   private var hookBusCollapsedPrevGenerating: [String: Bool] = [:]
   private static let maxSidebarStatusCacheEntries = 500
   private static let hookAttentionReasonKeys: Set<String> = [
@@ -383,6 +386,7 @@ final class ApproverEngine {
     modelGuardPendingRestore.removeAll()
     hookBusPrevSidebarStatus.removeAll()
     hookBusLastActiveConvIdByWindow.removeAll()
+    hookBusLastActiveTitleByWindow.removeAll()
     hookBusCollapsedPrevGenerating.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
@@ -802,6 +806,7 @@ final class ApproverEngine {
     let pidPrefix = "\(pid)|"
     prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusLastActiveConvIdByWindow = hookBusLastActiveConvIdByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
+    hookBusLastActiveTitleByWindow = hookBusLastActiveTitleByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusCollapsedPrevGenerating = hookBusCollapsedPrevGenerating.filter { !$0.key.hasPrefix(pidPrefix) }
     observerRetryState.removeValue(forKey: pid)
     observerBrokenPids.remove(pid)
@@ -1057,7 +1062,8 @@ final class ApproverEngine {
           nodeBudget: nodeBudget,
           timeBudget: timeBudget,
           allowPrefill: true,
-          logTag: nil
+          logTag: nil,
+          convId: nil
         )
         if outcome.clicked {
           anyWindowClicked = true
@@ -1153,12 +1159,24 @@ final class ApproverEngine {
     nodeBudget: Int,
     timeBudget: TimeInterval,
     allowPrefill: Bool,
-    logTag: String?
+    logTag: String?,
+    convId: String? = nil
   ) -> WindowScanOutcome {
     var visited = 0
     var allowCandidates = 0
     var clicked = false
     var skippedCooldown = false
+    var skippedCooldownSeconds: TimeInterval = 0
+    var resolvedConvIdCache: String?? = convId.map { Optional($0) }
+    func resolveConvId() -> String {
+      if let cached = resolvedConvIdCache { return cached ?? "" }
+      if case .conversation(let activeCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+        resolvedConvIdCache = Optional(activeCid)
+        return activeCid
+      }
+      resolvedConvIdCache = Optional(nil)
+      return ""
+    }
     var foundComposer: (el: AXUIElement, desc: String)? = nil
     var foundSendButton: AXUIElement? = nil
     var foundSendButtonEnabled = false
@@ -1186,12 +1204,13 @@ final class ApproverEngine {
     }
     var fallback: FallbackCandidate? = nil
 
-    func isInCooldown(_ key: String, bareLabel: Bool) -> Bool {
+    func remainingCooldown(_ key: String, bareLabel: Bool) -> TimeInterval {
       stateLock.lock()
       defer { stateLock.unlock() }
-      guard let entry = recentClicks[key] else { return false }
+      guard let entry = recentClicks[key] else { return 0 }
       let cooldown: TimeInterval = (bareLabel && entry.streak >= 2) ? 60.0 : 1.5
-      return now.timeIntervalSince(entry.date) < cooldown
+      let rem = cooldown - now.timeIntervalSince(entry.date)
+      return rem > 0 ? rem : 0
     }
 
     func recordClick(_ key: String) -> Int {
@@ -1292,9 +1311,11 @@ final class ApproverEngine {
           }
           let isAlways = isAlwaysAllowLabel(targetLabel)
           let isShortcut = hasShortcutHint(targetLabel)
-          let dedupeKey = "\(pid)|\(card.title)|\(targetLabel)"
-          if isInCooldown(dedupeKey, bareLabel: !isShortcut) {
+          let dedupeKey = "\(pid)|\(resolveConvId())|\(card.title)|\(targetLabel)"
+          let cooldownRem = remainingCooldown(dedupeKey, bareLabel: !isShortcut)
+          if cooldownRem > 0 {
             skippedCooldown = true
+            skippedCooldownSeconds = max(skippedCooldownSeconds, cooldownRem)
           } else if isAlways || isShortcut || !allowPrefill {
             let err = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
             if err == .success {
@@ -1347,8 +1368,12 @@ final class ApproverEngine {
     }
 
     if autoApproveEnabled, !clicked, let fb = fallback {
-      let dedupeKey = "\(pid)|\(fb.title)|\(fb.label)"
-      if !isInCooldown(dedupeKey, bareLabel: true) {
+      let dedupeKey = "\(pid)|\(resolveConvId())|\(fb.title)|\(fb.label)"
+      let cooldownRem = remainingCooldown(dedupeKey, bareLabel: true)
+      if cooldownRem > 0 {
+        skippedCooldown = true
+        skippedCooldownSeconds = max(skippedCooldownSeconds, cooldownRem)
+      } else {
         let err = AXUIElementPerformAction(fb.btn, kAXPressAction as CFString)
         if err == .success {
           let countNow = recordClick(dedupeKey)
@@ -1400,6 +1425,8 @@ final class ApproverEngine {
 
     return WindowScanOutcome(
       clicked: clicked,
+      skippedCooldown: skippedCooldown,
+      skippedCooldownSeconds: skippedCooldownSeconds,
       composer: foundComposer?.el,
       sendButton: foundSendButton,
       sendButtonEnabled: foundSendButtonEnabled,
@@ -1452,22 +1479,34 @@ final class ApproverEngine {
     guard !ApproverEngine.externalUiBusy, !isSweepingBg else { return nil }
     let winKey = "\(pid)|\(winIdx)"
     if !AXSupport.isSidebarVisible(in: window) {
+      let winTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
       // If the user opened a blank / new chat (e.g. Cmd+N) while the sidebar is collapsed,
       // drop the stale per-window convId so we never misattribute turns to the prior chat.
-      if AXSupport.isNewChatWindowTitle(AXSupport.axTitle(window)) {
+      if AXSupport.isNewChatWindowTitle(winTitle) {
         stateLock.lock()
         hookBusLastActiveConvIdByWindow.removeValue(forKey: winKey)
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
         hookBusCollapsedPrevGenerating.removeValue(forKey: winKey)
         stateLock.unlock()
         return nil
       }
       // Fallback when sidebar is collapsed: track active-window stop button transitions
-      // for the last known selected conversation on this window so circuit breakers still recover.
+      // for the last known selected conversation on this window so circuit breakers still recover,
+      // but abort and clear state if the window title changed to a different existing conversation.
       stateLock.lock()
       let knownConvId = hookBusLastActiveConvIdByWindow[winKey]
+      let knownTitle = hookBusLastActiveTitleByWindow[winKey]
       let prevGen = hookBusCollapsedPrevGenerating[winKey]
       stateLock.unlock()
       guard let convId = knownConvId else { return nil }
+      if let expectedTitle = knownTitle, !expectedTitle.isEmpty, !winTitle.isEmpty, winTitle != expectedTitle {
+        stateLock.lock()
+        hookBusLastActiveConvIdByWindow.removeValue(forKey: winKey)
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
+        hookBusCollapsedPrevGenerating.removeValue(forKey: winKey)
+        stateLock.unlock()
+        return nil
+      }
       let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
       let isGen = SafeTurnDispatcher.findStopButton(in: window, composer: composer) != nil
       stateLock.lock()
@@ -1500,6 +1539,12 @@ final class ApproverEngine {
     stateLock.lock()
     if let selectedCid = snap.selectedId {
       hookBusLastActiveConvIdByWindow[winKey] = selectedCid
+      let winTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !winTitle.isEmpty {
+        hookBusLastActiveTitleByWindow[winKey] = winTitle
+      } else {
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
+      }
       if let selItem = snap.visibleItems.first(where: { $0.id == selectedCid }) {
         let selStatus = classifySidebarRowStatus(selItem.rawLabel)
         hookBusCollapsedPrevGenerating[winKey] = (selStatus == "working" || selStatus == "attention")
@@ -2296,6 +2341,8 @@ final class ApproverEngine {
           var approved = false
           var preempted = false
           var userInterrupted = false
+          var cooldownSkipped = false
+          var cooldownRetrySeconds: TimeInterval = 0
           var lastClassification: AttentionPageClassification = .hydratingOrEmpty
           var renderedNoConsentStreak = 0
           var humanInputStreak = 0
@@ -2326,7 +2373,8 @@ final class ApproverEngine {
                 nodeBudget: 220,
                 timeBudget: 0.35,
                 allowPrefill: false,
-                logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))"
+                logTag: "bg:\(item.id.replacingOccurrences(of: "sidebar.conversation.", with: ""))",
+                convId: item.id
               )
             }
 
@@ -2339,6 +2387,11 @@ final class ApproverEngine {
             }
             if res.hasFailedTurnError {
               AgentDispatcher.markTaskFailedTurnIfTracked(convId: item.id)
+            }
+            if res.skippedCooldown {
+              cooldownSkipped = true
+              cooldownRetrySeconds = max(cooldownRetrySeconds, res.skippedCooldownSeconds)
+              break
             }
 
             lastClassification = res.classification
@@ -2384,6 +2437,16 @@ final class ApproverEngine {
           if approved {
             phaseUpdates[item.id] = .approvedCooldown(until: doneItemAt.addingTimeInterval(4.0))
             TakeoverOverlayController.shared.removeHumanAttentionItem(convId: item.id, clearDismissed: true)
+          } else if cooldownSkipped {
+            let retrySec = min(60.0, max(2.0, cooldownRetrySeconds + 0.3))
+            phaseUpdates[item.id] = .hydrating(
+              streak: 1,
+              nextRetryAt: doneItemAt.addingTimeInterval(retrySec)
+            )
+            fputs(
+              "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=click_cooldown ms=\(elapsedMs) cooldown=\(Int(retrySec.rounded(.up)))s\n",
+              stderr
+            )
           } else {
             let currentScrollHint = AXSupport.sidebarVerticalScrollValue(in: window)
             switch lastClassification {
@@ -2405,6 +2468,23 @@ final class ApproverEngine {
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_parked sig=[\(sig)] ms=\(elapsedMs) cooldown=\(Int(parkSec))s\n",
                 stderr
               )
+            case .humanInputRequired:
+              let prevStreak: Int
+              if case .hydrating(let s, _) = stateSnapshot[item.id] {
+                prevStreak = s
+              } else {
+                prevStreak = 0
+              }
+              let nextStreak = prevStreak + 1
+              let retrySec: TimeInterval = nextStreak == 1 ? 4.0 : (nextStreak == 2 ? 10.0 : (nextStreak == 3 ? 25.0 : 300.0))
+              phaseUpdates[item.id] = .hydrating(
+                streak: nextStreak,
+                nextRetryAt: doneItemAt.addingTimeInterval(retrySec)
+              )
+              fputs(
+                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_unconfirmed ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(retrySec))s\n",
+                stderr
+              )
             case .hydratingOrEmpty:
               let prevStreak: Int
               if case .hydrating(let s, _) = stateSnapshot[item.id] {
@@ -2422,7 +2502,7 @@ final class ApproverEngine {
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=hydrating ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",
                 stderr
               )
-            case .humanInputRequired, .renderedNoConsent, .approved:
+            case .renderedNoConsent:
               let prevStreak: Int
               if case .renderedBackoff(let s, _) = stateSnapshot[item.id] {
                 prevStreak = s
@@ -2430,7 +2510,7 @@ final class ApproverEngine {
                 prevStreak = 0
               }
               let nextStreak = prevStreak + 1
-              let backoffSec: TimeInterval = nextStreak == 1 ? 300.0 : (nextStreak == 2 ? 900.0 : 1800.0)
+              let backoffSec: TimeInterval = nextStreak == 1 ? 60.0 : (nextStreak == 2 ? 300.0 : 900.0)
               phaseUpdates[item.id] = .renderedBackoff(
                 streak: nextStreak,
                 nextRetryAt: doneItemAt.addingTimeInterval(backoffSec)
@@ -2446,6 +2526,8 @@ final class ApproverEngine {
                 "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=rendered_no_consent ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(backoffSec))s\n",
                 stderr
               )
+            case .approved:
+              break
             }
           }
         }

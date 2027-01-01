@@ -162,6 +162,7 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
         has_cancel = False
         has_detail = False
         prompts: list[str] = []
+        question_prompts: list[str] = []
         always_shortcut_btn: tuple[dict, list[dict]] | None = None
         always_bare_btn: tuple[dict, list[dict]] | None = None
         shortcut_allow_btn: tuple[dict, list[dict]] | None = None
@@ -176,9 +177,11 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
             texts = _node_texts(el, include_value=True)
             enabled = bool(el.get("enabled", True))
             if texts:
-                if role == "AXButton" and any(_matches_label(t, CANCEL_LABELS) for t in texts):
+                is_cancel = role == "AXButton" and any(_matches_label(t, CANCEL_LABELS) for t in texts)
+                is_allow = role == "AXButton" and any(_matches_label(t, ALLOW_LABELS) for t in texts)
+                if enabled and is_cancel:
                     has_cancel = True
-                elif role == "AXButton" and enabled and any(_matches_label(t, ALLOW_LABELS) for t in texts):
+                elif enabled and is_allow:
                     matched_txt = next(t for t in texts if _matches_label(t, ALLOW_LABELS))
                     if _is_always_allow_label(matched_txt):
                         if _has_shortcut_hint(matched_txt):
@@ -188,10 +191,14 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
                             always_bare_btn = (el, list(el_ancestors))
                     elif shortcut_allow_btn is None and _has_shortcut_hint(matched_txt):
                         shortcut_allow_btn = (el, list(el_ancestors))
-                else:
+                elif not is_cancel and not is_allow:
                     for t in texts:
-                        if _is_consent_prompt(t) and t not in prompts:
-                            prompts.append(t)
+                        if not _matches_label(t, ALLOW_LABELS) and not _matches_label(t, CANCEL_LABELS) and _is_consent_prompt(t):
+                            if t.endswith(("?", "？")):
+                                if t not in question_prompts:
+                                    question_prompts.append(t)
+                            elif t not in prompts:
+                                prompts.append(t)
                         if _is_consent_detail(t):
                             has_detail = True
             next_anc = el_ancestors + [el]
@@ -201,13 +208,14 @@ def _match_consent_card(btn: dict, ancestors: list[dict]) -> dict | None:
                 scan_card(child, next_anc, depth + 1)
 
         scan_card(parent, parent_ancestors, 0)
-        if has_cancel or (prompts and has_detail):
+        ordered_prompts = question_prompts + [p for p in prompts if p not in question_prompts]
+        if (has_cancel and (ordered_prompts or has_detail)) or (ordered_prompts and has_detail):
             preferred = always_shortcut_btn or always_bare_btn or shortcut_allow_btn
             if preferred is not None:
                 target = _promote_outer_allow_button(preferred[0], preferred[1])
             else:
                 target = _promote_outer_allow_button(btn, ancestors)
-            return {"button": target, "has_cancel": has_cancel, "has_detail": has_detail, "prompts": prompts}
+            return {"button": target, "has_cancel": has_cancel, "has_detail": has_detail, "prompts": ordered_prompts}
     return None
 
 
@@ -473,7 +481,58 @@ class TestAxScanFixture(unittest.TestCase):
         self.assertEqual(matched["button"]["identifier"], "tab_stop_始终允许")
         self.assertEqual(matched["button"]["description"], "始终允许")
         self.assertTrue(any("选择允许 Gemini 在此应用上执行操作" in p for p in matched["prompts"]))
+        self.assertTrue(matched["prompts"][0].endswith("？"))
         self.assertEqual(res["classification"], "approved")
+
+        # Disabled cancel + disabled always-allow: cancel must NOT count and disabled always-allow must NOT be selected.
+        disabled_always = copy.deepcopy(tree)
+        latest_dis = _find_remote_consent_cards(disabled_always)[-1]
+        for ch in latest_dis.get("children") or []:
+            if ch.get("identifier") in {"tab_stop_不允许", "tab_stop_始终允许"}:
+                ch["enabled"] = False
+            elif ch.get("identifier") == "tab_stop_允许一次":
+                ch["enabled"] = True
+        res_dis = simulate_approver_scan(disabled_always, node_budget=120, allow_prefill=False)
+        self.assertEqual(len(res_dis["matched_cards"]), 1)
+        self.assertFalse(res_dis["matched_cards"][0]["has_cancel"])
+        self.assertEqual(res_dis["matched_cards"][0]["button"]["identifier"], "tab_stop_允许一次")
+        self.assertNotIn("始终允许", res_dis["matched_cards"][0]["prompts"])
+        self.assertNotIn("允许一次", res_dis["matched_cards"][0]["prompts"])
+
+        # Bare Cancel + Allow buttons without any prompt or detail must NOT match as a consent card.
+        bare_dialog = _make_row([
+            {"role": "AXButton", "description": "取消", "enabled": True, "actions": ["AXPress"]},
+            {"role": "AXButton", "description": "允许", "enabled": True, "actions": ["AXPress"]},
+        ])
+        bare_tree = copy.deepcopy(self.fixture["root"])
+        _chat_rows_group(bare_tree)["children"] = [bare_dialog]
+        res_bare = simulate_approver_scan(bare_tree, node_budget=120, allow_prefill=False)
+        self.assertEqual(res_bare["matched_cards"], [])
+
+        # English consent card with question prompt + Cancel + Allow still matches cleanly.
+        en_row = _make_row([
+            {"role": "AXStaticText", "description": "Let Gemini use shell.exec?", "enabled": True},
+            {"role": "AXButton", "description": "Deny", "enabled": True, "actions": ["AXPress"]},
+            {"role": "AXButton", "description": "Allow", "enabled": True, "actions": ["AXPress"]},
+        ])
+        en_tree = copy.deepcopy(self.fixture["root"])
+        _chat_rows_group(en_tree)["children"] = [en_row]
+        res_en = simulate_approver_scan(en_tree, node_budget=120, allow_prefill=False)
+        self.assertEqual(len(res_en["matched_cards"]), 1)
+        self.assertTrue(res_en["matched_cards"][0]["has_cancel"])
+        self.assertEqual(res_en["matched_cards"][0]["button"]["description"], "Allow")
+
+        # When cancel + allow-once are enabled while always-allow is disabled, fall back to allow-once.
+        fallback_once = copy.deepcopy(tree)
+        latest_once = _find_remote_consent_cards(fallback_once)[-1]
+        for ch in latest_once.get("children") or []:
+            if ch.get("identifier") in {"tab_stop_不允许", "tab_stop_允许一次"}:
+                ch["enabled"] = True
+            elif ch.get("identifier") == "tab_stop_始终允许":
+                ch["enabled"] = False
+        res_once = simulate_approver_scan(fallback_once, node_budget=120, allow_prefill=False)
+        self.assertEqual(len(res_once["matched_cards"]), 1)
+        self.assertEqual(res_once["matched_cards"][0]["button"]["identifier"], "tab_stop_允许一次")
 
         # Even if 'tab_stop_允许一次' is encountered before 'tab_stop_始终允许' during reversed traversal,
         # matchConsentCard must still promote and click 'tab_stop_始终允许'.

@@ -83,6 +83,7 @@ let cardAttrs: CFArray = [
   kAXTitleAttribute as CFString,
   kAXValueAttribute as CFString,
   kAXChildrenAttribute as CFString,
+  kAXEnabledAttribute as CFString,
 ] as CFArray
 
 struct ScanNode {
@@ -104,6 +105,7 @@ struct CardNode {
   let role: String
   let texts: [String]
   let children: [AXUIElement]
+  let enabled: Bool
 }
 
 /// Fetch lightweight node metadata ONLY (never queries kAXChildrenAttribute so pruned subtrees
@@ -146,7 +148,7 @@ func fetchCardNode(_ element: AXUIElement) -> CardNode? {
   let err = AXUIElementCopyMultipleAttributeValues(
     element, cardAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
   )
-  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 5 else {
+  guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 6 else {
     return nil
   }
   var texts: [String] = []
@@ -155,10 +157,12 @@ func fetchCardNode(_ element: AXUIElement) -> CardNode? {
       texts.append(s)
     }
   }
+  let enabled = (arr[5] as? Bool) ?? true
   return CardNode(
     role: (arr[0] as? String) ?? "",
     texts: texts,
-    children: (arr[4] as? [AXUIElement]) ?? []
+    children: (arr[4] as? [AXUIElement]) ?? [],
+    enabled: enabled
   )
 }
 
@@ -297,6 +301,7 @@ func matchConsentCard(
     }
 
     var title = ""
+    var questionTitle = ""
     var hasDetail = false
     var hasCancel = false
     var alwaysShortcutBtn: (AXUIElement, String)? = nil
@@ -310,9 +315,9 @@ func matchConsentCard(
       if visited % 20 == 0 { heartbeat.beat() }
       guard let node = fetchCardNode(el) else { return }
       if !node.texts.isEmpty {
-        if !hasCancel && isCancelButton(el, role: node.role, texts: node.texts) {
+        if node.enabled && !hasCancel && isCancelButton(el, role: node.role, texts: node.texts) {
           hasCancel = true
-        } else if let aLabel = matchedAllowLabel(el, role: node.role, texts: node.texts) {
+        } else if node.enabled, let aLabel = matchedAllowLabel(el, role: node.role, texts: node.texts) {
           if node.role == (kAXButtonRole as String) {
             if isAlwaysAllowLabel(aLabel) {
               if hasShortcutHint(aLabel) {
@@ -324,23 +329,32 @@ func matchConsentCard(
               shortcutAllowBtn = (el, aLabel)
             }
           }
-        } else {
+        } else if !isCancelButton(el, role: node.role, texts: node.texts)
+          && matchedAllowLabel(el, role: node.role, texts: node.texts) == nil
+        {
           for text in node.texts {
-            if title.isEmpty && isConsentPrompt(text) { title = text }
+            if !matchesAllowLabel(text) && !matchesCancelLabel(text) && isConsentPrompt(text) {
+              if questionTitle.isEmpty && (text.hasSuffix("?") || text.hasSuffix("？")) {
+                questionTitle = text
+              } else if title.isEmpty {
+                title = text
+              }
+            }
             if !hasDetail && isConsentDetail(text) { hasDetail = true }
           }
         }
       }
-      if hasCancel && !title.isEmpty && hasDetail && alwaysShortcutBtn != nil { return }
+      if hasCancel && !questionTitle.isEmpty && hasDetail && alwaysShortcutBtn != nil { return }
       for child in node.children.reversed() {
-        if visited >= 80 || (hasCancel && !title.isEmpty && hasDetail && alwaysShortcutBtn != nil) { return }
+        if visited >= 80 || (hasCancel && !questionTitle.isEmpty && hasDetail && alwaysShortcutBtn != nil) { return }
         scanCard(child, depth + 1)
       }
     }
 
     scanCard(parent, 0)
-    if hasCancel || (!title.isEmpty && hasDetail) {
-      let label = title.isEmpty ? "<consent-card>" : title
+    let resolvedTitle = questionTitle.isEmpty ? title : questionTitle
+    if (hasCancel && (!resolvedTitle.isEmpty || hasDetail)) || (!resolvedTitle.isEmpty && hasDetail) {
+      let label = resolvedTitle.isEmpty ? "<consent-card>" : resolvedTitle
       let rawPreferred = alwaysShortcutBtn ?? alwaysBareBtn ?? shortcutAllowBtn
       let preferred = rawPreferred.map { promoteOuterAllowButton($0.0, $0.1) }
       return (label, hasDetail, hasCancel, preferred)

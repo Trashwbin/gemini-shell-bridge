@@ -15,7 +15,7 @@
 5. **默认纯异步秒返 + 非抢焦保活**：`spawn` / `send` 默认纯异步（~3s 内返回 `running` + `task_id` + `conv_id`），天然支持多 Subagent 并行扇出且永不撞 MCP 3 分钟超时；发完立即切回用户原会话、零剪贴板污染，后台守护进程挂 `caffeinate` 保活并在完成时顺手发送 MCP `notifications/message`。
 
 ### 非目标
-- 不向菜单栏 5-Tab 面板（`通用` / `MCP 预注册` / `远程终端` / `审计日志` / `子代理`）塞入重型任务管理列表，保持面板极简克制。
+- 不向菜单栏 5-Tab 面板（`通用` / `Hooks` / `会话管理` / `远程终端` / `子代理`）塞入重型任务管理列表，保持面板极简克制。
 - 不拦截或代理任何网络流量，不提取任何 Cookie/Token，严格仅通过 macOS Accessibility（AX）与本地文件系统交付。
 
 ---
@@ -27,7 +27,7 @@
   │
   ├── MCP (stdio): gsb-agent (`gsb agent mcp`)
   │     tools: spawn / send / status / close / cleanup
-  └── CLI: gsb agent run | send | status | close | cleanup | config | setup | mcp
+  └── CLI: gsb agent run | send | status | close | cleanup | config | models | setup | mcp
   │
   ▼
 src/agent_runner.py (任务编排 + 状态机 + caffeinate 保活 + 交付监控)
@@ -39,7 +39,7 @@ src/agent_runner.py (任务编排 + 状态机 + caffeinate 保活 + 交付监控
   ▼ (LaunchServices / 共享签名身份)
 GeminiShellBridge.app (`agent-dispatch` / `agent-send` / `agent-delete` / `agent-probe`)
   │
-  ├── 获取 UiAutomationLock（与 ApproverEngine / SendInterceptor / RemoteMcpSyncer 互斥）
+  ├── 获取 UiAutomationLock（与 ApproverEngine / SafeTurnDispatcher / RemoteMcpSyncer 互斥）
   ├── 读取 McpPreregisterStore 启用列表自动拼 @mention 并记账
   ├── 纯 AX 新建对话 -> 可选切模型 -> 写 kAXValueAttribute -> AXPress 发送
   ├── 通过发送前 existingIds 差集精确捕获新建的 conv_id
@@ -147,7 +147,7 @@ queued ──► dispatching ──► running ──► completed ──► cle
 
 1. **无缝复用 MCP 预注册列表**：
    - `spawn` 构造首条提示词时，读取 `McpPreregisterStore` 已启用的 MCP 列表（保底强制包含 `Gemini Shell Bridge`），统一前置为 `@Gemini Shell Bridge @<其他已启用MCP> ...`；
-   - 新建 `conv_id` 捕获成功后，立即在 `McpPreregisterStore` 中标记该会话已按最新 epoch 注册，后续 `send` 追问时 `SendInterceptor` 不会重复注入。
+   - 新建 `conv_id` 捕获成功后，立即在 `McpPreregisterStore` 中标记该会话已按最新 epoch 注册，后续 `send` 追问时 `SafeTurnDispatcher` 不会重复注入。
 2. **后台毫秒级自动审批护航**：
    - 派发后立即切回用户原本会话，新任务在后台跑工具触发的确认卡片由常驻 `ApproverEngine` 的 `bgSweepQueue` 自动秒批，无需单独维护第二套审批逻辑。
 3. **防息屏保活与异常韧性**：
@@ -155,7 +155,7 @@ queued ──► dispatching ──► running ──► completed ──► cle
    - 心跳文件 `.alive` 每 15s 刷新；若检测到 Gemini 侧边栏该会话已从「进行中」变为静止但 `result.md` 尚未写入 `DONE`，最多自动补发 1 次温和续写提醒（防模型长回复中途截断）。
 4. **多 Harness 一键分发与极薄 Skill**：
    - MCP Server 本体唯一（`~/.local/bin/gsb agent mcp`），通过 `gsb agent setup` 自动探测并写入 Antigravity / Claude Code / Codex / Cursor 各自配置；
-   - 配套极薄 35 行 `skills/gsb-agent/SKILL.md` 专管「何时派单 + 异步复查节奏 + 用完调 `close` 清理」，不与 MCP schema 重复。
+   - 配套精简 `skills/gsb-agent/SKILL.md`（约 53 行）专管「何时派单 + 异步复查节奏 + 用完调 `close` 清理」，不与 MCP schema 重复。
 
 ---
 

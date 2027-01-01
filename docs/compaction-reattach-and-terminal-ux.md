@@ -1,7 +1,7 @@
 # 防上下文压缩 MCP 自动重挂载与终端体验优化技术文档
 
-> **适用分支 / PR**：`feat/compaction-reattach`（PR #13）  
-> **核心组件**：`app/Sources/CompactionReattachManager.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/terminal_manager.py`、`src/terminal_vt.py`、`src/mcp_core.py`、`skills/gsb/SKILL.md`、`tests/test_compaction_reattach.py`
+> **适用分支 / PR**：`feat/compaction-reattach`（PR #13 历史设计基线；在后续 PR #14/#15 与 `v2.1.0` 中已演进为统一的 `HookEventBus` + `SafeTurnDispatcher` + `gsb-hook`，`gsb-reattach` / `reattach.json` / `last_mcp_call.json` 已废除，详见 `docs/hooks-architecture.md`）  
+> **核心组件**：`app/Sources/CompactionReattachManager.swift`（历史）、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/terminal_manager.py`、`src/terminal_vt.py`、`src/mcp_core.py`、`skills/gsb/SKILL.md`、`tests/test_compaction_reattach.py`（历史）
 
 ---
 
@@ -185,8 +185,8 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 为从源头减少上下文膨胀并提升长命令交互效率，PR #13 同步落地了三项终端层优化：
 
 1. **`shell.write(waitForExit=true)` 退出唤醒长轮询**
-   - 本地链路默认 `yieldMs=50000`（上限 `55000ms`，与 `SKILL.md` 及 `src/mcp_core.py` 对齐），基于事件唤醒等待，进程退出即刻返回，大幅减少“sleep + poll”工具调用轮次。
-   - 远程或高延迟代理链路下，调用方可按需将单次 `yieldMs` 显式限制为 `12000` 以规避偶发 `REMOTE_TOOL_TIMEOUT`。
+   - 默认 `yieldMs=15000`（上限 `55000ms`，与 `skills/gsb/SKILL.md` 及 `src/config.py` / `src/terminal_manager.py` 对齐），基于事件唤醒等待，进程退出即刻返回，同时匹配客户端 ~20s 调用超时并大幅减少“sleep + poll”工具调用轮次。
+   - 遇到超长构建或远程链路时，按需多次调用或将单次 `yieldMs` 显式调小即可，避免触发 `REMOTE_TOOL_TIMEOUT`。
 2. **VT 输出卫生与防爆上下文**
    - **重复行折叠**：自动合并进度条、spinner 或高频重复刷屏输出。
    - **20% / 80% 头尾截断 + `logFile` 落盘**：超长输出保留前 20% 上下文线索与后 80% 最新错误/结果，完整日志落盘并通过 `logFile` 返回路径供按需精准读取。

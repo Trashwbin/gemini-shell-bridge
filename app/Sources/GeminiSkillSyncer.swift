@@ -387,7 +387,6 @@ enum GeminiSkillSyncer {
       if lbl == target
           || lbl.hasPrefix(target + ",")
           || lbl.hasPrefix(target + "、")
-          || lbl.hasPrefix(target + " ")
           || lbl.hasPrefix(target + "\n") {
         found = el
         return false
@@ -647,6 +646,10 @@ enum GeminiSkillSyncer {
       let curName = AXSupport.axValueStr(nameField).trimmingCharacters(in: .whitespacesAndNewlines)
       let curDesc = AXSupport.axValueStr(descField).trimmingCharacters(in: .whitespacesAndNewlines)
       let curInstr = AXSupport.axValueStr(instrArea).trimmingCharacters(in: .whitespacesAndNewlines)
+      if isUpdatingExisting && GeminiLexicon.normalize(curName) != GeminiLexicon.normalize(spec.name) {
+        fputs("[\(ts())] [skill-sync] refusing to overwrite mismatched skill row name=[\(curName)] expected=[\(spec.name)]\n", stderr)
+        return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("skill.err.editor_not_ready"))
+      }
       if isUpdatingExisting
           && curName == spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
           && curDesc == spec.description.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -657,11 +660,11 @@ enum GeminiSkillSyncer {
         return GeminiSkillSyncResult(ok: true, status: "up_to_date", message: L10n.t("general.skill_up_to_date"))
       }
 
-      let okName = setFieldValue(nameField, targetValue: spec.name, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
-      let okDesc = setFieldValue(descField, targetValue: spec.description, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
-      let okInstr = setFieldValue(instrArea, targetValue: spec.instructions, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
+      var okName = setFieldValue(nameField, targetValue: spec.name, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
+      var okDesc = setFieldValue(descField, targetValue: spec.description, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
+      var okInstr = setFieldValue(instrArea, targetValue: spec.instructions, window: mainWin, pid: geminiPid, geminiApp: geminiApp)
 
-      // Ensure SwiftUI @State noticed the edits and enabled the Save button; if not, paste nameField once.
+      // Ensure SwiftUI @State noticed the edits and enabled the Save button; if not, paste fields once and re-verify.
       var readySaveBtn = AXSupport.waitFor(timeout: 1.5, pollMs: 80) { () -> AXUIElement? in
         guard let b = AXSupport.findById("skill_editor.save_button", in: mainWin, maxNodes: 420, pruneOutline: true, pruneToolbar: true),
               AXSupport.axEnabled(b), !isSaveButtonSaved(b) else {
@@ -669,10 +672,16 @@ enum GeminiSkillSyncer {
         }
         return b
       }
-      if readySaveBtn == nil {
+      if readySaveBtn == nil || !(okName && okDesc && okInstr) {
         pasteIntoField(nameField, window: mainWin, pid: geminiPid, geminiApp: geminiApp, text: spec.name)
         pasteIntoField(descField, window: mainWin, pid: geminiPid, geminiApp: geminiApp, text: spec.description)
         pasteIntoField(instrArea, window: mainWin, pid: geminiPid, geminiApp: geminiApp, text: spec.instructions)
+        okName = AXSupport.axValueStr(nameField).trimmingCharacters(in: .whitespacesAndNewlines)
+          == spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        okDesc = AXSupport.axValueStr(descField).trimmingCharacters(in: .whitespacesAndNewlines)
+          == spec.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        okInstr = AXSupport.axValueStr(instrArea).trimmingCharacters(in: .whitespacesAndNewlines)
+          == spec.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         readySaveBtn = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { () -> AXUIElement? in
           guard let b = AXSupport.findById("skill_editor.save_button", in: mainWin, maxNodes: 420, pruneOutline: true, pruneToolbar: true),
                 AXSupport.axEnabled(b), !isSaveButtonSaved(b) else {
@@ -682,7 +691,7 @@ enum GeminiSkillSyncer {
         }
       }
 
-      guard okName || okDesc || okInstr, let btnToPress = readySaveBtn else {
+      guard okName && okDesc && okInstr, let btnToPress = readySaveBtn else {
         return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("skill.err.save_disabled"))
       }
 
