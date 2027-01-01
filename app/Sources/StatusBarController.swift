@@ -800,7 +800,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         let expectedStart = Self.normalizeProcessStartTime(obj["pid_start_time"] as? String)
         if let expected = expectedStart {
           if prevVerifiedPid != pid || prevVerifiedStart != expected {
-            if let actual = self.fetchProcessStartTime(pid: pid), actual != expected {
+            guard let actual = self.fetchProcessStartTime(pid: pid), actual == expected else {
               return
             }
           }
@@ -1791,7 +1791,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         if !remaining.isEmpty {
           // Never force-terminate Gemini: it may be showing an unsaved-work prompt or finishing shutdown.
           // Bring Gemini to the front and keep restart pending so the user stays in control.
-          remaining.first?.activate(options: [.activateIgnoringOtherApps])
+          remaining.first?.activate()
           self.mcpNeedsGeminiRestart = true
           self.preferencesPanel?.showBanner(
             PanelBannerMessage(level: .warning, text: L10n.t("general.restart_gemini_blocked"), autoDismissSeconds: 8.0)

@@ -387,7 +387,6 @@ enum GeminiSkillSyncer {
       if lbl == target
           || lbl.hasPrefix(target + ",")
           || lbl.hasPrefix(target + "、")
-          || lbl.hasPrefix(target + " ")
           || lbl.hasPrefix(target + "\n") {
         found = el
         return false
@@ -647,6 +646,10 @@ enum GeminiSkillSyncer {
       let curName = AXSupport.axValueStr(nameField).trimmingCharacters(in: .whitespacesAndNewlines)
       let curDesc = AXSupport.axValueStr(descField).trimmingCharacters(in: .whitespacesAndNewlines)
       let curInstr = AXSupport.axValueStr(instrArea).trimmingCharacters(in: .whitespacesAndNewlines)
+      if isUpdatingExisting && GeminiLexicon.normalize(curName) != GeminiLexicon.normalize(spec.name) {
+        fputs("[\(ts())] [skill-sync] refusing to overwrite mismatched skill row name=[\(curName)] expected=[\(spec.name)]\n", stderr)
+        return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("skill.err.editor_not_ready"))
+      }
       if isUpdatingExisting
           && curName == spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
           && curDesc == spec.description.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -682,7 +685,7 @@ enum GeminiSkillSyncer {
         }
       }
 
-      guard okName || okDesc || okInstr, let btnToPress = readySaveBtn else {
+      guard okName && okDesc && okInstr, let btnToPress = readySaveBtn else {
         return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("skill.err.save_disabled"))
       }
 
