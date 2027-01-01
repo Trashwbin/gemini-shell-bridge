@@ -379,28 +379,9 @@ final class HooksTabView: NSView {
       logsCard.topAnchor.constraint(equalTo: wakeCard.bottomAnchor, constant: 10),
       logsCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       logsCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      logsCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
       logsCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
-
-    let outerScroll = NSScrollView()
-    outerScroll.hasVerticalScroller = true
-    outerScroll.autohidesScrollers = true
-    outerScroll.borderType = .noBorder
-    outerScroll.drawsBackground = false
-    outerScroll.translatesAutoresizingMaskIntoConstraints = false
-
-    let outerClip = FlippedClipView()
-    outerClip.drawsBackground = false
-    outerScroll.contentView = outerClip
-    outerScroll.documentView = container
-    NSLayoutConstraint.activate([
-      container.topAnchor.constraint(equalTo: outerClip.topAnchor),
-      container.leadingAnchor.constraint(equalTo: outerClip.leadingAnchor),
-      container.trailingAnchor.constraint(equalTo: outerClip.trailingAnchor),
-      container.heightAnchor.constraint(greaterThanOrEqualTo: outerClip.heightAnchor),
-    ])
-    return outerScroll
+    return container
   }
 
   private func observeNotifications() {
