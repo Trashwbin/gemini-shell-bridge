@@ -116,6 +116,7 @@ final class ApproverEngine {
   // Independent per-conversation sidebar status tracker for HookEventBus circuit-breaker recovery (guarded by stateLock).
   private var hookBusPrevSidebarStatus: [String: String] = [:]
   private var hookBusLastActiveConvIdByWindow: [String: String] = [:]
+  private var hookBusLastActiveTitleByWindow: [String: String] = [:]
   private var hookBusCollapsedPrevGenerating: [String: Bool] = [:]
   private static let maxSidebarStatusCacheEntries = 500
   private static let hookAttentionReasonKeys: Set<String> = [
@@ -385,6 +386,7 @@ final class ApproverEngine {
     modelGuardPendingRestore.removeAll()
     hookBusPrevSidebarStatus.removeAll()
     hookBusLastActiveConvIdByWindow.removeAll()
+    hookBusLastActiveTitleByWindow.removeAll()
     hookBusCollapsedPrevGenerating.removeAll()
     let observerPids = Array(observers.keys)
     let timerToInvalidate = fallbackTimer
@@ -804,6 +806,7 @@ final class ApproverEngine {
     let pidPrefix = "\(pid)|"
     prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusLastActiveConvIdByWindow = hookBusLastActiveConvIdByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
+    hookBusLastActiveTitleByWindow = hookBusLastActiveTitleByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusCollapsedPrevGenerating = hookBusCollapsedPrevGenerating.filter { !$0.key.hasPrefix(pidPrefix) }
     observerRetryState.removeValue(forKey: pid)
     observerBrokenPids.remove(pid)
@@ -1476,22 +1479,34 @@ final class ApproverEngine {
     guard !ApproverEngine.externalUiBusy, !isSweepingBg else { return nil }
     let winKey = "\(pid)|\(winIdx)"
     if !AXSupport.isSidebarVisible(in: window) {
+      let winTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
       // If the user opened a blank / new chat (e.g. Cmd+N) while the sidebar is collapsed,
       // drop the stale per-window convId so we never misattribute turns to the prior chat.
-      if AXSupport.isNewChatWindowTitle(AXSupport.axTitle(window)) {
+      if AXSupport.isNewChatWindowTitle(winTitle) {
         stateLock.lock()
         hookBusLastActiveConvIdByWindow.removeValue(forKey: winKey)
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
         hookBusCollapsedPrevGenerating.removeValue(forKey: winKey)
         stateLock.unlock()
         return nil
       }
       // Fallback when sidebar is collapsed: track active-window stop button transitions
-      // for the last known selected conversation on this window so circuit breakers still recover.
+      // for the last known selected conversation on this window so circuit breakers still recover,
+      // but abort and clear state if the window title changed to a different existing conversation.
       stateLock.lock()
       let knownConvId = hookBusLastActiveConvIdByWindow[winKey]
+      let knownTitle = hookBusLastActiveTitleByWindow[winKey]
       let prevGen = hookBusCollapsedPrevGenerating[winKey]
       stateLock.unlock()
       guard let convId = knownConvId else { return nil }
+      if let expectedTitle = knownTitle, !expectedTitle.isEmpty, !winTitle.isEmpty, winTitle != expectedTitle {
+        stateLock.lock()
+        hookBusLastActiveConvIdByWindow.removeValue(forKey: winKey)
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
+        hookBusCollapsedPrevGenerating.removeValue(forKey: winKey)
+        stateLock.unlock()
+        return nil
+      }
       let activeSubagentIds = AgentDispatcher.trackedActiveSubagentConvIds()
       let isGen = SafeTurnDispatcher.findStopButton(in: window, composer: composer) != nil
       stateLock.lock()
@@ -1524,6 +1539,12 @@ final class ApproverEngine {
     stateLock.lock()
     if let selectedCid = snap.selectedId {
       hookBusLastActiveConvIdByWindow[winKey] = selectedCid
+      let winTitle = AXSupport.axTitle(window).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !winTitle.isEmpty {
+        hookBusLastActiveTitleByWindow[winKey] = winTitle
+      } else {
+        hookBusLastActiveTitleByWindow.removeValue(forKey: winKey)
+      }
       if let selItem = snap.visibleItems.first(where: { $0.id == selectedCid }) {
         let selStatus = classifySidebarRowStatus(selItem.rawLabel)
         hookBusCollapsedPrevGenerating[winKey] = (selStatus == "working" || selStatus == "attention")
