@@ -1543,7 +1543,7 @@ def cmd_status(*, as_json: bool = False) -> int:
     reg = registrar.inspect_registration()
     connector_health = inspect_connector_health(reg=reg)
     helper_ok = agent_running(config.HELPER_LABEL)
-    approver_ok = agent_running(config.APPROVER_LABEL)
+    approver_ok = agent_running(config.APPROVER_LABEL) or _is_approver_lock_held()
     ping = ping_helper()
     sock_ok = bool(ping and ping.get("ok"))
     fda = (ping.get("info") or {}).get("fullDiskAccess") if sock_ok else None
@@ -2320,7 +2320,7 @@ def cmd_doctor() -> int:
         ),
     )
     trusted = latest_approver_log_trust()
-    approver_active = agent_running(config.APPROVER_LABEL)
+    approver_active = agent_running(config.APPROVER_LABEL) or _is_approver_lock_held()
     if trusted is True:
         check("accessibility", True, f"granted to {config.APP_BUNDLE_NAME} (verified via launchd)")
     elif approver_active and bool(reg and reg.get("readonly_auto_allow")):

@@ -21,6 +21,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -563,6 +564,53 @@ def compose_followup_prompt(*, message: str, result_path: Path, started_path: Pa
 
 # MARK: - Native App AX Bridge Invocation
 
+def _is_approver_lock_held() -> bool:
+    lock_path = config.DATA_DIR / "approver.lock"
+    if not lock_path.exists():
+        return False
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
+    if not config.SOCKET_PATH.exists():
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(config.SOCKET_PATH))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _check_dispatch_services_ready() -> str | None:
+    if not _is_approver_lock_held():
+        return (
+            "GeminiShellBridge.app (approver) is not running — "
+            "launch GeminiShellBridge.app first so subagent tool approvals can run"
+        )
+    if not _is_helper_socket_reachable():
+        return (
+            f"bridge_helper socket is unreachable ({config.SOCKET_PATH}) — "
+            "start GeminiShellBridge.app or run 'gsb install'"
+        )
+    return None
+
+
 def invoke_app_subcommand(
     subcmd: str,
     extra_args: list[str],
@@ -578,6 +626,10 @@ def invoke_app_subcommand(
         return {"ok": False, "status": "error", "message": f"{config.APP_BUNDLE_NAME} not built; run 'gsb install' first"}
     if not registrar.gemini_running():
         return {"ok": False, "status": "error", "message": "Gemini Mac App is not running"}
+    if subcmd == "agent-dispatch":
+        preflight_err = _check_dispatch_services_ready()
+        if preflight_err:
+            return {"ok": False, "status": "error", "message": preflight_err}
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     result_file = config.DATA_DIR / f".agent-ax-{subcmd}-{os.getpid()}-{secrets.token_hex(4)}.json"

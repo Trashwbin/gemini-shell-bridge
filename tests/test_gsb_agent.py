@@ -2249,5 +2249,59 @@ class TestMonitorNudgeAndDisappearedRace(_IsolatedAgentEnvMixin, unittest.TestCa
                 self.assertEqual(entry["outcome"], expected_outcome)
 
 
+class TestDispatchServicePreflight(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+        self.fake_bundle = self.root / "GeminiShellBridge.app"
+        self.fake_bin = self.fake_bundle / "Contents" / "MacOS" / "GeminiShellBridge"
+        self.fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        self.fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def test_agent_dispatch_fails_fast_when_approver_or_socket_down(self) -> None:
+        with mock.patch.object(config, "APP_BUNDLE", self.fake_bundle), \
+             mock.patch.object(config, "APP_BIN", self.fake_bin), \
+             mock.patch.object(agent_runner.registrar, "gemini_running", return_value=True), \
+             mock.patch.object(agent_runner.subprocess, "run") as m_run:
+            # 1) Approver lock not held -> fails fast without spawning `open`
+            with mock.patch.object(agent_runner, "_is_approver_lock_held", return_value=False), \
+                 mock.patch.object(agent_runner, "_is_helper_socket_reachable", return_value=True):
+                res = agent_runner.invoke_app_subcommand("agent-dispatch", ["--prompt", "hi"])
+            self.assertFalse(res["ok"])
+            self.assertIn("approver", res["message"].lower())
+            m_run.assert_not_called()
+
+            # 2) Approver running, helper socket unreachable -> fails fast without spawning `open`
+            with mock.patch.object(agent_runner, "_is_approver_lock_held", return_value=True), \
+                 mock.patch.object(agent_runner, "_is_helper_socket_reachable", return_value=False):
+                res2 = agent_runner.invoke_app_subcommand("agent-dispatch", ["--prompt", "hi"])
+            self.assertFalse(res2["ok"])
+            self.assertIn("socket", res2["message"].lower())
+            m_run.assert_not_called()
+
+            # 3) Both ready -> invokes LaunchServices `open`
+            def _fake_open(cmd, **_kw):
+                rf = Path(cmd[cmd.index("--result-file") + 1])
+                rf.write_text(json.dumps({"ok": True, "conv_id": "sidebar.conversation.c_ok"}), encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            m_run.side_effect = _fake_open
+            with mock.patch.object(agent_runner, "_is_approver_lock_held", return_value=True), \
+                 mock.patch.object(agent_runner, "_is_helper_socket_reachable", return_value=True):
+                res3 = agent_runner.invoke_app_subcommand("agent-dispatch", ["--prompt", "hi"])
+            self.assertTrue(res3["ok"])
+            self.assertEqual(res3["conv_id"], "sidebar.conversation.c_ok")
+            self.assertEqual(m_run.call_count, 1)
+
+            # 4) Non-dispatch subcommands (e.g. agent-probe) bypass dispatch preflight
+            with mock.patch.object(agent_runner, "_is_approver_lock_held", return_value=False), \
+                 mock.patch.object(agent_runner, "_is_helper_socket_reachable", return_value=False):
+                res4 = agent_runner.invoke_app_subcommand("agent-probe", ["--conv-id", "sidebar.conversation.c_ok"])
+            self.assertTrue(res4["ok"])
+            self.assertEqual(m_run.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

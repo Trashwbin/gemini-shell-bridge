@@ -413,6 +413,40 @@ enum AgentDispatcher {
     return extractModelName(from: btn)
   }
 
+  private static func findNewChatMenuItem(pid: pid_t) -> AXUIElement? {
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+    var menuBarRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+          let barRef = menuBarRef else {
+      return nil
+    }
+    let menuBar = barRef as! AXUIElement
+    let lex = GeminiLexicon.shared.current
+
+    var queue: [(el: AXUIElement, depth: Int)] = [(menuBar, 0)]
+    var head = 0
+    var visited = 0
+    let maxNodes = 420
+    let maxDepth = 6
+
+    while head < queue.count && visited < maxNodes {
+      let (cur, depth) = queue[head]
+      head += 1
+      visited += 1
+
+      let title = AXSupport.axTitle(cur)
+      if !title.isEmpty && GeminiLexicon.matchesButtonLabel(title, in: lex.sidebarNewChatLabels) {
+        return cur
+      }
+      guard depth < maxDepth else { continue }
+      for child in AXSupport.axChildren(cur) {
+        queue.append((child, depth + 1))
+      }
+    }
+    return nil
+  }
+
   private static func findNextModelMenuItem(pid: pid_t) -> AXUIElement? {
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 0.8)
@@ -1067,8 +1101,24 @@ enum AgentDispatcher {
     let existingIds = AXSupport.collectVisibleConversationIds(in: window)
 
     // Open a brand-new clean conversation (zero folder dialog, zero slot reuse).
-    if let newBtn = AXSupport.findNewChatButton(in: window) {
+    // Retry briefly while SwiftUI finishes laying out sidebar/toolbar after scroll or view switch,
+    // then fall back to Gemini's native File -> New Chat menu item via AXMenuBar.
+    var newChatMisses = 0
+    let newChatBtn = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { () -> AXUIElement? in
+      if let btn = AXSupport.findNewChatButton(in: window) {
+        return btn
+      }
+      newChatMisses += 1
+      if newChatMisses == 2 && AXSupport.isSidebarVisible(in: window) {
+        AXSupport.scrollSidebarOutlineToTopSilently(window: window)
+      }
+      return nil
+    }
+    if let newBtn = newChatBtn {
       _ = AXUIElementPerformAction(newBtn, kAXPressAction as CFString)
+    } else if let menuNewChat = findNewChatMenuItem(pid: pid) {
+      AXUIElementSetMessagingTimeout(menuNewChat, 0.8)
+      _ = AXUIElementPerformAction(menuNewChat, kAXPressAction as CFString)
     } else {
       return AgentDispatchResult(
         ok: false, conv_id: "", title: "", injected_mcps: [], model_note: "",

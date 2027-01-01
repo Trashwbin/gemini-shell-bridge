@@ -14,6 +14,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   private let statusItem: NSStatusItem
+  private let isLaunchdManaged: Bool
   private let preregisterStore = McpPreregisterStore.shared
   private var preferencesPanel: PreferencesPanelController?
   private var autoPrefillEnabled: Bool
@@ -141,8 +142,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     autoApproveEnabled: Bool,
     modelGuardEnabled: Bool = true,
     axTrusted: Bool,
-    openPanelOnLaunch: Bool = false
+    openPanelOnLaunch: Bool = false,
+    isLaunchdManaged: Bool = false
   ) {
+    self.isLaunchdManaged = isLaunchdManaged
     self.autoApproveEnabled = autoApproveEnabled
     self.modelGuardEnabled = modelGuardEnabled
     self.autoPrefillEnabled = McpPreregisterStore.shared.isEnabled
@@ -339,11 +342,31 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     guard engine == nil else { return }
     let hb = Heartbeat()
     self.heartbeat = hb
+    let launchdManaged = self.isLaunchdManaged
+    let bundlePath = Bundle.main.bundlePath
     let watchdog = Thread {
       while true {
         sleep(2)
         if hb.age() > 15 {
-          fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
+          if launchdManaged {
+            fputs("[\(ts())] watchdog: AX stalled >15s, exiting for launchd restart\n", stderr)
+          } else {
+            fputs("[\(ts())] watchdog: AX stalled >15s, relaunching standalone app in background\n", stderr)
+            if bundlePath.hasSuffix(".app") {
+              let proc = Process()
+              proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+              proc.arguments = [
+                "-c",
+                "sleep 0.6; /usr/bin/open -g -a \"$1\" --args --background",
+                "_",
+                bundlePath,
+              ]
+              proc.standardInput = FileHandle.nullDevice
+              proc.standardOutput = FileHandle.nullDevice
+              proc.standardError = FileHandle.nullDevice
+              try? proc.run()
+            }
+          }
           Darwin._exit(3)
         }
       }

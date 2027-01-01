@@ -196,6 +196,12 @@ case "ax-dump":
   runAxDumpMode(args: Array(cliArgs.dropFirst()))
 case "approver":
   runApproverMode(openPanelOnLaunch: cliArgs.contains("--open-panel"), takeoverExisting: true)
+case "--background":
+  // Silent standalone relaunch (e.g. watchdog self-recovery): exit quietly if another instance already took over.
+  if ApproverInstanceLock.isAnotherInstanceRunning() {
+    exit(0)
+  }
+  runApproverMode(openPanelOnLaunch: false, defaultAutoApproveIfUnset: false)
 case nil:
   // Standalone .app launch (Finder double-click / `open -a` / `gsb panel`):
   // If the menubar assistant is already running, ask it to reveal the 3-tab panel and exit cleanly.

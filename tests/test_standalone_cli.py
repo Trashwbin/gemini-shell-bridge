@@ -1005,5 +1005,55 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertFalse(cli._is_mcp_restart_pending([4242]))
 
 
+    def test_status_and_doctor_recognize_standalone_approver_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "bin" / "gemini-shell-bridge-mcp"
+            fake_entry.parent.mkdir(parents=True, exist_ok=True)
+            fake_entry.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(fake_entry, 0o755)
+            self._create_empty_gemini_store(store)
+
+            with mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry), \
+                 mock.patch.object(config, "resolve_bridge_entrypoint", return_value=fake_entry):
+                cli.registrar.register(force=True, readonly_auto_allow=False, store_path=store, backup_dir=backups)
+
+                # status --json: agent_running(APPROVER_LABEL) is False, _is_approver_lock_held() is True -> approver_running=True
+                buf_status = io.StringIO()
+                with mock.patch.object(cli, "agent_running", return_value=False), \
+                     mock.patch.object(cli, "_is_approver_lock_held", return_value=True), \
+                     mock.patch.object(cli, "ping_helper", return_value=None), \
+                     mock.patch.object(cli, "latest_approver_log_trust", return_value=None), \
+                     mock.patch.object(cli.bridge_http, "get_running_remote_state", return_value=None), \
+                     redirect_stdout(buf_status):
+                    rc_s = cli.cmd_status(as_json=True)
+                self.assertEqual(rc_s, 0)
+                status_data = json.loads(buf_status.getvalue())
+                self.assertTrue(status_data["approver_running"])
+
+                # doctor: recognizes standalone approver via lock even when launchd approver label is not running
+                def _agent_running(label: str) -> bool:
+                    return label == config.HELPER_LABEL
+
+                buf_doc = io.StringIO()
+                with mock.patch.object(cli, "agent_running", side_effect=_agent_running), \
+                     mock.patch.object(cli, "_is_approver_lock_held", return_value=True), \
+                     mock.patch.object(cli, "plist_matches_repo", return_value=True), \
+                     mock.patch.object(cli, "app_update_reason", return_value=None), \
+                     mock.patch.object(
+                         cli,
+                         "ping_helper",
+                         return_value={"ok": True, "info": {"sandboxed": False, "activeSessions": 0, "fullDiskAccess": True}},
+                     ), \
+                     mock.patch.object(cli, "latest_approver_log_trust", return_value=False), \
+                     redirect_stdout(buf_doc):
+                    rc_d = cli.cmd_doctor()
+                self.assertEqual(rc_d, 0, msg=buf_doc.getvalue())
+                self.assertIn("menu bar assistant running in degraded mode", buf_doc.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
