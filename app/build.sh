@@ -2,6 +2,7 @@
 # Assemble GeminiShellBridge.app from prebuilt Apple Silicon (arm64) binary (default, no Xcode CLT needed)
 # or compile from app/Sources/*.swift when --compile is passed or host arch is missing from prebuilt.
 # Pass --update-prebuilt to also atomically update app/prebuilt/GeminiShellBridge (maintainer flow).
+# Pass --restart to kickstart com.gemini-shell-bridge.approver (leaves helper sessions untouched).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -284,10 +285,20 @@ if ! mv "$STAGE_APP" "$APP"; then
 fi
 rm -rf "$OLD_APP"
 echo "built $APP ($( [ "$COMPILE" = "1" ] && echo "compiled" || echo "from prebuilt" ), sha=${PREBUILT_SHA:0:12}, signed=$SIGN_DESC)"
-if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/com.gemini-shell-bridge.approver" 2>/dev/null | grep -q "state = running"; then
-  if [ "$RESTART_APPROVER" = "1" ]; then
-    launchctl kickstart -k "gui/$(id -u)/com.gemini-shell-bridge.approver" >/dev/null 2>&1 && echo "restarted com.gemini-shell-bridge.approver"
-  else
-    echo "note: com.gemini-shell-bridge.approver is running with the old bundle; restart it (or pass --restart) to avoid stale TCC / CGEventTap lockout: launchctl kickstart -k gui/$(id -u)/com.gemini-shell-bridge.approver" >&2
+if command -v launchctl >/dev/null 2>&1; then
+  APPROVER_SVC="gui/$(id -u)/com.gemini-shell-bridge.approver"
+  APPROVER_PRINT="$(launchctl print "$APPROVER_SVC" 2>/dev/null || true)"
+  if [ -n "$APPROVER_PRINT" ]; then
+    if [ "$RESTART_APPROVER" = "1" ]; then
+      if launchctl kickstart -k "$APPROVER_SVC" >/dev/null 2>&1; then
+        echo "restarted com.gemini-shell-bridge.approver"
+      else
+        echo "warning: failed to restart $APPROVER_SVC; run manually: launchctl kickstart -k $APPROVER_SVC" >&2
+      fi
+    elif printf '%s\n' "$APPROVER_PRINT" | grep -q "state = running"; then
+      echo "note: com.gemini-shell-bridge.approver is running with the old bundle; restart it (or pass --restart) to avoid stale TCC / CGEventTap lockout: launchctl kickstart -k $APPROVER_SVC" >&2
+    fi
+  elif [ "$RESTART_APPROVER" = "1" ]; then
+    echo "note: com.gemini-shell-bridge.approver is not loaded; skipped --restart" >&2
   fi
 fi

@@ -1,6 +1,6 @@
 ---
 name: gsb-agent
-description: Delegate independent coding, code review, test authoring, debugging, or research to the local Gemini Mac App via `gsb-agent` MCP or `gsb agent` CLI. Trigger when offloading high-volume exploration or quota-heavy work to keep the main context clean, or fanning out independent modules and review perspectives in parallel.
+description: Delegate independent coding, code review, test authoring, debugging, or research to the local Gemini Mac App via `gsb-agent` MCP or `gsb agent` CLI. Trigger when offloading high-volume exploration or quota-heavy work, or fanning out independent modules and review perspectives in parallel. Do NOT use for trivial 1–2 line edits or interactive auth commands like git push.
 ---
 
 # `gsb-agent` Subagent Orchestration Guide
@@ -19,7 +19,7 @@ Use `gsb-agent` MCP (`spawn`, `send`, `status`, `close`, `cleanup`)—or `gsb ag
 ## 3. Explicit Ownership & Self-Contained Briefs
 Every subagent starts fresh with zero parent history. Each `spawn` prompt must be self-contained:
 - **Goal & workspaces**: absolute primary `dir`, optional `dirs` (additional directories to mount alongside `dir` for cross-repo or monorepo tasks), short `role`, and concrete objective.
-- **Automatic native file tools**: the subagent automatically mounts `dir` (plus any `dirs`) on Turn 1 via `client:connect_folders` to unlock Gemini's native file tools (`view_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `grep_search`, `find_by_name`, `list_dir`) for reading and editing, while using `shell.exec` for host commands, tests/builds, `git`, and writing `result.md`.
+- **Automatic workspace access**: the subagent automatically mounts `dir` (plus any `dirs`) for native file access alongside unsandboxed host shell access—no need to instruct it on mounting or internal file tools.
 - **File ownership**: explicit read/write boundaries; parallel writers MUST receive strictly disjoint file sets so they never clobber each other.
 - **Verification**: exact test, lint, or build commands the subagent must run and report.
 - **Artifact handoff**: reference workspace files or prior `~/.gsb/tasks/<task_id>/result.md` paths instead of pasting long transcripts into prompts.

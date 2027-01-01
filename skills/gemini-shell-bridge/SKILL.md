@@ -1,6 +1,6 @@
 ---
 name: gemini-shell-bridge
-description: Guides local macOS workflows for the gemini-shell-bridge MCP server (shell.exec, shell.write, system.info) alongside Gemini native file tools. Proactively mount local project folders via client:connect_folders for file reads/edits/search; use shell.exec/shell.write for host commands, builds, tests, git, scripts, and composable gsb-hook wake callbacks; reserve client:run_command strictly for /tmp/gemini-shell-bridge-<uid>/gsb-hook reattach (and status) when MCP tools are missing after compaction. Do NOT use for pure chat, web-only lookups, or cloud sandbox tasks that do not touch the user's Mac.
+description: Guides local macOS development with Gemini native file tools and the Gemini Shell Bridge terminal MCP—covering workspace folder mounting, tool boundaries, waiting and wakeups for long tasks, and post-compaction reconnection. Do NOT use for pure chat, web-only lookups, or cloud sandbox tasks that do not touch the user's Mac.
 ---
 
 # gemini-shell-bridge
@@ -12,7 +12,7 @@ Coordinate local macOS work cleanly across Gemini's native file tools and the un
 - **Proactively mount local project folders**: When working on a local macOS directory that is not yet mounted and `client:connect_folders` is available, call `client:connect_folders(Paths=["/abs/path/..."])` directly (skip `client:find_folders` when you already know the exact path) to unlock Gemini's native file tools. If `client:*` tools are unavailable (e.g. Web/mobile via remote bridge) or the user declines folder access, fall back cleanly to `shell.exec` without prompting repeatedly.
 - **Native `client:*` file tools (preferred for files)**: Use `client:view_file` (code, text, images, PDFs), `client:replace_file_content` / `client:multi_replace_file_content` (targeted edits), `client:write_to_file`, `client:grep_search`, `client:find_by_name`, and `client:list_dir` for day-to-day reading, editing, and searching inside mounted folders instead of `cat`/`sed`/one-liner scripts in `shell.exec`.
 - **`shell.exec` / `shell.write` (unsandboxed host terminal)**: Use for builds, tests, `git`, package installs, logs, scripts, host CLI tools, persistent services, complex pipelines/`rg`, paths outside mounted folders, **and** composable `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv <conv_id> --message "<summary>"` callbacks attached to long-running commands or watcher scripts.
-- **`client:run_command` (built-in sandbox terminal)**: Reserve strictly for `/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach` (when `shell.exec` is missing after compaction, using the sandbox's `GEMINI_WORKSPACE_DIR` automatically) or quick `gsb-hook status <req_id>` checks.
+- **`client:run_command` (built-in sandbox terminal)**: Reserve strictly for `/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach` (when `shell.exec` is missing after compaction, using the sandbox's `GEMINI_WORKSPACE_DIR` automatically; `<uid>` is the numeric macOS user ID from `id -u`, typically `501`) or quick `gsb-hook status <req_id>` checks.
 - When `shell.exec` is missing after context compaction, reconnect via `gsb-hook reattach` first instead of running builds, tests, git, or diagnostics in `client:run_command`. If reconnection fails, report the reason and ask the user to send `@Gemini Shell Bridge`.
 
 ## 2. Waiting Strategy: Short Polling vs. Composable `gsb-hook wake`

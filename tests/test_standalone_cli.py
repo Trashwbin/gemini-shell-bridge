@@ -895,7 +895,7 @@ class TestStandaloneAppAndCli(unittest.TestCase):
         self.assertEqual(rc_blk, 1)
         self.assertEqual(json.loads(out_blk.getvalue())["reason"], "stuck_at_start")
 
-        # 3) send --wait with status="timeout" -> exit 1
+        # 3) send --wait with real schema status="timed_out" & outcome=None -> exit 1
         out_to = io.StringIO()
         send_args = argparse.Namespace(
             agent_action="send",
@@ -911,12 +911,40 @@ class TestStandaloneAppAndCli(unittest.TestCase):
              mock.patch.object(
                  cli.agent_runner,
                  "wait_for_task",
-                 return_value={"ok": True, "task_id": "t_to", "status": "timeout", "outcome": "timeout"},
+                 return_value={"ok": True, "task_id": "t_to", "status": "timed_out", "outcome": None},
              ), \
              redirect_stdout(out_to):
             rc_to = cli.cmd_agent(send_args)
         self.assertEqual(rc_to, 1)
-        self.assertEqual(json.loads(out_to.getvalue())["status"], "timeout")
+        self.assertEqual(json.loads(out_to.getvalue())["status"], "timed_out")
+
+        # 4) non-JSON run --wait prints outcome / reason / error diagnostics on blocked exit
+        out_plain = io.StringIO()
+        plain_args = dict(base_args)
+        plain_args["json_out"] = False
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_plain"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={
+                     "ok": True,
+                     "task_id": "t_plain",
+                     "status": "cleaned",
+                     "outcome": "blocked",
+                     "reason": "stuck_at_start",
+                     "error": "stuck at start: no tool activity within 150s",
+                     "conv_id": "sidebar.conversation.c_1",
+                     "cleanup_policy": "after_done",
+                     "result_path": "/tmp/result.md",
+                 },
+             ), \
+             redirect_stdout(out_plain):
+            rc_plain = cli.cmd_agent(argparse.Namespace(agent_action="run", **plain_args))
+        self.assertEqual(rc_plain, 1)
+        plain_text = out_plain.getvalue()
+        self.assertIn("outcome     : blocked", plain_text)
+        self.assertIn("reason      : stuck_at_start", plain_text)
+        self.assertIn("error       : stuck at start", plain_text)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # `gsb agent` 设计文档：无复用槽原生 Subagent 派单与自动回收引擎
 
-> **定位**：将本机已登录的 `/Applications/Gemini.app` 变成 Antigravity / Claude Code / Codex / 终端脚本可直接调用的原生后台 Subagent 引擎。
-> **核心差异**：依托 Gemini Shell Bridge 的无沙盒全局终端与静默 MCP 预注册，**彻底抛弃“文件夹挂载 + 复用槽池”机制**，采用开源 Agent Harness（Codex `spawn/send/wait/close`、Claude Code `Agent`）成熟的 **用完即弃生命周期 + 三层自动清理（GC）** 模型。
+> **定位**：将本机已登录的 `/Applications/Gemini.app` 变成 Antigravity / Claude Code / Codex / Cursor / OpenCode / 终端脚本可直接调用的原生后台 Subagent 引擎。
+> **核心差异**：依托 Gemini Shell Bridge 的无沙盒全局终端、静默 MCP 预注册与 Turn 1 原生 `client:connect_folders` 目录挂载，**彻底抛弃旧式 UI 菜单挂载与复用槽池**，采用开源 Agent Harness（Codex `spawn/send/wait/close`、Claude Code `Agent`）成熟的 **用完即弃生命周期 + 三层自动清理（GC）** 模型。
 
 ---
 
@@ -9,13 +9,13 @@
 
 ### 目标
 1. **三端统一命名**：CLI `gsb agent`、MCP Server `gsb-agent`、Agent Skill `gsb-agent`，与进方向的 `Gemini Shell Bridge`（给 Gemini 用的 Shell MCP）清晰区隔、零心智冲突。
-2. **零复用槽、零文件夹弹窗**：每次派单直接新建一条干净对话，靠 `@Gemini Shell Bridge`（及用户在面板勾选的其他预注册 MCP）直接读写任意工作目录并执行命令，彻底消除 `ConnectedFolderNSMenu` 抢焦点与槽位失效（`exit 13`）。
+2. **零复用槽、原生工具优先**：每次派单直接新建一条干净对话，Turn 1 主动通过 `client:connect_folders` 挂载主工作目录与附加 `dirs` 解锁 Gemini 原生文件工具，配合 `@Gemini Shell Bridge`（及用户在面板勾选的其他预注册 MCP）执行宿主命令与测试，彻底消除 `ConnectedFolderNSMenu` 抢焦点与槽位失效（`exit 13`）。
 3. **自动清理防污染（核心需求）**：提供「单次参数策略 + 调用方显式关闭/清理工具 + 常驻助手后台定时 GC」三层防线，确保一次性 subagent 对话不会淹没用户侧边栏，且**100% 绝不误删用户自己的真实对话**。
 4. **复用 GSB 现有基础设施**：复用同一 `.app` 证书签名与 TCC 权限、共用 `UiAutomationLock` 跨进程锁、复用 `ApproverEngine` 后台毫秒级自动审批与 `McpPreregisterStore` 预注册账本。
 5. **默认纯异步秒返 + 非抢焦保活**：`spawn` / `send` 默认纯异步（~3s 内返回 `running` + `task_id` + `conv_id`），天然支持多 Subagent 并行扇出且永不撞 MCP 3 分钟超时；发完立即切回用户原会话、零剪贴板污染，后台守护进程挂 `caffeinate` 保活并在完成时顺手发送 MCP `notifications/message`。
 
 ### 非目标
-- 不向极简 3-Tab 菜单栏面板（`通用` / `MCP 预注册` / `远程终端`）塞入重型任务管理列表，保持面板极简克制。
+- 不向菜单栏 5-Tab 面板（`通用` / `MCP 预注册` / `远程终端` / `审计日志` / `子代理`）塞入重型任务管理列表，保持面板极简克制。
 - 不拦截或代理任何网络流量，不提取任何 Cookie/Token，严格仅通过 macOS Accessibility（AX）与本地文件系统交付。
 
 ---
@@ -70,17 +70,16 @@ queued ──► dispatching ──► running ──► completed ──► cle
 | **显式关闭回收** | `close(task_id, purge_files?)` | `gsb agent close <task_id>` | 若仍在运行则先点停止，再从 Gemini 侧边栏删除该临时对话并标记 `cleaned`（默认保留 `result.md` 供追溯）。 |
 | **批量清理** | `cleanup(all_done?, older_than?)` | `gsb agent cleanup [--all-done] [--older-than 30m]` | 批量清理所有已结束或超期的临时 subagent 对话。 |
 | **默认配置** | — | `gsb agent config [--default-cleanup ...] [--default-model ...]` | 持久化默认清理策略、TTL、模型与自动 GC 开关。 |
-| **一键接入** | — | `gsb agent setup [--client antigravity\|claude\|codex\|cursor\|all] [--remove]` | 自动探测本机已装 Harness，一键安全写入 `gsb-agent` MCP 配置与极薄 35 行 `skills/gsb-agent/SKILL.md`（不破坏已有配置）。 |
+| **一键接入** | — | `gsb agent setup [--client gemini_app\|claude\|codex\|cursor\|all] [--remove]` | 自动探测本机已装的 12 款主流 Harness，一键安全写入 `gsb-agent` MCP 配置与精简 `skills/gsb-agent/SKILL.md`（不破坏已有配置）。 |
 
 ### 3.3 `spawn` 参数设计
 
 ```json
 {
   "dir": "/abs/path/to/workspace",
+  "dirs": ["可选：额外挂载的绝对目录路径，供跨仓/Monorepo 原生文件访问"],
   "prompt": "任务说明、约束与验收标准",
   "role": "可选：2-6 字角色名，如 代码审查 / 单测补齐",
-  "model": "可选：如 Neon / Hydrogen，省略则沿用当前模型",
-  "mcps": ["可选：附加或覆盖需要 @ 激活的 MCP 列表；省略则自动读取 McpPreregisterStore 启用项且保底包含 Gemini Shell Bridge"],
   "cleanup": "auto | after_done | keep | ttl:30m（省略则使用 agent-config.json 默认值，出厂默认 ttl:30m）",
   "timeout_min": 15
 }

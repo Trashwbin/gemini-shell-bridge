@@ -62,8 +62,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     },
                     "dirs": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional additional workspace directories to mount alongside `dir` for Gemini native file tools.",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Optional additional absolute workspace directory paths to mount alongside `dir`.",
                     },
                     "prompt": {
                         "type": "string",
@@ -148,7 +148,7 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "close",
             "description": (
                 "Stop a subagent (if still running) and delete its temporary conversation from the Gemini sidebar "
-                "(automatically skips user-adopted conversations and defers UI deletion to background GC during foreground/video/active periods). "
+                "(automatically skips user-adopted conversations; safe to call anytime). "
                 "Call promptly once results are reviewed and no follow-up is needed; preserves on-disk `result.md` "
                 "by default unless `purge_files` is true."
             ),
@@ -295,7 +295,7 @@ class AgentMcpServer:
                     )
                 else:
                     # Safety net: drop watched task if its monitor died and timeout has elapsed.
-                    mon_pid = entry.get("monitor_pid")
+                    mon_pid = entry.get("runner_pid")
                     mon_alive = agent_runner._pid_alive(mon_pid) if isinstance(mon_pid, int) else False
                     if not mon_alive:
                         ref_ts = entry.get("last_active_at") or entry.get("updated_at") or entry.get("created_at") or 0

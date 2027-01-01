@@ -540,8 +540,8 @@ def compose_task_prompt(
         f"{extra_dirs_line}"
         f"Deliverable: {result_path}\n\n"
         "Instructions:\n"
-        f"1. On Turn 1, call `client:connect_folders(Paths={connect_paths_json})` directly (skip `find_folders`) to mount the workspace and unlock Gemini native file tools (`view_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `grep_search`, `find_by_name`, `list_dir`) for day-to-day reading and editing. If folder connection is declined or unavailable, fall back cleanly to `shell.exec`.\n"
-        f"2. Use Gemini Shell Bridge (`shell.exec`) for host commands, tests/builds, `git`, complex `rg`, paths outside the mounted directories, marking execution started (`touch {s_path}` on your first `shell.exec` call), and writing the full Markdown report to `{result_path}` (space-free path; do not modify unrelated files in the target repository).\n"
+        f"1. On Turn 1, call `client:connect_folders(Paths={connect_paths_json})` directly (skip `client:find_folders`) to mount the workspace and unlock Gemini native file tools (`client:view_file`, `client:replace_file_content`, `client:multi_replace_file_content`, `client:write_to_file`, `client:grep_search`, `client:find_by_name`, `client:list_dir`) for day-to-day reading and editing. In parallel on Turn 1, run `touch {s_path}` via `shell.exec` to mark execution started immediately (even for read-only tasks). If folder connection is declined or unavailable, fall back cleanly to `shell.exec`.\n"
+        f"2. Use Gemini Shell Bridge (`shell.exec`) for host commands, tests/builds, `git`, complex `rg`, paths outside the mounted directories, and writing the full Markdown report to `{result_path}` (space-free path; do not modify unrelated files in the target repository).\n"
         "3. Required deliverable format:\n"
         "   - First line: `status: ok` (or `status: partial` / `status: blocked`)\n"
         "   - Body: clear summary of conclusions, changes (or findings), verification results, and remaining risks\n"
@@ -555,7 +555,7 @@ def compose_followup_prompt(*, message: str, result_path: Path, started_path: Pa
     s_path = started_path or (result_path.parent / "started")
     return (
         f"Follow-up instructions:\n{message.strip()}\n\n"
-        f"On your first `shell.exec` call for this follow-up, run `touch {s_path}`. "
+        f"Immediately at the start of this follow-up turn, run `touch {s_path}` via `shell.exec` to mark execution started. "
         f"When finished, overwrite `{result_path}` with the updated full Markdown report "
         "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line).\n"
     )

@@ -1061,6 +1061,11 @@ final class ApproverEngine {
         )
         if outcome.clicked {
           anyWindowClicked = true
+          if case .conversation(let activeCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+            bgSweepQueue.async {
+              AgentDispatcher.markTaskStartedIfTracked(convId: activeCid)
+            }
+          }
         }
         if outcome.hasFailedTurnError {
           if case .conversation(let failedCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {

@@ -2250,7 +2250,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
                 mcpRegistered: (item["mcp_registered"] as? Bool) ?? false,
                 skillInstalled: (item["skill_installed"] as? Bool) ?? false,
                 registered: (item["registered"] as? Bool) ?? false,
-                mcpPath: (item["mcp_path"] as? String) ?? ""
+                mcpPath: (item["mcp_path"] as? String) ?? "",
+                skillPath: (item["skill_path"] as? String) ?? ""
               )
             )
           }

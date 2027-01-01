@@ -2404,7 +2404,7 @@ def _agent_wait_succeeded(res: dict, waited: bool) -> bool:
         outcome = res.get("outcome")
         if outcome is not None and outcome != "ok":
             return False
-        if res.get("status") in {"failed", "timeout", "cancelled", "blocked"}:
+        if res.get("status") in {"failed", "timed_out", "timeout", "cancelled", "blocked"}:
             return False
     return True
 
@@ -2463,6 +2463,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 return 1
             print(f"task_id     : {res.get('task_id')}")
             print(f"status      : {res.get('status')}")
+            if res.get("outcome"):
+                print(f"outcome     : {res.get('outcome')}")
+            if res.get("reason"):
+                print(f"reason      : {res.get('reason')}")
+            if res.get("error"):
+                print(f"error       : {res.get('error')}")
             print(f"conv_id     : {res.get('conv_id')}")
             print(f"cleanup     : {res.get('cleanup_policy')}")
             print(f"result_path : {res.get('result_path')}")
@@ -2496,6 +2502,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 return 1
             print(f"task_id     : {res.get('task_id')}")
             print(f"status      : {res.get('status')}")
+            if res.get("outcome"):
+                print(f"outcome     : {res.get('outcome')}")
+            if res.get("reason"):
+                print(f"reason      : {res.get('reason')}")
+            if res.get("error"):
+                print(f"error       : {res.get('error')}")
             print(f"turn        : {res.get('turn')}")
             print(f"result_path : {res.get('result_path')}")
             if res.get("result"):

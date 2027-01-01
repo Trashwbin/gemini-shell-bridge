@@ -2693,6 +2693,51 @@ enum AgentDispatcher {
       }
     }
   }
+
+  private static let startedLock = NSLock()
+  private static var notifiedStartedKeys: Set<String> = []
+
+  /// Create `started` marker file when `ApproverEngine` auto-approves a tool consent card
+  /// inside a running `gsb agent` conversation so `run_monitor()` never false-kills active tasks.
+  static func markTaskStartedIfTracked(convId: String) {
+    guard convId.hasPrefix("sidebar.conversation.") else { return }
+    let dataDir = resolveDataDir()
+    let tasksPath = dataDir + "/agent-tasks.json"
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: tasksPath)),
+          let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tasks = root["tasks"] as? [String: [String: Any]] else {
+      return
+    }
+    for (tid, entry) in tasks {
+      guard (entry["status"] as? String) == "running" else { continue }
+      guard (entry["conv_id"] as? String) == convId else { continue }
+      let turn = (entry["turn"] as? Int) ?? (entry["turn"] as? NSNumber)?.intValue ?? 1
+      let dedupeKey = "\(tid)|\(turn)"
+      startedLock.lock()
+      let inserted = notifiedStartedKeys.insert(dedupeKey).inserted
+      if notifiedStartedKeys.count > 256 {
+        notifiedStartedKeys.removeAll()
+        notifiedStartedKeys.insert(dedupeKey)
+      }
+      startedLock.unlock()
+      guard inserted else { continue }
+
+      let taskDir: String
+      if let rp = entry["result_path"] as? String, !rp.isEmpty {
+        taskDir = (rp as NSString).deletingLastPathComponent
+      } else {
+        taskDir = NSHomeDirectory() + "/.gsb/tasks/" + tid
+      }
+      guard FileManager.default.fileExists(atPath: taskDir) else { continue }
+      let markerPath = taskDir + "/started"
+      if !FileManager.default.fileExists(atPath: markerPath) {
+        let data = Data("approver\n".utf8)
+        if writePrivateAtomic(data: data, to: URL(fileURLWithPath: markerPath), in: taskDir, tmpPrefix: ".started") {
+          fputs("[\(ts())] [agent-started] marked task=\(tid) turn=\(turn) conv=\(convId)\n", stderr)
+        }
+      }
+    }
+  }
 }
 
 // MARK: - CLI Entrypoints for Subagent AX Subcommands
