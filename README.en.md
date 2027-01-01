@@ -91,7 +91,7 @@ To package a local DMG installer (written to `dist/`):
 
 | Document | Contents |
 | --- | --- |
-| [docs/usage.md](docs/usage.md) | `gsb` CLI commands, terminal tool reference, URL encoding, Cloudflare Tunnel, and subagent usage |
-| [docs/terminal-session-design.md](docs/terminal-session-design.md) | Persistent PTY terminal session and concurrency design |
-| [docs/gsb-agent-design.md](docs/gsb-agent-design.md) | `gsb agent` subagent orchestration and model switching |
-| [docs/gemini-app-mcp-reverse-analysis.md](docs/gemini-app-mcp-reverse-analysis.md) | Analysis of Gemini Mac app MCP integration |
+| [docs/usage.md](docs/usage.md) | `gsb` CLI commands, terminal tool reference, URL encoding, Cloudflare Tunnel, and subagent usage (Chinese) |
+| [docs/terminal-session-design.md](docs/terminal-session-design.md) | Persistent PTY terminal session and concurrency design (Chinese) |
+| [docs/gsb-agent-design.md](docs/gsb-agent-design.md) | `gsb agent` subagent orchestration and model switching (Chinese) |
+| [docs/gemini-app-mcp-reverse-analysis.md](docs/gemini-app-mcp-reverse-analysis.md) | Analysis of Gemini Mac app MCP integration (Chinese) |

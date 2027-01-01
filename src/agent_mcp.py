@@ -47,7 +47,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
                 "Spawn a new isolated Gemini Mac App subagent asynchronously (~3s return) with zero parent history. "
                 "Prefer parallel `spawn` calls for independent research, review lenses, or non-overlapping coding slices "
                 "(assign strictly disjoint write scopes to parallel writers). Auto-attaches `@Gemini Shell Bridge` "
-                "(plus enabled pre-registered MCPs) and directs the subagent to write `~/.gsb/tasks/<task_id>/result.md` "
+                "(plus enabled pre-registered MCPs), instructs the subagent to mount `dir` (and any `dirs`) on Turn 1 "
+                "for Gemini native file tools, and directs it to write `~/.gsb/tasks/<task_id>/result.md` "
                 "ending with `DONE`. Returns `status='running'`, `task_id`, `conv_id`, `result_path`, and `suggested_poll_seconds`."
             ),
             "inputSchema": {
@@ -57,7 +58,12 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "dir": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute path to the workspace directory the subagent operates in.",
+                        "description": "Absolute path to the primary workspace directory the subagent operates in.",
+                    },
+                    "dirs": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Optional additional absolute workspace directory paths to mount alongside `dir`.",
                     },
                     "prompt": {
                         "type": "string",
@@ -67,15 +73,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                     "role": {
                         "type": "string",
                         "description": "Optional short role label (e.g. 'Security Reviewer', 'Test Author', 'Docs Specialist').",
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional Gemini model name (e.g. 'Neon', 'Hydrogen'); omit to keep the current model.",
-                    },
-                    "mcps": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional explicit MCP names to `@`-mention; always includes Gemini Shell Bridge.",
                     },
                     "cleanup": {
                         "type": "string",
@@ -89,13 +86,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "minimum": 1,
                         "maximum": 120,
                         "description": "Hard timeout in minutes before marking timed_out (default 15).",
-                    },
-                    "first_activity_timeout_sec": {
-                        "anyOf": [
-                            {"type": "integer", "minimum": 0, "maximum": 0},
-                            {"type": "integer", "minimum": 30, "maximum": 1800},
-                        ],
-                        "description": "Fail fast with reason='stuck_at_start' if no tool activity occurs within this many seconds (default 150; 30-1800, or 0 to disable).",
                     },
                 },
                 "required": ["dir", "prompt"],
@@ -128,13 +118,6 @@ def get_agent_tools() -> list[dict[str, Any]]:
                         "maximum": 120,
                         "description": "Optional timeout override in minutes for this turn.",
                     },
-                    "first_activity_timeout_sec": {
-                        "anyOf": [
-                            {"type": "integer", "minimum": 0, "maximum": 0},
-                            {"type": "integer", "minimum": 30, "maximum": 1800},
-                        ],
-                        "description": "Optional first-activity timeout override in seconds for this turn (30-1800, or 0 to disable).",
-                    },
                 },
                 "required": ["task_id", "message"],
             },
@@ -165,7 +148,7 @@ def get_agent_tools() -> list[dict[str, Any]]:
             "name": "close",
             "description": (
                 "Stop a subagent (if still running) and delete its temporary conversation from the Gemini sidebar "
-                "(automatically skips user-adopted conversations and defers UI deletion to background GC during foreground/video/active periods). "
+                "(automatically skips user-adopted conversations; safe to call anytime). "
                 "Call promptly once results are reviewed and no follow-up is needed; preserves on-disk `result.md` "
                 "by default unless `purge_files` is true."
             ),
@@ -312,7 +295,7 @@ class AgentMcpServer:
                     )
                 else:
                     # Safety net: drop watched task if its monitor died and timeout has elapsed.
-                    mon_pid = entry.get("monitor_pid")
+                    mon_pid = entry.get("runner_pid")
                     mon_alive = agent_runner._pid_alive(mon_pid) if isinstance(mon_pid, int) else False
                     if not mon_alive:
                         ref_ts = entry.get("last_active_at") or entry.get("updated_at") or entry.get("created_at") or 0
@@ -432,8 +415,16 @@ class AgentMcpServer:
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "spawn":
+            raw_dirs = args.get("dirs")
+            if raw_dirs is not None:
+                if not isinstance(raw_dirs, list) or not all(isinstance(d, str) and d.strip() for d in raw_dirs):
+                    return self._tool_reply(
+                        {"ok": False, "error": "dirs must be a list of non-empty directory path strings"},
+                        is_error=True,
+                    )
             res = agent_runner.spawn_task(
                 workspace_dir=str(args.get("dir") or ""),
+                extra_dirs=raw_dirs,
                 prompt=str(args.get("prompt") or ""),
                 role=str(args.get("role") or ""),
                 model=args.get("model"),

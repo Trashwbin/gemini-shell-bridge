@@ -31,7 +31,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var geminiLaunchRetryWorkItems: [DispatchWorkItem] = []
   private let skillAutoSyncLock = NSLock()
   private var skillAutoSyncInFlight = false
-  private var lastSkillAutoSyncFailure: (sha: String, at: Date)? = nil
+  private var lastSkillAutoSyncFailures: [String: (sha: String, at: Date)] = [:]
 
   var isSyncingShellSkill: Bool {
     skillAutoSyncLock.lock()
@@ -1489,7 +1489,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           let nowReady = afterStatus?.connectorReady ?? false
           self.setLastKnownConnectorReadyOnMain(nowReady)
           let geminiActive = !findGeminiPIDs().isEmpty
-          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (stampChanged && geminiStoreExists))
+          let versionBumped = (prevVersion != nil && prevVersion != currentVersion)
+          let shouldPromptRestart = geminiActive && ((mcpNeedsSync && nowReady) || (versionBumped && geminiStoreExists))
           DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if shouldPromptRestart {
@@ -1530,15 +1531,25 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   /// Auto-relay terminal Skill (`gemini-shell-bridge/SKILL.md`) to Gemini Mac App on startup,
-  /// Gemini launch, or when opening the Preferences panel if missing or outdated.
+  /// Gemini launch, or when opening the Preferences panel if missing or outdated, and silently
+  /// refresh `gsb-agent/SKILL.md` if the user has already installed it in Gemini Mac App.
   private func autoSyncShellSkillIfNeeded(trigger: String) {
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
-      let skillState = GeminiSkillSyncer.readLocalState()
-      if skillState.installed && skillState.upToDate {
+      let shellState = GeminiSkillSyncer.readLocalState(skillName: GeminiSkillSyncer.defaultSkillName)
+      let agentState = GeminiSkillSyncer.readLocalState(skillName: "gsb-agent")
+      let needsShell = !(shellState.installed && shellState.upToDate)
+      let needsAgent = agentState.installed && !agentState.upToDate
+      if !needsShell && !needsAgent {
         return
       }
-      guard let spec = GeminiSkillSyncer.loadBundledSkillSpec() else { return }
+      let shellSpec = needsShell ? GeminiSkillSyncer.loadBundledSkillSpec(skillName: GeminiSkillSyncer.defaultSkillName) : nil
+      let agentSpec = needsAgent ? GeminiSkillSyncer.loadBundledSkillSpec(skillName: "gsb-agent") : nil
+      var runShell = needsShell && shellSpec != nil
+      var runAgent = needsAgent && agentSpec != nil
+      if !runShell && !runAgent {
+        return
+      }
       guard AXIsProcessTrusted() else { return }
       guard AXSupport.checkGeminiAppState().isReady else { return }
 
@@ -1555,49 +1566,87 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
 
       let cooldown: TimeInterval = (trigger == "panel_open") ? 15.0 : 120.0
+      let now = Date()
       self.skillAutoSyncLock.lock()
       if self.skillAutoSyncInFlight {
         self.skillAutoSyncLock.unlock()
         return
       }
-      if let lastFail = self.lastSkillAutoSyncFailure,
-         lastFail.sha == spec.sha256,
-         Date().timeIntervalSince(lastFail.at) < cooldown {
+      if runShell,
+         let sha = shellSpec?.sha256,
+         let lastFail = self.lastSkillAutoSyncFailures[GeminiSkillSyncer.defaultSkillName],
+         lastFail.sha == sha,
+         now.timeIntervalSince(lastFail.at) < cooldown {
+        runShell = false
+      }
+      if runAgent,
+         let sha = agentSpec?.sha256,
+         let lastFail = self.lastSkillAutoSyncFailures["gsb-agent"],
+         lastFail.sha == sha,
+         now.timeIntervalSince(lastFail.at) < cooldown {
+        runAgent = false
+      }
+      if !runShell && !runAgent {
         self.skillAutoSyncLock.unlock()
         return
       }
       self.skillAutoSyncInFlight = true
       self.skillAutoSyncLock.unlock()
 
-      fputs("[\(ts())] [skill-auto-sync] starting trigger=\(trigger) installed=\(skillState.installed) upToDate=\(skillState.upToDate)\n", stderr)
-      DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
-        self.preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.skill_installing")))
-        self.preferencesPanel?.refreshAll(refreshAsync: false)
+      fputs("[\(ts())] [skill-auto-sync] starting trigger=\(trigger) shell=\(runShell) agent=\(runAgent)\n", stderr)
+      if runShell {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self else { return }
+          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.skill_installing")))
+          self.preferencesPanel?.refreshAll(refreshAsync: false)
+        }
       }
 
-      let res = GeminiSkillSyncer.syncToGeminiApp(timeoutSeconds: 40.0)
+      var shellResult: GeminiSkillSyncResult? = nil
+      var agentResult: GeminiSkillSyncResult? = nil
+      if runShell {
+        let r = GeminiSkillSyncer.syncToGeminiApp(skillName: GeminiSkillSyncer.defaultSkillName, timeoutSeconds: 40.0)
+        shellResult = r
+        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gemini-shell-bridge ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
+      }
+      if runAgent {
+        let r = GeminiSkillSyncer.syncToGeminiApp(skillName: "gsb-agent", timeoutSeconds: 40.0)
+        agentResult = r
+        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gsb-agent ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
+      }
 
       self.skillAutoSyncLock.lock()
       self.skillAutoSyncInFlight = false
-      if res.ok {
-        self.lastSkillAutoSyncFailure = nil
-      } else {
-        self.lastSkillAutoSyncFailure = (spec.sha256, Date())
+      if let sr = shellResult {
+        if sr.ok {
+          self.lastSkillAutoSyncFailures.removeValue(forKey: GeminiSkillSyncer.defaultSkillName)
+        } else if let sha = shellSpec?.sha256 {
+          self.lastSkillAutoSyncFailures[GeminiSkillSyncer.defaultSkillName] = (sha, Date())
+        }
+      }
+      if let ar = agentResult {
+        if ar.ok {
+          self.lastSkillAutoSyncFailures.removeValue(forKey: "gsb-agent")
+        } else if let sha = agentSpec?.sha256 {
+          self.lastSkillAutoSyncFailures["gsb-agent"] = (sha, Date())
+        }
       }
       self.skillAutoSyncLock.unlock()
 
-      fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) ok=\(res.ok) status=\(res.status): \(res.message)\n", stderr)
-      DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
-        if res.ok {
-          let text = res.message.isEmpty ? L10n.t("general.skill_installed_ok") : res.message
-          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: text, autoDismissSeconds: 4.0))
-        } else {
-          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: res.message))
+      if shellResult != nil || agentResult != nil {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self else { return }
+          if let sr = shellResult {
+            if sr.ok {
+              let text = sr.message.isEmpty ? L10n.t("general.skill_installed_ok") : sr.message
+              self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: text, autoDismissSeconds: 4.0))
+            } else {
+              self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: sr.message))
+            }
+          }
+          self.refreshUI()
+          self.preferencesPanel?.refreshAll(refreshAsync: true)
         }
-        self.refreshUI()
-        self.preferencesPanel?.refreshAll(refreshAsync: true)
       }
     }
   }
@@ -1963,7 +2012,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         self.skillAutoSyncLock.lock()
         self.skillAutoSyncInFlight = false
         if res.ok {
-          self.lastSkillAutoSyncFailure = nil
+          self.lastSkillAutoSyncFailures.removeValue(forKey: GeminiSkillSyncer.defaultSkillName)
         }
         self.skillAutoSyncLock.unlock()
       }
@@ -2202,7 +2251,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
                 mcpRegistered: (item["mcp_registered"] as? Bool) ?? false,
                 skillInstalled: (item["skill_installed"] as? Bool) ?? false,
                 registered: (item["registered"] as? Bool) ?? false,
-                mcpPath: (item["mcp_path"] as? String) ?? ""
+                mcpPath: (item["mcp_path"] as? String) ?? "",
+                skillPath: (item["skill_path"] as? String) ?? ""
               )
             )
           }
@@ -2240,6 +2290,33 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func setupSubagentHarnessFromPanel(client: String, remove: Bool, completion: @escaping (Bool, String) -> Void) {
+    if client == "gemini_app" && !remove {
+      skillAutoSyncLock.lock()
+      if skillAutoSyncInFlight {
+        skillAutoSyncLock.unlock()
+        DispatchQueue.main.async {
+          completion(false, L10n.t("sync.err.busy"))
+        }
+        return
+      }
+      skillAutoSyncInFlight = true
+      skillAutoSyncLock.unlock()
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let res = GeminiSkillSyncer.syncToGeminiApp(skillName: "gsb-agent", timeoutSeconds: 40.0)
+        if let self = self {
+          self.skillAutoSyncLock.lock()
+          self.skillAutoSyncInFlight = false
+          if res.ok {
+            self.lastSkillAutoSyncFailures.removeValue(forKey: "gsb-agent")
+          }
+          self.skillAutoSyncLock.unlock()
+        }
+        DispatchQueue.main.async {
+          completion(res.ok, res.ok ? "" : res.message)
+        }
+      }
+      return
+    }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
       var args = ["agent", "setup", "--json"]
@@ -2249,7 +2326,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       if remove {
         args.append("--remove")
       }
-      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 20.0)
+      let (code, output) = self.runCliCapture(args: args, timeoutSeconds: 60.0)
       var ok = (code == 0)
       var msg = ""
       if let obj = self.parseJsonObject(output) {
@@ -2260,7 +2337,18 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
           } else if let clients = obj["clients"] as? [String: [String: Any]] {
             let errs = clients.compactMap { (k, v) -> String? in
               if (v["ok"] as? Bool) == false {
-                return "\(k): \(v["mcp"] as? String ?? v["skill"] as? String ?? L10n.t("menu.err.failed_short"))"
+                var parts: [String] = []
+                if (v["mcp_ok"] as? Bool) == false, let m = v["mcp"] as? String, !m.isEmpty {
+                  parts.append(m)
+                }
+                if (v["skill_ok"] as? Bool) == false, let s = v["skill"] as? String, !s.isEmpty {
+                  parts.append(s)
+                }
+                if parts.isEmpty {
+                  let fallback = (v["skill"] as? String) ?? (v["mcp"] as? String) ?? L10n.t("menu.err.failed_short")
+                  parts.append(fallback)
+                }
+                return "\(k): \(parts.joined(separator: "; "))"
               }
               return nil
             }

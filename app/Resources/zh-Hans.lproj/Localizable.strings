@@ -429,6 +429,7 @@
 "subagent.banner.removing" = "正在移除 %@ 接入…";
 "subagent.banner.connecting" = "正在接入 %@…";
 "subagent.banner.removed" = "已移除 %@ 的 gsb-agent 接入";
+"subagent.banner.removed_gemini_note" = "如需彻底删除，请在 Gemini 客户端「自定义 → Skill」中移除 gsb-agent";
 "subagent.banner.connected" = "已接入 %@（重启该工具生效）";
 "subagent.banner.cleanup_updated" = "已更新默认清理策略：%@";
 "subagent.banner.gc_on" = "已开启后台自动回收";

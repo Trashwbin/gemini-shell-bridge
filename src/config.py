@@ -165,8 +165,8 @@ MCP_SERVER_INSTRUCTIONS = (
     "and `shell.write` to send input, wait, resize, or terminate. "
     "For short finite tasks (~<=60s: builds, tests, installs, scripts) returning `status='running'`, wait with "
     "`shell.write(sessionId, waitForExit=true, yieldMs=15000)` until `status != 'running'` (15s stays safely under ~20s client tool timeouts). "
-    "For multi-minute background jobs or waiting on `gsb agent` tasks, attach `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv <conv_id> --message '...'` "
-    "(or `gsb agent run --on-done`) and yield the turn cleanly so HookEventBus wakes this conversation when done. "
+    f"For multi-minute background jobs, attach `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` "
+    "and yield the turn cleanly so HookEventBus wakes this conversation when done. "
     "Leave intentional persistent services (dev servers/watchers) `running` once confirmed ready. "
     "If output is truncated, read `logFile` instead of re-running the command. "
     f"URLs: {_ENCODED_URL_RULE}"
@@ -233,7 +233,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                 "- Exec vs shell: pass executable in `command` and argv in `args`; for pipes/redirects/shell syntax use `command='/bin/zsh'`, `args=['-lc', '<script>']`. "
                 "Do NOT use trailing `&` to background—start foreground and let `yieldMs` return `status='running'` + `sessionId`.\n"
                 "- Waiting: `yieldMs` (default 10000, max 55000) only caps this call's wait and never kills the process (`timeoutMs` is the optional hard kill timeout). "
-                "For short finite tasks (~<=60s) returning `running`, poll with `shell.write(sessionId, waitForExit=true, yieldMs=15000)`; for multi-minute jobs, hook `gsb-hook wake --conv <conv_id>` and yield the turn instead of spin-polling.\n"
+                f"For short finite tasks (~<=60s) returning `running`, poll with `shell.write(sessionId, waitForExit=true, yieldMs=15000)`; for multi-minute jobs, hook `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` and yield the turn instead of spin-polling.\n"
                 "- Output & files: returns cleaned head+tail output (or rendered screen for full-screen TUIs) plus `logFile` when truncated (read `logFile` instead of re-running). "
                 f"Use `returnFiles` to stage files under {MEDIA_TMP_DIR}/ and attach images (<=5MB)."
             ),
@@ -276,7 +276,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            f"Optional file paths to stage under {MEDIA_TMP_DIR}/ (`files[].tmpPath` for `view_file`) "
+                            f"Optional file paths to stage under {MEDIA_TMP_DIR}/ (`files[].tmpPath` for `client:view_file`) "
                             "and attach as inline images (<=5MB) on exit."
                         ),
                     },
@@ -284,7 +284,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "integer",
                         "minimum": 250,
                         "maximum": 55000,
-                        "description": "Max ms this call waits before returning `running` + `sessionId` (default 10000, max 55000). Never kills the process.",
+                        "description": "Max ms this call waits before returning `running` + `sessionId` (default 10000, max 55000; keep <=15000 under ~20s client timeouts). Never kills the process.",
                     },
                     "timeoutMs": {
                         "type": "integer",
@@ -320,7 +320,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "description": (
                 "Continue a running session from `shell.exec`: wait for completion, send input, resize, or signal.\n"
                 "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 15000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
-                "For short tasks (~<=60s), repeat until `status != 'running'`; for multi-minute jobs, attach `gsb-hook wake --conv <conv_id>` and end the turn instead of spin-polling or running `sleep`. "
+                f"For short tasks (~<=60s), repeat until `status != 'running'`; for multi-minute jobs, attach `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` and end the turn instead of spin-polling or running `sleep`. "
                 "If several polls stay `running` with growing `idleMs` and no new output, inspect recent output for an interactive prompt before sending input or `signal='interrupt'`.\n"
                 "- Streaming / interactive input: leave `waitForExit=false` to return shortly after new output arrives; pass `chars` to type (`\\r`/`\\n` Enter, `\\u0003` Ctrl-C, `\\u0004` Ctrl-D), "
                 "`signal` ('interrupt', 'terminate', 'kill'), or `resize` ({cols, rows})."
@@ -348,7 +348,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 55000,
-                        "description": "Max ms to wait (default 300 with `chars`, 15000 with `waitForExit=true`, 10000 otherwise; max 55000).",
+                        "description": "Max ms to wait (default 300 with `chars`, 15000 with `waitForExit=true`, 10000 otherwise; max 55000; keep <=15000 under ~20s client timeouts).",
                     },
                     "cursor": {
                         "type": "integer",

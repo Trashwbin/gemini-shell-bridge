@@ -1061,6 +1061,11 @@ final class ApproverEngine {
         )
         if outcome.clicked {
           anyWindowClicked = true
+          if case .conversation(let activeCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
+            bgSweepQueue.async {
+              AgentDispatcher.markTaskStartedIfTracked(convId: activeCid)
+            }
+          }
         }
         if outcome.hasFailedTurnError {
           if case .conversation(let failedCid) = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window) {
@@ -2197,7 +2202,7 @@ final class ApproverEngine {
     pending?.cancel()
 
     let batch = Array(eligible.prefix(geminiInForeground ? 1 : 3))
-    let pollTimeout: TimeInterval = geminiInForeground ? 0.9 : 2.8
+    let pollTimeout: TimeInterval = geminiInForeground ? 1.8 : 2.8
     let shouldRecollapseSidebar = didTempExpandSidebar
     handedOffToBgQueue = true
 
@@ -2288,6 +2293,7 @@ final class ApproverEngine {
 
           var approved = false
           var preempted = false
+          var userInterrupted = false
           var lastClassification: AttentionPageClassification = .hydratingOrEmpty
           var renderedNoConsentStreak = 0
           var humanInputStreak = 0
@@ -2302,6 +2308,10 @@ final class ApproverEngine {
             if !self.autoApproveEnabled { break }
             if UiAutomationLock.shared.hasOtherWaiters() {
               preempted = true
+              break
+            }
+            if geminiInForeground && Self.secondsSinceLastUserInput() < Self.foregroundSweepIdleThreshold {
+              userInterrupted = true
               break
             }
 
@@ -2321,6 +2331,7 @@ final class ApproverEngine {
             if res.clicked {
               approved = true
               lastClassification = .approved
+              AgentDispatcher.markTaskStartedIfTracked(convId: item.id)
               usleep(120_000)
               break
             }
@@ -2359,6 +2370,10 @@ final class ApproverEngine {
           if preempted {
             preemptedAny = true
             fputs("[\(ts())] [bg-yield] conv=\(item.id) yielding to higher-priority UI waiter\n", stderr)
+            break
+          }
+          if userInterrupted {
+            fputs("[\(ts())] [bg-yield] conv=\(item.id) user input detected; restoring view\n", stderr)
             break
           }
 
@@ -2452,8 +2467,10 @@ final class ApproverEngine {
         return false
       }
       if geminiInForeground {
-        // When Gemini is in foreground, ONLY allow brand-new red flags or hydrating (streak <= 1).
-        if case .hydrating(let streak, _) = phase, streak <= 1 {
+        // When Gemini is in foreground (and user is already idle past foregroundSweepIdleThreshold),
+        // allow brand-new red flags and hydrating retries up to streak <= 3 (4s / 10s / 25s backoff)
+        // so slow-hydrating new/subagent chats never lock out indefinitely in foreground.
+        if case .hydrating(let streak, _) = phase, streak <= 3 {
           return true
         }
         return false

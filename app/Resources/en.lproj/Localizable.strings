@@ -429,6 +429,7 @@
 "subagent.banner.removing" = "Disconnecting %@…";
 "subagent.banner.connecting" = "Connecting %@…";
 "subagent.banner.removed" = "Removed gsb-agent from %@";
+"subagent.banner.removed_gemini_note" = "delete gsb-agent in Gemini Customize → Skills if you also want to remove it from the app";
 "subagent.banner.connected" = "Connected %@ (restart tool to apply)";
 "subagent.banner.cleanup_updated" = "Default cleanup updated: %@";
 "subagent.banner.gc_on" = "Background auto-cleanup enabled";

@@ -138,9 +138,43 @@ case "ax-prompt":
 case "sync-remote-mcp":
   runSyncRemoteMcpMode(args: Array(cliArgs.dropFirst()))
 case "sync-skill":
-  let res = GeminiSkillSyncer.syncToGeminiApp()
-  if let data = try? JSONEncoder().encode(res), let s = String(data: data, encoding: .utf8) {
-    print(s)
+  let syncArgs = Array(cliArgs.dropFirst())
+  var skillName = GeminiSkillSyncer.defaultSkillName
+  var resultFilePath: String? = nil
+  var idx = 0
+  while idx < syncArgs.count {
+    let arg = syncArgs[idx]
+    if arg == "--skill", idx + 1 < syncArgs.count {
+      skillName = syncArgs[idx + 1]
+      idx += 2
+    } else if arg == "--result-file", idx + 1 < syncArgs.count {
+      resultFilePath = syncArgs[idx + 1]
+      idx += 2
+    } else {
+      idx += 1
+    }
+  }
+  if !GeminiSkillSyncer.isValidSkillName(skillName) {
+    let errRes = GeminiSkillSyncResult(ok: false, status: "error", message: "Invalid skill name: \(skillName)")
+    if let data = try? JSONEncoder().encode(errRes) {
+      if let path = resultFilePath {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+      }
+      if let s = String(data: data, encoding: .utf8) {
+        print(s)
+      }
+    }
+    fputs("error: invalid skill name: \(skillName)\n", stderr)
+    exit(2)
+  }
+  let res = GeminiSkillSyncer.syncToGeminiApp(skillName: skillName)
+  if let data = try? JSONEncoder().encode(res) {
+    if let path = resultFilePath {
+      try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+    if let s = String(data: data, encoding: .utf8) {
+      print(s)
+    }
   }
   exit(res.ok ? 0 : 1)
 case "discover-remote-mcps":
@@ -176,7 +210,7 @@ case nil:
   runApproverMode(openPanelOnLaunch: true, defaultAutoApproveIfUnset: false)
 default:
   fputs(
-    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | --check]\n",
+    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | sync-skill [--skill <name>] | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | agent-models | --check]\n",
     stderr
   )
   exit(2)

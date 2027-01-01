@@ -11,6 +11,7 @@ struct SubagentHarnessInfo {
   let skillInstalled: Bool
   let registered: Bool
   let mcpPath: String
+  let skillPath: String
 }
 
 struct SubagentConfigInfo {
@@ -516,10 +517,11 @@ final class SubagentTabView: NSView {
   private func makeHarnessRow(_ h: SubagentHarnessInfo) -> NSStackView {
     let dotColor: NSColor
     let statusText: String
+    let isSharedSkillPath = h.skillPath.hasSuffix("/.agents/skills/gsb-agent/SKILL.md")
     if h.registered {
       dotColor = .systemGreen
       statusText = L10n.t("subagent.status.connected")
-    } else if h.mcpRegistered || h.skillInstalled {
+    } else if h.mcpRegistered || (h.skillInstalled && !isSharedSkillPath) {
       dotColor = .systemOrange
       statusText = h.mcpRegistered ? L10n.t("subagent.status.mcp_only") : L10n.t("subagent.status.skill_only")
     } else {
@@ -660,18 +662,34 @@ final class SubagentTabView: NSView {
     guard parts.count == 2 else { return }
     let remove = (parts[0] == "remove")
     let clientId = parts[1]
+    let displayName = snapshot?.harnesses.first(where: { $0.id == clientId })?.name ?? clientId
 
     isWorking = true
     updateButtonsEnabled()
-    onBanner(PanelBannerMessage(level: .info, text: remove ? L10n.f("subagent.banner.removing", clientId) : L10n.f("subagent.banner.connecting", clientId)))
+    onBanner(PanelBannerMessage(level: .info, text: remove ? L10n.f("subagent.banner.removing", displayName) : L10n.f("subagent.banner.connecting", displayName)))
     bridge.setupSubagentHarnessFromPanel(client: clientId, remove: remove) { [weak self] ok, msg in
       guard let self = self else { return }
       self.isWorking = false
       if ok {
+        let bannerText: String
+        let hasExtraNote: Bool
+        if remove {
+          let base = L10n.f("subagent.banner.removed", displayName)
+          if clientId == "gemini_app" {
+            bannerText = "\(base) — \(L10n.t("subagent.banner.removed_gemini_note"))"
+            hasExtraNote = true
+          } else {
+            bannerText = base
+            hasExtraNote = false
+          }
+        } else {
+          bannerText = L10n.f("subagent.banner.connected", displayName)
+          hasExtraNote = false
+        }
         self.onBanner(PanelBannerMessage(
           level: .success,
-          text: remove ? L10n.f("subagent.banner.removed", clientId) : L10n.f("subagent.banner.connected", clientId),
-          autoDismissSeconds: 4.0
+          text: bannerText,
+          autoDismissSeconds: hasExtraNote ? 6.0 : 4.0
         ))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))

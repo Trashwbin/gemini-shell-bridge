@@ -426,11 +426,12 @@ class TestHookBusAndCli(unittest.TestCase):
         agent_skill_src = (repo / "skills" / "gsb-agent" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("/tmp/gemini-shell-bridge-<uid>/gsb-hook reattach", skill_src)
         self.assertIn("gsb-hook wake", skill_src)
+        self.assertIn("client:connect_folders", skill_src)
         self.assertIn("yieldMs=15000", skill_src)
         self.assertNotIn("yieldMs=50000", skill_src)
         self.assertNotIn("gsb-reattach", skill_src)
         self.assertNotIn("$(", skill_src)
-        self.assertIn("gsb-hook wake", agent_skill_src)
+        self.assertNotIn("gsb-hook wake", agent_skill_src)
         self.assertNotIn("$(", agent_skill_src)
 
         from src import terminal_manager

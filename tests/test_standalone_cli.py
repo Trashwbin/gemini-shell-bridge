@@ -792,6 +792,160 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertEqual(res3["status"], "synced")
                 self.assertTrue(res3["changed"])
 
+    def test_ensure_gemini_shell_skill_synced_gsb_agent_and_name_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            store = root / "custom-local-mcp-servers.store"
+            store.write_bytes(b"placeholder")
+            fake_bin = root / "GeminiShellBridge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with mock.patch.object(config, "DATA_DIR", data_dir), \
+                 mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "APP_BIN", fake_bin):
+                # 1) only_if_installed=True when absent -> not_installed
+                with mock.patch.object(cli, "run") as m_run:
+                    res_absent = cli.ensure_gemini_shell_skill_synced("gsb-agent", only_if_installed=True)
+                self.assertEqual(res_absent, {"status": "not_installed", "changed": False})
+                m_run.assert_not_called()
+
+                # 2) only_if_installed=True when installed & stale -> invokes sync-skill --skill gsb-agent
+                (data_dir / "gemini-agent-skill-state.json").write_text(
+                    json.dumps({"installed": True, "content_sha": "stale"}),
+                    encoding="utf-8",
+                )
+                seen_cmds: list[list[str]] = []
+
+                def _fake_run(cmd, **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    if cmd[-1] == "--check":
+                        return mock.Mock(returncode=0, stdout="trusted\n", stderr="")
+                    if cmd[-3:] == ["sync-skill", "--skill", "gsb-agent"]:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=json.dumps({"ok": True, "status": "synced", "message": "Synced"}),
+                            stderr="",
+                        )
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+                     mock.patch.object(cli, "run", side_effect=_fake_run):
+                    res_sync = cli.ensure_gemini_shell_skill_synced("gsb-agent", only_if_installed=True)
+                self.assertEqual(res_sync["status"], "synced")
+                self.assertTrue(res_sync["changed"])
+                self.assertIn([str(fake_bin), "sync-skill", "--skill", "gsb-agent"], seen_cmds)
+
+                # 3) Path traversal / invalid skill names rejected
+                for bad in ("../evil", "a/b", "..", ".", "", "bad name", "a..b"):
+                    with self.assertRaises(ValueError):
+                        cli._gemini_skill_state_path(bad)
+                    with self.assertRaises(ValueError):
+                        cli._bundled_skill_sha256(bad)
+                    with self.assertRaises(ValueError):
+                        cli.ensure_gemini_shell_skill_synced(bad)
+
+    def test_cmd_agent_wait_exit_code_reflects_outcome(self) -> None:
+        import argparse
+
+        base_args = {
+            "json_out": True,
+            "prompt": "Audit repo",
+            "prompt_file": None,
+            "dir": "/tmp",
+            "dirs": None,
+            "role": "Reviewer",
+            "model": None,
+            "mcps": None,
+            "cleanup": "after_done",
+            "timeout_min": 5,
+            "on_done": "",
+            "wait": True,
+        }
+        # 1) run --wait with outcome="ok" -> exit 0
+        out_ok = io.StringIO()
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_ok"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={"ok": True, "task_id": "t_ok", "status": "completed", "outcome": "ok"},
+             ), \
+             redirect_stdout(out_ok):
+            rc_ok = cli.cmd_agent(argparse.Namespace(agent_action="run", **base_args))
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(json.loads(out_ok.getvalue())["outcome"], "ok")
+
+        # 2) run --wait with outcome="blocked" (stuck_at_start) -> exit 1 while still printing JSON
+        out_blk = io.StringIO()
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_blk"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={
+                     "ok": True,
+                     "task_id": "t_blk",
+                     "status": "cleaned",
+                     "outcome": "blocked",
+                     "reason": "stuck_at_start",
+                 },
+             ), \
+             redirect_stdout(out_blk):
+            rc_blk = cli.cmd_agent(argparse.Namespace(agent_action="run", **base_args))
+        self.assertEqual(rc_blk, 1)
+        self.assertEqual(json.loads(out_blk.getvalue())["reason"], "stuck_at_start")
+
+        # 3) send --wait with real schema status="timed_out" & outcome=None -> exit 1
+        out_to = io.StringIO()
+        send_args = argparse.Namespace(
+            agent_action="send",
+            json_out=True,
+            task_id="t_to",
+            message="Continue",
+            prompt_file=None,
+            timeout_min=5,
+            on_done="",
+            wait=True,
+        )
+        with mock.patch.object(cli.agent_runner, "send_followup", return_value={"ok": True, "task_id": "t_to"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={"ok": True, "task_id": "t_to", "status": "timed_out", "outcome": None},
+             ), \
+             redirect_stdout(out_to):
+            rc_to = cli.cmd_agent(send_args)
+        self.assertEqual(rc_to, 1)
+        self.assertEqual(json.loads(out_to.getvalue())["status"], "timed_out")
+
+        # 4) non-JSON run --wait prints outcome / reason / error diagnostics on blocked exit
+        out_plain = io.StringIO()
+        plain_args = dict(base_args)
+        plain_args["json_out"] = False
+        with mock.patch.object(cli.agent_runner, "spawn_task", return_value={"ok": True, "task_id": "t_plain"}), \
+             mock.patch.object(
+                 cli.agent_runner,
+                 "wait_for_task",
+                 return_value={
+                     "ok": True,
+                     "task_id": "t_plain",
+                     "status": "cleaned",
+                     "outcome": "blocked",
+                     "reason": "stuck_at_start",
+                     "error": "stuck at start: no tool activity within 150s",
+                     "conv_id": "sidebar.conversation.c_1",
+                     "cleanup_policy": "after_done",
+                     "result_path": "/tmp/result.md",
+                 },
+             ), \
+             redirect_stdout(out_plain):
+            rc_plain = cli.cmd_agent(argparse.Namespace(agent_action="run", **plain_args))
+        self.assertEqual(rc_plain, 1)
+        plain_text = out_plain.getvalue()
+        self.assertIn("outcome     : blocked", plain_text)
+        self.assertIn("reason      : stuck_at_start", plain_text)
+        self.assertIn("error       : stuck at start", plain_text)
+
 
 if __name__ == "__main__":
     unittest.main()
