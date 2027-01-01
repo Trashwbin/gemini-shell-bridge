@@ -94,7 +94,7 @@ def write_private_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
     raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         os.write(fd, raw)
     except Exception:
@@ -186,7 +186,7 @@ def _terminate_pid(pid: object, expected_start: object, timeout: float = 4.0) ->
         time.sleep(0.1)
     if _pid_matches_identity(int_pid, expected_start):
         try:
-            os.kill(int_pid, signal.SIGKILL)
+            os.kill(int_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except OSError:
             pass
         end_kill = time.monotonic() + 1.0
@@ -216,6 +216,11 @@ def stop_remote_daemon(timeout: float = 5.0) -> bool:
 
 
 def find_cloudflared() -> str | None:
+    if sys.platform == "win32":
+        from src import platform_win
+
+        found_win = platform_win.find_cloudflared(config.DATA_DIR)
+        return str(found_win) if found_win is not None else None
     found = shutil.which("cloudflared")
     if found:
         return found
@@ -376,7 +381,7 @@ class RemoteMcpRuntime:
                 f".{config.REMOTE_APPROVAL_HINT_FILE.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
             )
             payload = f"{time.time():.3f}\n".encode("utf-8")
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             with os.fdopen(fd, "wb") as fp:
                 fp.write(payload)
             os.replace(tmp, config.REMOTE_APPROVAL_HINT_FILE)
@@ -932,9 +937,12 @@ def _spawn_cloudflared(
 ) -> subprocess.Popen:
     cf_bin = find_cloudflared()
     if not cf_bin:
-        raise RuntimeError(
-            "cloudflared not found in PATH or /opt/homebrew/bin; install it via `brew install cloudflared`"
+        hint = (
+            "install it via `winget install Cloudflare.cloudflared`"
+            if sys.platform == "win32"
+            else "install it via `brew install cloudflared`"
         )
+        raise RuntimeError(f"cloudflared not found; {hint}")
     env = build_clean_tunnel_env()
     if mode == "quick":
         cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
@@ -946,13 +954,15 @@ def _spawn_cloudflared(
     else:
         raise ValueError("fixed mode requires --token or --tunnel (or use --no-tunnel)")
 
-    return subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    popen_kwargs: dict = {
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(cmd, **popen_kwargs)
 
 
 def run_gateway(
