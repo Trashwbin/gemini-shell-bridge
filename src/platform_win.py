@@ -249,8 +249,12 @@ def bind_local_ipc_server(endpoint_file: Path) -> tuple:
 
     endpoint_file.parent.mkdir(parents=True, exist_ok=True)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
+    try:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+    except Exception:
+        srv.close()
+        raise
     host, port = srv.getsockname()
     token = secrets.token_hex(32)
     payload = {"host": host, "port": port, "token": token, "pid": os.getpid()}

@@ -562,17 +562,26 @@ def quit_gemini() -> None:
 def ping_helper() -> dict | None:
     if not config.SOCKET_PATH.exists():
         return None
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(2.0)
+    s = None
     try:
-        s.connect(str(config.SOCKET_PATH))
-        s.sendall(b'{"id":"ping","op":"info"}\n')
+        req: dict = {"id": "ping", "op": "info"}
+        if sys.platform == "win32":
+            from src import platform_win
+
+            s, token = platform_win.connect_local_ipc(config.SOCKET_PATH, timeout=2.0)
+            req["_ipcToken"] = token
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            s.connect(str(config.SOCKET_PATH))
+        s.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
         data = s.recv(65536)
         return json.loads(data.split(b"\n", 1)[0]) if data else None
     except Exception:
         return None
     finally:
-        s.close()
+        if s is not None:
+            s.close()
 
 
 def wait_for_helper_socket(timeout: float = 5.0) -> dict | None:
@@ -1850,20 +1859,30 @@ def _start_remote_gateway(
     audit_log.ensure_private_log_dir(config.LOG_DIR)
     config.rotate_log(config.REMOTE_LOG)
     boot_log = config.LOG_DIR / "remote-boot.log"
-    boot_fd = os.open(str(boot_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(boot_fd, 0o600)
-    except OSError:
-        pass
-    with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
-        proc = subprocess.Popen(
-            cmd,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=bf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+    boot_fd = os.open(
+        str(boot_log),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(boot_fd, 0o600)
+        except OSError:
+            pass
+    popen_kwargs: dict = {
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
+    else:
+        popen_kwargs["start_new_session"] = True
+    with os.fdopen(boot_fd, "w", encoding="utf-8") as bf:
+        proc = subprocess.Popen(cmd, stdout=bf, **popen_kwargs)
 
     deadline = time.monotonic() + (60.0 if mode == "quick" else 35.0)
     state: dict | None = None

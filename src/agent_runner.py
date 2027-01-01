@@ -11,7 +11,10 @@ Manages `gsb agent` tasks executed via Gemini Mac App (`GeminiShellBridge.app` A
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
@@ -148,7 +151,7 @@ def _write_private_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(raw)
@@ -169,7 +172,7 @@ def _write_private_text_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     raw = content.encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(raw)
@@ -197,11 +200,21 @@ def ledger_lock() -> Iterator[None]:
     lock_path = _ledger_lock_path()
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if sys.platform == "win32" or fcntl is None:
+            from src import platform_win
+
+            platform_win.lock_fd_exclusive(fd)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if sys.platform == "win32" or fcntl is None:
+                from src import platform_win
+
+                platform_win.unlock_fd(fd)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -571,11 +584,19 @@ def _is_approver_lock_held() -> bool:
 def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
     if not config.SOCKET_PATH.exists():
         return False
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
+    s = None
     try:
-        s.connect(str(config.SOCKET_PATH))
-        s.sendall(b'{"id":"ping","op":"info"}\n')
+        req: dict[str, Any] = {"id": "ping", "op": "info"}
+        if sys.platform == "win32":
+            from src import platform_win
+
+            s, token = platform_win.connect_local_ipc(config.SOCKET_PATH, timeout=timeout)
+            req["_ipcToken"] = token
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(str(config.SOCKET_PATH))
+        s.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
         buf = bytearray()
         while len(buf) < 65536:
             chunk = s.recv(4096)
@@ -592,7 +613,8 @@ def _is_helper_socket_reachable(timeout: float = 1.5) -> bool:
     except (OSError, ValueError):
         return False
     finally:
-        s.close()
+        if s is not None:
+            s.close()
 
 
 def _check_dispatch_services_ready() -> str | None:
@@ -680,21 +702,30 @@ def _spawn_monitor_process(task_id: str, on_done: str = "") -> int | None:
     cmd = [sys.executable, "-I", "-B", cli_script, "agent", "_monitor", task_id]
     tdir = ensure_task_dir(task_id)
     log_path = tdir / "monitor.log"
-    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(log_fd, 0o600)
-    except OSError:
-        pass
-    with os.fdopen(log_fd, "ab") as log_fp:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fp,
-            stderr=log_fp,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
+    log_fd = os.open(
+        str(log_path),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(log_fd, 0o600)
+        except OSError:
+            pass
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
+    else:
+        popen_kwargs["start_new_session"] = True
+    with os.fdopen(log_fd, "ab") as log_fp:
+        proc = subprocess.Popen(cmd, stdout=log_fp, stderr=log_fp, **popen_kwargs)
         _track_spawned_child(proc)
         return proc.pid
 
