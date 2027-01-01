@@ -677,13 +677,41 @@ def _process_start_time(pid: int) -> str:
 def _write_mcp_restart_pending(pids: list[int]) -> None:
     if not pids:
         return
-    payload = {"pids": {str(pid): _process_start_time(pid) for pid in pids}}
+    pid_map = {str(pid): start for pid in pids if (start := _process_start_time(pid))}
+    if not pid_map:
+        return
+    payload = json.dumps({"pids": pid_map}, separators=(",", ":")).encode("utf-8")
     path = _mcp_restart_pending_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    tmp: Path | None = None
+    fd: int | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), o_flags, 0o600)
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.close(fd)
+        fd = None
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _clear_mcp_restart_pending() -> None:
@@ -711,7 +739,7 @@ def _is_mcp_restart_pending(running_pids: list[int]) -> bool:
         if key not in recorded:
             continue
         expected_start = str(recorded.get(key) or "")
-        if not expected_start or _process_start_time(pid) == expected_start:
+        if expected_start and _process_start_time(pid) == expected_start:
             return True
     return False
 
@@ -1354,9 +1382,19 @@ def cmd_stop() -> int:
 
 
 def resolve_cli_link_target() -> Path:
-    """Link to the bundled app entrypoint only when installed from a bundled .app; keep source checkouts pointing at repo bin/gsb."""
-    if config.IS_BUNDLED_APP and config.APP_CLI_ENTRYPOINT.is_file() and os.access(config.APP_CLI_ENTRYPOINT, os.X_OK):
-        return config.APP_CLI_ENTRYPOINT
+    """Link to the bundled app entrypoint for standalone .app installs; keep source checkouts pointing at repo bin/gsb."""
+    if config.IS_BUNDLED_APP:
+        if config.APP_BUNDLE.parent.name == "app":
+            checkout_root = config.APP_BUNDLE.parent.parent
+            checkout_cli = checkout_root / "bin" / "gsb"
+            if (
+                checkout_cli.is_file()
+                and os.access(checkout_cli, os.X_OK)
+                and (checkout_root / "src" / "cli.py").is_file()
+            ):
+                return checkout_cli
+        if config.APP_CLI_ENTRYPOINT.is_file() and os.access(config.APP_CLI_ENTRYPOINT, os.X_OK):
+            return config.APP_CLI_ENTRYPOINT
     return config.CLI_ENTRYPOINT
 
 

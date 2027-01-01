@@ -2469,13 +2469,20 @@ final class ApproverEngine {
                 stderr
               )
             case .humanInputRequired:
-              let retrySec: TimeInterval = 4.0
+              let prevStreak: Int
+              if case .hydrating(let s, _) = stateSnapshot[item.id] {
+                prevStreak = s
+              } else {
+                prevStreak = 0
+              }
+              let nextStreak = prevStreak + 1
+              let retrySec: TimeInterval = nextStreak == 1 ? 4.0 : (nextStreak == 2 ? 10.0 : (nextStreak == 3 ? 25.0 : 300.0))
               phaseUpdates[item.id] = .hydrating(
-                streak: 1,
+                streak: nextStreak,
                 nextRetryAt: doneItemAt.addingTimeInterval(retrySec)
               )
               fputs(
-                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_unconfirmed ms=\(elapsedMs) cooldown=\(Int(retrySec))s\n",
+                "[\(ts())] [bg-skip] conv=\(item.id) label=[\(item.label.prefix(50))] reason=human_input_unconfirmed ms=\(elapsedMs) streak=\(nextStreak) cooldown=\(Int(retrySec))s\n",
                 stderr
               )
             case .hydratingOrEmpty:

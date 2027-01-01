@@ -954,12 +954,26 @@ class TestStandaloneAppAndCli(unittest.TestCase):
             for p in (repo_cli, app_cli):
                 p.write_text("#!/bin/sh\n", encoding="utf-8")
                 p.chmod(0o755)
+            standalone_bundle = root / "Applications" / "GeminiShellBridge.app"
+            checkout_root = root / "checkout"
+            checkout_bundle = checkout_root / "app" / "GeminiShellBridge.app"
+            (checkout_root / "bin").mkdir(parents=True)
+            (checkout_root / "src").mkdir(parents=True)
+            checkout_cli = checkout_root / "bin" / "gsb"
+            checkout_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            checkout_cli.chmod(0o755)
+            (checkout_root / "src" / "cli.py").write_text("# cli\n", encoding="utf-8")
+
             with mock.patch.object(config, "CLI_ENTRYPOINT", repo_cli), \
                  mock.patch.object(config, "APP_CLI_ENTRYPOINT", app_cli):
                 with mock.patch.object(config, "IS_BUNDLED_APP", False):
                     self.assertEqual(cli.resolve_cli_link_target(), repo_cli)
-                with mock.patch.object(config, "IS_BUNDLED_APP", True):
+                with mock.patch.object(config, "IS_BUNDLED_APP", True), \
+                     mock.patch.object(config, "APP_BUNDLE", standalone_bundle):
                     self.assertEqual(cli.resolve_cli_link_target(), app_cli)
+                with mock.patch.object(config, "IS_BUNDLED_APP", True), \
+                     mock.patch.object(config, "APP_BUNDLE", checkout_bundle):
+                    self.assertEqual(cli.resolve_cli_link_target(), checkout_cli)
 
     def test_ensure_local_mcp_registered_drift_fail_closed_and_restart_marker(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -980,9 +994,13 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 res = cli.ensure_local_mcp_registered()
                 self.assertTrue(res["needs_gemini_restart"])
                 self.assertEqual(m_reg.call_args.kwargs["readonly_auto_allow"], False)
+                self.assertEqual(cli._mcp_restart_pending_path().stat().st_mode & 0o777, 0o600)
                 self.assertTrue(cli._is_mcp_restart_pending([4242]))
                 with mock.patch.object(cli, "_process_start_time", return_value="Sun Jan 3 09:00:00 2027"):
                     self.assertFalse(cli._is_mcp_restart_pending([4242]))
+                # Empty expected lstart must fail-closed rather than matching by PID alone.
+                cli._mcp_restart_pending_path().write_text('{"pids":{"4242":""}}', encoding="utf-8")
+                self.assertFalse(cli._is_mcp_restart_pending([4242]))
                 cli._clear_mcp_restart_pending()
                 self.assertFalse(cli._is_mcp_restart_pending([4242]))
 

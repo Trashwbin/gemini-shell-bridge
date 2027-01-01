@@ -298,7 +298,8 @@ func runAxDumpMode(args: [String]) -> Never {
         at: dir,
         withIntermediateDirectories: true
       )
-      let tmpUrl = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(getpid())")
+      let nonce = String(UUID().uuidString.prefix(8))
+      let tmpUrl = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(getpid()).\(nonce)")
       let fd = Darwin.open(tmpUrl.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
       guard fd >= 0 else {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

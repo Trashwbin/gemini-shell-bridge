@@ -509,6 +509,19 @@ class TestAxScanFixture(unittest.TestCase):
         res_bare = simulate_approver_scan(bare_tree, node_budget=120, allow_prefill=False)
         self.assertEqual(res_bare["matched_cards"], [])
 
+        # English consent card with question prompt + Cancel + Allow still matches cleanly.
+        en_row = _make_row([
+            {"role": "AXStaticText", "description": "Let Gemini use shell.exec?", "enabled": True},
+            {"role": "AXButton", "description": "Deny", "enabled": True, "actions": ["AXPress"]},
+            {"role": "AXButton", "description": "Allow", "enabled": True, "actions": ["AXPress"]},
+        ])
+        en_tree = copy.deepcopy(self.fixture["root"])
+        _chat_rows_group(en_tree)["children"] = [en_row]
+        res_en = simulate_approver_scan(en_tree, node_budget=120, allow_prefill=False)
+        self.assertEqual(len(res_en["matched_cards"]), 1)
+        self.assertTrue(res_en["matched_cards"][0]["has_cancel"])
+        self.assertEqual(res_en["matched_cards"][0]["button"]["description"], "Allow")
+
         # When cancel + allow-once are enabled while always-allow is disabled, fall back to allow-once.
         fallback_once = copy.deepcopy(tree)
         latest_once = _find_remote_consent_cards(fallback_once)[-1]
