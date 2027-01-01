@@ -668,10 +668,17 @@ final class SubagentTabView: NSView {
       guard let self = self else { return }
       self.isWorking = false
       if ok {
+        let bannerText: String
+        if remove {
+          let base = L10n.f("subagent.banner.removed", clientId)
+          bannerText = msg.isEmpty ? base : "\(base) — \(msg)"
+        } else {
+          bannerText = L10n.f("subagent.banner.connected", clientId)
+        }
         self.onBanner(PanelBannerMessage(
           level: .success,
-          text: remove ? L10n.f("subagent.banner.removed", clientId) : L10n.f("subagent.banner.connected", clientId),
-          autoDismissSeconds: 4.0
+          text: bannerText,
+          autoDismissSeconds: (remove && !msg.isEmpty) ? 6.0 : 4.0
         ))
       } else {
         self.onBanner(PanelBannerMessage(level: .error, text: msg))

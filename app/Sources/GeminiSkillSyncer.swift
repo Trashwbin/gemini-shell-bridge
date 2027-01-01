@@ -30,6 +30,13 @@ struct GeminiSkillSyncResult: Codable {
 enum GeminiSkillSyncer {
   static let defaultSkillName = "gemini-shell-bridge"
 
+  static func isValidSkillName(_ skillName: String) -> Bool {
+    guard !skillName.isEmpty, skillName != ".", skillName != "..", !skillName.contains("..") else {
+      return false
+    }
+    return skillName.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil
+  }
+
   private static func dataDirURL() -> URL {
     if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
       return URL(fileURLWithPath: custom)
@@ -45,11 +52,13 @@ enum GeminiSkillSyncer {
     case "gsb-agent":
       return dataDirURL().appendingPathComponent("gemini-agent-skill-state.json")
     default:
-      return dataDirURL().appendingPathComponent("gemini-skill-\(skillName)-state.json")
+      let safeName = isValidSkillName(skillName) ? skillName : "invalid"
+      return dataDirURL().appendingPathComponent("gemini-skill-\(safeName)-state.json")
     }
   }
 
   static func resolveSkillFileURL(skillName: String = defaultSkillName) -> URL? {
+    guard isValidSkillName(skillName) else { return nil }
     let fm = FileManager.default
     var candidates: [URL] = []
     if let res = Bundle.main.resourceURL {
@@ -68,7 +77,8 @@ enum GeminiSkillSyncer {
   }
 
   static func loadBundledSkillSpec(skillName: String = defaultSkillName) -> GeminiSkillSpec? {
-    guard let url = resolveSkillFileURL(skillName: skillName),
+    guard isValidSkillName(skillName),
+          let url = resolveSkillFileURL(skillName: skillName),
           let raw = try? String(contentsOf: url, encoding: .utf8),
           !raw.isEmpty else {
       return nil
@@ -539,6 +549,9 @@ enum GeminiSkillSyncer {
 
   static func syncToGeminiApp(skillName: String = defaultSkillName, timeoutSeconds: TimeInterval = 40.0) -> GeminiSkillSyncResult {
     return autoreleasepool {
+      guard isValidSkillName(skillName) else {
+        return GeminiSkillSyncResult(ok: false, status: "error", message: "Invalid skill name: \(skillName)")
+      }
       guard let spec = loadBundledSkillSpec(skillName: skillName) else {
         return GeminiSkillSyncResult(ok: false, status: "error", message: L10n.t("general.skill_missing"))
       }

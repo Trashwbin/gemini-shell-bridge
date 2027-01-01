@@ -792,6 +792,60 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertEqual(res3["status"], "synced")
                 self.assertTrue(res3["changed"])
 
+    def test_ensure_gemini_shell_skill_synced_gsb_agent_and_name_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            store = root / "custom-local-mcp-servers.store"
+            store.write_bytes(b"placeholder")
+            fake_bin = root / "GeminiShellBridge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with mock.patch.object(config, "DATA_DIR", data_dir), \
+                 mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "APP_BIN", fake_bin):
+                # 1) only_if_installed=True when absent -> not_installed
+                with mock.patch.object(cli, "run") as m_run:
+                    res_absent = cli.ensure_gemini_shell_skill_synced("gsb-agent", only_if_installed=True)
+                self.assertEqual(res_absent, {"status": "not_installed", "changed": False})
+                m_run.assert_not_called()
+
+                # 2) only_if_installed=True when installed & stale -> invokes sync-skill --skill gsb-agent
+                (data_dir / "gemini-agent-skill-state.json").write_text(
+                    json.dumps({"installed": True, "content_sha": "stale"}),
+                    encoding="utf-8",
+                )
+                seen_cmds: list[list[str]] = []
+
+                def _fake_run(cmd, **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    if cmd[-1] == "--check":
+                        return mock.Mock(returncode=0, stdout="trusted\n", stderr="")
+                    if cmd[-3:] == ["sync-skill", "--skill", "gsb-agent"]:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=json.dumps({"ok": True, "status": "synced", "message": "Synced"}),
+                            stderr="",
+                        )
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+                     mock.patch.object(cli, "run", side_effect=_fake_run):
+                    res_sync = cli.ensure_gemini_shell_skill_synced("gsb-agent", only_if_installed=True)
+                self.assertEqual(res_sync["status"], "synced")
+                self.assertTrue(res_sync["changed"])
+                self.assertIn([str(fake_bin), "sync-skill", "--skill", "gsb-agent"], seen_cmds)
+
+                # 3) Path traversal / invalid skill names rejected
+                for bad in ("../evil", "a/b", "..", ".", "", "bad name", "a..b"):
+                    with self.assertRaises(ValueError):
+                        cli._gemini_skill_state_path(bad)
+                    with self.assertRaises(ValueError):
+                        cli._bundled_skill_sha256(bad)
+                    with self.assertRaises(ValueError):
+                        cli.ensure_gemini_shell_skill_synced(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

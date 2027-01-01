@@ -692,7 +692,23 @@ def ensure_local_mcp_registered(
     }
 
 
+_VALID_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_skill_name(skill_name: str) -> str:
+    if (
+        not isinstance(skill_name, str)
+        or not skill_name
+        or skill_name in {".", ".."}
+        or ".." in skill_name
+        or not _VALID_SKILL_NAME_RE.match(skill_name)
+    ):
+        raise ValueError(f"invalid skill name: {skill_name!r}")
+    return skill_name
+
+
 def _gemini_skill_state_path(skill_name: str = "gemini-shell-bridge") -> Path:
+    skill_name = _validate_skill_name(skill_name)
     if skill_name == "gemini-shell-bridge":
         return config.DATA_DIR / "gemini-skill-state.json"
     if skill_name == "gsb-agent":
@@ -702,6 +718,7 @@ def _gemini_skill_state_path(skill_name: str = "gemini-shell-bridge") -> Path:
 
 def _bundled_skill_sha256(skill_name: str = "gemini-shell-bridge") -> str | None:
     """Compute canonical SHA-256 of skills/<skill_name>/SKILL.md matching GeminiSkillSyncer.swift."""
+    skill_name = _validate_skill_name(skill_name)
     candidates = [
         config.APP_RUNTIME_DIR / "skills" / skill_name / "SKILL.md",
         config.REPO_DIR / "skills" / skill_name / "SKILL.md",
@@ -753,6 +770,7 @@ def ensure_gemini_shell_skill_synced(
     only_if_installed: bool = False,
 ) -> dict:
     """Best-effort sync of skills/<skill_name>/SKILL.md into Gemini Mac App during install."""
+    skill_name = _validate_skill_name(skill_name)
     if not config.GEMINI_STORE.exists():
         return {"status": "store_missing", "changed": False}
     if not config.APP_BIN.exists():
@@ -2631,7 +2649,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 for h in info["harnesses"]:
                     det = "detected" if h["detected"] else "absent  "
                     reg = "ON " if h["registered"] else ("MCP" if h["mcp_registered"] else "OFF")
-                    print(f"  [{reg}] {h['name']:<12} ({det})  {h['mcp_path']}")
+                    print(f"  [{reg}] {h['name']:<16} ({det})  {h['mcp_path']}")
             return 0
         # Ensure ~/.local/bin/gsb exists when installing from standalone .app or repo if absent.
         if not bool(getattr(args, "remove", False)) and not config.DEFAULT_CLI_LINK.is_file():

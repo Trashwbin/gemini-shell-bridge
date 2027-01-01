@@ -1880,7 +1880,7 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         with mock.patch.object(agent_runner, "invoke_app_subcommand", return_value=fake_dispatch):
             res = agent_runner.spawn_task(
                 workspace_dir=str(self.ws),
-                extra_dirs=[str(ws2), str(self.ws), str(ws3), str(ws2), ""],
+                extra_dirs=[str(ws2), str(self.ws), str(ws3), str(ws2)],
                 prompt="Cross-repo refactor",
                 start_monitor=False,
             )
@@ -1947,11 +1947,18 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
 
     def test_gemini_app_skill_only_harness_inspect_and_setup(self) -> None:
         fake_home = self.root / "home_gem_app"
-        state_path = config.DATA_DIR / "gemini-agent-skill-state.json"
+        state_path = (
+            fake_home
+            / "Library"
+            / "Application Support"
+            / "gemini-shell-bridge"
+            / "gemini-agent-skill-state.json"
+        )
 
         before = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
         by_id = {h["id"]: h for h in before["harnesses"]}
         self.assertIn("gemini_app", by_id)
+        self.assertFalse(by_id["gemini_app"]["detected"])
         self.assertFalse(by_id["gemini_app"]["mcp_registered"])
         self.assertFalse(by_id["gemini_app"]["skill_installed"])
         self.assertFalse(by_id["gemini_app"]["registered"])
@@ -1959,6 +1966,7 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         def fake_sync(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
             self.assertEqual(subcmd, "sync-skill")
             self.assertEqual(extra_args, ["--skill", "gsb-agent"])
+            state_path.parent.mkdir(parents=True, exist_ok=True)
             state_path.write_text(
                 json.dumps({"name": "gsb-agent", "installed": True, "content_sha": "abc"}),
                 encoding="utf-8",
@@ -1974,6 +1982,8 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
             )
         self.assertTrue(inst["ok"])
         self.assertTrue(inst["clients"]["gemini_app"]["ok"])
+        self.assertTrue(inst["clients"]["gemini_app"]["mcp_ok"])
+        self.assertTrue(inst["clients"]["gemini_app"]["skill_ok"])
         self.assertEqual(inst["clients"]["gemini_app"]["mcp"], "skill-only (no MCP)")
 
         after = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
@@ -1992,6 +2002,90 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
         self.assertFalse(state_path.exists())
         final = {h["id"]: h for h in agent_runner.inspect_harnesses(home_dir=fake_home)["harnesses"]}["gemini_app"]
         self.assertFalse(final["registered"])
+
+    def test_gemini_app_home_dir_isolation_auto_detect_and_failure_propagation(self) -> None:
+        fake_home = self.root / "home_gem_iso"
+        (fake_home / "Applications" / "Gemini.app").mkdir(parents=True, exist_ok=True)
+
+        insp = agent_runner.inspect_harnesses(home_dir=fake_home, gsb_command="/usr/local/bin/gsb")
+        gem = {h["id"]: h for h in insp["harnesses"]}["gemini_app"]
+        self.assertTrue(gem["detected"])
+
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={"ok": False, "status": "error", "message": "AX denied"},
+        ) as m_invoke:
+            res = agent_runner.setup_harnesses(
+                clients=None,
+                remove=False,
+                home_dir=fake_home,
+                gsb_command="/usr/local/bin/gsb",
+            )
+        m_invoke.assert_called_once_with("sync-skill", ["--skill", "gsb-agent"], timeout=45.0)
+        self.assertFalse(res["ok"])
+        self.assertIn("gemini_app", res["clients"])
+        detail = res["clients"]["gemini_app"]
+        self.assertFalse(detail["ok"])
+        self.assertTrue(detail["mcp_ok"])
+        self.assertFalse(detail["skill_ok"])
+        self.assertEqual(detail["skill"], "AX denied")
+
+    def test_mcp_dispatch_spawn_legacy_fields_and_dirs_validation(self) -> None:
+        srv = agent_mcp.AgentMcpServer()
+        ws = self.root / "ws_dispatch"
+        extra = self.root / "ws_extra"
+        ws.mkdir(parents=True, exist_ok=True)
+        extra.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(
+            agent_runner,
+            "spawn_task",
+            return_value={"ok": True, "task_id": "t_123", "status": "running"},
+        ) as m_spawn, mock.patch.object(srv, "_watch_task") as m_watch:
+            reply = srv._dispatch_tool(
+                "spawn",
+                {
+                    "dir": str(ws),
+                    "dirs": [str(extra)],
+                    "prompt": "Audit module",
+                    "role": "Reviewer",
+                    "model": "Pro",
+                    "mcps": ["@Gemini Shell Bridge"],
+                    "cleanup": "after_done",
+                    "timeout_min": 10,
+                    "first_activity_timeout_sec": 120,
+                },
+            )
+        self.assertFalse(reply.get("isError"))
+        m_spawn.assert_called_once_with(
+            workspace_dir=str(ws),
+            extra_dirs=[str(extra)],
+            prompt="Audit module",
+            role="Reviewer",
+            model="Pro",
+            mcps=["@Gemini Shell Bridge"],
+            cleanup="after_done",
+            timeout_min=10,
+            first_activity_timeout_sec=120,
+        )
+        m_watch.assert_called_once_with("t_123", 1)
+
+        for bad_dirs in ("/tmp", [123], [""], ["   "]):
+            with mock.patch.object(agent_runner, "spawn_task") as m_spawn_bad:
+                bad_reply = srv._dispatch_tool(
+                    "spawn",
+                    {"dir": str(ws), "dirs": bad_dirs, "prompt": "Audit"},
+                )
+            self.assertTrue(bad_reply.get("isError"))
+            m_spawn_bad.assert_not_called()
+
+        with self.assertRaises(ValueError):
+            agent_runner.spawn_task(workspace_dir="", prompt="Audit", start_monitor=False)
+        with self.assertRaises(ValueError):
+            agent_runner.spawn_task(workspace_dir="   ", prompt="Audit", start_monitor=False)
+        with self.assertRaises(ValueError):
+            agent_runner.spawn_task(workspace_dir=str(ws), extra_dirs=[""], prompt="Audit", start_monitor=False)
 
 
 if __name__ == "__main__":

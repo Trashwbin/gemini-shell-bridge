@@ -2,7 +2,7 @@
 """Native slotless subagent orchestration, lifecycle ledger, keep-alive monitor, and harness setup.
 
 Manages `gsb agent` tasks executed via Gemini Mac App (`GeminiShellBridge.app` AX primitives):
-- Zero slot pools, zero folder-picker popups (uses `@Gemini Shell Bridge` unsandboxed shell)
+- Zero slot pools; mounts workspace folders via native `client:connect_folders` on Turn 1 alongside `@Gemini Shell Bridge` unsandboxed shell
 - File-based handoff under `~/.gsb/tasks/<task_id>/` (zero spaces, clean git repos)
 - 3-layer automatic cleanup (`after_done` / `ttl:<dur>` / `keep`, explicit `close`/`cleanup`,
   and background GC in `ApproverEngine.swift` sharing `agent-tasks.lock`)
@@ -745,19 +745,23 @@ def spawn_task(
     """Create a fresh Gemini subagent conversation asynchronously (~3s return)."""
     if not str(prompt or "").strip():
         raise ValueError("prompt must not be empty")
-    resolved_dir = str(Path(workspace_dir).expanduser().resolve())
+    if not isinstance(workspace_dir, str) or not workspace_dir.strip():
+        raise ValueError("workspace directory must not be empty")
+    resolved_dir = str(Path(workspace_dir.strip()).expanduser().resolve())
     if not os.path.isdir(resolved_dir):
         raise ValueError(f"workspace directory does not exist: {resolved_dir}")
     mounted_dirs = [resolved_dir]
-    for raw_d in (extra_dirs or []):
-        text = str(raw_d or "").strip()
-        if not text:
-            continue
-        resolved_extra = str(Path(text).expanduser().resolve())
-        if not os.path.isdir(resolved_extra):
-            raise ValueError(f"additional directory does not exist: {resolved_extra}")
-        if resolved_extra not in mounted_dirs:
-            mounted_dirs.append(resolved_extra)
+    if extra_dirs is not None:
+        if not isinstance(extra_dirs, (list, tuple)):
+            raise ValueError("additional directories must be a list of directory paths")
+        for raw_d in extra_dirs:
+            if not isinstance(raw_d, str) or not raw_d.strip():
+                raise ValueError("additional directory must be a non-empty string")
+            resolved_extra = str(Path(raw_d.strip()).expanduser().resolve())
+            if not os.path.isdir(resolved_extra):
+                raise ValueError(f"additional directory does not exist: {resolved_extra}")
+            if resolved_extra not in mounted_dirs:
+                mounted_dirs.append(resolved_extra)
 
     cfg = load_agent_config()
     policy, _ = normalize_cleanup_policy(cleanup, default_policy=cfg["default_cleanup"])
@@ -2522,20 +2526,28 @@ def _spec_detected(spec: dict[str, Any]) -> bool:
     return spec["mcp_path"].exists()
 
 
-def _harness_specs(home: Path) -> dict[str, dict[str, Any]]:
+def _harness_specs(home: Path, *, home_overridden: bool = False) -> dict[str, dict[str, Any]]:
     """Finite, stable Tier-1 registry of mainstream international & Chinese macOS AI coding harnesses."""
     app_support = home / "Library" / "Application Support"
+    if home_overridden:
+        gemini_store = app_support / "com.google.GeminiMacOS" / "Data" / "custom-local-mcp-servers.store"
+        data_dir = app_support / "gemini-shell-bridge"
+        gemini_detect = [gemini_store, home / "Applications" / "Gemini.app"]
+    else:
+        data_dir = config.DATA_DIR
+        gemini_detect = [
+            config.GEMINI_STORE,
+            Path("/Applications/Gemini.app"),
+            home / "Applications" / "Gemini.app",
+        ]
+    gemini_skill_state = data_dir / "gemini-agent-skill-state.json"
     return {
         "gemini_app": {
             "name": "Gemini Mac App",
-            "detect": [
-                config.GEMINI_STORE,
-                Path("/Applications/Gemini.app"),
-                home / "Applications" / "Gemini.app",
-            ],
+            "detect": gemini_detect,
             "mcp_kind": "skill_only",
-            "mcp_path": config.DATA_DIR / "gemini-agent-skill-state.json",
-            "skill_path": config.DATA_DIR / "gemini-agent-skill-state.json",
+            "mcp_path": gemini_skill_state,
+            "skill_path": gemini_skill_state,
         },
         "claude": {
             "name": "Claude Code",
@@ -2703,7 +2715,7 @@ def inspect_harnesses(
     """Read-only inspection of installed AI harnesses and `gsb-agent` registration status."""
     home = home_dir or Path.home()
     cmd_path = gsb_command or _resolve_gsb_command_path()
-    specs = _harness_specs(home)
+    specs = _harness_specs(home, home_overridden=(home_dir is not None))
     items: list[dict[str, Any]] = []
     for hid, spec in specs.items():
         detected = _spec_detected(spec)
@@ -2754,7 +2766,7 @@ def refresh_installed_harness_skills(*, home_dir: Path | None = None) -> dict[st
     home = home_dir or Path.home()
     src = _skill_source_path()
     src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
-    specs = _harness_specs(home)
+    specs = _harness_specs(home, home_overridden=(home_dir is not None))
     seen: set[Path] = set()
     updated: list[str] = []
     up_to_date: list[str] = []
@@ -2787,7 +2799,7 @@ def setup_harnesses(
     """Auto-detect installed AI harnesses and register/remove `gsb-agent` MCP + thin Skill."""
     home = home_dir or Path.home()
     cmd_path = gsb_command or _resolve_gsb_command_path()
-    all_targets = _harness_specs(home)
+    all_targets = _harness_specs(home, home_overridden=(home_dir is not None))
 
     if clients and "all" not in clients:
         selected = [c for c in clients if c in all_targets]
@@ -2872,6 +2884,8 @@ def setup_harnesses(
                 all_ok = False
             results[name] = {
                 "ok": ok,
+                "mcp_ok": mcp_ok,
+                "skill_ok": skill_ok,
                 "mcp": mcp_msg,
                 "skill": skill_msg,
             }
@@ -2900,6 +2914,8 @@ def setup_harnesses(
             all_ok = False
         results[name] = {
             "ok": ok,
+            "mcp_ok": mcp_ok,
+            "skill_ok": skill_ok,
             "mcp": mcp_msg,
             "skill": skill_msg,
         }

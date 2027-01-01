@@ -154,6 +154,19 @@ case "sync-skill":
       idx += 1
     }
   }
+  if !GeminiSkillSyncer.isValidSkillName(skillName) {
+    let errRes = GeminiSkillSyncResult(ok: false, status: "error", message: "Invalid skill name: \(skillName)")
+    if let data = try? JSONEncoder().encode(errRes) {
+      if let path = resultFilePath {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+      }
+      if let s = String(data: data, encoding: .utf8) {
+        print(s)
+      }
+    }
+    fputs("error: invalid skill name: \(skillName)\n", stderr)
+    exit(2)
+  }
   let res = GeminiSkillSyncer.syncToGeminiApp(skillName: skillName)
   if let data = try? JSONEncoder().encode(res) {
     if let path = resultFilePath {
@@ -197,7 +210,7 @@ case nil:
   runApproverMode(openPanelOnLaunch: true, defaultAutoApproveIfUnset: false)
 default:
   fputs(
-    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | --check]\n",
+    "usage: GeminiShellBridge [helper <script.py> | approver [--open-panel] | prompt | fda-prompt [--required] | ax-prompt [--required] | sync-remote-mcp <url> | sync-skill [--skill <name>] | discover-remote-mcps | agent-dispatch | agent-send | agent-delete | agent-probe | agent-stop | agent-models | --check]\n",
     stderr
   )
   exit(2)

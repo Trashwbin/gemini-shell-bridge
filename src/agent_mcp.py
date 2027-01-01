@@ -415,9 +415,16 @@ class AgentMcpServer:
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "spawn":
+            raw_dirs = args.get("dirs")
+            if raw_dirs is not None:
+                if not isinstance(raw_dirs, list) or not all(isinstance(d, str) and d.strip() for d in raw_dirs):
+                    return self._tool_reply(
+                        {"ok": False, "error": "dirs must be a list of non-empty directory path strings"},
+                        is_error=True,
+                    )
             res = agent_runner.spawn_task(
                 workspace_dir=str(args.get("dir") or ""),
-                extra_dirs=args.get("dirs") if isinstance(args.get("dirs"), list) else None,
+                extra_dirs=raw_dirs,
                 prompt=str(args.get("prompt") or ""),
                 role=str(args.get("role") or ""),
                 model=args.get("model"),
