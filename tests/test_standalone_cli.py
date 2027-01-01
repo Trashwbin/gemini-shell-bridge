@@ -738,6 +738,60 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertIn("[FAIL] connector:", out.getvalue())
                 self.assertIn("readonly_drift", out.getvalue())
 
+    def test_ensure_gemini_shell_skill_synced_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            store = root / "custom-local-mcp-servers.store"
+            store.write_bytes(b"placeholder")
+            fake_bin = root / "GeminiShellBridge"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with mock.patch.object(config, "DATA_DIR", data_dir), \
+                 mock.patch.object(config, "GEMINI_STORE", store), \
+                 mock.patch.object(config, "APP_BIN", fake_bin):
+                expected_sha = cli._bundled_shell_skill_sha256()
+                self.assertIsNotNone(expected_sha)
+
+                # 1) Already up to date -> skips subprocess completely
+                (data_dir / "gemini-skill-state.json").write_text(
+                    json.dumps({"installed": True, "content_sha": expected_sha}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(cli, "run") as m_run:
+                    res = cli.ensure_gemini_shell_skill_synced()
+                self.assertEqual(res["status"], "up_to_date")
+                m_run.assert_not_called()
+
+                # 2) Stale hash + Gemini not running -> skips cleanly
+                (data_dir / "gemini-skill-state.json").write_text(
+                    json.dumps({"installed": True, "content_sha": "stale"}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(cli.registrar, "gemini_running", return_value=False):
+                    res2 = cli.ensure_gemini_shell_skill_synced()
+                self.assertEqual(res2["status"], "skipped")
+                self.assertIn("not running", res2["reason"])
+
+                # 3) Stale hash + Gemini running + AX trusted -> invokes sync-skill
+                def _fake_run(cmd, **_kwargs):
+                    if cmd[-1] == "--check":
+                        return mock.Mock(returncode=0, stdout="trusted\n", stderr="")
+                    if cmd[-1] == "sync-skill":
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=json.dumps({"ok": True, "status": "synced", "message": "Synced"}),
+                            stderr="",
+                        )
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with mock.patch.object(cli.registrar, "gemini_running", return_value=True), \
+                     mock.patch.object(cli, "run", side_effect=_fake_run):
+                    res3 = cli.ensure_gemini_shell_skill_synced()
+                self.assertEqual(res3["status"], "synced")
+                self.assertTrue(res3["changed"])
+
 
 if __name__ == "__main__":
     unittest.main()

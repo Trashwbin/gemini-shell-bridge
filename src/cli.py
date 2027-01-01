@@ -692,6 +692,102 @@ def ensure_local_mcp_registered(
     }
 
 
+def _bundled_shell_skill_sha256() -> str | None:
+    """Compute canonical SHA-256 of skills/gemini-shell-bridge/SKILL.md matching GeminiSkillSyncer.swift."""
+    candidates = [
+        config.APP_RUNTIME_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md",
+        config.REPO_DIR / "skills" / "gemini-shell-bridge" / "SKILL.md",
+    ]
+    skill_path = next((p for p in candidates if p.is_file()), None)
+    if skill_path is None:
+        return None
+    try:
+        raw = skill_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not raw:
+        return None
+    normalized = raw.replace("\r\n", "\n")
+    name = "gemini-shell-bridge"
+    description = ""
+    instructions = normalized.strip()
+    if normalized.startswith("---\n"):
+        after_open = normalized[4:]
+        idx = after_open.find("\n---\n")
+        delim_len = 5
+        if idx == -1:
+            idx = after_open.find("\n---")
+            delim_len = 4
+        if idx != -1:
+            frontmatter = after_open[:idx]
+            instructions = after_open[idx + delim_len:].strip()
+            for line in frontmatter.split("\n"):
+                trimmed = line.strip()
+                if trimmed.startswith("name:"):
+                    val = trimmed[len("name:"):].strip().strip('"\'').strip()
+                    if val:
+                        name = val
+                elif trimmed.startswith("description:"):
+                    val = trimmed[len("description:"):].strip().strip('"\'').strip()
+                    if val:
+                        description = val
+    canonical = f"{name}\n{description}\n{instructions}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def ensure_gemini_shell_skill_synced() -> dict:
+    """Best-effort sync of skills/gemini-shell-bridge/SKILL.md into Gemini Mac App during install."""
+    if not config.GEMINI_STORE.exists():
+        return {"status": "store_missing", "changed": False}
+    if not config.APP_BIN.exists():
+        return {"status": "skipped", "changed": False, "reason": "companion app missing"}
+    expected_sha = _bundled_shell_skill_sha256()
+    state_path = config.DATA_DIR / "gemini-skill-state.json"
+    if expected_sha and state_path.is_file():
+        try:
+            obj = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj.get("installed") is True and obj.get("content_sha") == expected_sha:
+                return {"status": "up_to_date", "changed": False}
+        except Exception:
+            pass
+    if not registrar.gemini_running():
+        return {
+            "status": "skipped",
+            "changed": False,
+            "reason": "Gemini Mac App is not running; will auto-sync when Gemini opens",
+        }
+    try:
+        trust = run([str(config.APP_BIN), "--check"], timeout=5.0)
+    except Exception:
+        return {"status": "skipped", "changed": False, "reason": "unable to check Accessibility trust"}
+    if trust.returncode != 0:
+        return {
+            "status": "skipped",
+            "changed": False,
+            "reason": "Accessibility not granted yet; will auto-sync once authorized",
+        }
+    try:
+        res = run([str(config.APP_BIN), "sync-skill"], timeout=45.0)
+    except Exception as exc:
+        return {"status": "skipped", "changed": False, "reason": str(exc)}
+    payload: dict = {}
+    for line in reversed((res.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    payload = obj
+                    break
+            except Exception:
+                pass
+    if res.returncode == 0 and payload.get("ok"):
+        status = str(payload.get("status") or "synced")
+        return {"status": status, "changed": status == "synced", "message": str(payload.get("message") or "")}
+    reason = str(payload.get("message") or (res.stderr or "").strip() or f"exit {res.returncode}")
+    return {"status": "skipped", "changed": False, "reason": reason}
+
+
 def cmd_install(
     rebuild: bool = False,
     full_disk_access: bool = False,
@@ -803,6 +899,18 @@ def cmd_install(
             print(f"mcp      : {res['name']} ({res['action']}, full access, {mode_tag})")
             if mcp_sync.get("needs_gemini_restart"):
                 print("note     : Gemini Mac App is running; restart Gemini for local MCP changes to take effect")
+    if sync_mcp and not keep_approver:
+        skill_sync = ensure_gemini_shell_skill_synced()
+        st = skill_sync.get("status")
+        if st == "up_to_date":
+            print("skill    : up to date (gemini-shell-bridge)")
+        elif st == "synced":
+            print("skill    : gemini-shell-bridge (synced)")
+        elif st == "store_missing":
+            print("skill    : skipped (Gemini Mac App not initialized yet; will auto-sync on launch)")
+        else:
+            reason = skill_sync.get("reason") or "deferred"
+            print(f"skill    : skipped ({reason})")
     _restore_remote_after_install(prev_remote)
     cli_link = config.DEFAULT_CLI_LINK_DIR / "gsb"
     if cli_link.exists() and not cli_link.is_symlink():

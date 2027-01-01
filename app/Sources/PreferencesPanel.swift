@@ -64,6 +64,7 @@ protocol PreferencesPanelBridge: AnyObject {
   var geminiAppState: GeminiAppState { get }
   var mcpNeedsGeminiRestart: Bool { get }
   var isRestartingGemini: Bool { get }
+  var isSyncingShellSkill: Bool { get }
   var autoApproveEnabled: Bool { get }
   var modelGuardEnabled: Bool { get }
   var preventSleepEnabled: Bool { get }
@@ -578,7 +579,8 @@ private final class GeneralTabView: NSView {
     }
 
     let repairBusy = isRepairingProvider()
-    let busyAction = repairBusy || isWorking || bridge.isRestartingGemini
+    let skillSyncBusy = isWorking || bridge.isSyncingShellSkill
+    let busyAction = repairBusy || skillSyncBusy || bridge.isRestartingGemini
 
     if bridge.mcpNeedsGeminiRestart {
       localMcpDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
@@ -629,9 +631,13 @@ private final class GeneralTabView: NSView {
         cliStatusLabel.stringValue = L10n.t("general.cli_not_installed")
         cliActionBtn.title = L10n.t("common.install")
       }
-      cliActionBtn.isEnabled = !isWorking && !repairBusy
+      cliActionBtn.isEnabled = !skillSyncBusy && !repairBusy
 
-      if st.shellSkillInstalled && st.shellSkillUpToDate {
+      if bridge.isSyncingShellSkill {
+        shellSkillDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        shellSkillStatusLabel.stringValue = L10n.t("general.skill_installing")
+        shellSkillActionBtn.title = st.shellSkillInstalled ? L10n.t("general.skill_update_btn") : L10n.t("general.skill_sync_btn")
+      } else if st.shellSkillInstalled && st.shellSkillUpToDate {
         shellSkillDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
         shellSkillStatusLabel.stringValue = L10n.t("general.skill_synced")
         shellSkillActionBtn.title = L10n.t("general.skill_resync_btn")
@@ -644,8 +650,8 @@ private final class GeneralTabView: NSView {
         shellSkillStatusLabel.stringValue = L10n.t("general.skill_not_installed")
         shellSkillActionBtn.title = L10n.t("general.skill_sync_btn")
       }
-      shellSkillActionBtn.isEnabled = !isWorking && !repairBusy
-      shellSkillMenuBtn.isEnabled = !isWorking && !repairBusy
+      shellSkillActionBtn.isEnabled = !skillSyncBusy && !repairBusy
+      shellSkillMenuBtn.isEnabled = !skillSyncBusy && !repairBusy
     } else {
       fdaDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
       shellSkillDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor

@@ -29,6 +29,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   private var selfCheckPending = false
   private var lastKnownConnectorReady = false
   private var geminiLaunchRetryWorkItems: [DispatchWorkItem] = []
+  private let skillAutoSyncLock = NSLock()
+  private var skillAutoSyncInFlight = false
+  private var lastSkillAutoSyncFailure: (sha: String, at: Date)? = nil
+
+  var isSyncingShellSkill: Bool {
+    skillAutoSyncLock.lock()
+    defer { skillAutoSyncLock.unlock() }
+    return skillAutoSyncInFlight
+  }
   private var engine: ApproverEngine?
   private var heartbeat: Heartbeat?
   private var axWatchDeadline: Date?
@@ -201,6 +210,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       }
       if !self.lastKnownConnectorReady {
         self.scheduleGeminiLaunchSelfCheckRetries()
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        self?.autoSyncShellSkillIfNeeded(trigger: "gemini_launch")
       }
     }
     let termObs = wsCenter.addObserver(
@@ -550,6 +562,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     syncTrustAndRemoteState()
     refreshUI()
     ensurePreferencesPanel().show(tab: tab)
+    // User just opened the app/panel (not typing in Gemini): auto-relay any stale local MCP or terminal Skill.
+    ensureHelperRunningAndCurrent()
+    autoSyncShellSkillIfNeeded(trigger: "panel_open")
   }
 
   // MARK: - Paths & Standalone CLI Resolution
@@ -1490,6 +1505,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
             self?.preferencesPanel?.refreshAll(refreshAsync: true)
           }
         }
+        self.autoSyncShellSkillIfNeeded(trigger: "startup")
         return
       }
 
@@ -1505,9 +1521,84 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         DispatchQueue.main.async { [weak self] in
           self?.preferencesPanel?.refreshAll(refreshAsync: true)
         }
+        self.autoSyncShellSkillIfNeeded(trigger: "startup")
         return
       }
       saveStamp()
+      self.autoSyncShellSkillIfNeeded(trigger: "startup")
+    }
+  }
+
+  /// Auto-relay terminal Skill (`gemini-shell-bridge/SKILL.md`) to Gemini Mac App on startup,
+  /// Gemini launch, or when opening the Preferences panel if missing or outdated.
+  private func autoSyncShellSkillIfNeeded(trigger: String) {
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      let skillState = GeminiSkillSyncer.readLocalState()
+      if skillState.installed && skillState.upToDate {
+        return
+      }
+      guard let spec = GeminiSkillSyncer.loadBundledSkillSpec() else { return }
+      guard AXIsProcessTrusted() else { return }
+      guard AXSupport.checkGeminiAppState().isReady else { return }
+
+      if trigger != "panel_open" {
+        let geminiPids = Set(findGeminiPIDs())
+        let geminiFront = AXSupport.runOnMainSync { () -> Bool in
+          guard let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+          return geminiPids.contains(frontPid)
+        }
+        if geminiFront && SafeTurnDispatcher.secondsSinceLastUserInput() < 3.0 {
+          fputs("[\(ts())] [skill-auto-sync] deferred trigger=\(trigger) (user typing in Gemini)\n", stderr)
+          return
+        }
+      }
+
+      let cooldown: TimeInterval = (trigger == "panel_open") ? 15.0 : 120.0
+      self.skillAutoSyncLock.lock()
+      if self.skillAutoSyncInFlight {
+        self.skillAutoSyncLock.unlock()
+        return
+      }
+      if let lastFail = self.lastSkillAutoSyncFailure,
+         lastFail.sha == spec.sha256,
+         Date().timeIntervalSince(lastFail.at) < cooldown {
+        self.skillAutoSyncLock.unlock()
+        return
+      }
+      self.skillAutoSyncInFlight = true
+      self.skillAutoSyncLock.unlock()
+
+      fputs("[\(ts())] [skill-auto-sync] starting trigger=\(trigger) installed=\(skillState.installed) upToDate=\(skillState.upToDate)\n", stderr)
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.preferencesPanel?.showBanner(PanelBannerMessage(level: .info, text: L10n.t("general.skill_installing")))
+        self.preferencesPanel?.refreshAll(refreshAsync: false)
+      }
+
+      let res = GeminiSkillSyncer.syncToGeminiApp(timeoutSeconds: 40.0)
+
+      self.skillAutoSyncLock.lock()
+      self.skillAutoSyncInFlight = false
+      if res.ok {
+        self.lastSkillAutoSyncFailure = nil
+      } else {
+        self.lastSkillAutoSyncFailure = (spec.sha256, Date())
+      }
+      self.skillAutoSyncLock.unlock()
+
+      fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) ok=\(res.ok) status=\(res.status): \(res.message)\n", stderr)
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        if res.ok {
+          let text = res.message.isEmpty ? L10n.t("general.skill_installed_ok") : res.message
+          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .success, text: text, autoDismissSeconds: 4.0))
+        } else {
+          self.preferencesPanel?.showBanner(PanelBannerMessage(level: .error, text: res.message))
+        }
+        self.refreshUI()
+        self.preferencesPanel?.refreshAll(refreshAsync: true)
+      }
     }
   }
 
@@ -1855,8 +1946,27 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
   }
 
   func syncShellSkillToGeminiFromPanel(completion: @escaping (Bool, String) -> Void) {
-    DispatchQueue.global(qos: .userInitiated).async {
+    skillAutoSyncLock.lock()
+    if skillAutoSyncInFlight {
+      skillAutoSyncLock.unlock()
+      DispatchQueue.main.async {
+        completion(false, L10n.t("sync.err.busy"))
+      }
+      return
+    }
+    skillAutoSyncInFlight = true
+    skillAutoSyncLock.unlock()
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let res = GeminiSkillSyncer.syncToGeminiApp(timeoutSeconds: 40.0)
+      if let self = self {
+        self.skillAutoSyncLock.lock()
+        self.skillAutoSyncInFlight = false
+        if res.ok {
+          self.lastSkillAutoSyncFailure = nil
+        }
+        self.skillAutoSyncLock.unlock()
+      }
       DispatchQueue.main.async {
         completion(res.ok, res.message)
       }

@@ -363,7 +363,7 @@ final class SafeTurnDispatcher {
     return best == .greatestFiniteMagnitude ? 999.0 : best
   }
 
-  private static func secondsSinceLastUserInput() -> TimeInterval {
+  static func secondsSinceLastUserInput() -> TimeInterval {
     let types: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .scrollWheel]
     var best = TimeInterval.greatestFiniteMagnitude
     for t in types {
