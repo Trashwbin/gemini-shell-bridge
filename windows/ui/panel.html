@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Gemini Shell Bridge — Windows 控制面板</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #181c25;
+    --surface-2: #222836;
+    --border: #2e3648;
+    --text: #e6eaf2;
+    --muted: #9aa4b8;
+    --accent: #4c8dff;
+    --ok: #34c759;
+    --warn: #ff9f0a;
+    --err: #ff453a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    height: 100vh;
+  }
+  nav {
+    width: 200px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 16px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .brand {
+    font-size: 14px;
+    font-weight: 700;
+    padding: 6px 10px 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .brand small { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
+  nav button {
+    text-align: left;
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 8px;
+    padding: 10px 12px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  nav button.active, nav button:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  nav button.active {
+    border-left: 3px solid var(--accent);
+    font-weight: 600;
+  }
+  main {
+    flex: 1;
+    padding: 24px 28px;
+    overflow-y: auto;
+  }
+  section { display: none; }
+  section.active { display: block; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .subtitle { color: var(--muted); font-size: 13px; margin: 0 0 20px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+  }
+  .gate-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .gate-row:last-child { border-bottom: none; }
+  .badge {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+  }
+  .badge.ok { background: rgba(52,199,89,0.16); color: var(--ok); }
+  .badge.warn { background: rgba(255,159,10,0.16); color: var(--warn); }
+  .badge.err { background: rgba(255,69,58,0.16); color: var(--err); }
+  .btn {
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 7px;
+    padding: 8px 14px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .btn.secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+  pre {
+    background: #0b0d12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    font-size: 12px;
+    overflow: auto;
+    max-height: 280px;
+    color: #cfe0ff;
+  }
+  textarea {
+    width: 100%;
+    min-height: 90px;
+    background: #0b0d12;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-family: inherit;
+    font-size: 13px;
+  }
+  .mono { font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <nav>
+    <div class="brand">
+      Gemini Shell Bridge
+      <small>Windows 11 Edition</small>
+    </div>
+    <button class="active" data-tab="general">1. 通用 (强制校验)</button>
+    <button data-tab="remote">2. 远程终端 (主通道)</button>
+    <button data-tab="approver">3. 自动审批 (UIA)</button>
+    <button data-tab="dispatch">4. Agent 派发</button>
+    <button data-tab="logs">5. 审计日志</button>
+    <button data-tab="about">6. 关于</button>
+  </nav>
+
+  <main>
+    <section id="tab-general" class="active">
+      <h1>通用 · 启动前 3 项强制校验</h1>
+      <p class="subtitle">Windows 版 Gemini 仅支持云端 Remote MCP，必须满足以下三项就绪才可全链路工作。</p>
+      <div class="card">
+        <div class="gate-row">
+          <div>
+            <strong>Gate 1 · Helper 终端守护进程</strong>
+            <div class="mono" id="gate-helper-detail">检测中...</div>
+          </div>
+          <span class="badge warn" id="gate-helper-badge">检查中</span>
+        </div>
+        <div class="gate-row">
+          <div>
+            <strong>Gate 2 · Remote MCP 隧道网关</strong>
+            <div class="mono" id="gate-remote-detail">检测中...</div>
+          </div>
+          <span class="badge warn" id="gate-remote-badge">检查中</span>
+        </div>
+        <div class="gate-row">
+          <div>
+            <strong>Gate 3 · Session 1 UIA 自动审批引擎</strong>
+            <div class="mono" id="gate-uia-detail">检测中...</div>
+          </div>
+          <span class="badge warn" id="gate-uia-badge">检查中</span>
+        </div>
+      </div>
+      <button class="btn" onclick="refreshPreflight()">重新校验</button>
+    </section>
+
+    <section id="tab-remote">
+      <h1>远程终端 · Remote MCP (Windows 主通道)</h1>
+      <p class="subtitle">通过 Cloudflare Tunnel 将本机 ConPTY 终端以 Streamable HTTP 暴露给 Windows Gemini 与移动端。</p>
+      <div class="card">
+        <div style="margin-bottom:10px;">当前状态：<strong id="remote-status-text">未启动</strong></div>
+        <div style="margin-bottom:12px;">MCP URL：<span class="mono" id="remote-url-text">—</span></div>
+        <button class="btn secondary" onclick="copyRemoteUrl()">复制 MCP URL</button>
+      </div>
+    </section>
+
+    <section id="tab-approver">
+      <h1>自动审批 · Windows UI Automation</h1>
+      <p class="subtitle">基于 Session 1 交互桌面的 UIA 树扫描，自动点击白名单 MCP 工具授权卡片。</p>
+      <div class="card">
+        <button class="btn" onclick="runUiaDump()">扫描当前 Gemini 窗口 UIA 树</button>
+        <pre id="uia-dump-out" style="margin-top:12px;">点击按钮扫描当前 Session 1 的 Gemini.exe 窗口...</pre>
+      </div>
+    </section>
+
+    <section id="tab-dispatch">
+      <h1>Agent 派发 · 向 Gemini.exe 发送任务</h1>
+      <p class="subtitle">通过 UIA 定位「为 Gemini 输入提示」输入框并注入指令。</p>
+      <div class="card">
+        <textarea id="dispatch-prompt" placeholder="输入要派发给 Windows Gemini 的任务指令..."></textarea>
+        <div style="margin-top:10px; display:flex; gap:10px; align-items:center;">
+          <label><input type="checkbox" id="dispatch-newchat" /> 开启新对话</label>
+          <button class="btn" onclick="sendDispatch()">发送指令</button>
+          <span class="mono" id="dispatch-result"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-logs">
+      <h1>审计日志</h1>
+      <p class="subtitle">日志路径位于 <code>%LOCALAPPDATA%\gemini-shell-bridge\logs\</code>，零明文密钥落盘。</p>
+      <div class="card">
+        <pre id="preflight-raw">加载中...</pre>
+      </div>
+    </section>
+
+    <section id="tab-about">
+      <h1>关于 Gemini Shell Bridge (Windows)</h1>
+      <p class="subtitle">极简对称架构：.NET Framework 4.8 原生壳 + Edge HTML 面板 + 共享 Python ConPTY 后端。</p>
+      <div class="card">
+        <div>默认 Shell：<strong>PowerShell (UTF-8)</strong>，按需显式调用 <code>wsl.exe</code> / <code>git-bash</code></div>
+        <div class="mono" style="margin-top:8px;" id="about-datadir"></div>
+      </div>
+    </section>
+  </main>
+
+<script>
+const TOKEN = "__GSB_TOKEN__";
+let lastRemoteUrl = "";
+
+document.querySelectorAll("nav button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("main section").forEach(s => s.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+function setBadge(id, ok, okText, failText) {
+  const el = document.getElementById(id);
+  el.className = "badge " + (ok ? "ok" : "err");
+  el.textContent = ok ? okText : failText;
+}
+
+async function refreshPreflight() {
+  const resp = await fetch("/api/preflight?token=" + encodeURIComponent(TOKEN));
+  const data = await resp.json();
+  document.getElementById("preflight-raw").textContent = JSON.stringify(data, null, 2);
+  document.getElementById("about-datadir").textContent = "Data Dir: " + (data.dataDir || "");
+
+  const g = data.gates || {};
+  setBadge("gate-helper-badge", g.helper && g.helper.ok, "已就绪", "未启动");
+  document.getElementById("gate-helper-detail").textContent = (g.helper && g.helper.endpointFile) || "";
+
+  const rOk = Boolean(g.remoteMcp && g.remoteMcp.ok);
+  setBadge("gate-remote-badge", rOk, "隧道在线", "未连接");
+  lastRemoteUrl = (g.remoteMcp && g.remoteMcp.mcpUrl) || "";
+  document.getElementById("gate-remote-detail").textContent = rOk ? lastRemoteUrl : "请先启动 Remote MCP 隧道";
+  document.getElementById("remote-status-text").textContent = rOk ? ("在线 (" + g.remoteMcp.mode + ")") : "未启动";
+  document.getElementById("remote-url-text").textContent = lastRemoteUrl || "—";
+
+  const uOk = Boolean(g.uiaEngine && g.uiaEngine.ok);
+  setBadge("gate-uia-badge", uOk, "就绪", "未就绪");
+  const sid = g.uiaEngine ? g.uiaEngine.sessionId : -1;
+  const wc = g.uiaEngine ? g.uiaEngine.geminiWindowCount : 0;
+  document.getElementById("gate-uia-detail").textContent = "SessionId=" + sid + " · Gemini 窗口数=" + wc;
+}
+
+function copyRemoteUrl() {
+  if (!lastRemoteUrl) return;
+  navigator.clipboard.writeText(lastRemoteUrl);
+}
+
+async function runUiaDump() {
+  const out = document.getElementById("uia-dump-out");
+  out.textContent = "扫描中...";
+  const resp = await fetch("/api/uia-dump?token=" + encodeURIComponent(TOKEN));
+  const data = await resp.json();
+  out.textContent = JSON.stringify(data, null, 2);
+}
+
+async function sendDispatch() {
+  const prompt = document.getElementById("dispatch-prompt").value.trim();
+  const newChat = document.getElementById("dispatch-newchat").checked;
+  const statusEl = document.getElementById("dispatch-result");
+  if (!prompt) return;
+  statusEl.textContent = "发送中...";
+  const resp = await fetch("/api/dispatch?token=" + encodeURIComponent(TOKEN), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, newChat })
+  });
+  const data = await resp.json();
+  statusEl.textContent = data.ok ? "已发送" : "发送失败 (请确认 Gemini 窗口在 Session 1 运行)";
+}
+
+refreshPreflight();
+</script>
+</body>
+</html>
