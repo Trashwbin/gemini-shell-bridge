@@ -165,8 +165,8 @@ MCP_SERVER_INSTRUCTIONS = (
     "and `shell.write` to send input, wait, resize, or terminate. "
     "For short finite tasks (~<=60s: builds, tests, installs, scripts) returning `status='running'`, wait with "
     "`shell.write(sessionId, waitForExit=true, yieldMs=15000)` until `status != 'running'` (15s stays safely under ~20s client tool timeouts). "
-    "For multi-minute background jobs or waiting on `gsb agent` tasks, attach `/tmp/gemini-shell-bridge-<uid>/gsb-hook wake --conv <conv_id> --message '...'` "
-    "(or `gsb agent run --on-done`) and yield the turn cleanly so HookEventBus wakes this conversation when done. "
+    f"For multi-minute background jobs, attach `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` "
+    "and yield the turn cleanly so HookEventBus wakes this conversation when done. "
     "Leave intentional persistent services (dev servers/watchers) `running` once confirmed ready. "
     "If output is truncated, read `logFile` instead of re-running the command. "
     f"URLs: {_ENCODED_URL_RULE}"
@@ -276,7 +276,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            f"Optional file paths to stage under {MEDIA_TMP_DIR}/ (`files[].tmpPath` for `view_file`) "
+                            f"Optional file paths to stage under {MEDIA_TMP_DIR}/ (`files[].tmpPath` for `client:view_file`) "
                             "and attach as inline images (<=5MB) on exit."
                         ),
                     },

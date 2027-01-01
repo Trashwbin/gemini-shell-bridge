@@ -47,7 +47,8 @@ def get_agent_tools() -> list[dict[str, Any]]:
                 "Spawn a new isolated Gemini Mac App subagent asynchronously (~3s return) with zero parent history. "
                 "Prefer parallel `spawn` calls for independent research, review lenses, or non-overlapping coding slices "
                 "(assign strictly disjoint write scopes to parallel writers). Auto-attaches `@Gemini Shell Bridge` "
-                "(plus enabled pre-registered MCPs) and directs the subagent to write `~/.gsb/tasks/<task_id>/result.md` "
+                "(plus enabled pre-registered MCPs), instructs the subagent to mount `dir` (and any `dirs`) on Turn 1 "
+                "for Gemini native file tools, and directs it to write `~/.gsb/tasks/<task_id>/result.md` "
                 "ending with `DONE`. Returns `status='running'`, `task_id`, `conv_id`, `result_path`, and `suggested_poll_seconds`."
             ),
             "inputSchema": {
