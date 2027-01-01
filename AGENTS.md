@@ -7,7 +7,7 @@ Development guardrails for AI coding agents working in `gemini-shell-bridge`.
 - `src/` — Python CLI (`bin/gsb`), local/remote MCP servers, terminal session helper, hook bus, and subagent runner/MCP.
 - `app/Sources/`, `app/Resources/` — macOS Swift menu bar assistant (`GeminiShellBridge.app`), AX approver, subagent dispatcher, and `.lproj` localization tables.
 - `app/prebuilt/GeminiShellBridge` — Checked-in prebuilt Swift binary; must stay in sync with `app/Sources/`.
-- `skills/` — Runtime skills shipped to end users (`gemini-shell-bridge`, `gsb-agent`), **not** repo development notes.
+- `skills/` — Runtime skills shipped to end users (`gsb`, `gsb-agent`), **not** repo development notes.
 - `tests/` — Python `unittest` suite (`python3 -m unittest discover -s tests`).
 
 ## Swift Build & Restart Pitfalls
@@ -36,7 +36,7 @@ Development guardrails for AI coding agents working in `gemini-shell-bridge`.
 
 - **No command substitution (`$(...)`)** anywhere in `skills/*/SKILL.md`—it violates `tests/test_hooks.py` and triggers Gemini Mac App's Skill safety review rejection.
 - Keep `skills/gsb-agent/SKILL.md` **harness-agnostic**: no Gemini-internal tool names, no `gsb-hook wake`, and no `launchctl` or `.app` build instructions.
-- Keep `gsb-hook wake` and `gsb-hook reattach` strictly inside `skills/gemini-shell-bridge/SKILL.md`.
+- Keep `gsb-hook wake` and `gsb-hook reattach` strictly inside `skills/gsb/SKILL.md`.
 - After editing either skill, confirm it passes Gemini Mac App's Skill safety review via `approver` auto-sync (`approver.log`: `[skill-sync] synced ...`) or `open -g -W -n -a app/GeminiShellBridge.app --args sync-skill --skill <name>`.
 
 ## Git & Release Hygiene

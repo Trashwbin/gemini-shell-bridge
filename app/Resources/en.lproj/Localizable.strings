@@ -169,8 +169,8 @@
 "general.skill_installing" = "Syncing Terminal Skill via Gemini Customize → Skills…";
 "general.skill_installed_ok" = "Synced Terminal Skill into Gemini Mac App";
 "general.skill_up_to_date" = "Terminal Skill in Gemini Mac App is already up to date";
-"general.skill_copied" = "Copied gemini-shell-bridge SKILL.md to clipboard";
-"general.skill_missing" = "Could not locate gemini-shell-bridge SKILL.md";
+"general.skill_copied" = "Copied gsb SKILL.md to clipboard";
+"general.skill_missing" = "Could not locate gsb SKILL.md";
 "skill.err.need_ax" = "Accessibility permission required to sync Gemini Skill";
 "skill.err.open_skills" = "Could not open Gemini Customize → Skills";
 "skill.err.no_create_btn" = "Could not find the Create button on the Skills page";
@@ -201,8 +201,8 @@
 "prereg.mode.always" = "Every Turn";
 "prereg.mode.smart_desc" = "Prefill new Task Mode chats only; auto re-attach after compaction (default)";
 "prereg.mode.always_desc" = "Prefill @MCP in every empty composer, including existing chats";
-"prereg.prefill_shell_skill" = "Also prefill Terminal Skill (@gemini-shell-bridge)";
-"prereg.prefill_shell_skill_desc" = "Include @gemini-shell-bridge alongside MCPs so Gemini loads shell guidelines immediately";
+"prereg.prefill_shell_skill" = "Also prefill Terminal Skill (@gsb)";
+"prereg.prefill_shell_skill_desc" = "Include @gsb alongside MCPs so Gemini loads shell guidelines immediately";
 "prereg.prefill_shell_skill_not_synced" = "Terminal Skill not synced yet — sync it in General tab for this to take effect";
 "prereg.list_title" = "Gemini Custom MCPs";
 "prereg.scan_remote" = "Scan Remote";

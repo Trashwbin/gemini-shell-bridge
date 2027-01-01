@@ -707,16 +707,16 @@ def _validate_skill_name(skill_name: str) -> str:
     return skill_name
 
 
-def _gemini_skill_state_path(skill_name: str = "gemini-shell-bridge") -> Path:
+def _gemini_skill_state_path(skill_name: str = "gsb") -> Path:
     skill_name = _validate_skill_name(skill_name)
-    if skill_name == "gemini-shell-bridge":
+    if skill_name == "gsb":
         return config.DATA_DIR / "gemini-skill-state.json"
     if skill_name == "gsb-agent":
         return config.DATA_DIR / "gemini-agent-skill-state.json"
     return config.DATA_DIR / f"gemini-skill-{skill_name}-state.json"
 
 
-def _bundled_skill_sha256(skill_name: str = "gemini-shell-bridge") -> str | None:
+def _bundled_skill_sha256(skill_name: str = "gsb") -> str | None:
     """Compute canonical SHA-256 of skills/<skill_name>/SKILL.md matching GeminiSkillSyncer.swift."""
     skill_name = _validate_skill_name(skill_name)
     candidates = [
@@ -761,11 +761,11 @@ def _bundled_skill_sha256(skill_name: str = "gemini-shell-bridge") -> str | None
 
 
 def _bundled_shell_skill_sha256() -> str | None:
-    return _bundled_skill_sha256("gemini-shell-bridge")
+    return _bundled_skill_sha256("gsb")
 
 
 def ensure_gemini_shell_skill_synced(
-    skill_name: str = "gemini-shell-bridge",
+    skill_name: str = "gsb",
     *,
     only_if_installed: bool = False,
 ) -> dict:
@@ -808,7 +808,7 @@ def ensure_gemini_shell_skill_synced(
             "reason": "Accessibility not granted yet; will auto-sync once authorized",
         }
     sync_cmd = [str(config.APP_BIN), "sync-skill"]
-    if skill_name != "gemini-shell-bridge":
+    if skill_name != "gsb":
         sync_cmd.extend(["--skill", skill_name])
     try:
         res = run(sync_cmd, timeout=45.0)
@@ -947,9 +947,9 @@ def cmd_install(
         skill_sync = ensure_gemini_shell_skill_synced()
         st = skill_sync.get("status")
         if st == "up_to_date":
-            print("skill    : up to date (gemini-shell-bridge)")
+            print("skill    : up to date (gsb)")
         elif st == "synced":
-            print("skill    : gemini-shell-bridge (synced)")
+            print("skill    : gsb (synced)")
         elif st == "store_missing":
             print("skill    : skipped (Gemini Mac App not initialized yet; will auto-sync on launch)")
         else:
@@ -2305,7 +2305,7 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     if action == "status":
         print(f"enabled       : {cfg.get('enabled', True)}")
         print(f"mode          : {cfg.get('mode', 'smart')}")
-        print(f"shell skill   : {cfg.get('prefill_shell_skill', True)} (@gemini-shell-bridge)")
+        print(f"shell skill   : {cfg.get('prefill_shell_skill', True)} (@gsb)")
         print(f"config file   : {config.MCP_PREREGISTER_FILE}")
         mcps = cfg.get("mcps") or []
         if not mcps:

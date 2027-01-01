@@ -1,7 +1,7 @@
 # 防上下文压缩 MCP 自动重挂载与终端体验优化技术文档
 
 > **适用分支 / PR**：`feat/compaction-reattach`（PR #13）  
-> **核心组件**：`app/Sources/CompactionReattachManager.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/terminal_manager.py`、`src/terminal_vt.py`、`src/mcp_core.py`、`skills/gemini-shell-bridge/SKILL.md`、`tests/test_compaction_reattach.py`
+> **核心组件**：`app/Sources/CompactionReattachManager.swift`、`app/Sources/ApproverEngine.swift`、`src/bridge_helper.py`、`src/terminal_manager.py`、`src/terminal_vt.py`、`src/mcp_core.py`、`skills/gsb/SKILL.md`、`tests/test_compaction_reattach.py`
 
 ---
 
@@ -197,7 +197,7 @@ UiAutomationLock  ──▶  fallbackLock  ──▶  CompactionReattachManager.
 
 ## 5. Host Skill 同步与安全扫描约束
 
-- 仓库内置 `skills/gemini-shell-bridge/SKILL.md`，随应用打包至 `Resources/runtime/skills/`，并在 App 的 **General Tab** 提供一键同步终端 Skill 的 UI 入口。
+- 仓库内置 `skills/gsb/SKILL.md`，随应用打包至 `Resources/runtime/skills/`，并在 App 的 **General Tab** 提供一键同步终端 Skill 的 UI 入口。
 - **Skill 平台安全扫描约束（实测踩坑记录）**：
   - 在通过 `skills:update_skill` 同步或更新用户 Skill 时，平台安全扫描器会对触发 `ZIP_NOT_CLEAN` 的模式进行拦截：
     1. **禁止出现 Shell 命令替换语法**（例如 `$(id -u)`），文档中需统一写为占位符 `<uid>`。

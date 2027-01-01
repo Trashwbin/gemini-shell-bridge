@@ -1530,7 +1530,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
   }
 
-  /// Auto-relay terminal Skill (`gemini-shell-bridge/SKILL.md`) to Gemini Mac App on startup,
+  /// Auto-relay terminal Skill (`gsb/SKILL.md`) to Gemini Mac App on startup,
   /// Gemini launch, or when opening the Preferences panel if missing or outdated, and silently
   /// refresh `gsb-agent/SKILL.md` if the user has already installed it in Gemini Mac App.
   private func autoSyncShellSkillIfNeeded(trigger: String) {
@@ -1607,7 +1607,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
       if runShell {
         let r = GeminiSkillSyncer.syncToGeminiApp(skillName: GeminiSkillSyncer.defaultSkillName, timeoutSeconds: 40.0)
         shellResult = r
-        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gemini-shell-bridge ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
+        fputs("[\(ts())] [skill-auto-sync] trigger=\(trigger) skill=gsb ok=\(r.ok) status=\(r.status): \(r.message)\n", stderr)
       }
       if runAgent {
         let r = GeminiSkillSyncer.syncToGeminiApp(skillName: "gsb-agent", timeoutSeconds: 40.0)

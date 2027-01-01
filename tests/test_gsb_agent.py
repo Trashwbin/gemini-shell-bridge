@@ -2088,5 +2088,150 @@ class TestStuckAtStartAndFailedTurn(_IsolatedAgentEnvMixin, unittest.TestCase):
             agent_runner.spawn_task(workspace_dir=str(ws), extra_dirs=[""], prompt="Audit", start_monitor=False)
 
 
+class TestMonitorNudgeAndDisappearedRace(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def _seed_running_task(self, tid: str, conv_id: str, base_now: float) -> Path:
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": conv_id,
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 150,
+                    "started": True,
+                    "started_at": base_now,
+                    "reason": None,
+                    "nudge_count": 0,
+                    "nudge_sent_at": None,
+                    "created_at": base_now,
+                    "last_active_at": base_now,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        return rpath
+
+    def test_idle_nudge_single_send_convergence_and_on_done_hook_env(self) -> None:
+        cases = (
+            ("blocked", None, "failed", "blocked"),
+            ("partial", "status: ok\nDraft without sentinel\n", "completed", "partial"),
+            ("ok", "status: ok\nFinal report\nDONE\n", "completed", "ok"),
+        )
+        for label, result_content, expected_status, expected_outcome in cases:
+            with self.subTest(case=label):
+                base_now = 1_700_000_000.0
+                tid = f"t_nudge_{label}"
+                conv_id = f"sidebar.conversation.c_nudge_{label}"
+                rpath = self._seed_running_task(tid, conv_id, base_now)
+
+                clock = [base_now + 30.0]
+                probe_count = [0]
+                send_calls: list[list[str]] = []
+                popen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+                def fake_sleep(_sec: float) -> None:
+                    clock[0] += 16.0
+
+                def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+                    if subcmd == "agent-probe":
+                        probe_count[0] += 1
+                        # Write late content right during probe #5 (after >=45s post-nudge) so step 1
+                        # doesn't short-circuit before testing the post-nudge convergence branch.
+                        if probe_count[0] == 5 and result_content is not None:
+                            rpath.write_text(result_content, encoding="utf-8")
+                        return {"ok": True, "exists": True, "state": "idle"}
+                    if subcmd == "agent-send":
+                        send_calls.append(list(extra_args))
+                        return {"ok": True, "conv_id": conv_id, "status": "sent", "message": "sent"}
+                    raise AssertionError(f"unexpected subcmd: {subcmd}")
+
+                def fake_popen(cmd, **kwargs):
+                    popen_calls.append((list(cmd), dict(kwargs.get("env") or {})))
+                    proc = mock.Mock()
+                    proc.poll.return_value = 0
+                    return proc
+
+                with mock.patch.object(agent_runner.time, "time", side_effect=lambda: clock[0]), \
+                     mock.patch.object(agent_runner.time, "sleep", side_effect=fake_sleep), \
+                     mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+                     mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False), \
+                     mock.patch.object(agent_runner.subprocess, "Popen", side_effect=fake_popen), \
+                     mock.patch.dict(os.environ, {"GSB_AGENT_ON_DONE": "echo done"}, clear=False):
+                    rc = agent_runner.run_monitor(tid)
+
+                self.assertEqual(rc, 0)
+                # Nudge must be sent exactly once (no duplicate spam on probes #3/#4/#5).
+                self.assertEqual(len(send_calls), 1)
+                self.assertIn("--prompt-file", send_calls[0])
+                nudge_path = Path(send_calls[0][send_calls[0].index("--prompt-file") + 1])
+                self.assertEqual(nudge_path.name, "nudge.md")
+                self.assertTrue(nudge_path.is_file())
+                self.assertEqual(stat.S_IMODE(nudge_path.stat().st_mode), 0o600)
+
+                entry = agent_runner.load_ledger()["tasks"][tid]
+                self.assertEqual(entry["nudge_count"], 1)
+                self.assertEqual(entry["status"], expected_status)
+                self.assertEqual(entry["outcome"], expected_outcome)
+
+                # _run_on_done_hook must receive exact GSB_TASK_* & GSB_RESULT_PATH env vars.
+                self.assertEqual(len(popen_calls), 1)
+                cmd_argv, hook_env = popen_calls[0]
+                self.assertEqual(cmd_argv, ["/bin/zsh", "-lc", "echo done"])
+                self.assertEqual(hook_env["GSB_TASK_ID"], tid)
+                self.assertEqual(hook_env["GSB_TASK_STATUS"], expected_status)
+                self.assertEqual(hook_env["GSB_TASK_OUTCOME"], expected_outcome)
+                self.assertEqual(hook_env["GSB_RESULT_PATH"], str(rpath))
+
+    def test_disappeared_session_three_missing_probes_with_and_without_late_done(self) -> None:
+        for label, write_late_done, expected_status, expected_outcome in (
+            ("late_done", True, "completed", "ok"),
+            ("no_result", False, "failed", "blocked"),
+        ):
+            with self.subTest(case=label):
+                base_now = 1_700_000_000.0
+                tid = f"t_missing_{label}"
+                conv_id = f"sidebar.conversation.c_missing_{label}"
+                rpath = self._seed_running_task(tid, conv_id, base_now)
+
+                clock = [base_now + 30.0]
+                probe_count = [0]
+
+                def fake_sleep(_sec: float) -> None:
+                    clock[0] += 16.0
+
+                def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+                    self.assertEqual(subcmd, "agent-probe")
+                    probe_count[0] += 1
+                    if probe_count[0] == 3 and write_late_done:
+                        rpath.write_text("status: ok\nLate DONE before delete\nDONE\n", encoding="utf-8")
+                    return {"ok": True, "exists": False}
+
+                with mock.patch.object(agent_runner.time, "time", side_effect=lambda: clock[0]), \
+                     mock.patch.object(agent_runner.time, "sleep", side_effect=fake_sleep), \
+                     mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+                     mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+                    rc = agent_runner.run_monitor(tid)
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(probe_count[0], 3)
+                entry = agent_runner.load_ledger()["tasks"][tid]
+                self.assertEqual(entry["status"], expected_status)
+                self.assertEqual(entry["outcome"], expected_outcome)
+
+
 if __name__ == "__main__":
     unittest.main()

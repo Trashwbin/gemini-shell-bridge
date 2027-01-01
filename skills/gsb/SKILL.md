@@ -1,9 +1,9 @@
 ---
-name: gemini-shell-bridge
+name: gsb
 description: Guides local macOS development with Gemini native file tools and the Gemini Shell Bridge terminal MCP—covering workspace folder mounting, tool boundaries, waiting and wakeups for long tasks, and post-compaction reconnection. Do NOT use for pure chat, web-only lookups, or cloud sandbox tasks that do not touch the user's Mac.
 ---
 
-# gemini-shell-bridge
+# gsb
 
 Coordinate local macOS work cleanly across Gemini's native file tools and the unsandboxed `shell.exec` / `shell.write` / `system.info` MCP server. Parameter details and non-interactive defaults are documented in the MCP tool schemas; this skill covers workspace mounting, tool boundaries, waiting/wakeups, and post-compaction reconnection.
 
