@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 // MARK: - Accessibility Tree Dump (for offline scanner regression fixtures)
@@ -101,13 +102,13 @@ func runAxDumpMode(args: [String]) -> Never {
       outPath = args[idx + 1]
       idx += 2
     } else if a == "--max-nodes", idx + 1 < args.count, let v = Int(args[idx + 1]), v > 0 {
-      maxNodes = v
+      maxNodes = min(20000, v)
       idx += 2
     } else if a == "--max-depth", idx + 1 < args.count, let v = Int(args[idx + 1]), v > 0 {
-      maxDepth = v
+      maxDepth = min(64, v)
       idx += 2
     } else if a == "--settle-ms", idx + 1 < args.count, let v = UInt32(args[idx + 1]) {
-      settleMs = v
+      settleMs = min(15000, v)
       idx += 2
     } else if a == "--include-sidebar" {
       includeSidebar = true
@@ -292,11 +293,38 @@ func runAxDumpMode(args: [String]) -> Never {
   if let path = outPath {
     do {
       let url = URL(fileURLWithPath: path)
+      let dir = url.deletingLastPathComponent()
       try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(),
+        at: dir,
         withIntermediateDirectories: true
       )
-      try data.write(to: url, options: .atomic)
+      let tmpUrl = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(getpid())")
+      let fd = Darwin.open(tmpUrl.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      var writeOk = false
+      defer {
+        Darwin.close(fd)
+        if !writeOk { _ = Darwin.unlink(tmpUrl.path) }
+      }
+      _ = Darwin.fchmod(fd, 0o600)
+      try data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        var written = 0
+        while written < rawBuf.count {
+          let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+          if n < 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+          }
+          written += n
+        }
+      }
+      if Darwin.rename(tmpUrl.path, url.path) != 0 {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      writeOk = true
       fputs("ax-dump: wrote \(count) nodes (truncated=\(truncated)) to \(path)\n", stderr)
     } catch {
       cleanupBeforeExit()

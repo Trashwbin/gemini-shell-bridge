@@ -1,8 +1,8 @@
 # 统一会话钩子与唤醒总线（Hooks Architecture）技术设计文档
 
-> **状态**：底座（PR #14）、统一 `Tab.hooks` 面板与 4 项安全加固（PR #15）均已合并 `main`；当前分支完成双路审查发现的稳定性加固与 Skills 可组合唤醒重构  
+> **状态**：底座（PR #14）、统一 `Tab.hooks` 面板与 4 项安全加固（PR #15）、以及发版终审加固均已合入 `v2.1.0`  
 > **前置基础**：`docs/compaction-reattach-and-terminal-ux.md`（PR #13 防压缩引擎）、`docs/gsb-agent-design.md`（GSB Subagent 设计）  
-> **核心定位**：**专为 Gemini Mac App 补齐会话级 Hook 与安全唤醒能力**。不向 `gsb-agent` 注入 Gemini 专属参数，避免误导 Claude Code、Codex、OpenCode 等其他调用方；项目尚未发版，**不做任何历史向后兼容**（直接删除 `gsb-reattach`、`reattach.json`、`last_mcp_call.json` 与 `CompactionReattachManager.swift`）。  
+> **核心定位**：**专为 Gemini Mac App 补齐会话级 Hook 与安全唤醒能力**。不向 `gsb-agent` 注入 Gemini 专属参数，避免误导 Claude Code、Codex、OpenCode 等其他调用方；并在 `v2.1.0` 中直接替换了 PR #13 内测时期的 `gsb-reattach`、`reattach.json`、`last_mcp_call.json` 与 `CompactionReattachManager.swift`。  
 > **涉及模块**：`app/Sources/SafeTurnDispatcher.swift`、`app/Sources/HookEventBus.swift`、`app/Sources/CompactionReattachHook.swift`、`app/Sources/ApproverEngine.swift`、`app/Sources/PreferencesPanel.swift`、`app/Sources/HooksPanel.swift`、`app/Sources/HooksConfigStore.swift`、`src/bridge_helper.py`、`src/config.py`、`skills/gsb/SKILL.md`、`skills/gsb-agent/SKILL.md`
 
 ---
@@ -229,7 +229,7 @@
 - **风险背景**：后台自动向聊天框发消息若缺少透明日志和紧急刹车，极易引发用户不信任。
 - **实现规范**：
   - `HookEventBus` 提供线程安全快照接口 `runtimeSnapshot() -> HooksRuntimeSnapshot`（待派发数、是否暂停、熔断会话列表、最近 20 条环形审计记录 `HookAuditEntry`），供 `HooksPanel` 实时渲染。
-  - 用户点击 **「暂停派发」** 后，新事件直接返回 `paused_by_user`（或按配置挂起）；点击 **「清空待派发队列」** 时，立即清空 `deferredByKey`，并对所有已 `ackedQueued` 的条目调用 `SafeTurnDispatcher.notifyQueuedTerminalFailure(..., reason: "cancelled_by_user")`，确保无悬空等待。
+  - 关闭 `HooksPanel` 上的总开关或分项开关后，新事件直接返回 `hook_disabled_by_user`（`HookEventBus` 亦预留 `setPaused` 接口返回 `paused_by_user`）；点击 **「清空队列」** 时，立即清空 `deferredByKey`，并对所有已 `ackedQueued` 的条目调用 `SafeTurnDispatcher.notifyQueuedTerminalFailure(..., reason: "cancelled_by_user")`，确保无悬空等待。
 
 ### 7.4 加固点 4：防递归唤醒守卫与严格 TTL 过期丢弃
 

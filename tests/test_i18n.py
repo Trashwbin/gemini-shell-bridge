@@ -25,11 +25,12 @@ CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # Pure-UI Swift files that must never contain hardcoded CJK string literals.
 # (Files containing B-class Gemini AX matching lexicons — ConsentMatcher.swift,
-# AgentDispatcher.swift, SendInterceptor.swift, AXSupport.swift, SessionManager.swift,
-# RemoteMcpSyncer.swift — intentionally retain bilingual AX match terms, and L10n.swift
-# intentionally holds the "简体中文" autonym.)
+# AgentDispatcher.swift, AXSupport.swift, SessionManager.swift,
+# RemoteMcpSyncer.swift, SafeTurnDispatcher.swift — intentionally retain bilingual
+# AX match terms, and L10n.swift intentionally holds the "简体中文" autonym.)
 PURE_UI_SWIFT_FILES = [
     "ApproverEngine.swift",
+    "HooksPanel.swift",
     "HumanAttentionDrawer.swift",
     "McpPreregisterPanel.swift",
     "PermissionPrompt.swift",
@@ -115,7 +116,7 @@ class TestLocalization(unittest.TestCase):
             path = SOURCES_DIR / filename
             self.assertTrue(path.is_file(), f"Missing {path}")
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                code = line.split("//", 1)[0]
+                code = re.sub(r"(?<!:)//.*$", "", line)
                 for m in STRING_LITERAL_RE.finditer(code):
                     if CJK_RE.search(m.group(0)):
                         stray.append(f"{filename}:{lineno}: {m.group(0)}")

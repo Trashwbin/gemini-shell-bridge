@@ -48,7 +48,7 @@ Gemini for macOS runs Task Mode commands inside a Seatbelt sandbox with restrict
 
 ## How it works
 
-- **Host-side MCP server & audit log** — A standalone Python MCP server manages real `pty` sessions on the host so restarting or upgrading the menu bar UI does not interrupt running commands, records structured command history in `audit.jsonl` (queryable via `gsb logs`), and holds sleep assertions while active.
+- **Host-side MCP server & audit log** — A standalone Python MCP server manages real `pty` sessions on the host so pure menu bar UI restarts do not interrupt running commands (version or runtime upgrades reconcile and restart the background helper and close old tunnels, so wait for active long-running commands before upgrading), records structured command history in `audit.jsonl` (queryable via `gsb logs`), and holds sleep assertions while active.
 - **macOS Accessibility API & Hooks bus** — Watches approval cards, prompt sends, and the model menu through standard AX APIs while `HookEventBus` coordinates compaction re-attach and background wakeups, without injecting into or modifying the Gemini app binary.
 - **Cloudflare Tunnel bridge** — Remote mode runs `cloudflared` (using Cloudflare Named Tunnel's `--token` / `TUNNEL_TOKEN` in fixed-domain mode) and authenticates requests via a 256-bit random path secret `/<secret>/mcp` (all other paths return `404`), exposing the same host terminal to web and mobile clients.
 - **Update check & permission reconciliation** — Checks GitHub Releases for updates, resets stale Accessibility entries when the app version or signature changes, and guides re-granting permissions.

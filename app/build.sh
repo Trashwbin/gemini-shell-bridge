@@ -2,7 +2,7 @@
 # Assemble GeminiShellBridge.app from prebuilt Apple Silicon (arm64) binary (default, no Xcode CLT needed)
 # or compile from app/Sources/*.swift when --compile is passed or host arch is missing from prebuilt.
 # Pass --update-prebuilt to also atomically update app/prebuilt/GeminiShellBridge (maintainer flow).
-# Pass --restart to kickstart com.gemini-shell-bridge.approver (leaves helper sessions untouched).
+# Pass --restart to kickstart com.gemini-shell-bridge.approver (note: if GSBRuntimeSHA256 or version changed, approver startup reconciles and restarts helper).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
