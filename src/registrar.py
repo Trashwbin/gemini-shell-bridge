@@ -89,9 +89,13 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
     try:
         con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5.0)
         try:
+            cols = {
+                r[1] for r in con.execute("pragma table_info(ZPERSISTENTCUSTOMLOCALMCPSERVER)").fetchall()
+            }
+            desc_expr = "ZSERVERDESCRIPTION" if "ZSERVERDESCRIPTION" in cols else "NULL"
             row = con.execute(
-                """select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
-                          ZENVIRONMENTVARIABLES, ZARGUMENTS
+                f"""select ZID, ZNAME, ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA,
+                          ZENVIRONMENTVARIABLES, ZARGUMENTS, {desc_expr}
                      from ZPERSISTENTCUSTOMLOCALMCPSERVER
                     where ZID=? or ZNAME=?
                  order by case when ZID=? then 0 else 1 end
@@ -148,6 +152,7 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
     return {
         "id": row[0],
         "name": row[1],
+        "description": row[7],
         "command": row[2],
         "sandbox": sandbox,
         "full_access": all(sandbox.get(k) for k in config.FULL_ACCESS_SANDBOX),
@@ -213,6 +218,10 @@ def register(
                     time.sleep(0.35 * (attempt + 1))
                     continue
                 raise
+        cols = {
+            r[1] for r in cur.execute("pragma table_info(ZPERSISTENTCUSTOMLOCALMCPSERVER)").fetchall()
+        }
+        has_desc_col = "ZSERVERDESCRIPTION" in cols
         rows = cur.execute(
             """select Z_PK from ZPERSISTENTCUSTOMLOCALMCPSERVER
                 where ZID=? or ZNAME=?
@@ -225,22 +234,41 @@ def register(
             # Remove duplicate same-name rows before updating so UNIQUE(ZID) never collides.
             for (dup_pk,) in rows[1:]:
                 cur.execute("delete from ZPERSISTENTCUSTOMLOCALMCPSERVER where Z_PK=?", (dup_pk,))
-            cur.execute(
-                """update ZPERSISTENTCUSTOMLOCALMCPSERVER
-                      set Z_OPT=COALESCE(Z_OPT, 0) + 1, ZID=?, ZNAME=?, ZCOMMAND=?, ZARGUMENTS=?,
-                          ZENVIRONMENTVARIABLES=?, ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
-                    where Z_PK=?""",
-                (
-                    config.SERVER_ID,
-                    config.SERVER_NAME,
-                    command,
-                    args_bytes,
-                    env_bytes,
-                    sandbox_bytes,
-                    ops_bytes,
-                    pk,
-                ),
-            )
+            if has_desc_col:
+                cur.execute(
+                    """update ZPERSISTENTCUSTOMLOCALMCPSERVER
+                          set Z_OPT=COALESCE(Z_OPT, 0) + 1, ZID=?, ZNAME=?, ZSERVERDESCRIPTION=?, ZCOMMAND=?, ZARGUMENTS=?,
+                              ZENVIRONMENTVARIABLES=?, ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
+                        where Z_PK=?""",
+                    (
+                        config.SERVER_ID,
+                        config.SERVER_NAME,
+                        config.LOCAL_SERVER_DESCRIPTION,
+                        command,
+                        args_bytes,
+                        env_bytes,
+                        sandbox_bytes,
+                        ops_bytes,
+                        pk,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """update ZPERSISTENTCUSTOMLOCALMCPSERVER
+                          set Z_OPT=COALESCE(Z_OPT, 0) + 1, ZID=?, ZNAME=?, ZCOMMAND=?, ZARGUMENTS=?,
+                              ZENVIRONMENTVARIABLES=?, ZSANDBOXCONFIGDATA=?, ZSUPPORTEDOPERATIONSDATA=?, ZISBUNDLED=0
+                        where Z_PK=?""",
+                    (
+                        config.SERVER_ID,
+                        config.SERVER_NAME,
+                        command,
+                        args_bytes,
+                        env_bytes,
+                        sandbox_bytes,
+                        ops_bytes,
+                        pk,
+                    ),
+                )
             summary["action"] = f"updated (Z_PK={pk})"
         else:
             ent_row = cur.execute(
@@ -250,25 +278,47 @@ def register(
                 raise RuntimeError("Z_PRIMARYKEY missing PersistentCustomLocalMcpServer")
             ent, max_pk = ent_row
             pk = (max_pk or 0) + 1
-            cur.execute(
-                """insert into ZPERSISTENTCUSTOMLOCALMCPSERVER
-                     (Z_PK, Z_ENT, Z_OPT, ZISBUNDLED, ZID, ZNAME, ZCOMMAND,
-                      ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA)
-                   values (?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    pk,
-                    ent,
-                    1,
-                    0,
-                    config.SERVER_ID,
-                    config.SERVER_NAME,
-                    command,
-                    args_bytes,
-                    env_bytes,
-                    sandbox_bytes,
-                    ops_bytes,
-                ),
-            )
+            if has_desc_col:
+                cur.execute(
+                    """insert into ZPERSISTENTCUSTOMLOCALMCPSERVER
+                         (Z_PK, Z_ENT, Z_OPT, ZISBUNDLED, ZID, ZNAME, ZSERVERDESCRIPTION, ZCOMMAND,
+                          ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        pk,
+                        ent,
+                        1,
+                        0,
+                        config.SERVER_ID,
+                        config.SERVER_NAME,
+                        config.LOCAL_SERVER_DESCRIPTION,
+                        command,
+                        args_bytes,
+                        env_bytes,
+                        sandbox_bytes,
+                        ops_bytes,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """insert into ZPERSISTENTCUSTOMLOCALMCPSERVER
+                         (Z_PK, Z_ENT, Z_OPT, ZISBUNDLED, ZID, ZNAME, ZCOMMAND,
+                          ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA)
+                       values (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        pk,
+                        ent,
+                        1,
+                        0,
+                        config.SERVER_ID,
+                        config.SERVER_NAME,
+                        command,
+                        args_bytes,
+                        env_bytes,
+                        sandbox_bytes,
+                        ops_bytes,
+                    ),
+                )
             cur.execute(
                 "update Z_PRIMARYKEY set Z_MAX=? where Z_NAME='PersistentCustomLocalMcpServer'",
                 (pk,),

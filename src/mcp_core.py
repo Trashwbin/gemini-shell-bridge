@@ -99,6 +99,8 @@ def build_initialize_result(
         server_info: dict = {
             "name": config.REMOTE_SERVER_NAME,
             "title": config.REMOTE_SERVER_NAME,
+            "description": config.REMOTE_SERVER_DESCRIPTION,
+            "websiteUrl": config.SERVER_WEBSITE_URL,
             "version": config.SERVER_VERSION,
         }
         if icons:
@@ -108,6 +110,9 @@ def build_initialize_result(
         version = config.MCP_PROTOCOL_VERSION
         server_info = {
             "name": config.SERVER_ID,
+            "title": config.SERVER_NAME,
+            "description": config.LOCAL_SERVER_DESCRIPTION,
+            "websiteUrl": config.SERVER_WEBSITE_URL,
             "version": config.SERVER_VERSION,
         }
         instructions = config.MCP_SERVER_INSTRUCTIONS
