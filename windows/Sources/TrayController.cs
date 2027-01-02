@@ -530,7 +530,7 @@ namespace GeminiShellBridge
                         if (!string.IsNullOrEmpty(s))
                             found.Add(s);
                     }
-                    AddDiscoveredRemoteMcps(found, false);
+                    SetDiscoveredRemoteMcps(found);
                     res["preregister"] = LoadPreregister();
                 }
                 WriteJson(ctx.Response, 200, serializer.Serialize(res));
@@ -1959,6 +1959,37 @@ namespace GeminiShellBridge
                 { "ok", true },
                 { "preregister", LoadPreregister() }
             };
+        }
+
+        private void SetDiscoveredRemoteMcps(List<string> names)
+        {
+            var disk = LoadPreregisterDisk();
+            var prevDisc = new HashSet<string>((List<string>)disk["discovered_remote_mcps"], StringComparer.OrdinalIgnoreCase);
+            var nextDisc = new List<string>();
+            var nextSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (names != null)
+            {
+                for (int i = 0; i < names.Count; i++)
+                {
+                    string clean = CleanMcpName(names[i]);
+                    if (!string.IsNullOrEmpty(clean) && nextSet.Add(clean))
+                        nextDisc.Add(clean);
+                }
+            }
+            nextDisc.Sort(StringComparer.OrdinalIgnoreCase);
+            disk["discovered_remote_mcps"] = nextDisc;
+
+            // Prune previously discovered remote MCPs that disappeared in the fresh scan.
+            var mcps = (List<Dictionary<string, object>>)disk["mcps"];
+            for (int i = mcps.Count - 1; i >= 0; i--)
+            {
+                string name = mcps[i].ContainsKey("name") ? CleanMcpName(Convert.ToString(mcps[i]["name"])) : "";
+                if (!string.IsNullOrEmpty(name) && prevDisc.Contains(name) && !nextSet.Contains(name))
+                    mcps.RemoveAt(i);
+            }
+
+            SaveJsonFile(GetPreregisterPath(), disk);
+            NotifyApproverPreregisterChanged();
         }
 
         private void AddDiscoveredRemoteMcps(List<string> names, bool autoEnable)

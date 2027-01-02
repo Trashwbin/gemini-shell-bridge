@@ -810,7 +810,12 @@ namespace GeminiShellBridge
                                 name.StartsWith("添加", StringComparison.Ordinal) ||
                                 name.StartsWith("Add ", StringComparison.OrdinalIgnoreCase) ||
                                 GeminiLexicon.EqualsAny(name, AddMcpButtonHints) ||
-                                GeminiLexicon.EqualsAny(name, new[] { "立即试用", "Try now", "Try it now", "关闭", "Close", "撤销", "Undo", "了解详情", "Learn more" }))
+                                GeminiLexicon.EqualsAny(name, new[] {
+                                    "立即试用", "Try now", "Try it now", "关闭", "Close",
+                                    "撤销", "Undo", "了解详情", "Learn more",
+                                    "完成", "Done", "取消", "Cancel", "确定", "OK",
+                                    "保存", "Save", "删除", "Delete", "移除", "Remove"
+                                }))
                             {
                                 continue;
                             }
