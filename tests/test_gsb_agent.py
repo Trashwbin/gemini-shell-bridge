@@ -2411,5 +2411,224 @@ class TestDispatchServicePreflight(_IsolatedAgentEnvMixin, unittest.TestCase):
                 s_hung.close()
 
 
+class TestPassiveActivityDetection(_IsolatedAgentEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = self.enter_isolated_env()
+        self.ws = self.root / "ws"
+        self.ws.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.leave_isolated_env()
+
+    def test_defaults_and_prompts_remove_touch_started(self) -> None:
+        self.assertEqual(agent_runner.DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC, 600)
+        self.assertEqual(agent_runner.FIRST_ACTIVITY_WARN_SEC, 300)
+
+        tdir = agent_runner.ensure_task_dir("t_prompt_clean")
+        rpath = tdir / "result.md"
+        brief = agent_runner.compose_task_prompt(
+            workspace_dir=str(self.ws),
+            prompt="Check code quality carefully",
+            result_path=rpath,
+            role="Reviewer",
+        )
+        self.assertNotIn("touch ", brief)
+        self.assertEqual(agent_runner._extract_turn_anchor(brief), "Check code quality carefully")
+
+        followup = agent_runner.compose_followup_prompt(
+            message="Please refine the river bridge scene",
+            result_path=rpath,
+        )
+        self.assertNotIn("touch ", followup)
+        self.assertTrue(followup.strip().endswith("Please refine the river bridge scene"))
+        self.assertEqual(agent_runner._extract_turn_anchor(followup), "Please refine the river bridge scene")
+
+    def test_5m_warning_then_10m_stop_and_protect_on_stop_failure(self) -> None:
+        base_now = 1_700_000_000.0
+        tid = "t_warn_stop"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_ws1",
+                    "dir": str(self.ws),
+                    "dirs": [str(self.ws)],
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 30,
+                    "first_activity_timeout_sec": 600,
+                    "started": False,
+                    "started_at": None,
+                    "activity_warning": None,
+                    "turn_anchor": "Refine all eight SVG scenes now",
+                    "baseline_mtime": base_now - 10.0,
+                    "reason": None,
+                    "created_at": base_now,
+                    "last_active_at": base_now,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        clock = [base_now + 305.0]
+        calls: list[tuple[str, list[str]]] = []
+
+        def fake_sleep(_sec: float) -> None:
+            clock[0] += 300.0
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            calls.append((subcmd, list(extra_args)))
+            if subcmd == "agent-probe":
+                return {
+                    "ok": True,
+                    "conv_id": "sidebar.conversation.c_ws1",
+                    "exists": True,
+                    "state": "running",
+                    "selected": False,
+                    "has_reply": False,
+                    "failed_turn": False,
+                }
+            if subcmd == "agent-stop":
+                return {
+                    "ok": False,
+                    "conv_id": "sidebar.conversation.c_ws1",
+                    "status": "stop_not_found",
+                    "message": "Stop button not found",
+                }
+            raise AssertionError(f"unexpected subcmd: {subcmd}")
+
+        with mock.patch.object(agent_runner.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(agent_runner.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            rc = agent_runner.run_monitor(tid)
+
+        self.assertEqual(rc, 0)
+        peek_calls = [args for cmd, args in calls if cmd == "agent-probe" and "--peek" in args]
+        self.assertGreaterEqual(len(peek_calls), 2)
+        self.assertIn("--anchor", peek_calls[0])
+        self.assertIn("Refine all eight SVG scenes now", peek_calls[0])
+
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["reason"], "stuck_at_start")
+        self.assertIsNone(entry["activity_warning"])
+        self.assertIn("stop_not_found", entry["error"])
+        # Failed stop must protect conversation from automatic TTL deletion.
+        self.assertEqual(entry["cleanup_policy"], "keep")
+        self.assertIsNone(entry["delete_after"])
+
+    def test_reply_activity_clears_warning_and_marks_started(self) -> None:
+        base_now = 1_700_000_000.0
+        tid = "t_reply_ok"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_rep1",
+                    "dir": str(self.ws),
+                    "dirs": [str(self.ws)],
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 600,
+                    "started": False,
+                    "started_at": None,
+                    "activity_warning": "no activity detected after 300s",
+                    "turn_anchor": "Please inspect compare_v1_vs_orig_8pairs.jpg",
+                    "baseline_mtime": base_now - 10.0,
+                    "reason": None,
+                    "created_at": base_now,
+                    "last_active_at": base_now,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        clock = [base_now + 320.0]
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            if subcmd == "agent-probe":
+                # Simulate non-thinking reply detected after anchor; then write DONE on next sleep.
+                return {
+                    "ok": True,
+                    "conv_id": "sidebar.conversation.c_rep1",
+                    "exists": True,
+                    "state": "running",
+                    "selected": True,
+                    "has_reply": True,
+                    "failed_turn": False,
+                }
+            raise AssertionError(f"should not call {subcmd}")
+
+        def fake_sleep(_sec: float) -> None:
+            rpath.write_text("status: ok\nCompleted\nDONE\n", encoding="utf-8")
+
+        with mock.patch.object(agent_runner.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(agent_runner.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            rc = agent_runner.run_monitor(tid)
+
+        self.assertEqual(rc, 0)
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "completed")
+        self.assertTrue(entry["started"])
+        self.assertIsNone(entry["activity_warning"])
+
+    def test_workspace_mtime_and_audit_log_count_as_passive_started(self) -> None:
+        base_now = time.time()
+        tid = "t_passive_ws"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        baseline = agent_runner._snapshot_workspace_activity([str(self.ws)])
+        self.assertFalse(
+            agent_runner._is_task_started(
+                tdir, rpath, base_now, task_id=tid, dirs=[str(self.ws)], baseline_mtime=baseline, check_passive=True
+            )
+        )
+
+        # Workspace file write triggers started (even without shell.exec or approval popup).
+        asset = self.ws / "bg_new.jpg"
+        asset.write_bytes(b"img")
+        future_ts = max(base_now + 5.0, baseline + 5.0)
+        os.utime(asset, (future_ts, future_ts))
+        self.assertTrue(
+            agent_runner._is_task_started(
+                tdir, rpath, base_now, task_id=tid, dirs=[str(self.ws)], baseline_mtime=baseline, check_passive=True
+            )
+        )
+
+        # Audit log entry matching taskId also triggers started cleanly.
+        tid2 = "t_passive_audit"
+        tdir2 = agent_runner.ensure_task_dir(tid2)
+        audit_path = self.root / "logs" / "audit.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime, timezone
+        iso_now = datetime.fromtimestamp(base_now + 2.0, tz=timezone.utc).isoformat()
+        audit_path.write_text(
+            json.dumps({"event": "shell.exec", "taskId": tid2, "ts": iso_now}) + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(agent_runner.config, "AUDIT_LOG", audit_path):
+            self.assertTrue(
+                agent_runner._is_task_started(
+                    tdir2, tdir2 / "result.md", base_now, task_id=tid2, check_passive=True
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
