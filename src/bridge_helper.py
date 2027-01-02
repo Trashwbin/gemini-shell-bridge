@@ -1284,7 +1284,6 @@ class SessionWakeWatcher:
         ts = int(time.time())
         wake_req_id = f"{os.getpid()}-{ts}-{secrets.token_hex(4)}"
         suffix = "\n\n" + self._format_summary_lines(session_ids, results)
-        msg = base_message.strip() + suffix
 
         def _build_payload(text: str) -> dict:
             return {

@@ -1361,15 +1361,26 @@ enum AgentDispatcher {
     defer { UiAutomationLock.shared.release() }
 
     AXUIElementSetMessagingTimeout(window, 1.5)
-    let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+    var savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     var didExpandSidebar = false
     if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
       _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       didExpandSidebar = true
       _ = AXSupport.waitFor(timeout: 2.0, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+      if savedView == .unknown {
+        savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+      }
     }
+    let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
     defer {
-      AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+      if let s = origScroll,
+         let cur = AXSupport.sidebarVerticalScrollValue(in: window),
+         abs(cur - s) > 0.005 {
+        _ = AXSupport.setSidebarVerticalScrollValue(s, in: window)
+      }
+      if savedView != .conversation(id: convId) {
+        AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+      }
       if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
          let toggle = AXSupport.findSidebarToggle(in: window) {
         _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
@@ -2488,17 +2499,35 @@ enum AgentDispatcher {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.GeminiMacOS"
       }
       let userBusy = geminiFront && SafeTurnDispatcher.secondsSinceLastUserInput() < 3.0
-      if !userBusy && UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_peek") {
+      if userBusy {
+        if !exists {
+          return AgentProbeResult(
+            ok: true, conv_id: convId, exists: false, state: "unknown", selected: false, label: "",
+            message: "peek skipped: user active in Gemini"
+          )
+        }
+      } else if UiAutomationLock.shared.acquire(timeout: 3.0, reason: "agent_peek") {
         defer { UiAutomationLock.shared.release() }
-        let savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+        var savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
         var didExpandSidebar = false
         if !AXSupport.isSidebarVisible(in: window), let toggle = AXSupport.findSidebarToggle(in: window) {
           _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
           didExpandSidebar = true
           _ = AXSupport.waitFor(timeout: 1.5, pollMs: 80) { AXSupport.isSidebarVisible(in: window) ? true : nil }
+          if savedView == .unknown {
+            savedView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
+          }
         }
+        let origScroll = AXSupport.sidebarVerticalScrollValue(in: window)
         defer {
-          AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+          if let s = origScroll,
+             let cur = AXSupport.sidebarVerticalScrollValue(in: window),
+             abs(cur - s) > 0.005 {
+            _ = AXSupport.setSidebarVerticalScrollValue(s, in: window)
+          }
+          if savedView != .conversation(id: convId) {
+            AXSupport.restoreActiveViewInBackground(window: window, saved: savedView)
+          }
           if didExpandSidebar, AXSupport.isSidebarVisible(in: window),
              let toggle = AXSupport.findSidebarToggle(in: window) {
             _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
@@ -2521,7 +2550,18 @@ enum AgentDispatcher {
           }
         } else {
           fputs("[\(ts())] [agent-probe] peek switch unconfirmed conv=\(convId)\n", stderr)
+          if !exists {
+            return AgentProbeResult(
+              ok: true, conv_id: convId, exists: false, state: "unknown", selected: false, label: "",
+              message: "peek switch unconfirmed"
+            )
+          }
         }
+      } else if !exists {
+        return AgentProbeResult(
+          ok: true, conv_id: convId, exists: false, state: "unknown", selected: false, label: "",
+          message: "peek skipped: ui lock busy"
+        )
       }
     }
 

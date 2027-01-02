@@ -2076,7 +2076,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
   private func buildWindow() {
     guard let bridge = bridge else { return }
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 544, height: 676),
+      contentRect: NSRect(x: 0, y: 0, width: 544, height: 720),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false

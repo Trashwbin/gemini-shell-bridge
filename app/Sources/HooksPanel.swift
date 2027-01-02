@@ -341,10 +341,10 @@ final class HooksTabView: NSView {
     savedInfoPreviewLabel.translatesAutoresizingMaskIntoConstraints = false
     previewBox.addSubview(savedInfoPreviewLabel)
     NSLayoutConstraint.activate([
-      savedInfoPreviewLabel.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 8),
+      savedInfoPreviewLabel.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 6),
       savedInfoPreviewLabel.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 10),
       savedInfoPreviewLabel.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -10),
-      savedInfoPreviewLabel.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -8),
+      savedInfoPreviewLabel.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -6),
     ])
 
     let addSavedInfoBtn = NSButton(

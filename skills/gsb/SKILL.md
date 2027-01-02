@@ -12,7 +12,7 @@ Coordinate local macOS work across Gemini's native file tools and the unsandboxe
 - **Mount local folders first**: When a local directory is not yet mounted and `client:connect_folders` is available, call `client:connect_folders(Paths=["/abs/path/..."])` directly (skip `client:find_folders` for known paths). If unavailable or declined, fall back to `shell.exec`.
 - **Native `client:*` file tools**: Prefer `client:view_file`, `client:replace_file_content`, `client:multi_replace_file_content`, `client:write_to_file`, `client:grep_search`, `client:find_by_name`, and `client:list_dir` inside mounted folders.
 - **`shell.exec` / `shell.write` (unsandboxed host terminal)**: Run builds, tests, `git`, installs, logs, scripts, host CLIs, persistent services, complex pipelines/`rg`, and unmounted paths.
-- **`client:run_command` (built-in sandbox terminal)**: Use only for `/tmp/gemini-shell-bridge-<uid>/gsb-hook` (`reattach`, `wake --session`, `status`), where `<uid>` is the numeric macOS user ID from `id -u` (typically `501`). Each command auto-detects the local conversation from the sandbox environment.
+- **`client:run_command` (built-in sandbox terminal)**: Use only for `/tmp/gemini-shell-bridge-<uid>/gsb-hook` (`reattach`, `wake --session`, `status`; never in `shell.exec`), where `<uid>` is the numeric macOS user ID from `id -u` (typically `501`). Each command auto-detects the local conversation from the sandbox environment.
 
 ## 2. Waiting Strategy
 
