@@ -97,11 +97,11 @@
 "hooks.max_auto_turns.subtitle" = "单会话未收到新回复前，最多连续自动唤醒的次数";
 "hooks.turns_count" = "%d 次";
 "hooks.logs.open_approver" = "查看日志";
-"hooks.section.saved_info" = "全局指令（Saved Info）";
-"hooks.saved_info.subtitle" = "在 Gemini 的「已保存信息」中添加以下偏好，可提高长对话或压缩后主动触发 gsb 技能的概率。";
+"hooks.section.saved_info" = "Gemini 指令";
+"hooks.saved_info.subtitle" = "在「你向 Gemini 提供的指令」中点「+ 添加」粘贴下面内容，可提高长对话或压缩后主动触发 gsb 技能的概率。";
 "hooks.saved_info.text" = "进行本机 macOS 开发、长对话续接或本地终端工具断开时，请先参考 gsb 技能中的协作与重连说明，再开始本地操作。";
 "hooks.saved_info.action" = "复制并打开设置";
-"hooks.banner.saved_info_copied" = "指令已复制，请在打开的 Gemini「已保存信息」页面粘贴保存。";
+"hooks.banner.saved_info_copied" = "指令已复制，请在「你向 Gemini 提供的指令」页面点「+ 添加」粘贴保存。";
 "hooks.action.clear_queue" = "清空队列 (%d)";
 "hooks.action.reset_breakers" = "重置上限 (%d)";
 "hooks.banner.cleared_queue" = "已清空 %d 条待发送任务";

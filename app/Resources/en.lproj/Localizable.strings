@@ -97,11 +97,11 @@
 "hooks.max_auto_turns.subtitle" = "Max consecutive auto-wakes per chat before waiting for your reply";
 "hooks.turns_count" = "%d times";
 "hooks.logs.open_approver" = "View Log";
-"hooks.section.saved_info" = "Saved Info";
-"hooks.saved_info.subtitle" = "Add this preference in Gemini Saved Info to help trigger the gsb skill in long chats or after compaction.";
+"hooks.section.saved_info" = "Instructions for Gemini";
+"hooks.saved_info.subtitle" = "Click \"+ Add\" in \"Instructions for Gemini\" and paste this to help trigger the gsb skill in long chats or after compaction.";
 "hooks.saved_info.text" = "For local macOS development, long conversations, or when local terminal tools are unavailable, consult the gsb skill for workspace and reconnection guidance before running local checks.";
 "hooks.saved_info.action" = "Copy & Open Settings";
-"hooks.banner.saved_info_copied" = "Instruction copied. Paste and save it in Gemini Saved Info.";
+"hooks.banner.saved_info_copied" = "Instruction copied. Click \"+ Add\" in \"Instructions for Gemini\" and paste to save.";
 "hooks.action.clear_queue" = "Clear Queue (%d)";
 "hooks.action.reset_breakers" = "Reset Limit (%d)";
 "hooks.banner.cleared_queue" = "Cleared %d queued item(s)";
