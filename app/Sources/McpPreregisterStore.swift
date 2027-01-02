@@ -523,3 +523,146 @@ final class McpPreregisterStore {
     return " " + tokens.joined(separator: " ")
   }
 }
+
+// MARK: - Conversation Mode Store (tracks Task vs Ask mode at new-chat send time)
+
+enum GeminiChatMode: String, Codable, Equatable {
+  case task = "task"
+  case ask = "ask"
+}
+
+final class ConversationModeStore {
+  static let shared = ConversationModeStore()
+
+  private struct Payload: Codable {
+    var version: Int = 1
+    var taskConvIds: [String] = []
+    var askConvIds: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+      case version
+      case taskConvIds = "task_conv_ids"
+      case askConvIds = "ask_conv_ids"
+    }
+  }
+
+  private static let maxIdsPerList = 500
+  private let lock = NSLock()
+  private let fileURL: URL
+  private var taskOrder: [String] = []
+  private var askOrder: [String] = []
+  private var taskSet: Set<String> = []
+  private var askSet: Set<String> = []
+
+  init(fileURL: URL? = nil) {
+    if let explicit = fileURL {
+      self.fileURL = explicit
+    } else {
+      let dataDir: URL
+      if let custom = ProcessInfo.processInfo.environment["GSB_DATA_DIR"], !custom.isEmpty {
+        dataDir = URL(fileURLWithPath: custom)
+      } else {
+        dataDir = URL(fileURLWithPath: NSHomeDirectory())
+          .appendingPathComponent("Library/Application Support/gemini-shell-bridge")
+      }
+      self.fileURL = dataDir.appendingPathComponent("conversation-modes.json")
+    }
+    loadFromDiskLocked()
+  }
+
+  private static func dedupeKeepingLast(_ ids: [String], excluding: Set<String> = []) -> [String] {
+    var seen = excluding
+    var rev: [String] = []
+    for id in ids.reversed() {
+      guard id.hasPrefix("sidebar.conversation."), seen.insert(id).inserted else { continue }
+      rev.append(id)
+    }
+    return Array(rev.reversed().suffix(Self.maxIdsPerList))
+  }
+
+  private func loadFromDiskLocked() {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: fileURL.path) else { return }
+    do {
+      let data = try Data(contentsOf: fileURL)
+      let decoded = try JSONDecoder().decode(Payload.self, from: data)
+      // Preserve existing `mode(for:)` precedence (ask wins over task if a corrupted file lists both),
+      // and dedupe keeping the newest occurrence so order arrays and sets stay strictly consistent.
+      let cleanAsk = Self.dedupeKeepingLast(decoded.askConvIds)
+      let cleanAskSet = Set(cleanAsk)
+      let cleanTask = Self.dedupeKeepingLast(decoded.taskConvIds, excluding: cleanAskSet)
+      askOrder = cleanAsk
+      askSet = cleanAskSet
+      taskOrder = cleanTask
+      taskSet = Set(cleanTask)
+    } catch {
+      fputs("[\(ts())] [mode-tag] warning: failed to decode \(fileURL.path): \(error)\n", stderr)
+    }
+  }
+
+  private func saveToDiskLocked() {
+    let fm = FileManager.default
+    let dir = fileURL.deletingLastPathComponent()
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let payload = Payload(version: 1, taskConvIds: taskOrder, askConvIds: askOrder)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(payload) else { return }
+    let tmpURL = dir.appendingPathComponent(".conversation-modes.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString).tmp")
+    do {
+      try data.write(to: tmpURL, options: .atomic)
+      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+      if fm.fileExists(atPath: fileURL.path) {
+        _ = try fm.replaceItemAt(fileURL, withItemAt: tmpURL)
+      } else {
+        try fm.moveItem(at: tmpURL, to: fileURL)
+      }
+      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    } catch {
+      try? fm.removeItem(at: tmpURL)
+    }
+  }
+
+  func mode(for convId: String) -> GeminiChatMode? {
+    lock.lock()
+    defer { lock.unlock() }
+    if askSet.contains(convId) { return .ask }
+    if taskSet.contains(convId) { return .task }
+    return nil
+  }
+
+  func record(convId: String, mode: GeminiChatMode) {
+    guard convId.hasPrefix("sidebar.conversation.") else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    switch mode {
+    case .task:
+      if taskSet.contains(convId) && !askSet.contains(convId) { return }
+      if askSet.remove(convId) != nil {
+        askOrder.removeAll { $0 == convId }
+      }
+      taskOrder.append(convId)
+      taskSet.insert(convId)
+      if taskOrder.count > Self.maxIdsPerList {
+        let excess = taskOrder.count - Self.maxIdsPerList
+        let dropped = Array(taskOrder.prefix(excess))
+        taskOrder.removeFirst(excess)
+        for id in dropped { taskSet.remove(id) }
+      }
+    case .ask:
+      if askSet.contains(convId) && !taskSet.contains(convId) { return }
+      if taskSet.remove(convId) != nil {
+        taskOrder.removeAll { $0 == convId }
+      }
+      askOrder.append(convId)
+      askSet.insert(convId)
+      if askOrder.count > Self.maxIdsPerList {
+        let excess = askOrder.count - Self.maxIdsPerList
+        let dropped = Array(askOrder.prefix(excess))
+        askOrder.removeFirst(excess)
+        for id in dropped { askSet.remove(id) }
+      }
+    }
+    saveToDiskLocked()
+  }
+}

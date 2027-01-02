@@ -107,6 +107,16 @@ final class ApproverEngine {
   // Tracks per-window prefill state for new Task Mode chats (guarded by stateLock).
   // Prevents re-filling if the user manually clears the prefill, while re-filling after sends or chat switches.
   private var prefillWindowState: [String: (viewKey: String, didPrefill: Bool, sawUserTextSincePrefill: Bool)] = [:]
+  private struct PendingNewChatMode {
+    var mode: GeminiChatMode
+    var knownIds: Set<String>
+    var snapshotTs: Date
+    var updatedTs: Date
+    var sawUserInput: Bool
+  }
+
+  // Tracks mode selected in New Chat so the newly created conversation ID can be tagged on send (guarded by stateLock).
+  private var pendingNewChatModeByWindow: [String: PendingNewChatMode] = [:]
   // Sidebar-driven two-phase Model Guard state (guarded by stateLock).
   private var modelGuardPrevSidebarStatus: [String: String] = [:]
   private var modelGuardRunningModel: [String: String] = [:]
@@ -805,6 +815,7 @@ final class ApproverEngine {
     let pending = pendingScans.removeValue(forKey: pid)
     let pidPrefix = "\(pid)|"
     prefillWindowState = prefillWindowState.filter { !$0.key.hasPrefix(pidPrefix) }
+    pendingNewChatModeByWindow = pendingNewChatModeByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusLastActiveConvIdByWindow = hookBusLastActiveConvIdByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusLastActiveTitleByWindow = hookBusLastActiveTitleByWindow.filter { !$0.key.hasPrefix(pidPrefix) }
     hookBusCollapsedPrevGenerating = hookBusCollapsedPrevGenerating.filter { !$0.key.hasPrefix(pidPrefix) }
@@ -857,7 +868,7 @@ final class ApproverEngine {
     return false
   }
 
-  private func isTaskModeSelected(window: AXUIElement, composer: AXUIElement) -> Bool {
+  private func detectComposerMode(window: AXUIElement, composer: AXUIElement, desc: String) -> GeminiChatMode? {
     let modeRoot = AgentDispatcher.composerContainer(for: composer) ?? window
     var askSelected = false
     var sawAssignButton = false
@@ -877,9 +888,126 @@ final class ApproverEngine {
       return true
     }
     if askSelected || (sawAssignButton && !assignSelected) {
-      return false
+      return .ask
     }
-    return true
+    if assignSelected {
+      return .task
+    }
+    if isAskComposerDescription(desc) {
+      return .ask
+    }
+    return nil
+  }
+
+  private func isTaskModeSelected(window: AXUIElement, composer: AXUIElement, desc: String = "") -> Bool {
+    return detectComposerMode(window: window, composer: composer, desc: desc) != .ask
+  }
+
+  private func modeTrackingKey(pid: pid_t, winIdx: Int, window: AXUIElement) -> String {
+    if let wid = AXSupport.axWindowID(window) {
+      return "\(pid)|wid:\(wid)"
+    }
+    return "\(pid)|idx:\(winIdx)"
+  }
+
+  private func trackPendingNewChatMode(modeWinKey: String, window: AXUIElement, composer: AXUIElement, desc: String) {
+    let detected = detectComposerMode(window: window, composer: composer, desc: desc)
+      ?? (isNewTaskComposerDescription(desc) ? .task : nil)
+    guard let mode = detected else {
+      // Clear stale pending mode so an unrecognized composer never inherits an outdated `.task` tag.
+      stateLock.lock()
+      pendingNewChatModeByWindow.removeValue(forKey: modeWinKey)
+      stateLock.unlock()
+      return
+    }
+
+    let now = Date()
+    let composerVal = attr(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasUserText = !composerVal.isEmpty && !isJustPrefill(composerVal)
+
+    stateLock.lock()
+    let existing = pendingNewChatModeByWindow[modeWinKey]
+    stateLock.unlock()
+
+    let modeChanged = existing?.mode != mode
+    let nextSawUserInput = (modeChanged ? false : (existing?.sawUserInput ?? false)) || hasUserText
+    // Avoid absorbing a brand-new conversation that appears right as the composer clears after sending,
+    // without freezing snapshots forever if the user merely cleared a draft.
+    let justSent = !modeChanged
+      && (existing?.sawUserInput ?? false)
+      && composerVal.isEmpty
+      && now.timeIntervalSince(existing!.snapshotTs) < 5.0
+    let needsSnapshotRefresh = existing == nil
+      || modeChanged
+      || (!justSent && now.timeIntervalSince(existing!.snapshotTs) >= 1.5)
+
+    var knownIds = existing?.knownIds ?? Set<String>()
+    var snapshotTs = existing?.snapshotTs ?? now
+    if needsSnapshotRefresh {
+      let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+      let cachedIds = SessionStore.shared.cachedConversationIds()
+      knownIds.formUnion(cachedIds)
+      knownIds.formUnion(snap.visibleIds)
+      snapshotTs = now
+    }
+
+    guard !knownIds.isEmpty || nextSawUserInput else { return }
+    stateLock.lock()
+    pendingNewChatModeByWindow[modeWinKey] = PendingNewChatMode(
+      mode: mode,
+      knownIds: knownIds,
+      snapshotTs: snapshotTs,
+      updatedTs: now,
+      sawUserInput: nextSawUserInput
+    )
+    stateLock.unlock()
+  }
+
+  private func consumePendingNewChatModeIfBound(modeWinKey: String, window: AXUIElement, convId: String) {
+    let now = Date()
+    stateLock.lock()
+    guard let pending = pendingNewChatModeByWindow[modeWinKey] else {
+      stateLock.unlock()
+      return
+    }
+    stateLock.unlock()
+
+    let isSubagent = AgentDispatcher.trackedActiveSubagentConvIds().contains(convId)
+    let existingMode = ConversationModeStore.shared.mode(for: convId)
+
+    let shouldDiscard = now.timeIntervalSince(pending.updatedTs) > 90
+      || isSubagent
+      || existingMode != nil
+      || pending.knownIds.contains(convId)
+
+    if shouldDiscard {
+      stateLock.lock()
+      pendingNewChatModeByWindow.removeValue(forKey: modeWinKey)
+      stateLock.unlock()
+      return
+    }
+
+    // Require weak evidence that a message was actually sent before tagging an unseen conversation:
+    // either user text was observed in New Chat, or the bound row is actively working / top non-pinned item.
+    var hasSendEvidence = pending.sawUserInput
+    if !hasSendEvidence {
+      let snap = AXSupport.inspectVisibleSidebarConversations(in: window)
+      if let item = snap.visibleItems.first(where: { $0.id == convId }),
+         isWorkingSidebarLabel(item.rawLabel) {
+        hasSendEvidence = true
+      } else if let firstNonPinned = snap.visibleItems.first(where: { !$0.isPinned }),
+                firstNonPinned.id == convId {
+        hasSendEvidence = true
+      }
+    }
+
+    stateLock.lock()
+    pendingNewChatModeByWindow.removeValue(forKey: modeWinKey)
+    stateLock.unlock()
+
+    guard hasSendEvidence else { return }
+    ConversationModeStore.shared.record(convId: convId, mode: pending.mode)
+    fputs("[\(ts())] [mode-tag] bound new conv=\(convId) mode=\(pending.mode.rawValue)\n", stderr)
   }
 
 
@@ -892,6 +1020,23 @@ final class ApproverEngine {
   ) {
     let activeView = AXSupport.captureActiveViewWithoutTogglingSidebar(window: window)
     if case .connectors = activeView { return }
+    let winKey = "\(pid)|\(winIdx)"
+    let modeWinKey = modeTrackingKey(pid: pid, winIdx: winIdx, window: window)
+
+    // Track Ask vs Task selection on New Chat before any early return (so Ask-mode sends are tagged too),
+    // and bind the resulting mode as soon as the newly created conversation appears in the sidebar.
+    switch activeView {
+    case .newChat:
+      trackPendingNewChatMode(modeWinKey: modeWinKey, window: window, composer: composer, desc: desc)
+    case .conversation(let cid):
+      consumePendingNewChatModeIfBound(modeWinKey: modeWinKey, window: window, convId: cid)
+    case .unknown:
+      if isNewTaskComposerDescription(desc) || isAskComposerDescription(desc) {
+        trackPendingNewChatMode(modeWinKey: modeWinKey, window: window, composer: composer, desc: desc)
+      }
+    case .connectors:
+      break
+    }
 
     // One-shot fallback prefill / idle-safe `@MCP` append when a hook delivery could not auto-send.
     if case .conversation(let cid) = activeView,
@@ -917,36 +1062,43 @@ final class ApproverEngine {
       // long conversations self-heal after compaction via `gsb-hook reattach`.
       guard isNewTaskComposerDescription(desc) else { return }
       if case .conversation = activeView { return }
-      guard isTaskModeSelected(window: window, composer: composer) else { return }
+      guard isTaskModeSelected(window: window, composer: composer, desc: desc) else { return }
       viewKey = "new_chat"
 
     case .always:
-      // Every-turn mode: prefill every empty composer (both new Task Mode chats and existing chats),
-      // while skipping Ask mode on new chats and never injecting into GSB subagent conversations.
+      // Every-turn mode: prefill Task Mode composers (skipping Ask-mode chats, conversations
+      // tagged as Ask at creation time, and GSB subagent conversations).
       guard isComposerDescription(desc) else { return }
       switch activeView {
       case .connectors:
         return
       case .newChat:
-        guard isTaskModeSelected(window: window, composer: composer) else { return }
+        guard isTaskModeSelected(window: window, composer: composer, desc: desc) else { return }
         viewKey = "new_chat"
       case .conversation(let cid):
         if AgentDispatcher.trackedActiveSubagentConvIds().contains(cid) {
           return
         }
+        let storedMode = ConversationModeStore.shared.mode(for: cid)
+        if storedMode == .ask {
+          return
+        }
+        if storedMode == nil, detectComposerMode(window: window, composer: composer, desc: desc) == .ask {
+          ConversationModeStore.shared.record(convId: cid, mode: .ask)
+          return
+        }
         viewKey = cid
       case .unknown:
         if isNewTaskComposerDescription(desc) {
-          guard isTaskModeSelected(window: window, composer: composer) else { return }
+          guard isTaskModeSelected(window: window, composer: composer, desc: desc) else { return }
           viewKey = "new_chat"
         } else {
+          if detectComposerMode(window: window, composer: composer, desc: desc) == .ask { return }
           let title = attr(window, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
           viewKey = title.isEmpty ? "win_\(winIdx)" : "title:\(title)"
         }
       }
     }
-
-    let winKey = "\(pid)|\(winIdx)"
 
     let currentVal = attr(composer, kAXValueAttribute)
     let trimmedVal = currentVal.trimmingCharacters(in: .whitespacesAndNewlines)

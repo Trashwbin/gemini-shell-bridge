@@ -366,7 +366,10 @@ func matchConsentCard(
 
 func isComposerDescription(_ desc: String) -> Bool {
   let low = desc.lowercased()
-  if GeminiLexicon.containsAny(desc, terms: GeminiLexicon.shared.current.whatsNextTerms) {
+  let lex = GeminiLexicon.shared.current
+  if GeminiLexicon.containsAny(desc, terms: lex.whatsNextTerms)
+      || GeminiLexicon.containsAny(desc, terms: lex.newTaskComposerTerms)
+      || GeminiLexicon.containsAny(desc, terms: lex.askComposerTerms) {
     return true
   }
   return desc.contains("分配任务")
@@ -377,10 +380,22 @@ func isComposerDescription(_ desc: String) -> Bool {
 
 func isNewTaskComposerDescription(_ desc: String) -> Bool {
   let low = desc.lowercased()
-  if GeminiLexicon.containsAny(desc, terms: GeminiLexicon.shared.current.whatsNextTerms) {
+  let lex = GeminiLexicon.shared.current
+  if GeminiLexicon.containsAny(desc, terms: lex.whatsNextTerms) {
     return false
+  }
+  if GeminiLexicon.containsAny(desc, terms: lex.newTaskComposerTerms) {
+    return true
   }
   return desc.contains("分配任务")
     || low.contains("assign")
     || low.contains("task")
+}
+
+func isAskComposerDescription(_ desc: String) -> Bool {
+  if isNewTaskComposerDescription(desc) { return false }
+  if GeminiLexicon.containsAny(desc, terms: GeminiLexicon.shared.current.askComposerTerms) {
+    return true
+  }
+  return desc.contains("问问")
 }
