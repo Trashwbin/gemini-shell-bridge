@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -46,6 +47,14 @@ namespace GeminiShellBridge
         private volatile bool _installingCloudflared;
         private string _cloudflaredInstallError = "";
         private string _cloudflaredInstallStatus = "";
+
+        private readonly object _deleteLock = new object();
+        private volatile bool _deletingSessions;
+        private volatile bool _cancelDeleteSessions;
+        private int _deleteTotal;
+        private int _deleteCompleted;
+        private string _deleteCurrentTitle = "";
+        private Dictionary<string, object> _deleteLastResult;
 
         public TrayController(string dataDir, string mediaRoot, string uiHtmlPath)
         {
@@ -370,18 +379,7 @@ namespace GeminiShellBridge
             if (path == "/api/preregister" && method == "POST")
             {
                 var body = ReadJsonBody(ctx.Request, serializer);
-                var data = LoadPreregister();
-                if (body != null)
-                {
-                    foreach (var kv in body)
-                        data[kv.Key] = kv.Value;
-                }
-                SaveJsonFile(GetPreregisterPath(), data);
-                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
-                {
-                    { "ok", true },
-                    { "preregister", data }
-                }));
+                WriteJson(ctx.Response, 200, serializer.Serialize(UpdatePreregisterFromRequest(body)));
                 return;
             }
 
@@ -427,6 +425,25 @@ namespace GeminiShellBridge
                 var body = ReadJsonBody(ctx.Request, serializer);
                 string title = (body != null && body.ContainsKey("title")) ? Convert.ToString(body["title"]) : "";
                 WriteJson(ctx.Response, 200, serializer.Serialize(OpenGeminiSessionByTitle(title)));
+                return;
+            }
+
+            if (path == "/api/sessions/delete" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                WriteJson(ctx.Response, 200, serializer.Serialize(StartDeleteSessions(body)));
+                return;
+            }
+
+            if (path == "/api/sessions/delete-status" && method == "GET")
+            {
+                WriteJson(ctx.Response, 200, serializer.Serialize(GetDeleteSessionsStatus()));
+                return;
+            }
+
+            if (path == "/api/sessions/delete-stop" && method == "POST")
+            {
+                WriteJson(ctx.Response, 200, serializer.Serialize(StopDeleteSessions()));
                 return;
             }
 
@@ -482,38 +499,41 @@ namespace GeminiShellBridge
             {
                 var body = ReadJsonBody(ctx.Request, serializer);
                 string url = (body != null && body.ContainsKey("url")) ? Convert.ToString(body["url"]) : "";
-                string serverName = (body != null && body.ContainsKey("serverName")) ? Convert.ToString(body["serverName"]) : "Gemini Shell Bridge Remote (Windows)";
+                string serverName = (body != null && body.ContainsKey("serverName")) ? Convert.ToString(body["serverName"]) : "Gemini Shell Bridge Remote";
+                if (string.IsNullOrEmpty(serverName))
+                    serverName = "Gemini Shell Bridge Remote";
                 if (string.IsNullOrEmpty(url))
                 {
                     var st = ReadRunningRemoteState();
                     if (st != null && st.ContainsKey("mcp_url"))
                         url = Convert.ToString(st["mcp_url"]);
                 }
-                WriteJson(ctx.Response, 200, serializer.Serialize(GeminiSyncer.SyncRemoteMcp(url, serverName)));
+                var res = GeminiSyncer.SyncRemoteMcp(url, serverName);
+                if (res != null && res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]))
+                {
+                    string syncedName = res.ContainsKey("serverName") ? Convert.ToString(res["serverName"]) : serverName;
+                    AddDiscoveredRemoteMcps(new List<string> { syncedName }, true);
+                }
+                WriteJson(ctx.Response, 200, serializer.Serialize(res));
                 return;
             }
 
             if (path == "/api/preregister/scan-remote" && method == "POST")
             {
                 var res = GeminiSyncer.DiscoverRemoteMcps();
-                if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]) && res.ContainsKey("mcps"))
+                if (res != null && res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]) && res.ContainsKey("mcps") && res["mcps"] is IEnumerable)
                 {
-                    var prereg = LoadPreregister();
-                    prereg["remoteMcps"] = res["mcps"];
-                    SaveJsonFile(GetPreregisterPath(), prereg);
+                    var found = new List<string>();
+                    foreach (object item in (IEnumerable)res["mcps"])
+                    {
+                        string s = CleanMcpName(Convert.ToString(item));
+                        if (!string.IsNullOrEmpty(s))
+                            found.Add(s);
+                    }
+                    AddDiscoveredRemoteMcps(found, false);
+                    res["preregister"] = LoadPreregister();
                 }
                 WriteJson(ctx.Response, 200, serializer.Serialize(res));
-                return;
-            }
-
-            if (path == "/api/logs/unified" && method == "GET")
-            {
-                string source = ctx.Request.QueryString["source"] ?? "all";
-                int limit = 150;
-                int parsedLimit;
-                if (int.TryParse(ctx.Request.QueryString["limit"] ?? "", out parsedLimit) && parsedLimit > 0 && parsedLimit <= 500)
-                    limit = parsedLimit;
-                WriteJson(ctx.Response, 200, serializer.Serialize(BuildUnifiedLogs(source, limit)));
                 return;
             }
 
@@ -1285,13 +1305,30 @@ namespace GeminiShellBridge
 
         private Dictionary<string, object> ScanGeminiSessions()
         {
-            var dumps = UiaSupport.DumpGeminiWindows(1200, 26);
+            var dumps = UiaSupport.DumpGeminiWindows(1400, 26);
             var sessions = new List<Dictionary<string, object>>();
             for (int w = 0; w < dumps.Count; w++)
             {
                 UiaWindowDump win = dumps[w];
                 if (win == null || win.nodes == null)
                     continue;
+                string winTitle = (win.title ?? "").Trim();
+                var pinnedYs = new List<int>();
+                for (int i = 0; i < win.nodes.Count; i++)
+                {
+                    UiaNodeInfo n = win.nodes[i];
+                    if (n == null || n.offscreen || n.rect == null || n.rect.Length < 4)
+                        continue;
+                    string nm = (n.name ?? "").Trim();
+                    string ct = n.controlType ?? "";
+                    if (ct.IndexOf("Image", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        (nm.IndexOf("固定的对话", StringComparison.Ordinal) >= 0 ||
+                         nm.IndexOf("Pinned", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        pinnedYs.Add(n.rect[1] + n.rect[3] / 2);
+                    }
+                }
+
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < win.nodes.Count; i++)
                 {
@@ -1314,14 +1351,32 @@ namespace GeminiShellBridge
                     if (isCandidate && seen.Add(name))
                     {
                         bool isPinned = name.IndexOf("Pinned", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("置顶", StringComparison.Ordinal) >= 0;
+                        if (!isPinned && n.rect != null && n.rect.Length >= 4 && pinnedYs.Count > 0)
+                        {
+                            int cy = n.rect[1] + n.rect[3] / 2;
+                            for (int p = 0; p < pinnedYs.Count; p++)
+                            {
+                                if (Math.Abs(pinnedYs[p] - cy) <= 20)
+                                {
+                                    isPinned = true;
+                                    break;
+                                }
+                            }
+                        }
                         bool isSub = name.IndexOf("[gsb", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isCurrent = !string.IsNullOrEmpty(winTitle) &&
+                            (string.Equals(winTitle, name, StringComparison.OrdinalIgnoreCase) ||
+                             winTitle.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0);
+                        int idx = sessions.Count;
                         sessions.Add(new Dictionary<string, object>
                         {
-                            { "id", "win_" + sessions.Count },
+                            { "id", "win_" + idx },
+                            { "sidebarIndex", idx },
                             { "title", name },
                             { "status", "idle" },
                             { "isPinned", isPinned },
-                            { "isGsbSubagent", isSub }
+                            { "isGsbSubagent", isSub },
+                            { "isCurrent", isCurrent }
                         });
                     }
                 }
@@ -1332,6 +1387,133 @@ namespace GeminiShellBridge
                 { "windowCount", dumps.Count },
                 { "sessions", sessions }
             };
+        }
+
+        private Dictionary<string, object> StartDeleteSessions(Dictionary<string, object> body)
+        {
+            var titles = new List<string>();
+            if (body != null && body.ContainsKey("titles") && body["titles"] is IEnumerable)
+            {
+                foreach (object item in (IEnumerable)body["titles"])
+                {
+                    string s = (Convert.ToString(item) ?? "").Trim();
+                    if (!string.IsNullOrEmpty(s))
+                        titles.Add(s);
+                }
+            }
+            if (titles.Count == 0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "未选择任何会话" } };
+
+            bool syncMode = body != null && body.ContainsKey("sync") && body["sync"] != null && Convert.ToBoolean(body["sync"]);
+
+            lock (_deleteLock)
+            {
+                if (_deletingSessions)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "正在批量删除会话，请稍候" } };
+                _deletingSessions = true;
+                _cancelDeleteSessions = false;
+                _deleteTotal = titles.Count;
+                _deleteCompleted = 0;
+                _deleteCurrentTitle = titles[0];
+                _deleteLastResult = null;
+            }
+
+            if (syncMode)
+            {
+                try
+                {
+                    var res = GeminiSyncer.DeleteSessions(
+                        titles,
+                        delegate { return _cancelDeleteSessions; },
+                        delegate(int completed, int total, string title, bool ok)
+                        {
+                            lock (_deleteLock)
+                            {
+                                _deleteCompleted = completed;
+                                _deleteTotal = total;
+                                _deleteCurrentTitle = title ?? "";
+                            }
+                        });
+                    lock (_deleteLock)
+                    {
+                        _deleteLastResult = res;
+                        _deletingSessions = false;
+                    }
+                    return res;
+                }
+                catch (Exception ex)
+                {
+                    lock (_deleteLock) { _deletingSessions = false; }
+                    return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+            }
+
+            var worker = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    var res = GeminiSyncer.DeleteSessions(
+                        titles,
+                        delegate { return _cancelDeleteSessions; },
+                        delegate(int completed, int total, string title, bool ok)
+                        {
+                            lock (_deleteLock)
+                            {
+                                _deleteCompleted = completed;
+                                _deleteTotal = total;
+                                _deleteCurrentTitle = title ?? "";
+                            }
+                        });
+                    lock (_deleteLock)
+                    {
+                        _deleteLastResult = res;
+                        _deletingSessions = false;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (_deleteLock)
+                    {
+                        _deleteLastResult = new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                        _deletingSessions = false;
+                    }
+                }
+            }));
+            worker.IsBackground = true;
+            worker.Start();
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "started", true },
+                { "total", titles.Count }
+            };
+        }
+
+        private Dictionary<string, object> GetDeleteSessionsStatus()
+        {
+            lock (_deleteLock)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "running", _deletingSessions },
+                    { "cancelling", _cancelDeleteSessions },
+                    { "total", _deleteTotal },
+                    { "completed", _deleteCompleted },
+                    { "currentTitle", _deleteCurrentTitle ?? "" },
+                    { "lastResult", _deleteLastResult }
+                };
+            }
+        }
+
+        private Dictionary<string, object> StopDeleteSessions()
+        {
+            lock (_deleteLock)
+            {
+                _cancelDeleteSessions = true;
+            }
+            return new Dictionary<string, object> { { "ok", true } };
         }
 
         private Dictionary<string, object> OpenGeminiSessionByTitle(string title)
@@ -1384,100 +1566,6 @@ namespace GeminiShellBridge
             }
         }
 
-        private Dictionary<string, object> BuildUnifiedLogs(string sourceFilter, int limit)
-        {
-            string logDir = GetLogDir();
-            var entries = new List<Dictionary<string, object>>();
-            var sources = new[]
-            {
-                new[] { "approver", Path.Combine(logDir, "approver.log") },
-                new[] { "helper", Path.Combine(logDir, "helper.log") },
-                new[] { "remote", Path.Combine(logDir, "remote.log") },
-                new[] { "audit", Path.Combine(logDir, "audit.jsonl") }
-            };
-            var ser = new JavaScriptSerializer();
-            string filter = (sourceFilter ?? "all").Trim().ToLowerInvariant();
-
-            for (int s = 0; s < sources.Length; s++)
-            {
-                string srcName = sources[s][0];
-                string filePath = sources[s][1];
-                if (filter != "all" && filter != srcName)
-                    continue;
-                if (!File.Exists(filePath))
-                    continue;
-                try
-                {
-                    string[] lines = File.ReadAllLines(filePath, Encoding.UTF8);
-                    int start = Math.Max(0, lines.Length - limit);
-                    for (int i = start; i < lines.Length; i++)
-                    {
-                        string raw = (lines[i] ?? "").Trim();
-                        if (string.IsNullOrEmpty(raw))
-                            continue;
-                        string ts = "";
-                        string msg = raw;
-                        string level = "info";
-
-                        if (srcName == "audit" && raw.StartsWith("{"))
-                        {
-                            try
-                            {
-                                var obj = ser.Deserialize<Dictionary<string, object>>(raw);
-                                if (obj != null)
-                                {
-                                    ts = obj.ContainsKey("ts") ? Convert.ToString(obj["ts"]).Replace("T", " ").Replace("Z", "") : "";
-                                    if (ts.Length > 19) ts = ts.Substring(0, 19);
-                                    string ev = obj.ContainsKey("event") ? Convert.ToString(obj["event"]) : "audit";
-                                    string cmd = obj.ContainsKey("cmd") ? Convert.ToString(obj["cmd"]) : "";
-                                    string st = obj.ContainsKey("status") ? Convert.ToString(obj["status"]) : "";
-                                    string exitVal = obj.ContainsKey("exit") && obj["exit"] != null ? (" exit=" + Convert.ToString(obj["exit"])) : "";
-                                    string msVal = obj.ContainsKey("ms") && obj["ms"] != null ? (" (" + Convert.ToString(obj["ms"]) + "ms)") : "";
-                                    msg = string.Format("{0} {1} {2}{3}{4}", ev, cmd, st, exitVal, msVal).Trim();
-                                    if (ev.IndexOf("fail", StringComparison.OrdinalIgnoreCase) >= 0 || st == "error")
-                                        level = "warn";
-                                }
-                            }
-                            catch { }
-                        }
-                        else if (raw.Length >= 19 && raw[4] == '-' && raw[7] == '-' && raw[10] == ' ')
-                        {
-                            ts = raw.Substring(0, 19);
-                            msg = raw.Length > 20 ? raw.Substring(20).Trim() : "";
-                        }
-
-                        if (msg.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 || msg.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0)
-                            level = "error";
-                        else if (msg.IndexOf("warn", StringComparison.OrdinalIgnoreCase) >= 0)
-                            level = "warn";
-
-                        entries.Add(new Dictionary<string, object>
-                        {
-                            { "source", srcName },
-                            { "ts", ts },
-                            { "level", level },
-                            { "message", msg }
-                        });
-                    }
-                }
-                catch { }
-            }
-
-            entries.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
-            {
-                return string.CompareOrdinal(Convert.ToString(b["ts"]), Convert.ToString(a["ts"]));
-            });
-            if (entries.Count > limit)
-                entries = entries.GetRange(0, limit);
-
-            return new Dictionary<string, object>
-            {
-                { "ok", true },
-                { "logDir", logDir },
-                { "count", entries.Count },
-                { "entries", entries }
-            };
-        }
 
         private static List<string> ReadRecentLogLines(string filePath, int maxLines)
         {
@@ -1612,22 +1700,275 @@ namespace GeminiShellBridge
             return loaded ?? new Dictionary<string, object>();
         }
 
-        private Dictionary<string, object> LoadPreregister()
+        private static string CleanMcpName(string raw)
         {
-            var def = new Dictionary<string, object>
+            string s = (raw ?? "").Trim();
+            while (s.StartsWith("@", StringComparison.Ordinal))
+                s = s.Substring(1).Trim();
+            return s;
+        }
+
+        private void NotifyApproverPreregisterChanged()
+        {
+            lock (_stateLock)
             {
-                { "enabled", true },
-                { "mode", "smart" },
-                { "prefillShellSkill", true },
-                { "mcps", new List<object>() }
-            };
+                if (_approver != null)
+                {
+                    try { _approver.RefreshPrefillState(); } catch { }
+                }
+            }
+        }
+
+        private Dictionary<string, object> LoadPreregisterDisk()
+        {
+            bool enabled = true;
+            string mode = "smart";
+            bool prefillSkill = true;
+            var mcps = new List<Dictionary<string, object>>();
+            var discovered = new List<string>();
+            var seenMcp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDisc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             var loaded = LoadJsonFile(GetPreregisterPath());
             if (loaded != null)
             {
-                foreach (var kv in loaded)
-                    def[kv.Key] = kv.Value;
+                if (loaded.ContainsKey("enabled") && loaded["enabled"] != null)
+                    enabled = Convert.ToBoolean(loaded["enabled"]);
+                if (loaded.ContainsKey("mode") && loaded["mode"] != null)
+                {
+                    string m = Convert.ToString(loaded["mode"]);
+                    if (string.Equals(m, "always", StringComparison.OrdinalIgnoreCase))
+                        mode = "always";
+                }
+                if (loaded.ContainsKey("prefill_shell_skill") && loaded["prefill_shell_skill"] != null)
+                    prefillSkill = Convert.ToBoolean(loaded["prefill_shell_skill"]);
+                else if (loaded.ContainsKey("prefillShellSkill") && loaded["prefillShellSkill"] != null)
+                    prefillSkill = Convert.ToBoolean(loaded["prefillShellSkill"]);
+
+                if (loaded.ContainsKey("mcps") && loaded["mcps"] is IEnumerable)
+                {
+                    foreach (object item in (IEnumerable)loaded["mcps"])
+                    {
+                        if (item is string)
+                        {
+                            string name = CleanMcpName((string)item);
+                            if (!string.IsNullOrEmpty(name) && seenMcp.Add(name))
+                                mcps.Add(new Dictionary<string, object> { { "name", name }, { "enabled", true } });
+                        }
+                        else if (item is Dictionary<string, object>)
+                        {
+                            var d = (Dictionary<string, object>)item;
+                            string name = d.ContainsKey("name") ? CleanMcpName(Convert.ToString(d["name"])) : "";
+                            bool on = !d.ContainsKey("enabled") || d["enabled"] == null || Convert.ToBoolean(d["enabled"]);
+                            if (!string.IsNullOrEmpty(name) && seenMcp.Add(name))
+                                mcps.Add(new Dictionary<string, object> { { "name", name }, { "enabled", on } });
+                        }
+                    }
+                }
+
+                string[] discKeys = new[] { "discovered_remote_mcps", "remoteMcps" };
+                for (int k = 0; k < discKeys.Length; k++)
+                {
+                    string dk = discKeys[k];
+                    if (loaded.ContainsKey(dk) && loaded[dk] is IEnumerable)
+                    {
+                        foreach (object item in (IEnumerable)loaded[dk])
+                        {
+                            string name = CleanMcpName(Convert.ToString(item));
+                            if (!string.IsNullOrEmpty(name) && seenDisc.Add(name))
+                                discovered.Add(name);
+                        }
+                    }
+                }
             }
-            return def;
+
+            return new Dictionary<string, object>
+            {
+                { "version", 1 },
+                { "enabled", enabled },
+                { "mode", mode },
+                { "prefill_shell_skill", prefillSkill },
+                { "mcps", mcps },
+                { "discovered_remote_mcps", discovered }
+            };
+        }
+
+        private Dictionary<string, object> LoadPreregister()
+        {
+            var disk = LoadPreregisterDisk();
+            var localMcps = new List<string>();
+            var remoteMcps = new List<string>();
+            var seenRemote = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (File.Exists(GetRemoteStatePath()) || File.Exists(GetRemoteConfigPath()))
+            {
+                string defRemote = "Gemini Shell Bridge Remote";
+                if (seenRemote.Add(defRemote))
+                    remoteMcps.Add(defRemote);
+            }
+
+            var discList = (List<string>)disk["discovered_remote_mcps"];
+            for (int i = 0; i < discList.Count; i++)
+            {
+                if (seenRemote.Add(discList[i]))
+                    remoteMcps.Add(discList[i]);
+            }
+            remoteMcps.Sort(StringComparer.OrdinalIgnoreCase);
+
+            return new Dictionary<string, object>
+            {
+                { "version", 1 },
+                { "enabled", disk["enabled"] },
+                { "mode", disk["mode"] },
+                { "prefillShellSkill", disk["prefill_shell_skill"] },
+                { "prefill_shell_skill", disk["prefill_shell_skill"] },
+                { "mcps", disk["mcps"] },
+                { "localMcps", localMcps },
+                { "remoteMcps", remoteMcps }
+            };
+        }
+
+        private Dictionary<string, object> UpdatePreregisterFromRequest(Dictionary<string, object> body)
+        {
+            var disk = LoadPreregisterDisk();
+            var mcps = (List<Dictionary<string, object>>)disk["mcps"];
+
+            if (body != null)
+            {
+                if (body.ContainsKey("enabled") && body["enabled"] != null)
+                    disk["enabled"] = Convert.ToBoolean(body["enabled"]);
+                if (body.ContainsKey("mode") && body["mode"] != null)
+                {
+                    string m = Convert.ToString(body["mode"]);
+                    disk["mode"] = string.Equals(m, "always", StringComparison.OrdinalIgnoreCase) ? "always" : "smart";
+                }
+                if (body.ContainsKey("prefillShellSkill") && body["prefillShellSkill"] != null)
+                    disk["prefill_shell_skill"] = Convert.ToBoolean(body["prefillShellSkill"]);
+                else if (body.ContainsKey("prefill_shell_skill") && body["prefill_shell_skill"] != null)
+                    disk["prefill_shell_skill"] = Convert.ToBoolean(body["prefill_shell_skill"]);
+
+                if (body.ContainsKey("toggleName") && body["toggleName"] != null)
+                {
+                    string target = CleanMcpName(Convert.ToString(body["toggleName"]));
+                    bool on = !body.ContainsKey("toggleEnabled") || body["toggleEnabled"] == null || Convert.ToBoolean(body["toggleEnabled"]);
+                    if (!string.IsNullOrEmpty(target))
+                    {
+                        bool found = false;
+                        for (int i = 0; i < mcps.Count; i++)
+                        {
+                            if (string.Equals(Convert.ToString(mcps[i]["name"]), target, StringComparison.OrdinalIgnoreCase))
+                            {
+                                mcps[i]["enabled"] = on;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
+                            mcps.Add(new Dictionary<string, object> { { "name", target }, { "enabled", on } });
+                    }
+                }
+
+                if (body.ContainsKey("addName") && body["addName"] != null)
+                {
+                    string target = CleanMcpName(Convert.ToString(body["addName"]));
+                    if (!string.IsNullOrEmpty(target))
+                    {
+                        bool found = false;
+                        for (int i = 0; i < mcps.Count; i++)
+                        {
+                            if (string.Equals(Convert.ToString(mcps[i]["name"]), target, StringComparison.OrdinalIgnoreCase))
+                            {
+                                mcps[i]["enabled"] = true;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
+                            mcps.Add(new Dictionary<string, object> { { "name", target }, { "enabled", true } });
+                    }
+                }
+
+                if (body.ContainsKey("removeName") && body["removeName"] != null)
+                {
+                    string target = CleanMcpName(Convert.ToString(body["removeName"]));
+                    if (!string.IsNullOrEmpty(target))
+                    {
+                        for (int i = mcps.Count - 1; i >= 0; i--)
+                        {
+                            if (string.Equals(Convert.ToString(mcps[i]["name"]), target, StringComparison.OrdinalIgnoreCase))
+                                mcps.RemoveAt(i);
+                        }
+                    }
+                }
+
+                if (body.ContainsKey("mcps") && body["mcps"] is IEnumerable)
+                {
+                    var next = new List<Dictionary<string, object>>();
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (object item in (IEnumerable)body["mcps"])
+                    {
+                        if (item is string)
+                        {
+                            string name = CleanMcpName((string)item);
+                            if (!string.IsNullOrEmpty(name) && seen.Add(name))
+                                next.Add(new Dictionary<string, object> { { "name", name }, { "enabled", true } });
+                        }
+                        else if (item is Dictionary<string, object>)
+                        {
+                            var d = (Dictionary<string, object>)item;
+                            string name = d.ContainsKey("name") ? CleanMcpName(Convert.ToString(d["name"])) : "";
+                            bool on = !d.ContainsKey("enabled") || d["enabled"] == null || Convert.ToBoolean(d["enabled"]);
+                            if (!string.IsNullOrEmpty(name) && seen.Add(name))
+                                next.Add(new Dictionary<string, object> { { "name", name }, { "enabled", on } });
+                        }
+                    }
+                    disk["mcps"] = next;
+                }
+            }
+
+            SaveJsonFile(GetPreregisterPath(), disk);
+            NotifyApproverPreregisterChanged();
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "preregister", LoadPreregister() }
+            };
+        }
+
+        private void AddDiscoveredRemoteMcps(List<string> names, bool autoEnable)
+        {
+            if (names == null || names.Count == 0)
+                return;
+            var disk = LoadPreregisterDisk();
+            var disc = (List<string>)disk["discovered_remote_mcps"];
+            var mcps = (List<Dictionary<string, object>>)disk["mcps"];
+            var seenDisc = new HashSet<string>(disc, StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < names.Count; i++)
+            {
+                string clean = CleanMcpName(names[i]);
+                if (string.IsNullOrEmpty(clean))
+                    continue;
+                if (seenDisc.Add(clean))
+                    disc.Add(clean);
+                if (autoEnable)
+                {
+                    bool exists = false;
+                    for (int j = 0; j < mcps.Count; j++)
+                    {
+                        if (string.Equals(Convert.ToString(mcps[j]["name"]), clean, StringComparison.OrdinalIgnoreCase))
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists)
+                        mcps.Add(new Dictionary<string, object> { { "name", clean }, { "enabled", true } });
+                }
+            }
+            disc.Sort(StringComparer.OrdinalIgnoreCase);
+            SaveJsonFile(GetPreregisterPath(), disk);
+            NotifyApproverPreregisterChanged();
         }
 
         private Dictionary<string, object> ReadRunningRemoteState()

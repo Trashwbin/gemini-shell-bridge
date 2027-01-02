@@ -7,73 +7,81 @@
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f3f4f6;
-    --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.08), transparent 45%),
-                   radial-gradient(circle at 88% 10%, rgba(16,185,129,0.06), transparent 40%),
-                   #f3f4f6;
-    --card: rgba(255, 255, 255, 0.88);
-    --card-border: rgba(15, 23, 42, 0.08);
-    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.04);
-    --sep: rgba(15, 23, 42, 0.075);
-    --text: #0f172a;
-    --muted: #64748b;
-    --muted-2: #94a3b8;
-    --tab-track: rgba(15, 23, 42, 0.06);
+    --bg: #f5f5f7;
+    --card: rgba(255, 255, 255, 0.86);
+    --card-border: rgba(0, 0, 0, 0.075);
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.03);
+    --sep: rgba(0, 0, 0, 0.065);
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --muted-2: #86868b;
+    --tab-track: rgba(0, 0, 0, 0.055);
     --tab-pill: #ffffff;
-    --tab-pill-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.06);
-    --btn-bg: rgba(255, 255, 255, 0.92);
-    --btn-border: rgba(15, 23, 42, 0.12);
-    --btn-hover: #f8fafc;
-    --accent: #2563eb;
-    --accent-hover: #1d4ed8;
-    --accent-soft: rgba(37, 99, 235, 0.1);
-    --green: #22c55e;
-    --orange: #f59e0b;
-    --red: #ef4444;
-    --red-soft: rgba(239, 68, 68, 0.1);
-    --gray: #94a3b8;
-    --input-bg: rgba(255, 255, 255, 0.95);
-    --switch-off: rgba(15, 23, 42, 0.16);
-    --banner-bg: rgba(255, 255, 255, 0.92);
+    --tab-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.10), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+    --btn-bg: rgba(255, 255, 255, 0.94);
+    --btn-border: rgba(0, 0, 0, 0.12);
+    --btn-hover: #f5f5f7;
+    --accent: #007aff;
+    --accent-hover: #0066d6;
+    --accent-soft: rgba(0, 122, 255, 0.11);
+    --green: #34c759;
+    --green-soft: rgba(52, 199, 89, 0.14);
+    --orange: #ff9500;
+    --orange-soft: rgba(255, 149, 0, 0.15);
+    --red: #ff3b30;
+    --red-hover: #d70015;
+    --red-soft: rgba(255, 59, 48, 0.12);
+    --purple: #af52de;
+    --purple-soft: rgba(175, 82, 222, 0.13);
+    --gray: #aeaeb2;
+    --input-bg: rgba(255, 255, 255, 0.96);
+    --switch-off: rgba(0, 0, 0, 0.16);
+    --banner-bg: rgba(255, 255, 255, 0.94);
+    --row-hover: rgba(0, 0, 0, 0.03);
   }
 
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #16181d;
-      --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.14), transparent 45%),
-                     radial-gradient(circle at 88% 10%, rgba(16,185,129,0.09), transparent 42%),
-                     #16181d;
-      --card: rgba(32, 35, 42, 0.86);
-      --card-border: rgba(255, 255, 255, 0.085);
-      --card-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-      --sep: rgba(255, 255, 255, 0.075);
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --muted-2: #64748b;
-      --tab-track: rgba(255, 255, 255, 0.07);
-      --tab-pill: rgba(255, 255, 255, 0.14);
+      --bg: #1c1c1e;
+      --card: rgba(44, 44, 46, 0.78);
+      --card-border: rgba(255, 255, 255, 0.09);
+      --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+      --sep: rgba(255, 255, 255, 0.08);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --muted-2: #636366;
+      --tab-track: rgba(255, 255, 255, 0.08);
+      --tab-pill: rgba(255, 255, 255, 0.16);
       --tab-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-      --btn-bg: rgba(255, 255, 255, 0.08);
+      --btn-bg: rgba(255, 255, 255, 0.09);
       --btn-border: rgba(255, 255, 255, 0.13);
-      --btn-hover: rgba(255, 255, 255, 0.13);
-      --accent: #3b82f6;
-      --accent-hover: #60a5fa;
-      --accent-soft: rgba(59, 130, 246, 0.18);
-      --red-soft: rgba(239, 68, 68, 0.16);
-      --input-bg: rgba(15, 17, 21, 0.72);
-      --switch-off: rgba(255, 255, 255, 0.18);
-      --banner-bg: rgba(36, 40, 48, 0.94);
+      --btn-hover: rgba(255, 255, 255, 0.15);
+      --accent: #0a84ff;
+      --accent-hover: #409cff;
+      --accent-soft: rgba(10, 132, 255, 0.20);
+      --green: #30d158;
+      --green-soft: rgba(48, 209, 88, 0.18);
+      --orange: #ff9f0a;
+      --orange-soft: rgba(255, 159, 10, 0.20);
+      --red: #ff453a;
+      --red-hover: #ff6961;
+      --red-soft: rgba(255, 69, 58, 0.18);
+      --purple: #bf5af2;
+      --purple-soft: rgba(191, 90, 242, 0.20);
+      --input-bg: rgba(28, 28, 30, 0.85);
+      --switch-off: rgba(255, 255, 255, 0.20);
+      --banner-bg: rgba(44, 44, 46, 0.96);
+      --row-hover: rgba(255, 255, 255, 0.04);
     }
   }
 
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; height: 100%;
-    background: var(--bg-gradient);
-    background-attachment: fixed;
+    background: var(--bg);
     color: var(--text);
-    font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
-    font-size: 13px; line-height: 1.45;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-size: 13px; line-height: 1.42;
     -webkit-font-smoothing: antialiased;
     user-select: none;
   }
@@ -88,15 +96,16 @@
     gap: 10px;
   }
 
+  /* macOS-style floating pill segmented tab bar */
   .tabbar {
     position: relative;
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     height: 36px;
     padding: 3px;
-    border-radius: 11.5px;
+    border-radius: 11px;
     background: var(--tab-track);
-    border: 1px solid var(--card-border);
+    border: 0.5px solid var(--card-border);
     backdrop-filter: blur(14px);
     flex-shrink: 0;
   }
@@ -104,7 +113,7 @@
     position: absolute;
     top: 3px; bottom: 3px; left: 3px;
     width: calc((100% - 6px) / 5);
-    border-radius: 8.5px;
+    border-radius: 8px;
     background: var(--tab-pill);
     box-shadow: var(--tab-pill-shadow);
     border: 0.5px solid var(--card-border);
@@ -117,7 +126,7 @@
     color: var(--muted);
     font-family: inherit;
     font-size: 12.5px; font-weight: 500;
-    cursor: pointer; border-radius: 8.5px;
+    cursor: pointer; border-radius: 8px;
     transition: color 0.16s ease;
     padding: 0 4px; white-space: nowrap;
   }
@@ -128,7 +137,7 @@
     display: none;
     align-items: center;
     gap: 8px;
-    padding: 8px 11px;
+    padding: 8px 12px;
     border-radius: 11px;
     background: var(--banner-bg);
     border: 1px solid var(--card-border);
@@ -152,14 +161,14 @@
   .card {
     background: var(--card);
     border: 1px solid var(--card-border);
-    border-radius: 14px;
+    border-radius: 13px;
     box-shadow: var(--card-shadow);
-    backdrop-filter: blur(16px);
+    backdrop-filter: blur(18px);
     overflow: visible;
   }
   .card.warn {
-    border-color: rgba(245, 158, 11, 0.35);
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), var(--card));
+    border-color: rgba(255, 149, 0, 0.35);
+    background: linear-gradient(180deg, rgba(255, 149, 0, 0.08), var(--card));
   }
   .card-section-title {
     font-size: 11.5px; font-weight: 600;
@@ -169,7 +178,7 @@
 
   .row {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 10px; padding: 9.5px 14px; min-height: 42px;
+    gap: 10px; padding: 9px 14px; min-height: 40px;
   }
   .row + .row { border-top: 1px solid var(--sep); }
   .row-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
@@ -180,10 +189,10 @@
   .status-text { font-size: 12px; color: var(--muted); white-space: nowrap; }
 
   .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--gray); }
-  .dot.green { background: var(--green); box-shadow: 0 0 0 2.5px rgba(34, 197, 94, 0.18); }
-  .dot.orange { background: var(--orange); box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.18); }
-  .dot.red { background: var(--red); box-shadow: 0 0 0 2.5px rgba(239, 68, 68, 0.18); }
-  .dot.blue { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.2); }
+  .dot.green { background: var(--green); box-shadow: 0 0 0 2.5px rgba(52, 199, 89, 0.18); }
+  .dot.orange { background: var(--orange); box-shadow: 0 0 0 2.5px rgba(255, 149, 0, 0.18); }
+  .dot.red { background: var(--red); box-shadow: 0 0 0 2.5px rgba(255, 59, 48, 0.18); }
+  .dot.blue { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(0, 122, 255, 0.2); }
 
   .btn {
     appearance: none;
@@ -191,17 +200,20 @@
     background: var(--btn-bg);
     color: var(--text);
     font-family: inherit; font-size: 12px; font-weight: 500;
-    padding: 5px 10px; border-radius: 8px;
+    padding: 5px 10px; border-radius: 7.5px;
     cursor: pointer;
     transition: background 0.14s ease, opacity 0.14s ease;
     white-space: nowrap;
   }
   .btn:hover:not(:disabled) { background: var(--btn-hover); }
-  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
   .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
-  .btn.danger { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.25); color: var(--red); }
-  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
+  .btn.danger { background: var(--red-soft); border-color: rgba(255, 59, 48, 0.25); color: var(--red); }
+  .btn.danger:hover:not(:disabled) { background: rgba(255, 59, 48, 0.2); }
+  .btn.danger-solid { background: var(--red); border-color: transparent; color: #fff; }
+  .btn.danger-solid:hover:not(:disabled) { background: var(--red-hover); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 3px 6px; }
   .btn.ghost:hover:not(:disabled) { background: var(--tab-track); color: var(--text); }
   .btn.sm { padding: 3.5px 9px; font-size: 11.5px; border-radius: 7px; }
 
@@ -223,8 +235,8 @@
   .seg {
     display: inline-flex;
     background: var(--tab-track);
-    border: 1px solid var(--card-border);
-    border-radius: 8.5px;
+    border: 0.5px solid var(--card-border);
+    border-radius: 8px;
     padding: 2px;
     gap: 2px;
   }
@@ -232,7 +244,7 @@
   .seg button {
     border: 0; background: transparent; color: var(--muted);
     font-family: inherit; font-size: 12px; font-weight: 500;
-    padding: 4.5px 12px; border-radius: 6.5px; cursor: pointer;
+    padding: 4.5px 12px; border-radius: 6px; cursor: pointer;
   }
   .seg button.active {
     background: var(--tab-pill);
@@ -244,13 +256,13 @@
   select, input[type="text"], input[type="password"], input[type="number"] {
     font-family: inherit; font-size: 12px; color: var(--text);
     background: var(--input-bg); border: 1px solid var(--btn-border);
-    border-radius: 8px; padding: 5.5px 8.5px; outline: none; user-select: text;
+    border-radius: 7.5px; padding: 5px 8.5px; outline: none; user-select: text;
   }
   select:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }
 
   .url-box {
     font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 11.5px; padding: 8px 10px; border-radius: 9px;
+    font-size: 11.5px; padding: 8px 10px; border-radius: 8.5px;
     background: var(--input-bg); border: 1px solid var(--card-border);
     word-break: break-all; user-select: text;
   }
@@ -270,107 +282,227 @@
   }
   .dropdown { position: relative; display: inline-block; }
   .dropdown-menu {
-    display: none; position: absolute; right: 0; top: 30px; min-width: 178px;
+    display: none; position: absolute; right: 0; top: 30px; min-width: 174px;
     background: var(--card); border: 1px solid var(--card-border);
-    border-radius: 11px; box-shadow: 0 10px 28px rgba(0,0,0,0.2);
-    backdrop-filter: blur(18px); padding: 4px; z-index: 50;
+    border-radius: 10px; box-shadow: 0 10px 26px rgba(0,0,0,0.18);
+    backdrop-filter: blur(20px); padding: 4px; z-index: 50;
   }
   .dropdown-menu.up { top: auto; bottom: 30px; left: 0; right: auto; }
   .dropdown.open .dropdown-menu { display: block; }
   .dropdown-item {
     width: 100%; text-align: left; border: 0; background: transparent;
     color: var(--text); font-family: inherit; font-size: 12px;
-    padding: 6.5px 10px; border-radius: 7px; cursor: pointer; display: block;
+    padding: 6px 10px; border-radius: 6.5px; cursor: pointer; display: block;
   }
   .dropdown-item:hover { background: var(--accent); color: #fff; }
   .dropdown-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
 
-  .filter-bar { display: flex; flex-wrap: wrap; gap: 5px; }
-  .chip {
-    border: 1px solid var(--card-border);
-    background: var(--card);
-    color: var(--muted);
-    padding: 3.5px 10px;
-    border-radius: 99px;
-    font-family: inherit;
-    font-size: 11.5px;
-    cursor: pointer;
-    transition: all 0.14s ease;
+  /* Mac-parity MCP Preregister list inside card */
+  .mcp-list-scroll {
+    max-height: 240px;
+    overflow-y: auto;
+    border-top: 1px solid var(--sep);
+    padding: 4px 0 6px;
   }
-  .chip:hover { color: var(--text); }
-  .chip.active { background: var(--accent); color: #fff; border-color: transparent; }
+  .mcp-sec-hdr {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-2);
+    padding: 7px 14px 3px;
+  }
+  .mcp-sec-hdr:first-child { padding-top: 4px; }
+  .mcp-empty-row {
+    font-size: 11.5px;
+    color: var(--muted);
+    padding: 4px 14px 6px;
+  }
+  .mcp-item-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 14px;
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .mcp-item-row:hover { background: var(--row-hover); }
+  .mcp-item-row input[type="checkbox"] {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .mcp-item-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mcp-item-row.checked .mcp-item-name {
+    font-weight: 500;
+    color: var(--text);
+  }
+  .mcp-remove-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted-2);
+    font-size: 14px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .mcp-remove-btn:hover { background: var(--red-soft); color: var(--red); }
+  .mcp-add-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 14px;
+    border-top: 1px solid var(--sep);
+  }
 
-  .list-scroll { max-height: 300px; overflow-y: auto; }
+  /* Mac-parity Session Manager */
+  .session-list-card {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 220px;
+  }
+  .list-scroll {
+    flex: 1;
+    max-height: 360px;
+    overflow-y: auto;
+  }
   .session-row {
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 14px; border-top: 1px solid var(--sep);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7.5px 14px;
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .session-row + .session-row { border-top: 1px solid var(--sep); }
+  .session-row:hover { background: var(--row-hover); }
+  .session-row input[type="checkbox"] {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
   }
   .session-title {
-    flex: 1; min-width: 0;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    cursor: pointer; font-size: 12.5px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    color: var(--text);
   }
-  .session-title:hover { color: var(--accent); }
+  .session-badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
   .badge {
     font-size: 10px; font-weight: 600; padding: 1.5px 6px; border-radius: 5px;
     background: var(--accent-soft); color: var(--accent);
   }
-  .badge.pin { background: rgba(245, 158, 11, 0.16); color: #d97706; }
-
-  .mcp-group-hdr {
-    font-size: 11px; font-weight: 600; color: var(--muted);
-    padding: 6px 14px 4px;
-    background: var(--tab-track);
-    border-top: 1px solid var(--sep);
+  .badge.pin { background: var(--orange-soft); color: var(--orange); }
+  .badge.running { background: var(--accent-soft); color: var(--accent); }
+  .badge.attention { background: var(--red-soft); color: var(--red); }
+  .badge.ready { background: var(--green-soft); color: var(--green); }
+  .badge.gsb { background: var(--purple-soft); color: var(--purple); }
+  .badge.current { background: var(--tab-track); color: var(--muted); }
+  .session-open-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1;
+    padding: 3px 5px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
   }
+  .session-open-btn:hover { background: var(--tab-track); color: var(--accent); }
+
+  .session-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 2px 0;
+  }
+  .session-action-left, .session-action-right {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .progress-text {
+    font-size: 11.5px;
+    color: var(--muted);
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .log-box {
     font-family: "Cascadia Code", "Consolas", monospace;
     font-size: 11px; color: var(--muted);
     background: var(--input-bg); border: 1px solid var(--card-border);
-    border-radius: 9px; padding: 8px 10px;
+    border-radius: 8.5px; padding: 8px 10px;
     max-height: 150px; overflow-y: auto;
     user-select: text; white-space: pre-wrap; word-break: break-all;
   }
-  .empty-state { padding: 18px 14px; text-align: center; color: var(--muted); font-size: 12px; }
+  .empty-state { padding: 24px 14px; text-align: center; color: var(--muted); font-size: 12px; }
 
+  /* Confirmation modal */
   .modal-backdrop {
     display: none; position: fixed; inset: 0;
-    background: rgba(15, 23, 42, 0.42);
+    background: rgba(0, 0, 0, 0.38);
     backdrop-filter: blur(4px);
-    z-index: 100; align-items: center; justify-content: center; padding: 14px;
+    z-index: 100; align-items: center; justify-content: center; padding: 16px;
   }
   .modal-backdrop.open { display: flex; }
   .modal {
     background: var(--card); border: 1px solid var(--card-border);
-    border-radius: 14px; width: 100%; max-width: 520px; max-height: 84vh;
-    display: flex; flex-direction: column;
+    border-radius: 14px; width: 100%; max-width: 400px;
     box-shadow: 0 18px 42px rgba(0,0,0,0.28);
-    backdrop-filter: blur(20px);
+    backdrop-filter: blur(24px);
+    overflow: hidden;
   }
   .modal-head {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 11px 14px; border-bottom: 1px solid var(--sep); font-weight: 600;
+    padding: 13px 16px 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
   }
-  .modal-body { padding: 10px 14px 14px; overflow-y: auto; flex: 1; }
-  .ulog-row {
-    font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 11px; padding: 5px 8px;
-    border-bottom: 1px solid var(--sep);
-    display: flex; gap: 6px; align-items: baseline; user-select: text;
+  .modal-body {
+    padding: 0 16px 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.5;
   }
-  .ulog-row:last-child { border-bottom: none; }
-  .ulog-src {
-    font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
-    flex-shrink: 0; text-transform: uppercase;
+  .modal-warn {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--orange-soft);
+    color: var(--orange);
+    font-size: 11.5px;
   }
-  .ulog-src.approver { background: var(--accent-soft); color: var(--accent); }
-  .ulog-src.helper { background: rgba(34,197,94,0.14); color: var(--green); }
-  .ulog-src.remote { background: rgba(245,158,11,0.16); color: var(--orange); }
-  .ulog-src.audit { background: var(--tab-track); color: var(--muted); }
-  .ulog-ts { color: var(--muted); flex-shrink: 0; font-size: 10.5px; }
-  .ulog-msg { flex: 1; word-break: break-all; }
-  .ulog-row.error .ulog-msg { color: var(--red); }
-  .ulog-row.warn .ulog-msg { color: var(--orange); }
+  .modal-foot {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 16px 13px;
+    border-top: 1px solid var(--sep);
+  }
 </style>
 </head>
 <body>
@@ -510,8 +642,6 @@
           <div class="dropdown" id="dd-logs">
             <button class="btn sm" onclick="toggleDropdown('dd-logs')"><span data-i18n="general.logs">日志</span> ▾</button>
             <div class="dropdown-menu up">
-              <button class="dropdown-item" onclick="openUnifiedLogs('all')">聚合日志（实时）</button>
-              <div class="dropdown-sep"></div>
               <button class="dropdown-item" onclick="openLog('audit')" data-i18n="general.log.audit">命令审计记录</button>
               <button class="dropdown-item" onclick="openLog('app')" data-i18n="general.log.approver">应用运行日志</button>
               <button class="dropdown-item" onclick="openLog('helper')" data-i18n="general.log.helper">终端执行日志</button>
@@ -520,7 +650,6 @@
               <button class="dropdown-item" onclick="openLog('folder')" data-i18n="general.log.open_dir">打开日志文件夹</button>
             </div>
           </div>
-          <button class="btn sm" onclick="openUnifiedLogs('all')">聚合日志</button>
           <span id="hdr-ver" style="opacity:0.75;">v--</span>
         </div>
         <button class="btn sm danger" onclick="quitApp()" data-i18n="general.stop_assistant">退出 Gemini Shell Bridge</button>
@@ -582,6 +711,7 @@
           </div>
         </div>
 
+        <!-- Exact Mac McpPreregisterPanel card: header + scrollable Local/Remote/Other checkboxes + bottom manual add -->
         <div class="card">
           <div class="row">
             <div class="row-left"><span class="row-title" data-i18n="prereg.list_title">Gemini 自定义 MCP</span></div>
@@ -589,11 +719,11 @@
               <button class="btn sm" id="btn-scan-remote" onclick="scanRemoteMcps()" data-i18n="prereg.scan_remote" data-i18n-title="prereg.scan_remote_tooltip">扫描远端</button>
             </div>
           </div>
-          <div class="row">
-            <input type="text" id="inp-prereg-mcp" style="flex:1;" data-i18n-placeholder="prereg.manual_placeholder" placeholder="手动添加 MCP 名称" />
-            <button class="btn sm primary" onclick="addPreregMcp()" data-i18n="common.add">添加</button>
+          <div class="mcp-list-scroll" id="prereg-list"></div>
+          <div class="mcp-add-row">
+            <input type="text" id="inp-prereg-mcp" style="flex:1;" data-i18n-placeholder="prereg.manual_placeholder" placeholder="手动添加 MCP 名称" onkeydown="if(event.key==='Enter') addPreregMcp();" />
+            <button class="btn sm" onclick="addPreregMcp()" data-i18n="common.add">添加</button>
           </div>
-          <div id="prereg-list"></div>
         </div>
       </div>
 
@@ -687,7 +817,7 @@
           <div class="row">
             <div class="row-left"><span class="row-title" data-i18n="hooks.logs.title">最近记录</span></div>
             <div class="row-right">
-              <button class="btn sm" onclick="openUnifiedLogs('approver')" data-i18n="hooks.logs.open_approver">查看日志</button>
+              <button class="btn sm" onclick="openLog('app')" data-i18n="hooks.logs.open_approver">查看日志</button>
             </div>
           </div>
           <div style="padding:0 14px 12px;">
@@ -697,34 +827,43 @@
       </div>
     </section>
 
-    <!-- 3. 会话管理 (Sessions) -->
+    <!-- 3. 会话管理 (Sessions — Mac SessionManagerPanel 1:1 parity) -->
     <section class="pane" id="pane-sessions">
-      <div class="btn-row" style="flex-wrap:nowrap;">
-        <input type="text" id="inp-session-search" style="flex:1;" data-i18n-placeholder="sessions.search_placeholder" placeholder="搜索会话标题…" oninput="renderSessions()" />
-        <button class="btn sm" id="btn-session-sort" onclick="toggleSessionSort()" data-i18n="sessions.sort.oldest" data-i18n-title="sessions.sort.tooltip">最旧在前 ↓</button>
-        <button class="btn sm primary" id="btn-session-scan" onclick="scanSessions()" data-i18n="sessions.scan">扫描会话</button>
-      </div>
-
-      <div class="filter-bar">
-        <button class="chip active" data-sfilter="all" onclick="setSessionFilter('all')" data-i18n="sessions.filter.all">全部</button>
-        <button class="chip" data-sfilter="idle" onclick="setSessionFilter('idle')" data-i18n="sessions.filter.idle">普通历史</button>
-        <button class="chip" data-sfilter="ready" onclick="setSessionFilter('ready')" data-i18n="sessions.filter.ready">准备就绪</button>
-        <button class="chip" data-sfilter="running" onclick="setSessionFilter('running')" data-i18n="sessions.filter.running">进行中</button>
-        <button class="chip" data-sfilter="attention" onclick="setSessionFilter('attention')" data-i18n="sessions.filter.attention">需要注意</button>
-        <button class="chip" data-sfilter="pinned" onclick="setSessionFilter('pinned')" data-i18n="sessions.filter.pinned">置顶</button>
-        <button class="chip" data-sfilter="subagent" onclick="setSessionFilter('subagent')" data-i18n="sessions.filter.subagent">GSB 子任务</button>
-      </div>
-
       <div class="card">
-        <div class="row">
-          <span class="row-sub" id="session-summary" style="margin:0;">--</span>
-          <div class="row-right">
-            <button class="btn sm" onclick="selectAllSessions()" data-i18n="sessions.select_all" data-i18n-title="sessions.select_all.tooltip">全选当前</button>
-            <button class="btn sm" onclick="clearSessionSelection()" data-i18n="sessions.clear_selection">取消选择</button>
-          </div>
+        <div class="row" style="gap:7px;">
+          <input type="text" id="inp-session-search" style="flex:1;" data-i18n-placeholder="sessions.search_placeholder" placeholder="搜索会话标题…" oninput="renderSessions()" />
+          <button class="btn sm" id="btn-session-sort" onclick="toggleSessionSort()" data-i18n="sessions.sort.oldest" data-i18n-title="sessions.sort.tooltip">最旧在前 ↓</button>
+          <button class="btn sm primary" id="btn-session-scan" onclick="scanSessions()" data-i18n="sessions.scan">扫描会话</button>
         </div>
+        <div class="row">
+          <select id="sel-session-filter" onchange="setSessionFilter(this.value)">
+            <option value="all">全部 (0)</option>
+            <option value="idle">普通历史 (0)</option>
+            <option value="ready">准备就绪 (0)</option>
+            <option value="running">进行中 (0)</option>
+            <option value="attention">需要注意 (0)</option>
+            <option value="pinned">置顶 (0)</option>
+            <option value="subagent">GSB 子任务 (0)</option>
+          </select>
+          <span class="row-sub" id="session-summary" style="margin:0;">--</span>
+        </div>
+      </div>
+
+      <div class="card session-list-card">
         <div class="list-scroll" id="session-list">
           <div class="empty-state" data-i18n="sessions.empty.initial">点击右上角「扫描会话」后台读取 Gemini 侧边栏列表</div>
+        </div>
+      </div>
+
+      <div class="session-action-bar">
+        <div class="session-action-left">
+          <button class="btn sm" id="btn-session-select-all" onclick="selectAllSessions()" data-i18n="sessions.select_all" data-i18n-title="sessions.select_all.tooltip">全选当前</button>
+          <button class="btn sm" id="btn-session-clear" style="display:none;" onclick="clearSessionSelection()" data-i18n="sessions.clear_selection">取消选择</button>
+        </div>
+        <div class="session-action-right">
+          <span class="progress-text" id="session-delete-progress" style="display:none;"></span>
+          <button class="btn sm" id="btn-session-stop" style="display:none;" onclick="stopSessionDeletion()" data-i18n="common.stop">停止</button>
+          <button class="btn sm danger-solid" id="btn-session-delete" disabled onclick="openDeleteConfirm()" data-i18n="sessions.delete_selected">删除已选</button>
         </div>
       </div>
     </section>
@@ -885,27 +1024,17 @@
   </div>
 </div>
 
-<!-- 聚合日志查看器弹窗 -->
-<div class="modal-backdrop" id="log-modal" onclick="if(event.target===this) closeUnifiedLogs();">
+<!-- 批量删除会话确认弹窗 -->
+<div class="modal-backdrop" id="delete-confirm-modal" onclick="if(event.target===this) closeDeleteConfirm();">
   <div class="modal">
-    <div class="modal-head">
-      <span id="log-modal-title">聚合日志</span>
-      <div class="btn-row">
-        <button class="btn sm" onclick="loadUnifiedLogs()">↻</button>
-        <button class="btn sm" onclick="openLog('folder')" data-i18n="general.log.open_dir">打开日志文件夹</button>
-        <button class="btn sm" onclick="closeUnifiedLogs()" data-i18n="common.close">关闭</button>
-      </div>
-    </div>
+    <div class="modal-head" id="del-modal-title">确认删除所选会话？</div>
     <div class="modal-body">
-      <div class="btn-row" style="margin-bottom:8px;">
-        <button class="chip active" data-lsrc="all" onclick="setLogSource('all')" data-i18n="sessions.filter.all">全部</button>
-        <button class="chip" data-lsrc="approver" onclick="setLogSource('approver')">approver</button>
-        <button class="chip" data-lsrc="helper" onclick="setLogSource('helper')">helper</button>
-        <button class="chip" data-lsrc="remote" onclick="setLogSource('remote')">remote</button>
-        <button class="chip" data-lsrc="audit" onclick="setLogSource('audit')">audit</button>
-        <input type="text" id="inp-ulog-filter" style="flex:1;min-width:110px;" placeholder="Filter..." oninput="renderUnifiedLogs()" />
-      </div>
-      <div id="ulog-list" style="border:1px solid var(--card-border);border-radius:10px;max-height:55vh;overflow-y:auto;background:var(--input-bg);"></div>
+      <div id="del-modal-desc"></div>
+      <div class="modal-warn" id="del-modal-warn" style="display:none;"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn sm" onclick="closeDeleteConfirm()" data-i18n="common.cancel">取消</button>
+      <button class="btn sm danger-solid" id="btn-del-confirm" onclick="confirmSessionDeletion()" data-i18n="sessions.confirm_delete">确认删除</button>
     </div>
   </div>
 </div>
@@ -922,8 +1051,8 @@ let SESSION_ITEMS = [];
 let SESSION_SELECTED = new Set();
 let SESSION_FILTER = "all";
 let SESSION_OLDEST_FIRST = true;
-let ULOG_SOURCE = "all";
-let ULOG_ENTRIES = [];
+let SESSION_DELETING = false;
+let DELETE_POLL_TIMER = null;
 
 function t(key, ...args) {
   let s = (I18N && I18N[key]) ? I18N[key] : key;
@@ -958,6 +1087,7 @@ async function loadI18n(lang) {
       document.documentElement.lang = EFFECTIVE_LANG;
       applyI18nToDom();
       if (LAST_STATUS) renderStatus(LAST_STATUS);
+      renderSessions();
     }
   } catch (e) {}
 }
@@ -1084,7 +1214,7 @@ function renderStatus(s) {
   document.getElementById("prereg-skill-desc").textContent = (sk.installed)
     ? t("prereg.prefill_shell_skill_desc")
     : t("prereg.prefill_shell_skill_not_synced");
-  renderPreregList(pr.remoteMcps || [], pr.mcps || []);
+  renderPreregList(pr.localMcps || [], pr.remoteMcps || [], pr.mcps || []);
 
   const hc = s.hooksConfig || {};
   document.getElementById("chk-hooks-master").checked = hc.hooksEnabled !== false;
@@ -1317,7 +1447,7 @@ async function installCloudflared() {
   refreshStatus();
 }
 
-// Hooks
+// Hooks (Mac McpPreregisterPanel 1:1 parity)
 function switchHooksSub(which) {
   document.getElementById("hooks-seg-prereg").classList.toggle("active", which === "prereg");
   document.getElementById("hooks-seg-auto").classList.toggle("active", which === "auto");
@@ -1335,28 +1465,70 @@ async function savePrereg(patch) {
 function setPreregMode(mode) {
   savePrereg({ mode });
 }
-function renderPreregList(remoteMcps, manualMcps) {
+
+function renderPreregList(localMcps, remoteMcps, configMcps) {
   const box = document.getElementById("prereg-list");
-  let html = '<div class="mcp-group-hdr">' + escapeHtml(t("prereg.section.remote")) + '</div>';
-  if (!remoteMcps || !remoteMcps.length) {
-    html += '<div class="row"><span class="row-sub">' + escapeHtml(t("prereg.empty.remote")) + '</span></div>';
-  } else {
-    html += remoteMcps.map(m => (
-      '<div class="row"><span class="row-title">@' + escapeHtml(m) + '</span>' +
-      '<span class="badge">MCP</span></div>'
-    )).join("");
+  const enabledMap = new Map();
+  const allConfigNames = [];
+  (configMcps || []).forEach(item => {
+    if (typeof item === "string") {
+      const n = item.trim().replace(/^@+/, "");
+      if (n) {
+        enabledMap.set(n.toLowerCase(), true);
+        allConfigNames.push(n);
+      }
+    } else if (item && item.name) {
+      const n = String(item.name).trim().replace(/^@+/, "");
+      if (n) {
+        enabledMap.set(n.toLowerCase(), item.enabled !== false);
+        allConfigNames.push(n);
+      }
+    }
+  });
+
+  const localSet = new Set((localMcps || []).map(x => String(x).toLowerCase()));
+  const remoteSet = new Set((remoteMcps || []).map(x => String(x).toLowerCase()));
+  const otherMcps = allConfigNames.filter(n => !localSet.has(n.toLowerCase()) && !remoteSet.has(n.toLowerCase()));
+
+  function buildMcpRow(name, removable) {
+    const checked = enabledMap.get(name.toLowerCase()) === true;
+    const safeArg = escapeHtml(name).replace(/'/g, "\\'");
+    return '<div class="mcp-item-row' + (checked ? ' checked' : '') + '" onclick="togglePreregMcp(\'' + safeArg + '\',' + (!checked) + ')">' +
+      '<input type="checkbox" ' + (checked ? 'checked' : '') + ' onclick="event.stopPropagation()" onchange="togglePreregMcp(\'' + safeArg + '\', this.checked)" />' +
+      '<span class="mcp-item-name">' + escapeHtml(name) + '</span>' +
+      (removable ? '<button class="mcp-remove-btn" title="' + escapeHtml(t("common.remove")) + '" onclick="event.stopPropagation(); removePreregMcp(\'' + safeArg + '\')">&times;</button>' : '') +
+      '</div>';
   }
 
-  html += '<div class="mcp-group-hdr">' + escapeHtml(t("prereg.section.other")) + '</div>';
-  if (!manualMcps || !manualMcps.length) {
-    html += '<div class="row"><span class="row-sub">' + escapeHtml(t("hooks.logs.empty")) + '</span></div>';
+  let html = '';
+
+  // 1. 本地
+  html += '<div class="mcp-sec-hdr">' + escapeHtml(t("prereg.section.local")) + '</div>';
+  if (!localMcps || !localMcps.length) {
+    html += '<div class="mcp-empty-row">' + escapeHtml(t("prereg.empty.local")) + '</div>';
   } else {
-    html += manualMcps.map((m, idx) => (
-      '<div class="row"><span class="row-title">@' + escapeHtml(m) + '</span>' +
-      '<button class="btn sm danger" onclick="removePreregMcp(' + idx + ')">' + escapeHtml(t("common.remove")) + '</button></div>'
-    )).join("");
+    html += localMcps.map(m => buildMcpRow(m, false)).join("");
   }
+
+  // 2. 远端
+  html += '<div class="mcp-sec-hdr">' + escapeHtml(t("prereg.section.remote")) + '</div>';
+  if (!remoteMcps || !remoteMcps.length) {
+    html += '<div class="mcp-empty-row">' + escapeHtml(t("prereg.empty.remote")) + '</div>';
+  } else {
+    html += remoteMcps.map(m => buildMcpRow(m, false)).join("");
+  }
+
+  // 3. 其他（仅非空时显示，与 Mac 一致）
+  if (otherMcps.length > 0) {
+    html += '<div class="mcp-sec-hdr">' + escapeHtml(t("prereg.section.other")) + '</div>';
+    html += otherMcps.map(m => buildMcpRow(m, true)).join("");
+  }
+
   box.innerHTML = html;
+}
+
+async function togglePreregMcp(name, enabled) {
+  await savePrereg({ toggleName: name, toggleEnabled: !!enabled });
 }
 async function scanRemoteMcps() {
   const btn = document.getElementById("btn-scan-remote");
@@ -1378,22 +1550,19 @@ async function addPreregMcp() {
   const inp = document.getElementById("inp-prereg-mcp");
   const name = inp.value.trim().replace(/^@+/, "");
   if (!name) return;
-  const cur = (LAST_STATUS && LAST_STATUS.preregister && LAST_STATUS.preregister.mcps) ? LAST_STATUS.preregister.mcps.slice() : [];
-  if (!cur.includes(name)) cur.push(name);
   inp.value = "";
-  await savePrereg({ mcps: cur });
+  await savePrereg({ addName: name });
   showBanner(t("prereg.added_item", name), "ok");
 }
-async function removePreregMcp(idx) {
-  const cur = (LAST_STATUS && LAST_STATUS.preregister && LAST_STATUS.preregister.mcps) ? LAST_STATUS.preregister.mcps.slice() : [];
-  const removed = cur[idx] || "";
-  cur.splice(idx, 1);
-  await savePrereg({ mcps: cur });
-  if (removed) showBanner(t("prereg.removed_item", removed), "info");
+async function removePreregMcp(name) {
+  if (!name) return;
+  await savePrereg({ removeName: name });
+  showBanner(t("prereg.removed_item", name), "info");
 }
 
-// Sessions
+// Sessions (Mac SessionManagerPanel 1:1 parity)
 async function scanSessions() {
+  if (SESSION_DELETING) return;
   const btn = document.getElementById("btn-session-scan");
   btn.disabled = true;
   btn.textContent = t("sessions.scanning");
@@ -1410,65 +1579,250 @@ async function scanSessions() {
     btn.textContent = t("sessions.scan");
   }
 }
+
 function setSessionFilter(f) {
-  SESSION_FILTER = f;
-  document.querySelectorAll("[data-sfilter]").forEach(c => c.classList.toggle("active", c.dataset.sfilter === f));
+  SESSION_FILTER = f || "all";
   renderSessions();
 }
+
 function toggleSessionSort() {
   SESSION_OLDEST_FIRST = !SESSION_OLDEST_FIRST;
   document.getElementById("btn-session-sort").textContent = SESSION_OLDEST_FIRST ? t("sessions.sort.oldest") : t("sessions.sort.newest");
   renderSessions();
 }
+
+function matchesSessionFilter(it, filter) {
+  if (filter === "pinned") return !!it.isPinned;
+  if (filter === "subagent") return !!it.isGsbSubagent;
+  if (["idle", "ready", "running", "attention"].includes(filter)) return (it.status || "idle") === filter;
+  return true;
+}
+
+function updateSessionFilterCounts() {
+  const sel = document.getElementById("sel-session-filter");
+  if (!sel) return;
+  const counts = {
+    all: SESSION_ITEMS.length,
+    idle: 0, ready: 0, running: 0, attention: 0, pinned: 0, subagent: 0
+  };
+  SESSION_ITEMS.forEach(it => {
+    const st = it.status || "idle";
+    if (counts[st] !== undefined) counts[st]++;
+    if (it.isPinned) counts.pinned++;
+    if (it.isGsbSubagent) counts.subagent++;
+  });
+  const defs = [
+    ["all", "sessions.filter.all"],
+    ["idle", "sessions.filter.idle"],
+    ["ready", "sessions.filter.ready"],
+    ["running", "sessions.filter.running"],
+    ["attention", "sessions.filter.attention"],
+    ["pinned", "sessions.filter.pinned"],
+    ["subagent", "sessions.filter.subagent"]
+  ];
+  defs.forEach(([val, key], i) => {
+    if (sel.options[i]) {
+      sel.options[i].textContent = t(key) + " (" + counts[val] + ")";
+    }
+  });
+  sel.value = SESSION_FILTER;
+}
+
 function getFilteredSessions() {
   const q = (document.getElementById("inp-session-search").value || "").trim().toLowerCase();
   let arr = SESSION_ITEMS.filter(it => {
     if (q && !(it.title || "").toLowerCase().includes(q)) return false;
-    if (SESSION_FILTER === "pinned") return !!it.isPinned;
-    if (SESSION_FILTER === "subagent") return !!it.isGsbSubagent;
-    if (["idle","ready","running","attention"].includes(SESSION_FILTER)) return (it.status || "idle") === SESSION_FILTER;
-    return true;
+    return matchesSessionFilter(it, SESSION_FILTER);
   });
   if (SESSION_OLDEST_FIRST) arr = arr.slice().reverse();
   return arr;
 }
+
 function renderSessions() {
+  updateSessionFilterCounts();
   const list = getFilteredSessions();
   const box = document.getElementById("session-list");
   document.getElementById("session-summary").textContent = SESSION_SELECTED.size > 0
     ? t("sessions.summary.total_selected", SESSION_ITEMS.length, SESSION_SELECTED.size, "", "")
     : t("sessions.summary.total_shown", SESSION_ITEMS.length, list.length, "", "");
+
+  const clearBtn = document.getElementById("btn-session-clear");
+  clearBtn.style.display = SESSION_SELECTED.size > 0 ? "inline-block" : "none";
+  clearBtn.disabled = SESSION_DELETING;
+
+  document.getElementById("btn-session-select-all").disabled = SESSION_DELETING || list.length === 0;
+  const delBtn = document.getElementById("btn-session-delete");
+  delBtn.disabled = SESSION_DELETING || SESSION_SELECTED.size === 0;
+  delBtn.textContent = SESSION_SELECTED.size > 0
+    ? (t("sessions.delete_selected") + " (" + SESSION_SELECTED.size + ")")
+    : t("sessions.delete_selected");
+
   if (!list.length) {
     box.innerHTML = '<div class="empty-state">' + escapeHtml(SESSION_ITEMS.length ? t("sessions.empty.no_match") : t("sessions.empty.initial")) + '</div>';
     return;
   }
+
   box.innerHTML = list.map(it => {
     const chk = SESSION_SELECTED.has(it.id) ? "checked" : "";
-    const tag = it.isGsbSubagent ? '<span class="badge">GSB</span>' : (it.isPinned ? '<span class="badge pin">' + escapeHtml(t("sessions.filter.pinned")) + '</span>' : "");
-    return '<div class="session-row">' +
-      '<input type="checkbox" ' + chk + ' onchange="toggleSessionCheck(\'' + escapeHtml(it.id) + '\', this.checked)" />' +
-      '<div class="session-title" title="' + escapeHtml(t("sessions.open_tooltip")) + '" onclick="openSession(\'' + escapeHtml(it.title).replace(/'/g, "\\'") + '\')">' + escapeHtml(it.title) + '</div>' +
-      tag + '</div>';
+    const badges = [];
+    if (it.isPinned) badges.push('<span class="badge pin">' + escapeHtml(t("sessions.filter.pinned")) + '</span>');
+    if (it.status === "running") badges.push('<span class="badge running">' + escapeHtml(t("sessions.filter.running")) + '</span>');
+    else if (it.status === "attention") badges.push('<span class="badge attention">' + escapeHtml(t("sessions.filter.attention")) + '</span>');
+    else if (it.status === "ready") badges.push('<span class="badge ready">' + escapeHtml(t("sessions.filter.ready")) + '</span>');
+    if (it.isGsbSubagent) badges.push('<span class="badge gsb">GSB</span>');
+    if (it.isCurrent) badges.push('<span class="badge current">' + escapeHtml(t("sessions.badge.current") !== "sessions.badge.current" ? t("sessions.badge.current") : "当前") + '</span>');
+
+    const safeId = escapeHtml(it.id).replace(/'/g, "\\'");
+    const safeTitle = escapeHtml(it.title).replace(/'/g, "\\'");
+    return '<div class="session-row" onclick="toggleSessionRow(\'' + safeId + '\')">' +
+      '<input type="checkbox" ' + chk + (SESSION_DELETING ? ' disabled' : '') + ' onclick="event.stopPropagation()" onchange="toggleSessionCheck(\'' + safeId + '\', this.checked)" />' +
+      '<div class="session-title" title="' + escapeHtml(it.title) + '">' + escapeHtml(it.title) + '</div>' +
+      (badges.length ? '<div class="session-badges">' + badges.join("") + '</div>' : '') +
+      '<button class="session-open-btn" title="' + escapeHtml(t("sessions.open_tooltip")) + '" onclick="event.stopPropagation(); openSession(\'' + safeTitle + '\')">↗</button>' +
+      '</div>';
   }).join("");
 }
+
+function toggleSessionRow(id) {
+  if (SESSION_DELETING) return;
+  if (SESSION_SELECTED.has(id)) SESSION_SELECTED.delete(id);
+  else SESSION_SELECTED.add(id);
+  renderSessions();
+}
 function toggleSessionCheck(id, checked) {
+  if (SESSION_DELETING) return;
   if (checked) SESSION_SELECTED.add(id);
   else SESSION_SELECTED.delete(id);
   renderSessions();
 }
 function selectAllSessions() {
+  if (SESSION_DELETING) return;
   getFilteredSessions().forEach(it => {
-    if (!it.isPinned && it.status !== "running") SESSION_SELECTED.add(it.id);
+    const skipPinned = it.isPinned && SESSION_FILTER !== "pinned";
+    const skipRunning = it.status === "running" && SESSION_FILTER !== "running";
+    if (!skipPinned && !skipRunning) SESSION_SELECTED.add(it.id);
   });
   renderSessions();
 }
 function clearSessionSelection() {
+  if (SESSION_DELETING) return;
   SESSION_SELECTED.clear();
   renderSessions();
 }
 async function openSession(title) {
   const r = await api("/api/sessions/open", "POST", { title });
   if (!r.ok) showBanner(t("sessions.open_not_found"), "warn");
+}
+
+function getSelectedSessionItems() {
+  return SESSION_ITEMS.filter(it => SESSION_SELECTED.has(it.id));
+}
+
+function openDeleteConfirm() {
+  const selected = getSelectedSessionItems();
+  if (!selected.length || SESSION_DELETING) return;
+  const pinnedCnt = selected.filter(x => x.isPinned).length;
+  const runningCnt = selected.filter(x => x.status === "running").length;
+
+  document.getElementById("del-modal-title").textContent = "确认删除 " + selected.length + " 个会话？";
+  document.getElementById("del-modal-desc").textContent = "此操作将在 Gemini 桌面端中永久删除所选会话，删除后无法恢复。";
+
+  const warns = [];
+  if (pinnedCnt > 0) warns.push("包含 " + pinnedCnt + " 个置顶会话");
+  if (runningCnt > 0) warns.push("包含 " + runningCnt + " 个进行中会话");
+  const warnEl = document.getElementById("del-modal-warn");
+  if (warns.length) {
+    warnEl.textContent = "注意：" + warns.join("，") + "。";
+    warnEl.style.display = "block";
+  } else {
+    warnEl.style.display = "none";
+  }
+  document.getElementById("delete-confirm-modal").classList.add("open");
+}
+
+function closeDeleteConfirm() {
+  document.getElementById("delete-confirm-modal").classList.remove("open");
+}
+
+async function confirmSessionDeletion() {
+  const selected = getSelectedSessionItems();
+  closeDeleteConfirm();
+  if (!selected.length || SESSION_DELETING) return;
+
+  const titles = selected.map(x => x.title);
+  SESSION_DELETING = true;
+  setDeleteUiProgress(0, titles.length, titles[0]);
+  renderSessions();
+
+  try {
+    const r = await api("/api/sessions/delete", "POST", { titles });
+    if (!r || !r.ok) {
+      SESSION_DELETING = false;
+      clearDeleteUiProgress();
+      renderSessions();
+      showBanner((r && r.error) || "启动批量删除失败", "err");
+      return;
+    }
+    startDeletePolling();
+  } catch (e) {
+    SESSION_DELETING = false;
+    clearDeleteUiProgress();
+    renderSessions();
+    showBanner(String(e), "err");
+  }
+}
+
+function setDeleteUiProgress(completed, total, currentTitle) {
+  const prog = document.getElementById("session-delete-progress");
+  const stopBtn = document.getElementById("btn-session-stop");
+  prog.style.display = "inline-block";
+  prog.textContent = "删除中 " + completed + "/" + total + (currentTitle ? (" · " + currentTitle) : "");
+  stopBtn.style.display = "inline-block";
+  stopBtn.disabled = false;
+  document.getElementById("btn-session-scan").disabled = true;
+}
+
+function clearDeleteUiProgress() {
+  document.getElementById("session-delete-progress").style.display = "none";
+  document.getElementById("btn-session-stop").style.display = "none";
+  document.getElementById("btn-session-scan").disabled = false;
+}
+
+async function stopSessionDeletion() {
+  const stopBtn = document.getElementById("btn-session-stop");
+  stopBtn.disabled = true;
+  await api("/api/sessions/delete-stop", "POST", {});
+}
+
+function startDeletePolling() {
+  if (DELETE_POLL_TIMER) clearInterval(DELETE_POLL_TIMER);
+  DELETE_POLL_TIMER = setInterval(async () => {
+    try {
+      const st = await api("/api/sessions/delete-status", "GET");
+      if (!st || !st.ok) return;
+      if (st.running) {
+        setDeleteUiProgress(st.completed || 0, st.total || 0, st.currentTitle || "");
+        return;
+      }
+      clearInterval(DELETE_POLL_TIMER);
+      DELETE_POLL_TIMER = null;
+      SESSION_DELETING = false;
+      clearDeleteUiProgress();
+
+      const res = st.lastResult || {};
+      const deletedSet = new Set((res.deletedTitles || []).map(x => String(x).toLowerCase()));
+      if (deletedSet.size > 0) {
+        SESSION_ITEMS = SESSION_ITEMS.filter(it => !deletedSet.has(String(it.title || "").toLowerCase()));
+        const remainingIds = new Set(SESSION_ITEMS.map(it => it.id));
+        Array.from(SESSION_SELECTED).forEach(id => {
+          if (!remainingIds.has(id)) SESSION_SELECTED.delete(id);
+        });
+      }
+      renderSessions();
+      const msg = res.message || (res.ok ? "批量删除完成" : (res.error || "部分会话删除失败"));
+      showBanner(msg, res.ok ? "ok" : "warn");
+    } catch (e) {}
+  }, 350);
 }
 
 // Subagents
@@ -1518,53 +1872,6 @@ function copyGenericMcpSnippet() {
 async function saveAgentConfig(patch) {
   await api("/api/subagents/config", "POST", patch);
   refreshStatus();
-}
-
-// Unified Logs Modal
-function openUnifiedLogs(source) {
-  document.querySelectorAll(".dropdown.open").forEach(d => d.classList.remove("open"));
-  ULOG_SOURCE = source || "all";
-  document.querySelectorAll("[data-lsrc]").forEach(c => c.classList.toggle("active", c.dataset.lsrc === ULOG_SOURCE));
-  document.getElementById("log-modal").classList.add("open");
-  loadUnifiedLogs();
-}
-function closeUnifiedLogs() {
-  document.getElementById("log-modal").classList.remove("open");
-}
-function setLogSource(src) {
-  ULOG_SOURCE = src;
-  document.querySelectorAll("[data-lsrc]").forEach(c => c.classList.toggle("active", c.dataset.lsrc === src));
-  loadUnifiedLogs();
-}
-async function loadUnifiedLogs() {
-  const box = document.getElementById("ulog-list");
-  box.innerHTML = '<div class="empty-state">' + escapeHtml(t("common.checking")) + '</div>';
-  try {
-    const r = await api("/api/logs/unified?source=" + encodeURIComponent(ULOG_SOURCE) + "&limit=200", "GET");
-    ULOG_ENTRIES = (r && r.entries) ? r.entries : [];
-    renderUnifiedLogs();
-  } catch (e) {
-    box.innerHTML = '<div class="empty-state">' + escapeHtml(String(e)) + '</div>';
-  }
-}
-function renderUnifiedLogs() {
-  const q = (document.getElementById("inp-ulog-filter").value || "").trim().toLowerCase();
-  const list = ULOG_ENTRIES.filter(it => {
-    if (!q) return true;
-    return (it.message || "").toLowerCase().includes(q) || (it.source || "").toLowerCase().includes(q);
-  });
-  const box = document.getElementById("ulog-list");
-  if (!list.length) {
-    box.innerHTML = '<div class="empty-state">' + escapeHtml(t("hooks.logs.empty")) + '</div>';
-    return;
-  }
-  box.innerHTML = list.map(it => (
-    '<div class="ulog-row ' + escapeHtml(it.level || "info") + '">' +
-      '<span class="ulog-src ' + escapeHtml(it.source || "approver") + '">' + escapeHtml(it.source || "") + '</span>' +
-      '<span class="ulog-ts">' + escapeHtml((it.ts || "").slice(5)) + '</span>' +
-      '<span class="ulog-msg">' + escapeHtml(it.message || "") + '</span>' +
-    '</div>'
-  )).join("");
 }
 
 loadI18n().then(() => refreshStatus());

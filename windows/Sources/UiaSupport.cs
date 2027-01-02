@@ -36,6 +36,9 @@ namespace GeminiShellBridge
     public static class UiaSupport
     {
         [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -53,6 +56,77 @@ namespace GeminiShellBridge
         private const int SW_RESTORE = 9;
         private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+
+        public static bool IsWindowForeground(AutomationElement win)
+        {
+            if (win == null) return false;
+            try
+            {
+                int hwndInt = win.Current.NativeWindowHandle;
+                if (hwndInt == 0) return false;
+                return GetForegroundWindow() == new IntPtr(hwndInt);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string GetElementText(AutomationElement el)
+        {
+            if (el == null) return "";
+            try
+            {
+                object valObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
+                    return ((ValuePattern)valObj).Current.Value ?? "";
+            }
+            catch { }
+            try
+            {
+                object tpObj;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj))
+                    return ((TextPattern)tpObj).DocumentRange.GetText(-1) ?? "";
+            }
+            catch { }
+            return "";
+        }
+
+        public static string GetClipboardTextSta()
+        {
+            string res = null;
+            var done = new ManualResetEvent(false);
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    if (Clipboard.ContainsText())
+                        res = Clipboard.GetText();
+                }
+                catch { }
+                finally { done.Set(); }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+            done.WaitOne(1500);
+            return res;
+        }
+
+        public static void SetClipboardTextSta(string text)
+        {
+            var done = new ManualResetEvent(false);
+            var t = new Thread(delegate()
+            {
+                try { Clipboard.SetText(text ?? ""); }
+                catch { }
+                finally { done.Set(); }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+            done.WaitOne(2000);
+        }
 
         public static int CurrentSessionId()
         {

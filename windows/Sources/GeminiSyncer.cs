@@ -23,6 +23,8 @@ namespace GeminiShellBridge
         private static volatile bool _busy;
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
+        public static bool IsBusy { get { return _busy; } }
+
         private static readonly string[] SkillsTabHints = new[]
         {
             "Skill", "Skills", "技能"
@@ -837,6 +839,283 @@ namespace GeminiShellBridge
             {
                 _busy = false;
             }
+        }
+
+        private static readonly string[] DeleteMenuLabels = new[]
+        {
+            "删除", "Delete"
+        };
+
+        private static readonly string[] DeleteConfirmLabels = new[]
+        {
+            "删除", "确认删除", "确定", "确认", "Delete", "Confirm"
+        };
+
+        public static Dictionary<string, object> DeleteSessions(
+            List<string> titles,
+            Func<bool> shouldCancel,
+            Action<int, int, string, bool> onProgress)
+        {
+            int total = titles != null ? titles.Count : 0;
+            if (total == 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "total", 0 },
+                    { "deletedTitles", new List<string>() },
+                    { "failedTitles", new List<string>() },
+                    { "cancelled", false },
+                    { "message", "未选择任何会话" }
+                };
+            }
+
+            if (UiaSupport.CurrentSessionId() <= 0)
+                return ErrorResult("sessions.mgr.need_ax", "需要交互式桌面会话（Session 1）才能删除会话");
+
+            lock (_syncLock)
+            {
+                if (_busy)
+                    return ErrorResult("sessions.mgr.busy", "另一项 UI 自动化任务正在运行，请稍后重试");
+                _busy = true;
+            }
+
+            var deleted = new List<string>();
+            var failed = new List<string>();
+            bool cancelled = false;
+            try
+            {
+                var wins = UiaSupport.FindGeminiWindows();
+                if (wins.Count == 0)
+                    return ErrorResult("sessions.mgr.no_window", "未找到运行中的 Gemini 窗口");
+
+                AutomationElement win = wins[0];
+                UiaSupport.FocusWindow(win);
+                Thread.Sleep(220);
+
+                DismissModalIfPresent(win);
+
+                // Ensure sidebar is expanded
+                AutomationElement doc = UiaSupport.FindGeminiDocument(win);
+                AutomationElement openSidebar = FindInteractiveByHints(doc, OpenSidebarHints, 800);
+                if (openSidebar != null)
+                {
+                    UiaSupport.TryInvoke(openSidebar);
+                    Thread.Sleep(400);
+                }
+
+                for (int i = 0; i < total; i++)
+                {
+                    if (shouldCancel != null && shouldCancel())
+                    {
+                        cancelled = true;
+                        break;
+                    }
+
+                    string title = (titles[i] ?? "").Trim();
+                    if (string.IsNullOrEmpty(title))
+                        continue;
+
+                    if (onProgress != null)
+                        onProgress(i, total, title, false);
+
+                    bool ok = DeleteSingleSessionCore(win, title);
+                    if (ok)
+                        deleted.Add(title);
+                    else
+                        failed.Add(title);
+
+                    if (onProgress != null)
+                        onProgress(i + 1, total, title, ok);
+
+                    if (i + 1 < total)
+                        Thread.Sleep(180);
+                }
+
+                string summary;
+                if (cancelled)
+                    summary = string.Format("已停止，共删除 {0} 个会话", deleted.Count);
+                else if (failed.Count == 0)
+                    summary = string.Format("已删除 {0} 个会话", deleted.Count);
+                else
+                    summary = string.Format("已删除 {0} 个会话，{1} 个失败", deleted.Count, failed.Count);
+
+                return new Dictionary<string, object>
+                {
+                    { "ok", failed.Count == 0 },
+                    { "total", total },
+                    { "deletedTitles", deleted },
+                    { "failedTitles", failed },
+                    { "cancelled", cancelled },
+                    { "message", summary }
+                };
+            }
+            catch (Exception ex)
+            {
+                return ErrorResult("sessions.delete.err", ex.Message);
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
+        private static bool DeleteSingleSessionCore(AutomationElement win, string title)
+        {
+            try
+            {
+                AutomationElement doc = UiaSupport.FindGeminiDocument(win);
+                if (doc == null) return false;
+
+                AutomationElement moreBtn = FindSessionMoreOptionsButton(doc, title);
+                if (moreBtn == null)
+                    return false;
+
+                UiaSupport.TryInvoke(moreBtn);
+                AutomationElement deleteItem = WaitFor(2200, 100, delegate
+                {
+                    return FindDeleteMenuItem(UiaSupport.FindGeminiDocument(win), 1000);
+                });
+                if (deleteItem == null)
+                {
+                    UiaSupport.FocusWindow(win);
+                    Thread.Sleep(80);
+                    UiaSupport.ClickElement(moreBtn);
+                    deleteItem = WaitFor(2200, 100, delegate
+                    {
+                        return FindDeleteMenuItem(UiaSupport.FindGeminiDocument(win), 1000);
+                    });
+                }
+                if (deleteItem == null)
+                    return false;
+
+                UiaSupport.TryInvoke(deleteItem);
+                Thread.Sleep(150);
+
+                AutomationElement confirmBtn = WaitFor(3200, 120, delegate
+                {
+                    AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                    AutomationElement m = FindModalWindow(d, 500);
+                    if (m != null)
+                    {
+                        AutomationElement b = FindExactInteractive(m, DeleteConfirmLabels, 300);
+                        try { return (b != null && b.Current.IsEnabled) ? b : null; }
+                        catch { return null; }
+                    }
+                    return null;
+                });
+
+                if (confirmBtn != null)
+                {
+                    UiaSupport.TryInvoke(confirmBtn);
+                    Thread.Sleep(250);
+                    AutomationElement stillModal = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                    if (stillModal != null)
+                    {
+                        AutomationElement b2 = FindExactInteractive(stillModal, DeleteConfirmLabels, 300);
+                        if (b2 != null)
+                        {
+                            UiaSupport.FocusWindow(win);
+                            Thread.Sleep(80);
+                            UiaSupport.ClickElement(b2);
+                        }
+                    }
+                    WaitFor(4000, 150, delegate
+                    {
+                        return FindModalWindow(UiaSupport.FindGeminiDocument(win), 300) == null ? win : null;
+                    });
+                }
+
+                Thread.Sleep(200);
+                return true;
+            }
+            catch
+            {
+                DismissModalIfPresent(win);
+                return false;
+            }
+        }
+
+        private static AutomationElement FindSessionMoreOptionsButton(AutomationElement doc, string title)
+        {
+            string zhExact = "“" + title + "”的更多选项";
+            string zhPlain = title + "的更多选项";
+            string enExact1 = "More options for " + title;
+            string enExact2 = title + " more options";
+
+            AutomationElement direct = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Button)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return string.Equals(n, zhExact, StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(n, zhPlain, StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(n, enExact1, StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(n, enExact2, StringComparison.OrdinalIgnoreCase) ||
+                           (n.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            (n.IndexOf("更多选项", StringComparison.Ordinal) >= 0 || n.IndexOf("More options", StringComparison.OrdinalIgnoreCase) >= 0));
+                }
+                catch { return false; }
+            }, 1400);
+            if (direct != null)
+                return direct;
+
+            AutomationElement link = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    ControlType ct = el.Current.ControlType;
+                    if (ct != ControlType.Hyperlink && ct != ControlType.ListItem && ct != ControlType.Button)
+                        return false;
+                    return string.Equals((el.Current.Name ?? "").Trim(), title, StringComparison.OrdinalIgnoreCase);
+                }
+                catch { return false; }
+            }, 1400);
+            if (link == null)
+                return null;
+
+            System.Windows.Rect lr;
+            try { lr = link.Current.BoundingRectangle; }
+            catch { return null; }
+            if (lr.IsEmpty) return null;
+            double cy = lr.Y + lr.Height / 2.0;
+
+            return UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Button)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    if (n.IndexOf("更多选项", StringComparison.Ordinal) < 0 && n.IndexOf("More options", StringComparison.OrdinalIgnoreCase) < 0)
+                        return false;
+                    System.Windows.Rect r = el.Current.BoundingRectangle;
+                    if (r.IsEmpty) return false;
+                    double ey = r.Y + r.Height / 2.0;
+                    return Math.Abs(ey - cy) <= 24.0 && r.X < 900;
+                }
+                catch { return false; }
+            }, 1400);
+        }
+
+        private static AutomationElement FindDeleteMenuItem(AutomationElement doc, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.IsOffscreen)
+                        return false;
+                    ControlType ct = el.Current.ControlType;
+                    if (ct != ControlType.MenuItem && ct != ControlType.Button && ct != ControlType.ListItem)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return GeminiLexicon.EqualsAny(n, DeleteMenuLabels);
+                }
+                catch { return false; }
+            }, maxNodes);
         }
 
         private static bool EnsureCustomizeOpen(AutomationElement win)

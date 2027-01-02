@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -6,30 +7,42 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
+using System.Windows.Forms;
 
 namespace GeminiShellBridge
 {
     /// <summary>
-    /// Single-instance Session-1 UIA Auto-Approver and Hook Event Bus consumer.
-    /// Holds Named Mutex Local\GeminiShellBridge.Approver + approver.lock PID file,
-    /// writes structured logs to logs\approver.log, and deduplicates clicks with cooldown.
+    /// Single-instance Session-1 UIA Auto-Approver, Empty-Composer MCP/Skill Prefiller,
+    /// and Hook Event Bus consumer.
+    /// Mirrors app/Sources/ApproverEngine.swift + McpPreregisterStore.swift.
     /// </summary>
     public class ApproverEngine : IDisposable
     {
         public const string MutexName = "Local\\GeminiShellBridge.Approver";
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
+        private sealed class PrefillWindowState
+        {
+            public string ViewKey = "";
+            public bool DidPrefill;
+            public bool SawUserTextSincePrefill;
+            public DateTime LastAttemptUtc = DateTime.MinValue;
+        }
+
         private readonly string _dataDir;
         private readonly string _mediaRoot;
         private readonly string _logPath;
         private readonly object _logLock = new object();
+        private readonly object _prefillLock = new object();
         private readonly Dictionary<string, DateTime> _clickCooldown = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PrefillWindowState> _prefillState = new Dictionary<string, PrefillWindowState>(StringComparer.OrdinalIgnoreCase);
 
         private Mutex _mutex;
         private FileStream _lockStream;
         private volatile bool _stopRequested;
         private DateTime _lastHintUtc = DateTime.MinValue;
         private int _approvedCount;
+        private int _prefillCount;
 
         public ApproverEngine(string dataDir, string mediaRoot)
         {
@@ -41,6 +54,15 @@ namespace GeminiShellBridge
         }
 
         public int ApprovedCount { get { return _approvedCount; } }
+        public int PrefillCount { get { return _prefillCount; } }
+
+        public void RefreshPrefillState()
+        {
+            lock (_prefillLock)
+            {
+                _prefillState.Clear();
+            }
+        }
 
         private void Log(string message)
         {
@@ -92,9 +114,9 @@ namespace GeminiShellBridge
             _stopRequested = true;
         }
 
-        private Dictionary<string, object> LoadHooksConfig()
+        private Dictionary<string, object> LoadJson(string fileName)
         {
-            string path = Path.Combine(_dataDir, "hooks-config.json");
+            string path = Path.Combine(_dataDir, fileName);
             if (!File.Exists(path))
                 return null;
             try
@@ -106,6 +128,97 @@ namespace GeminiShellBridge
             {
                 return null;
             }
+        }
+
+        private static string CleanMcpName(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            while (s.StartsWith("@", StringComparison.Ordinal))
+                s = s.Substring(1).Trim();
+            return s;
+        }
+
+        private string ReadInstalledSkillName()
+        {
+            var st = LoadJson("gemini-skill-state.json");
+            if (st == null)
+                return null;
+            bool installed = false;
+            if (st.ContainsKey("installed") && st["installed"] != null)
+                installed = Convert.ToBoolean(st["installed"]);
+            else if ((st.ContainsKey("content_sha") && !string.IsNullOrEmpty(Convert.ToString(st["content_sha"]))) ||
+                     (st.ContainsKey("sha256") && !string.IsNullOrEmpty(Convert.ToString(st["sha256"]))))
+                installed = true;
+            if (!installed)
+                return null;
+            string name = st.ContainsKey("name") ? CleanMcpName(Convert.ToString(st["name"])) : "gsb";
+            return string.IsNullOrEmpty(name) ? "gsb" : name;
+        }
+
+        private bool ReadPreregisterConfig(out bool enabled, out string mode, out string activeSuffix)
+        {
+            enabled = true;
+            mode = "smart";
+            activeSuffix = "";
+
+            var cfg = LoadJson("mcp-preregister.json");
+            if (cfg == null)
+                return false;
+
+            if (cfg.ContainsKey("enabled") && cfg["enabled"] != null)
+                enabled = Convert.ToBoolean(cfg["enabled"]);
+            if (!enabled)
+                return true;
+
+            if (cfg.ContainsKey("mode") && cfg["mode"] != null)
+            {
+                string m = Convert.ToString(cfg["mode"]);
+                if (string.Equals(m, "always", StringComparison.OrdinalIgnoreCase))
+                    mode = "always";
+            }
+
+            bool prefillSkill = true;
+            if (cfg.ContainsKey("prefill_shell_skill") && cfg["prefill_shell_skill"] != null)
+                prefillSkill = Convert.ToBoolean(cfg["prefill_shell_skill"]);
+            else if (cfg.ContainsKey("prefillShellSkill") && cfg["prefillShellSkill"] != null)
+                prefillSkill = Convert.ToBoolean(cfg["prefillShellSkill"]);
+
+            var tokens = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (cfg.ContainsKey("mcps") && cfg["mcps"] is IEnumerable)
+            {
+                foreach (object item in (IEnumerable)cfg["mcps"])
+                {
+                    if (item is string)
+                    {
+                        string clean = CleanMcpName((string)item);
+                        if (!string.IsNullOrEmpty(clean) && seen.Add(clean))
+                            tokens.Add("@" + clean);
+                    }
+                    else if (item is Dictionary<string, object>)
+                    {
+                        var d = (Dictionary<string, object>)item;
+                        bool itemOn = !d.ContainsKey("enabled") || d["enabled"] == null || Convert.ToBoolean(d["enabled"]);
+                        if (!itemOn) continue;
+                        string clean = d.ContainsKey("name") ? CleanMcpName(Convert.ToString(d["name"])) : "";
+                        if (!string.IsNullOrEmpty(clean) && seen.Add(clean))
+                            tokens.Add("@" + clean);
+                    }
+                }
+            }
+
+            if (prefillSkill)
+            {
+                string skillName = ReadInstalledSkillName();
+                if (!string.IsNullOrEmpty(skillName) && seen.Add(skillName))
+                    tokens.Add("@" + skillName);
+            }
+
+            if (tokens.Count > 0)
+                activeSuffix = " " + string.Join(" ", tokens.ToArray());
+
+            return true;
         }
 
         private bool IsOnCooldown(string key)
@@ -122,6 +235,9 @@ namespace GeminiShellBridge
 
         public int RunOnce()
         {
+            if (GeminiSyncer.IsBusy)
+                return 0;
+
             int actions = 0;
             List<AutomationElement> windows = UiaSupport.FindGeminiWindows();
             for (int i = 0; i < windows.Count; i++)
@@ -140,14 +256,245 @@ namespace GeminiShellBridge
                         Log(string.Format("[approver] invoke failed for '{0}' (context: {1})", match.buttonLabel, match.matchedHint));
                     }
                 }
+                else
+                {
+                    if (MaybePrefillComposer(windows[i], i))
+                        actions++;
+                }
             }
             actions += ProcessPendingHooks(windows);
             return actions;
         }
 
+        private static bool IsOnCustomizeOrModal(AutomationElement doc)
+        {
+            if (doc == null) return true;
+            AutomationElement hit = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    ControlType ct = el.Current.ControlType;
+                    if (ct == ControlType.Window)
+                    {
+                        string wn = (el.Current.Name ?? "").Trim();
+                        return !string.IsNullOrEmpty(wn);
+                    }
+                    if (ct == ControlType.TabItem && !el.Current.IsOffscreen)
+                    {
+                        string tn = (el.Current.Name ?? "").Trim();
+                        return string.Equals(tn, "Skill", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(tn, "关联应用", StringComparison.Ordinal) ||
+                               string.Equals(tn, "Connected apps", StringComparison.OrdinalIgnoreCase);
+                    }
+                    if (ct == ControlType.Group)
+                    {
+                        string gn = (el.Current.Name ?? "").Trim();
+                        return string.Equals(gn, "Skill editor", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { }
+                return false;
+            }, 350);
+            return hit != null;
+        }
+
+        private static AutomationElement FindChatComposer(AutomationElement doc)
+        {
+            if (doc == null) return null;
+            return UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.IsOffscreen || !el.Current.IsEnabled)
+                        return false;
+                    ControlType ct = el.Current.ControlType;
+                    if (ct != ControlType.Edit && ct != ControlType.Document)
+                        return false;
+                    string name = (el.Current.Name ?? "").Trim();
+                    return GeminiLexicon.ContainsAny(name, GeminiLexicon.PromptInputHints);
+                }
+                catch { return false; }
+            }, 700);
+        }
+
+        private static bool IsNewChatWindow(AutomationElement win, AutomationElement doc)
+        {
+            string title = "";
+            try { title = (win.Current.Name ?? "").Trim(); } catch { }
+            if (string.IsNullOrEmpty(title) ||
+                string.Equals(title, "Gemini", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(title, "Google Gemini", StringComparison.OrdinalIgnoreCase) ||
+                title.IndexOf("新对话", StringComparison.Ordinal) >= 0 ||
+                title.IndexOf("New chat", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            // Also check if a greeting prompt / empty state is visible
+            AutomationElement greeting = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Text || el.Current.IsOffscreen)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return n.StartsWith("你好", StringComparison.Ordinal) ||
+                           n.StartsWith("Hello", StringComparison.OrdinalIgnoreCase) ||
+                           n.IndexOf("需要我帮", StringComparison.Ordinal) >= 0 ||
+                           n.IndexOf("How can I help", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+                catch { return false; }
+            }, 350);
+            return greeting != null;
+        }
+
+        private bool MaybePrefillComposer(AutomationElement win, int winIdx)
+        {
+            if (win == null || GeminiSyncer.IsBusy)
+                return false;
+
+            bool enabled;
+            string mode;
+            string targetSuffix;
+            ReadPreregisterConfig(out enabled, out mode, out targetSuffix);
+            if (!enabled || string.IsNullOrEmpty(targetSuffix))
+                return false;
+
+            string trimmedTarget = targetSuffix.Trim();
+            AutomationElement doc = UiaSupport.FindGeminiDocument(win);
+            if (doc == null || IsOnCustomizeOrModal(doc))
+                return false;
+
+            AutomationElement composer = FindChatComposer(doc);
+            if (composer == null)
+                return false;
+
+            bool isNewChat = IsNewChatWindow(win, doc);
+            string winTitle = "";
+            try { winTitle = (win.Current.Name ?? "").Trim(); } catch { }
+
+            if (mode == "smart" && !isNewChat)
+                return false;
+            if (winTitle.IndexOf("[gsb", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+
+            string viewKey = isNewChat ? "new_chat" : (string.IsNullOrEmpty(winTitle) ? ("win_" + winIdx) : ("title:" + winTitle));
+            int pid = 0;
+            try { pid = win.Current.ProcessId; } catch { }
+            string winKey = pid + "|" + winIdx;
+
+            string currentVal = UiaSupport.GetElementText(composer);
+            string trimmedVal = (currentVal ?? "").Trim();
+
+            DateTime now = DateTime.UtcNow;
+            lock (_prefillLock)
+            {
+                PrefillWindowState st;
+                if (!_prefillState.TryGetValue(winKey, out st) || st.ViewKey != viewKey)
+                {
+                    st = new PrefillWindowState { ViewKey = viewKey };
+                    _prefillState[winKey] = st;
+                }
+
+                if (!string.IsNullOrEmpty(trimmedVal))
+                {
+                    if (string.Equals(trimmedVal, trimmedTarget, StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.DidPrefill = true;
+                    }
+                    else
+                    {
+                        st.DidPrefill = true;
+                        st.SawUserTextSincePrefill = true;
+                    }
+                    return false;
+                }
+
+                // Composer is empty: respect intentional manual clear until chat switch or next send
+                if (st.DidPrefill && !st.SawUserTextSincePrefill)
+                    return false;
+
+                if ((now - st.LastAttemptUtc).TotalSeconds < 2.5)
+                    return false;
+                st.LastAttemptUtc = now;
+            }
+
+            bool wrote = false;
+            bool isFg = UiaSupport.IsWindowForeground(win);
+            try
+            {
+                object valObj;
+                if (composer.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
+                {
+                    var vp = (ValuePattern)valObj;
+                    if (!vp.Current.IsReadOnly)
+                    {
+                        vp.SetValue(targetSuffix);
+                        Thread.Sleep(80);
+                        string readBack = (UiaSupport.GetElementText(composer) ?? "").Trim();
+                        if (string.Equals(readBack, trimmedTarget, StringComparison.OrdinalIgnoreCase))
+                            wrote = true;
+                    }
+                }
+            }
+            catch { }
+
+            if (!wrote && isFg)
+            {
+                // Foreground clipboard-paste fallback for rich contenteditable composers
+                string prevClip = UiaSupport.GetClipboardTextSta();
+                try
+                {
+                    composer.SetFocus();
+                    Thread.Sleep(50);
+                    UiaSupport.SetClipboardTextSta(targetSuffix);
+                    Thread.Sleep(30);
+                    SendKeys.SendWait("^v");
+                    Thread.Sleep(100);
+                    string readBack = (UiaSupport.GetElementText(composer) ?? "").Trim();
+                    if (string.Equals(readBack, trimmedTarget, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(readBack))
+                        wrote = true;
+                }
+                catch { }
+                finally
+                {
+                    if (prevClip != null)
+                        UiaSupport.SetClipboardTextSta(prevClip);
+                }
+            }
+
+            if (wrote)
+            {
+                if (isFg)
+                {
+                    try
+                    {
+                        composer.SetFocus();
+                        Thread.Sleep(25);
+                        SendKeys.SendWait("^{HOME}");
+                    }
+                    catch { }
+                }
+
+                lock (_prefillLock)
+                {
+                    PrefillWindowState st;
+                    if (_prefillState.TryGetValue(winKey, out st) && st.ViewKey == viewKey)
+                    {
+                        st.DidPrefill = true;
+                        st.SawUserTextSincePrefill = false;
+                    }
+                    _prefillCount++;
+                }
+                Log(string.Format("[prefill #{0}] pid={1} mode={2} view={3} caret=0 text=[{4}]", _prefillCount, pid, mode, viewKey, targetSuffix));
+                return true;
+            }
+
+            return false;
+        }
+
         private int ProcessPendingHooks(List<AutomationElement> windows)
         {
-            var hc = LoadHooksConfig();
+            var hc = LoadJson("hooks-config.json");
             if (hc != null && hc.ContainsKey("hooksEnabled") && !Convert.ToBoolean(hc["hooksEnabled"]))
                 return 0;
 
@@ -197,7 +544,12 @@ namespace GeminiShellBridge
                         }
                         else if (windows.Count > 0)
                         {
-                            ok = UiaSupport.SendPromptToWindow(windows[0], "Continue previous task (MCP re-attached). @Gemini Shell Bridge Remote @gsb", false);
+                            bool preEn;
+                            string preMode;
+                            string preSuffix;
+                            ReadPreregisterConfig(out preEn, out preMode, out preSuffix);
+                            string mentionTail = !string.IsNullOrEmpty(preSuffix) ? preSuffix : " @Gemini Shell Bridge Remote @gsb";
+                            ok = UiaSupport.SendPromptToWindow(windows[0], "Continue previous task (MCP re-attached)." + mentionTail, false);
                             reason = ok ? "sent" : "prompt_input_not_found";
                         }
                     }
