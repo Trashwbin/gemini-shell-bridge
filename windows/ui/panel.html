@@ -11,7 +11,7 @@
     --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.08), transparent 45%),
                    radial-gradient(circle at 88% 10%, rgba(16,185,129,0.06), transparent 40%),
                    #f3f4f6;
-    --card: rgba(255, 255, 255, 0.86);
+    --card: rgba(255, 255, 255, 0.88);
     --card-border: rgba(15, 23, 42, 0.08);
     --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.04);
     --sep: rgba(15, 23, 42, 0.075);
@@ -34,7 +34,7 @@
     --gray: #94a3b8;
     --input-bg: rgba(255, 255, 255, 0.95);
     --switch-off: rgba(15, 23, 42, 0.16);
-    --banner-bg: rgba(255, 255, 255, 0.9);
+    --banner-bg: rgba(255, 255, 255, 0.92);
   }
 
   @media (prefers-color-scheme: dark) {
@@ -43,7 +43,7 @@
       --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.14), transparent 45%),
                      radial-gradient(circle at 88% 10%, rgba(16,185,129,0.09), transparent 42%),
                      #16181d;
-      --card: rgba(32, 35, 42, 0.84);
+      --card: rgba(32, 35, 42, 0.86);
       --card-border: rgba(255, 255, 255, 0.085);
       --card-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
       --sep: rgba(255, 255, 255, 0.075);
@@ -62,21 +62,18 @@
       --red-soft: rgba(239, 68, 68, 0.16);
       --input-bg: rgba(15, 17, 21, 0.72);
       --switch-off: rgba(255, 255, 255, 0.18);
-      --banner-bg: rgba(36, 40, 48, 0.92);
+      --banner-bg: rgba(36, 40, 48, 0.94);
     }
   }
 
   * { box-sizing: border-box; }
   html, body {
-    margin: 0;
-    padding: 0;
-    height: 100%;
+    margin: 0; padding: 0; height: 100%;
     background: var(--bg-gradient);
     background-attachment: fixed;
     color: var(--text);
     font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: 13px; line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     user-select: none;
   }
@@ -91,7 +88,6 @@
     gap: 10px;
   }
 
-  /* Liquid-glass 5-segment top pill tab bar (matches macOS PreferencesPanel) */
   .tabbar {
     position: relative;
     display: grid;
@@ -102,14 +98,11 @@
     background: var(--tab-track);
     border: 1px solid var(--card-border);
     backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
     flex-shrink: 0;
   }
   .tab-indicator {
     position: absolute;
-    top: 3px;
-    bottom: 3px;
-    left: 3px;
+    top: 3px; bottom: 3px; left: 3px;
     width: calc((100% - 6px) / 5);
     border-radius: 8.5px;
     background: var(--tab-pill);
@@ -119,28 +112,17 @@
     pointer-events: none;
   }
   .tab-btn {
-    position: relative;
-    z-index: 1;
-    border: 0;
-    background: transparent;
+    position: relative; z-index: 1;
+    border: 0; background: transparent;
     color: var(--muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    border-radius: 8.5px;
+    font-size: 12.5px; font-weight: 500;
+    cursor: pointer; border-radius: 8.5px;
     transition: color 0.16s ease;
-    padding: 0 4px;
-    white-space: nowrap;
+    padding: 0 4px; white-space: nowrap;
   }
-  .tab-btn.active {
-    color: var(--text);
-    font-weight: 600;
-  }
-  .tab-btn:hover:not(.active) {
-    color: var(--text);
-  }
+  .tab-btn.active { color: var(--text); font-weight: 600; }
+  .tab-btn:hover:not(.active) { color: var(--text); }
 
-  /* Shared Top Alert Banner */
   .alert-banner {
     display: none;
     align-items: center;
@@ -154,361 +136,156 @@
     flex-shrink: 0;
   }
   .alert-banner.show { display: flex; }
-  .alert-banner .msg {
-    flex: 1;
-    min-width: 0;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .alert-close {
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    font-size: 15px;
-    line-height: 1;
-    padding: 2px 4px;
-    border-radius: 6px;
-  }
+  .alert-banner .msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .alert-close { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 6px; }
   .alert-close:hover { background: var(--tab-track); color: var(--text); }
 
-  /* Content area */
-  .tab-body {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
+  .tab-body { flex: 1; display: flex; flex-direction: column; gap: 10px; }
   .pane { display: none; flex-direction: column; gap: 10px; flex: 1; }
   .pane.active { display: flex; }
 
-  /* Translucent Glass Card */
   .card {
     background: var(--card);
     border: 1px solid var(--card-border);
     border-radius: 14px;
     box-shadow: var(--card-shadow);
     backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    overflow: hidden;
+    overflow: visible;
   }
   .card-pad { padding: 12px 14px; }
   .card-section-title {
-    font-size: 11.5px;
-    font-weight: 600;
+    font-size: 11.5px; font-weight: 600;
     color: var(--muted);
     padding: 10px 14px 4px;
-    letter-spacing: 0.01em;
   }
 
   .row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 10px 14px;
-    min-height: 44px;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 9.5px 14px; min-height: 42px;
   }
-  .row + .row {
-    border-top: 1px solid var(--sep);
-  }
-  .row-left {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    min-width: 0;
-    flex: 1;
-  }
-  .row-text {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .row-title {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text);
-  }
-  .row-sub {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 1px;
-  }
-  .row-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-  .status-text {
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
+  .row + .row { border-top: 1px solid var(--sep); }
+  .row-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .row-text { display: flex; flex-direction: column; min-width: 0; }
+  .row-title { font-size: 13px; font-weight: 500; color: var(--text); }
+  .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .row-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+  .status-text { font-size: 12px; color: var(--muted); white-space: nowrap; }
 
-  /* 8px status dots matching macOS */
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--gray);
-  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--gray); }
   .dot.green { background: var(--green); box-shadow: 0 0 0 2.5px rgba(34, 197, 94, 0.18); }
   .dot.orange { background: var(--orange); box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.18); }
   .dot.red { background: var(--red); box-shadow: 0 0 0 2.5px rgba(239, 68, 68, 0.18); }
   .dot.blue { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.2); }
 
-  /* Native-style compact buttons */
   .btn {
     appearance: none;
     border: 1px solid var(--btn-border);
     background: var(--btn-bg);
     color: var(--text);
-    font-family: inherit;
-    font-size: 12px;
-    font-weight: 500;
-    padding: 5px 11px;
-    border-radius: 8px;
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 5px 10px; border-radius: 8px;
     cursor: pointer;
-    transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+    transition: background 0.14s ease, opacity 0.14s ease;
     white-space: nowrap;
   }
   .btn:hover:not(:disabled) { background: var(--btn-hover); }
-  .btn:disabled { opacity: 0.52; cursor: default; }
-  .btn.primary {
-    background: var(--accent);
-    border-color: transparent;
-    color: #fff;
-  }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
   .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
-  .btn.danger {
-    background: var(--red-soft);
-    border-color: rgba(239, 68, 68, 0.25);
-    color: var(--red);
-  }
-  .btn.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.2); }
-  .btn.ghost {
-    background: transparent;
-    border-color: transparent;
-    color: var(--muted);
-    padding: 5px 8px;
-  }
+  .btn.danger { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.25); color: var(--red); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
   .btn.ghost:hover:not(:disabled) { background: var(--tab-track); color: var(--text); }
   .btn.sm { padding: 3.5px 9px; font-size: 11.5px; border-radius: 7px; }
 
-  /* macOS / iOS Pill Toggle Switch */
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 38px;
-    height: 22px;
-    flex-shrink: 0;
-  }
+  .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
-  .slider {
-    position: absolute;
-    inset: 0;
-    border-radius: 999px;
-    background: var(--switch-off);
-    cursor: pointer;
-    transition: background 0.18s ease;
-  }
+  .slider { position: absolute; inset: 0; border-radius: 999px; background: var(--switch-off); cursor: pointer; transition: background 0.18s ease; }
   .slider::before {
-    content: "";
-    position: absolute;
-    width: 18px;
-    height: 18px;
-    left: 2px;
-    top: 2px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+    content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.24);
     transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .switch input:checked + .slider { background: var(--accent); }
   .switch input:checked + .slider::before { transform: translateX(16px); }
+  .switch input:disabled + .slider { opacity: 0.45; cursor: default; }
 
-  /* Segmented control (2-option sub-tabs / tunnel mode) */
-  .seg {
-    display: inline-flex;
-    background: var(--tab-track);
-    border: 1px solid var(--card-border);
-    border-radius: 8.5px;
-    padding: 2px;
-    gap: 2px;
-  }
+  .seg { display: inline-flex; background: var(--tab-track); border: 1px solid var(--card-border); border-radius: 8.5px; padding: 2px; gap: 2px; }
   .seg.full { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .seg button {
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    font-family: inherit;
-    font-size: 12px;
-    font-weight: 500;
-    padding: 4.5px 12px;
-    border-radius: 6.5px;
-    cursor: pointer;
-    transition: all 0.16s ease;
+    border: 0; background: transparent; color: var(--muted);
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 4.5px 12px; border-radius: 6.5px; cursor: pointer;
   }
-  .seg button.active {
-    background: var(--tab-pill);
-    color: var(--text);
-    font-weight: 600;
-    box-shadow: var(--tab-pill-shadow);
-  }
+  .seg button.active { background: var(--tab-pill); color: var(--text); font-weight: 600; box-shadow: var(--tab-pill-shadow); }
 
-  /* Inputs & Selects */
-  select, input[type="text"], input[type="password"], input[type="number"], textarea {
-    font-family: inherit;
-    font-size: 12.5px;
-    color: var(--text);
-    background: var(--input-bg);
-    border: 1px solid var(--btn-border);
-    border-radius: 8px;
-    padding: 6px 9px;
-    outline: none;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  select, input[type="text"], input[type="password"], input[type="number"] {
+    font-family: inherit; font-size: 12px; color: var(--text);
+    background: var(--input-bg); border: 1px solid var(--btn-border);
+    border-radius: 8px; padding: 5.5px 8.5px; outline: none; user-select: text;
   }
-  select:focus, input:focus, textarea:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2.5px var(--accent-soft);
-  }
-  textarea { resize: vertical; width: 100%; min-height: 76px; user-select: text; }
-  input[type="text"], input[type="password"], input[type="number"] { user-select: text; }
+  select:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }
 
   .url-box {
     font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 11.5px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: var(--input-bg);
-    border: 1px solid var(--card-border);
-    color: var(--text);
-    word-break: break-all;
-    user-select: text;
+    font-size: 11.5px; padding: 8px 10px; border-radius: 9px;
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    word-break: break-all; user-select: text;
   }
-
-  .form-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-    padding: 10px 14px 12px;
-    border-top: 1px solid var(--sep);
-  }
-  .field {
-    display: grid;
-    grid-template-columns: 78px 1fr;
-    align-items: center;
-    gap: 8px;
-  }
+  .form-grid { display: flex; flex-direction: column; gap: 9px; padding: 10px 14px 12px; border-top: 1px solid var(--sep); }
+  .field { display: grid; grid-template-columns: 78px 1fr; align-items: center; gap: 8px; }
   .field label { font-size: 12px; color: var(--muted); }
   .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+  .card.warn { border-color: rgba(245, 158, 11, 0.35); background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), var(--card)); }
 
-  .btn-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 7px;
-  }
-
-  /* Warning card accent (e.g. cloudflared missing) */
-  .card.warn {
-    border-color: rgba(245, 158, 11, 0.35);
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), var(--card));
-  }
-
-  /* Footer bar (Tab 1 bottom, matching macOS) */
   .footer {
-    margin-top: auto;
-    padding-top: 4px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11.5px;
-    color: var(--muted);
+    margin-top: auto; padding-top: 4px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; color: var(--muted);
   }
   .dropdown { position: relative; display: inline-block; }
   .dropdown-menu {
-    display: none;
-    position: absolute;
-    right: 0;
-    bottom: 32px;
-    min-width: 158px;
-    background: var(--card);
-    border: 1px solid var(--card-border);
-    border-radius: 11px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-    backdrop-filter: blur(18px);
-    padding: 4px;
-    z-index: 30;
+    display: none; position: absolute; right: 0; top: 30px; min-width: 152px;
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 11px; box-shadow: 0 10px 28px rgba(0,0,0,0.2);
+    backdrop-filter: blur(18px); padding: 4px; z-index: 50;
   }
+  .dropdown-menu.up { top: auto; bottom: 30px; }
   .dropdown-menu.open { display: block; }
   .dropdown-item {
-    width: 100%;
-    text-align: left;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font-family: inherit;
-    font-size: 12px;
-    padding: 6.5px 10px;
-    border-radius: 7px;
-    cursor: pointer;
-    display: block;
+    width: 100%; text-align: left; border: 0; background: transparent;
+    color: var(--text); font-family: inherit; font-size: 12px;
+    padding: 6.5px 10px; border-radius: 7px; cursor: pointer; display: block;
   }
   .dropdown-item:hover { background: var(--accent); color: #fff; }
   .dropdown-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
 
-  /* Filter pills & session list */
-  .toolbar {
-    display: flex;
-    align-items: center;
-    gap: 7px;
+  .list-scroll { max-height: 290px; overflow-y: auto; }
+  .empty-state { padding: 22px 14px; text-align: center; color: var(--muted); font-size: 12px; }
+  .badge {
+    font-size: 10px; font-weight: 600; padding: 1.5px 6px; border-radius: 5px;
+    background: var(--accent-soft); color: var(--accent);
   }
-  .pill-group { display: flex; gap: 4px; }
-  .pill {
-    border: 1px solid var(--card-border);
-    background: var(--btn-bg);
-    color: var(--muted);
-    font-size: 11.5px;
-    padding: 4px 9px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .pill.active {
-    background: var(--accent-soft);
-    border-color: rgba(59, 130, 246, 0.35);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .empty-state {
-    padding: 28px 16px;
-    text-align: center;
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .list-scroll {
-    max-height: 360px;
-    overflow-y: auto;
+  .badge.pin { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+  .log-line {
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 11px; color: var(--muted);
+    padding: 5px 14px; border-top: 1px solid var(--sep);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 </style>
 </head>
 <body>
 <div class="window">
-  <!-- 5-Segment Sliding Pill Top Bar -->
   <div class="tabbar" role="tablist">
     <div class="tab-indicator" id="tab-indicator"></div>
-    <button class="tab-btn active" data-tab="general" data-idx="0">通用</button>
-    <button class="tab-btn" data-tab="remote" data-idx="1">远程终端</button>
-    <button class="tab-btn" data-tab="hooks" data-idx="2">Hooks</button>
-    <button class="tab-btn" data-tab="sessions" data-idx="3">会话管理</button>
-    <button class="tab-btn" data-tab="subagents" data-idx="4">子代理</button>
+    <button class="tab-btn active" data-tab="general" data-idx="0" data-i18n="tab.general">通用</button>
+    <button class="tab-btn" data-tab="remote" data-idx="1" data-i18n="tab.remote">远程终端</button>
+    <button class="tab-btn" data-tab="hooks" data-idx="2" data-i18n="tab.hooks">Hooks</button>
+    <button class="tab-btn" data-tab="sessions" data-idx="3" data-i18n="tab.sessions">会话管理</button>
+    <button class="tab-btn" data-tab="subagents" data-idx="4" data-i18n="tab.subagents">子代理</button>
   </div>
 
-  <!-- Shared Top Alert Banner -->
   <div class="alert-banner" id="alert-banner">
     <span class="dot orange" id="alert-dot"></span>
     <span class="msg" id="alert-msg"></span>
@@ -524,7 +301,7 @@
           <div class="row-left">
             <span class="dot" id="dot-helper"></span>
             <div class="row-text">
-              <span class="row-title">本地终端服务</span>
+              <span class="row-title" data-i18n="gen.helper">本地终端服务</span>
               <span class="row-sub" id="sub-helper">ConPTY Helper 守护进程</span>
             </div>
           </div>
@@ -538,8 +315,8 @@
           <div class="row-left">
             <span class="dot" id="dot-remote"></span>
             <div class="row-text">
-              <span class="row-title">远程终端 MCP</span>
-              <span class="row-sub" id="sub-remote">Windows 主接入通道</span>
+              <span class="row-title" data-i18n="gen.remote">远程终端 MCP</span>
+              <span class="row-sub" data-i18n="gen.remote_sub">Windows 主接入通道</span>
             </div>
           </div>
           <div class="row-right">
@@ -552,8 +329,8 @@
           <div class="row-left">
             <span class="dot" id="dot-uia"></span>
             <div class="row-text">
-              <span class="row-title">桌面自动审批引擎</span>
-              <span class="row-sub" id="sub-uia">Session 1 UI Automation</span>
+              <span class="row-title" data-i18n="gen.uia">桌面自动审批引擎</span>
+              <span class="row-sub">Session 1 UI Automation</span>
             </div>
           </div>
           <div class="row-right">
@@ -565,12 +342,19 @@
           <div class="row-left">
             <span class="dot" id="dot-skill"></span>
             <div class="row-text">
-              <span class="row-title">终端 Skill（必装）</span>
-              <span class="row-sub">在 Gemini 中导入 SKILL.md 以启用终端能力</span>
+              <span class="row-title" data-i18n="gen.skill">终端 Skill（必装）</span>
+              <span class="row-sub" data-i18n="gen.skill_sub">在 Gemini 中导入 SKILL.md 以启用终端能力</span>
             </div>
           </div>
           <div class="row-right">
-            <button class="btn sm" id="btn-copy-skill">复制 Skill</button>
+            <div class="dropdown">
+              <button class="btn sm" id="btn-gsb-skill-menu">SKILL.md ▾</button>
+              <div class="dropdown-menu" id="gsb-skill-menu">
+                <button class="dropdown-item" data-skill-kind="gsb" data-skill-act="content">复制 SKILL.md 内容</button>
+                <button class="dropdown-item" data-skill-kind="gsb" data-skill-act="open">打开文件</button>
+                <button class="dropdown-item" data-skill-kind="gsb" data-skill-act="reveal">在文件夹中显示</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -578,13 +362,13 @@
           <div class="row-left">
             <span class="dot" id="dot-gemini"></span>
             <div class="row-text">
-              <span class="row-title">Gemini 桌面端</span>
+              <span class="row-title" data-i18n="gen.gemini">Gemini 桌面端</span>
               <span class="row-sub" id="sub-gemini">自动检测窗口与会话状态</span>
             </div>
           </div>
           <div class="row-right">
             <span class="status-text" id="txt-gemini">未运行</span>
-            <button class="btn sm" id="btn-open-gemini">打开 Gemini</button>
+            <button class="btn sm" id="btn-open-gemini" data-i18n="gen.open_gemini">打开 Gemini</button>
           </div>
         </div>
       </div>
@@ -593,8 +377,8 @@
         <div class="row">
           <div class="row-left">
             <div class="row-text">
-              <span class="row-title">自动审批确认卡片</span>
-              <span class="row-sub">检测到工具授权卡片时自动点击允许</span>
+              <span class="row-title" data-i18n="gen.auto_approve">自动审批确认卡片</span>
+              <span class="row-sub" data-i18n="gen.auto_approve_sub">检测到工具授权卡片时自动点击允许</span>
             </div>
           </div>
           <label class="switch">
@@ -606,8 +390,8 @@
         <div class="row">
           <div class="row-left">
             <div class="row-text">
-              <span class="row-title">运行时保持电脑唤醒</span>
-              <span class="row-sub">防止 Windows 在长任务执行期间进入休眠</span>
+              <span class="row-title" data-i18n="gen.prevent_sleep">运行时保持电脑唤醒</span>
+              <span class="row-sub" data-i18n="gen.prevent_sleep_sub">防止 Windows 在长任务执行期间进入休眠</span>
             </div>
           </div>
           <label class="switch">
@@ -619,7 +403,7 @@
         <div class="row">
           <div class="row-left">
             <div class="row-text">
-              <span class="row-title">界面语言</span>
+              <span class="row-title" data-i18n="gen.lang">界面语言</span>
             </div>
           </div>
           <select id="sel-lang" style="width: 124px;">
@@ -636,12 +420,12 @@
             <span class="dot" id="dot-cli"></span>
             <div class="row-text">
               <span class="row-title">gsb 命令行</span>
-              <span class="row-sub" id="sub-cli">支持终端快速查看状态与控制隧道</span>
+              <span class="row-sub" data-i18n="gen.cli_sub">支持终端快速查看状态与控制隧道</span>
             </div>
           </div>
           <div class="row-right">
             <span class="status-text" id="txt-cli">检测中...</span>
-            <button class="btn sm" id="btn-copy-cli">复制命令</button>
+            <button class="btn sm" id="btn-copy-cli" data-i18n="gen.copy_cmd">复制命令</button>
           </div>
         </div>
       </div>
@@ -650,8 +434,8 @@
         <span id="txt-version">v2.1.1-win</span>
         <div class="row-right">
           <div class="dropdown">
-            <button class="btn ghost sm" id="btn-logs-menu">日志 ▾</button>
-            <div class="dropdown-menu" id="logs-menu">
+            <button class="btn ghost sm" id="btn-logs-menu" data-i18n="gen.logs">日志 ▾</button>
+            <div class="dropdown-menu up" id="logs-menu">
               <button class="dropdown-item" data-log="audit">命令审计记录</button>
               <button class="dropdown-item" data-log="app">应用运行日志</button>
               <button class="dropdown-item" data-log="helper">终端执行日志</button>
@@ -660,22 +444,21 @@
               <button class="dropdown-item" data-log="folder">打开日志文件夹</button>
             </div>
           </div>
-          <button class="btn ghost sm" id="btn-quit">退出</button>
+          <button class="btn ghost sm" id="btn-quit" data-i18n="gen.quit">退出</button>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: 远程终端 (Windows Primary) -->
+    <!-- TAB 2: 远程终端 -->
     <section class="pane" id="pane-remote">
-      <!-- Shown when cloudflared is not installed -->
       <div class="card warn" id="card-cf-missing" style="display:none;">
         <div class="card-pad" style="display:flex;flex-direction:column;gap:9px;">
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="dot orange"></span>
-            <span class="row-title">需安装 cloudflared 才能开启远程终端</span>
+            <span class="row-title" data-i18n="rem.cf_title">需安装 cloudflared 才能开启远程终端</span>
           </div>
           <div class="hint" id="txt-cf-hint">
-            点击下方「一键安装」将自动下载官方组件到用户目录，无需管理员权限。
+            点击下方「一键安装」将自动下载官方组件到用户目录（失败时自动回退 winget），无需管理员权限。
           </div>
           <div class="btn-row">
             <button class="btn primary sm" id="btn-install-cf">一键安装</button>
@@ -685,7 +468,6 @@
         </div>
       </div>
 
-      <!-- Remote Status Card -->
       <div class="card">
         <div class="row">
           <div class="row-left">
@@ -700,7 +482,7 @@
           </div>
         </div>
 
-        <div id="remote-url-section" style="display:none; padding: 0 14px 12px; border-top: 1px solid var(--sep); padding-top: 10px;">
+        <div id="remote-url-section" style="display:none; padding: 10px 14px 12px; border-top: 1px solid var(--sep);">
           <div class="url-box" id="txt-remote-url"></div>
           <div class="btn-row" style="margin-top: 9px;">
             <button class="btn primary sm" id="btn-copy-url">复制 MCP 链接</button>
@@ -710,13 +492,12 @@
         </div>
       </div>
 
-      <!-- Tunnel Mode & Config Card -->
       <div class="card">
         <div class="row">
           <div class="row-left">
             <div class="row-text">
-              <span class="row-title">隧道模式</span>
-              <span class="row-sub" id="txt-mode-sub">临时隧道开箱即用，固定域名链接永久不变</span>
+              <span class="row-title" data-i18n="rem.mode">隧道模式</span>
+              <span class="row-sub">临时隧道开箱即用，固定域名链接永久不变</span>
             </div>
           </div>
           <div class="seg" id="seg-mode">
@@ -754,93 +535,195 @@
       </div>
     </section>
 
-    <!-- TAB 3: Hooks -->
+    <!-- TAB 3: Hooks (Exact macOS HooksPanel + McpPreregisterPanel) -->
     <section class="pane" id="pane-hooks">
       <div class="seg full" id="seg-hooks">
         <button data-sub="preregister" class="active">MCP 预注册</button>
         <button data-sub="automation">防压缩与唤醒</button>
       </div>
 
+      <!-- Sub-tab 1: MCP 预注册 -->
       <div id="hooks-preregister" style="display:flex;flex-direction:column;gap:10px;">
         <div class="card">
           <div class="row">
+            <div class="row-left"><span class="row-title">新对话自动预填常用 MCP</span></div>
+            <label class="switch"><input type="checkbox" id="chk-prereg-enabled" checked /><span class="slider"></span></label>
+          </div>
+          <div class="row">
             <div class="row-left">
               <div class="row-text">
-                <span class="row-title">启用 MCP 预注册</span>
-                <span class="row-sub">维护常用的远程 MCP 端点清单，便于快速接入与同步</span>
+                <span class="row-title">预填模式</span>
+                <span class="row-sub" id="txt-prereg-mode-desc">仅在对话中尚未挂载该 MCP 时自动预填</span>
               </div>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="chk-prereg-enabled" checked />
-              <span class="slider"></span>
-            </label>
+            <div class="seg" id="seg-prereg-mode">
+              <button data-pmode="smart" class="active">智能</button>
+              <button data-pmode="always">始终</button>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title">同时预填终端 Skill (@gsb)</span>
+                <span class="row-sub">确保新对话自动加载终端使用规范</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chk-prereg-skill" checked /><span class="slider"></span></label>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-section-title">已保存的 MCP 连接器</div>
+          <div class="card-section-title">自定义 MCP 列表</div>
           <div id="prereg-list"></div>
           <div class="form-grid">
-            <div style="display:grid;grid-template-columns:1fr 1.6fr auto;gap:6px;">
-              <input type="text" id="inp-mcp-name" placeholder="名称（如 Win 远程）" />
-              <input type="text" id="inp-mcp-url" placeholder="https://.../mcp" />
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="inp-mcp-name" placeholder="输入 MCP 名称（如 Gemini Shell Bridge Remote）" style="flex:1;" />
               <button class="btn primary sm" id="btn-add-mcp">添加</button>
             </div>
           </div>
         </div>
       </div>
 
+      <!-- Sub-tab 2: 防压缩与唤醒 -->
       <div id="hooks-automation" style="display:none;flex-direction:column;gap:10px;">
         <div class="card">
+          <div class="card-section-title">通用</div>
           <div class="row">
             <div class="row-left">
               <div class="row-text">
-                <span class="row-title">长任务完成自动唤醒</span>
-                <span class="row-sub">后台编译或测试结束后通过 UIA 投递唤醒消息到当前会话</span>
+                <span class="row-title">启用自动化 Hooks</span>
+                <span class="row-sub">允许防压缩续接与后台任务完成后自动唤醒</span>
               </div>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="chk-auto-wake" checked />
-              <span class="slider"></span>
-            </label>
+            <label class="switch"><input type="checkbox" id="chk-hooks-master" checked /><span class="slider"></span></label>
           </div>
           <div class="row">
             <div class="row-left">
               <div class="row-text">
-                <span class="row-title">MCP 掉线自动续接</span>
-                <span class="row-sub">检测到上下文压缩或桥接断开时自动触发重连提示</span>
+                <span class="row-title">连续自动唤醒上限</span>
+                <span class="row-sub">防止无人值守时无限循环触发</span>
               </div>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="chk-auto-reattach" checked />
-              <span class="slider"></span>
-            </label>
+            <select id="sel-max-turns" style="width:92px;">
+              <option value="3">3 轮</option>
+              <option value="5">5 轮</option>
+              <option value="8">8 轮</option>
+              <option value="10">10 轮</option>
+              <option value="15">15 轮</option>
+              <option value="20">20 轮</option>
+            </select>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-section-title">防压缩续接与后台唤醒</div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title">上下文压缩后自动续接 MCP</span>
+                <span class="row-sub">检测到 MCP 掉线时自动触发重连</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chk-hooks-reattach" checked /><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title">长任务完成后自动唤醒</span>
+                <span class="row-sub">后台编译或测试结束时自动向会话发送结果</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chk-hooks-wake" checked /><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title">允许轮次中插队唤醒</span>
+                <span class="row-sub">对话尚未完全空闲时也尝试投递唤醒消息</span>
+              </div>
+            </div>
+            <label class="switch"><input type="checkbox" id="chk-hooks-midturn" /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="min-height:36px;">
+            <span class="row-title" style="font-size:12.5px;">最近活动</span>
+            <button class="btn sm" id="btn-open-approver-log">打开审批日志</button>
+          </div>
+          <div id="hook-logs-list"></div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 4: 会话管理 -->
+    <!-- TAB 4: 会话管理 (Exact macOS SessionManagerPanel) -->
     <section class="pane" id="pane-sessions">
-      <div class="toolbar">
-        <div class="pill-group" id="session-filters">
-          <button class="pill active" data-filter="all">全部</button>
-          <button class="pill" data-filter="history">普通历史</button>
+      <div class="card card-pad" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <input type="text" id="inp-session-search" placeholder="搜索会话标题..." style="flex:1;" />
+          <button class="btn sm" id="btn-session-sort">最旧优先</button>
+          <button class="btn primary sm" id="btn-scan-sessions">扫描会话</button>
         </div>
-        <input type="text" id="inp-session-search" placeholder="搜索会话标题..." style="flex:1;" />
-        <button class="btn primary sm" id="btn-scan-sessions">扫描会话</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <select id="sel-session-filter" style="width:136px;">
+            <option value="all">全部</option>
+            <option value="idle">普通历史</option>
+            <option value="pinned">置顶</option>
+            <option value="subagent">GSB 子代理</option>
+          </select>
+          <span class="status-text" id="txt-session-summary">尚未扫描</span>
+        </div>
       </div>
 
-      <div class="card list-scroll" id="sessions-list">
+      <div class="card list-scroll" id="sessions-list" style="flex:1;">
         <div class="empty-state">
-          点击右上角「扫描会话」从当前 Gemini 桌面端读取会话列表。
+          点击右上角「扫描会话」从当前 Gemini 桌面端读取侧边栏会话列表。
         </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <div class="btn-row">
+          <button class="btn sm" id="btn-sel-all" disabled>全选可见</button>
+          <button class="btn sm" id="btn-sel-clear" style="display:none;">清空选择</button>
+        </div>
+        <span class="status-text" id="txt-sel-count"></span>
       </div>
     </section>
 
-    <!-- TAB 5: 子代理 -->
+    <!-- TAB 5: 子代理 (Exact macOS SubagentPanel) -->
     <section class="pane" id="pane-subagents">
       <div class="card">
+        <div class="row" style="min-height:40px;">
+          <div class="row-left">
+            <span class="row-title" style="font-weight:600;">外部 AI 工具</span>
+            <span class="status-text" id="txt-harness-summary">检测中...</span>
+          </div>
+          <div class="row-right">
+            <button class="btn sm" id="btn-install-all-harness" style="display:none;">全部接入</button>
+            <div class="dropdown">
+              <button class="btn sm" id="btn-agent-skill-menu">SKILL.md ▾</button>
+              <div class="dropdown-menu" id="agent-skill-menu">
+                <button class="dropdown-item" data-skill-kind="gsb-agent" data-skill-act="content">复制 SKILL.md 内容</button>
+                <button class="dropdown-item" data-skill-kind="gsb-agent" data-skill-act="open">打开文件</button>
+                <button class="dropdown-item" data-skill-kind="gsb-agent" data-skill-act="reveal">在文件夹中显示</button>
+              </div>
+            </div>
+            <button class="btn sm" id="btn-copy-mcp-snippet">复制通用配置</button>
+          </div>
+        </div>
+        <div id="harness-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-section-title">模型、清理与防打扰</div>
+        <div class="row">
+          <div class="row-left"><span class="row-title">默认模型</span></div>
+          <select id="sel-default-model" style="width:168px;">
+            <option value="">跟随当前模型</option>
+            <option value="Gemini 2.5 Pro">Gemini 2.5 Pro</option>
+            <option value="Gemini 2.5 Flash">Gemini 2.5 Flash</option>
+          </select>
+        </div>
         <div class="row">
           <div class="row-left">
             <div class="row-text">
@@ -849,10 +732,10 @@
             </div>
           </div>
           <select id="sel-cleanup" style="width: 132px;">
-            <option value="immediate">完成后立即清理</option>
-            <option value="30m">保留 30 分钟</option>
-            <option value="2h">保留 2 小时</option>
-            <option value="never">永久保留</option>
+            <option value="after_done">完成后立即清理</option>
+            <option value="ttl:30m">保留 30 分钟</option>
+            <option value="ttl:2h">保留 2 小时</option>
+            <option value="keep">永久保留</option>
           </select>
         </div>
         <div class="row">
@@ -862,35 +745,17 @@
               <span class="row-sub">后台按策略回收已完成的子代理记录</span>
             </div>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="chk-auto-gc" checked />
-            <span class="slider"></span>
-          </label>
+          <label class="switch"><input type="checkbox" id="chk-auto-gc" checked /><span class="slider"></span></label>
         </div>
-      </div>
-
-      <div class="card">
-        <div class="card-section-title">派发任务到 Gemini 桌面端</div>
-        <div class="card-pad" style="padding-top:6px;display:flex;flex-direction:column;gap:8px;">
-          <textarea id="inp-dispatch-prompt" placeholder="输入需要派发给 Gemini 桌面端执行的任务指令..."></textarea>
-          <div style="display:flex;align-items:center;justify-content:space-between;">
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
-              <input type="checkbox" id="chk-dispatch-new" /> 新建对话 (Ctrl+N)
-            </label>
-            <button class="btn primary sm" id="btn-dispatch">派发任务</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
         <div class="row">
-          <div class="row-left">
-            <div class="row-text">
-              <span class="row-title">外部 AI 客户端接入</span>
-              <span class="row-sub">复制标准 MCP 连接配置以供其他客户端调用</span>
-            </div>
-          </div>
-          <button class="btn sm" id="btn-copy-mcp-snippet">复制通用配置</button>
+          <div class="row-left"><span class="row-title">空闲防打扰阈值</span></div>
+          <select id="sel-idle-sec" style="width: 112px;">
+            <option value="0">立即</option>
+            <option value="60">1 分钟</option>
+            <option value="180">3 分钟</option>
+            <option value="300">5 分钟</option>
+            <option value="600">10 分钟</option>
+          </select>
         </div>
       </div>
     </section>
@@ -899,19 +764,45 @@
 
 <script>
 const TOKEN = "__GSB_TOKEN__";
+const I18N = {
+  en: {
+    "tab.general": "General", "tab.remote": "Remote", "tab.hooks": "Hooks",
+    "tab.sessions": "Sessions", "tab.subagents": "Subagents",
+    "gen.helper": "Local Terminal Service", "gen.remote": "Remote Terminal MCP",
+    "gen.remote_sub": "Windows primary channel", "gen.uia": "Desktop Auto-Approver",
+    "gen.skill": "Terminal Skill (Required)", "gen.skill_sub": "Import SKILL.md into Gemini to enable shell tools",
+    "gen.gemini": "Gemini Desktop", "gen.open_gemini": "Open Gemini",
+    "gen.auto_approve": "Auto-Approve Consent Cards", "gen.auto_approve_sub": "Automatically click Allow on tool approval cards",
+    "gen.prevent_sleep": "Prevent Sleep While Active", "gen.prevent_sleep_sub": "Keep Windows awake during long tasks",
+    "gen.lang": "Language", "gen.cli_sub": "Manage status & tunnels from terminal",
+    "gen.copy_cmd": "Copy Cmd", "gen.logs": "Logs ▾", "gen.quit": "Quit",
+    "rem.cf_title": "Install cloudflared to enable Remote Terminal", "rem.mode": "Tunnel Mode"
+  }
+};
+const ZH_DEFAULTS = {};
+document.querySelectorAll("[data-i18n]").forEach(function(el) {
+  ZH_DEFAULTS[el.getAttribute("data-i18n")] = el.textContent;
+});
+
+function applyLanguage(lang) {
+  const isEn = lang === "en" || (lang === "system" && (navigator.language || "").toLowerCase().indexOf("en") === 0);
+  document.querySelectorAll("[data-i18n]").forEach(function(el) {
+    const k = el.getAttribute("data-i18n");
+    el.textContent = (isEn && I18N.en[k]) ? I18N.en[k] : (ZH_DEFAULTS[k] || el.textContent);
+  });
+}
+
 let currentStatus = null;
 let bannerDismissed = false;
 let manualBannerTimer = null;
 let scannedSessions = [];
-let sessionFilter = "all";
+let selectedSessionIds = {};
+let oldestFirst = true;
 let selectedRemoteMode = "quick";
 let remoteConfigLoaded = false;
 
 async function api(path, method, body) {
-  const opts = {
-    method: method || "GET",
-    headers: { "X-GSB-Token": TOKEN }
-  };
+  const opts = { method: method || "GET", headers: { "X-GSB-Token": TOKEN } };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -933,7 +824,6 @@ function switchTab(name) {
     p.classList.toggle("active", p.id === "pane-" + name);
   });
 }
-
 document.querySelectorAll(".tab-btn").forEach(function(b) {
   b.addEventListener("click", function() { switchTab(b.dataset.tab); });
 });
@@ -942,11 +832,9 @@ function showBanner(color, text, actionLabel, actionFn, autoHideMs) {
   bannerDismissed = false;
   if (manualBannerTimer) { clearTimeout(manualBannerTimer); manualBannerTimer = null; }
   const banner = document.getElementById("alert-banner");
-  const dot = document.getElementById("alert-dot");
-  const msg = document.getElementById("alert-msg");
+  document.getElementById("alert-dot").className = "dot " + (color || "orange");
+  document.getElementById("alert-msg").textContent = text;
   const act = document.getElementById("alert-action");
-  dot.className = "dot " + (color || "orange");
-  msg.textContent = text;
   if (actionLabel && actionFn) {
     act.textContent = actionLabel;
     act.style.display = "inline-block";
@@ -963,7 +851,6 @@ function showBanner(color, text, actionLabel, actionFn, autoHideMs) {
     }, autoHideMs);
   }
 }
-
 document.getElementById("alert-close").addEventListener("click", function() {
   bannerDismissed = true;
   document.getElementById("alert-banner").classList.remove("show");
@@ -977,11 +864,47 @@ async function copyText(text, successMsg) {
     showBanner("orange", "复制失败，请手动选中复制", null, null, 2600);
   }
 }
-
 function setDot(id, color) {
   const el = document.getElementById(id);
   if (el) el.className = "dot " + color;
 }
+
+function closeAllDropdowns() {
+  document.querySelectorAll(".dropdown-menu.open").forEach(function(m) { m.classList.remove("open"); });
+}
+document.addEventListener("click", closeAllDropdowns);
+function wireDropdown(btnId, menuId) {
+  document.getElementById(btnId).addEventListener("click", function(e) {
+    e.stopPropagation();
+    const menu = document.getElementById(menuId);
+    const wasOpen = menu.classList.contains("open");
+    closeAllDropdowns();
+    if (!wasOpen) menu.classList.add("open");
+  });
+}
+wireDropdown("btn-logs-menu", "logs-menu");
+wireDropdown("btn-gsb-skill-menu", "gsb-skill-menu");
+wireDropdown("btn-agent-skill-menu", "agent-skill-menu");
+
+document.querySelectorAll("[data-skill-act]").forEach(function(item) {
+  item.addEventListener("click", async function() {
+    closeAllDropdowns();
+    const kind = item.getAttribute("data-skill-kind");
+    const action = item.getAttribute("data-skill-act");
+    const res = await api("/api/skill/action", "POST", { kind: kind, action: action });
+    if (!res.ok) {
+      showBanner("red", res.error || "操作失败", null, null, 3500);
+      return;
+    }
+    if (action === "content" && res.content) {
+      await copyText(res.content, "已复制 " + kind + " SKILL.md 内容");
+    } else if (action === "open") {
+      showBanner("green", "已打开 SKILL.md", null, null, 2000);
+    } else if (action === "reveal") {
+      showBanner("green", "已在资源管理器中定位 SKILL.md", null, null, 2000);
+    }
+  });
+});
 
 function setRemoteModeUI(mode) {
   selectedRemoteMode = mode === "fixed" ? "fixed" : "quick";
@@ -993,65 +916,164 @@ function setRemoteModeUI(mode) {
 }
 
 function renderPreregister(pre) {
+  const enabled = !pre || pre.enabled !== false;
+  const mode = (pre && pre.mode === "always") ? "always" : "smart";
+  document.getElementById("chk-prereg-enabled").checked = enabled;
+  document.getElementById("chk-prereg-skill").checked = !pre || pre.prefillShellSkill !== false;
+  document.getElementById("chk-prereg-skill").disabled = !enabled;
+  document.querySelectorAll("#seg-prereg-mode button").forEach(function(b) {
+    b.classList.toggle("active", b.dataset.pmode === mode);
+    b.disabled = !enabled;
+  });
+  document.getElementById("txt-prereg-mode-desc").textContent = (mode === "always")
+    ? "每次新对话都自动预填已勾选的 MCP"
+    : "仅在对话中尚未挂载该 MCP 时自动预填";
+
   const list = document.getElementById("prereg-list");
-  document.getElementById("chk-prereg-enabled").checked = !pre || pre.enabled !== false;
-  const servers = (pre && Array.isArray(pre.servers)) ? pre.servers : [];
-  if (!servers.length) {
-    list.innerHTML = '<div class="empty-state" style="padding:14px;">暂无已保存的 MCP 连接器</div>';
+  const mcps = (pre && Array.isArray(pre.mcps)) ? pre.mcps : [];
+  const hasBuiltInRemote = mcps.some(function(x) { return (x.name || "").toLowerCase() === "gemini shell bridge remote"; });
+  const displayList = hasBuiltInRemote ? mcps : [{ name: "Gemini Shell Bridge Remote", enabled: true, builtin: true }].concat(mcps);
+
+  list.innerHTML = "";
+  displayList.forEach(function(m) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML =
+      '<label style="display:flex;align-items:center;gap:8px;flex:1;cursor:pointer;">' +
+        '<input type="checkbox" ' + (m.enabled ? "checked" : "") + ' />' +
+        '<span class="row-title"></span>' +
+      '</label>' +
+      (m.builtin ? '<span class="badge">Remote</span>' : '<button class="btn ghost sm">移除</button>');
+    row.querySelector(".row-title").textContent = m.name;
+    row.querySelector("input").addEventListener("change", async function(e) {
+      const next = mcps.filter(function(x) { return x.name !== m.name; });
+      next.push({ name: m.name, enabled: e.target.checked });
+      await api("/api/preregister", "POST", { mcps: next });
+      await refreshStatus();
+    });
+    const delBtn = row.querySelector("button");
+    if (delBtn) {
+      delBtn.addEventListener("click", async function() {
+        const next = mcps.filter(function(x) { return x.name !== m.name; });
+        await api("/api/preregister", "POST", { mcps: next });
+        await refreshStatus();
+      });
+    }
+    list.appendChild(row);
+  });
+}
+
+function renderHookLogs(lines) {
+  const box = document.getElementById("hook-logs-list");
+  if (!lines || !lines.length) {
+    box.innerHTML = '<div class="empty-state" style="padding:14px;">暂无最近审批或唤醒记录</div>';
     return;
   }
-  list.innerHTML = "";
-  servers.forEach(function(s, idx) {
+  box.innerHTML = "";
+  lines.forEach(function(line) {
+    const div = document.createElement("div");
+    div.className = "log-line";
+    div.textContent = line;
+    div.title = line;
+    box.appendChild(div);
+  });
+}
+
+function renderHarnesses(harnesses) {
+  const box = document.getElementById("harness-list");
+  const list = Array.isArray(harnesses) ? harnesses : [];
+  const detected = list.filter(function(h) { return h.detected; });
+  const registered = detected.filter(function(h) { return h.registered; });
+  const btnAll = document.getElementById("btn-install-all-harness");
+
+  if (!detected.length) {
+    document.getElementById("txt-harness-summary").textContent = "未检测到已安装工具";
+    btnAll.style.display = "none";
+    box.innerHTML = '<div class="empty-state" style="padding:16px;">未检测到本机安装的 Claude Code / Codex / Cursor / OpenCode，可使用右侧「复制通用配置」手动接入。</div>';
+    return;
+  }
+
+  document.getElementById("txt-harness-summary").textContent = "已接入 " + registered.length + "/" + detected.length;
+  btnAll.style.display = (registered.length < detected.length) ? "inline-block" : "none";
+  box.innerHTML = "";
+  detected.forEach(function(h) {
     const row = document.createElement("div");
     row.className = "row";
     row.innerHTML =
       '<div class="row-left">' +
-        '<span class="dot green"></span>' +
-        '<div class="row-text">' +
-          '<span class="row-title"></span>' +
-          '<span class="row-sub" style="word-break:break-all;"></span>' +
-        '</div>' +
+        '<span class="dot ' + (h.registered ? "green" : "") + '"></span>' +
+        '<span class="row-title"></span>' +
       '</div>' +
       '<div class="row-right">' +
-        '<button class="btn ghost sm" data-del="' + idx + '">移除</button>' +
+        '<span class="status-text">' + (h.registered ? "已接入" : "未接入") + '</span>' +
+        '<button class="btn sm">' + (h.registered ? "移除" : "接入") + '</button>' +
       '</div>';
-    row.querySelector(".row-title").textContent = s.name || "未命名 MCP";
-    row.querySelector(".row-sub").textContent = s.url || "";
+    row.querySelector(".row-title").textContent = h.name;
     row.querySelector("button").addEventListener("click", async function() {
-      const next = servers.filter(function(_, i) { return i !== idx; });
-      await api("/api/preregister", "POST", { servers: next });
+      const res = await api("/api/subagents/harness", "POST", { client: h.id, remove: !!h.registered });
+      if (res.ok) {
+        showBanner("green", (h.registered ? "已移除 " : "已接入 ") + h.name, null, null, 2400);
+      } else {
+        showBanner("red", res.error || "操作失败", null, null, 3500);
+      }
       await refreshStatus();
     });
-    list.appendChild(row);
+    box.appendChild(row);
   });
 }
 
 function renderSessions() {
   const box = document.getElementById("sessions-list");
   const q = (document.getElementById("inp-session-search").value || "").trim().toLowerCase();
-  const filtered = scannedSessions.filter(function(s) {
-    if (sessionFilter !== "all" && s.type !== sessionFilter) return false;
+  const filter = document.getElementById("sel-session-filter").value;
+  let list = scannedSessions.filter(function(s) {
+    if (filter === "pinned" && !s.isPinned) return false;
+    if (filter === "subagent" && !s.isGsbSubagent) return false;
+    if (filter === "idle" && s.isPinned) return false;
     if (q && (s.title || "").toLowerCase().indexOf(q) < 0) return false;
     return true;
   });
+  if (oldestFirst) list = list.slice().reverse();
+
+  const selCount = Object.keys(selectedSessionIds).length;
+  document.getElementById("btn-sel-all").disabled = !list.length;
+  document.getElementById("btn-sel-clear").style.display = selCount > 0 ? "inline-block" : "none";
+  document.getElementById("txt-sel-count").textContent = selCount > 0 ? ("已选 " + selCount + " 项") : "";
+
   if (!scannedSessions.length) {
-    box.innerHTML = '<div class="empty-state">点击右上角「扫描会话」从当前 Gemini 桌面端读取会话列表。</div>';
+    box.innerHTML = '<div class="empty-state">点击右上角「扫描会话」从当前 Gemini 桌面端读取侧边栏会话列表。</div>';
     return;
   }
-  if (!filtered.length) {
+  document.getElementById("txt-session-summary").textContent = "共 " + scannedSessions.length + " 项 · 显示 " + list.length + " 项";
+  if (!list.length) {
     box.innerHTML = '<div class="empty-state">没有匹配的会话记录</div>';
     return;
   }
   box.innerHTML = "";
-  filtered.forEach(function(s) {
+  list.forEach(function(s) {
+    const checked = !!selectedSessionIds[s.id];
     const row = document.createElement("div");
     row.className = "row";
     row.innerHTML =
-      '<div class="row-left">' +
-        '<span class="dot blue"></span>' +
-        '<div class="row-text"><span class="row-title"></span></div>' +
+      '<label style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;cursor:pointer;">' +
+        '<input type="checkbox" ' + (checked ? "checked" : "") + ' />' +
+        '<span class="row-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>' +
+      '</label>' +
+      '<div class="row-right">' +
+        (s.isPinned ? '<span class="badge pin">置顶</span>' : '') +
+        (s.isGsbSubagent ? '<span class="badge">GSB</span>' : '') +
+        '<button class="btn ghost sm" title="在 Gemini 中打开">↗</button>' +
       '</div>';
     row.querySelector(".row-title").textContent = s.title;
+    row.querySelector("input").addEventListener("change", function(e) {
+      if (e.target.checked) selectedSessionIds[s.id] = true;
+      else delete selectedSessionIds[s.id];
+      renderSessions();
+    });
+    row.querySelector("button").addEventListener("click", async function() {
+      const res = await api("/api/sessions/open", "POST", { title: s.title });
+      if (!res.ok) showBanner("orange", "未能定位该会话，请确认侧边栏已展开", null, null, 2800);
+    });
     box.appendChild(row);
   });
 }
@@ -1060,7 +1082,6 @@ function applyStatus(st) {
   currentStatus = st;
   document.getElementById("txt-version").textContent = "v" + (st.version || "2.1.1-win");
 
-  // Helper
   const h = st.helper || {};
   setDot("dot-helper", h.running ? "green" : "orange");
   document.getElementById("txt-helper").textContent = h.running ? "已运行" : "未运行";
@@ -1069,18 +1090,15 @@ function applyStatus(st) {
     : "ConPTY 本地执行守护进程未启动";
   document.getElementById("btn-helper-start").textContent = h.running ? "重检" : "启动";
 
-  // Remote
   const r = st.remote || {};
   const modeLabel = r.mode === "fixed" ? "固定域名" : "临时隧道";
   setDot("dot-remote", r.running ? "green" : "gray");
   document.getElementById("txt-remote").textContent = r.running ? ("运行中 · " + modeLabel) : "未开启";
   document.getElementById("btn-goto-remote").textContent = r.running ? "管理" : "去开启";
 
-  // UIA & Gemini
   const u = st.uia || {};
-  const uiaOk = !!u.ready;
-  setDot("dot-uia", uiaOk ? "green" : (u.interactiveSession ? "orange" : "red"));
-  document.getElementById("txt-uia").textContent = uiaOk
+  setDot("dot-uia", u.ready ? "green" : (u.interactiveSession ? "orange" : "red"));
+  document.getElementById("txt-uia").textContent = u.ready
     ? ("已就绪 · Session " + u.sessionId)
     : (u.interactiveSession ? "等待 Gemini 窗口" : "Session 0 隔离");
 
@@ -1090,43 +1108,36 @@ function applyStatus(st) {
     ? ("运行中 · " + u.geminiWindowCount + " 个窗口")
     : (gemRunning ? "后台运行中" : "未运行");
 
-  // Skill & CLI
   const sk = st.skill || {};
   setDot("dot-skill", sk.exists ? "green" : "orange");
   const cli = st.cli || {};
   setDot("dot-cli", cli.available ? "green" : "orange");
   document.getElementById("txt-cli").textContent = cli.available ? "已就绪" : "未检测到 Python";
 
-  // Prefs
   const p = st.prefs || {};
   document.getElementById("chk-auto-approve").checked = p.autoApprove !== false;
   document.getElementById("chk-prevent-sleep").checked = !!p.preventSleep;
   document.getElementById("sel-lang").value = p.language || "system";
-  document.getElementById("chk-auto-wake").checked = p.autoWake !== false;
-  document.getElementById("chk-auto-reattach").checked = p.autoReattach !== false;
-  document.getElementById("sel-cleanup").value = p.cleanupPolicy || "30m";
-  document.getElementById("chk-auto-gc").checked = p.autoGc !== false;
+  applyLanguage(p.language || "system");
 
-  // Remote Tab details
+  // Remote Tab
   const cfMissing = !r.cloudflaredInstalled;
   document.getElementById("card-cf-missing").style.display = cfMissing ? "block" : "none";
   const btnInstallCf = document.getElementById("btn-install-cf");
   if (r.installingCloudflared) {
     btnInstallCf.disabled = true;
-    btnInstallCf.textContent = "正在下载...";
-    document.getElementById("txt-cf-hint").textContent = r.installStatus || "正在从 Cloudflare 官方下载 cloudflared-windows-amd64.exe...";
+    btnInstallCf.textContent = "正在安装...";
+    document.getElementById("txt-cf-hint").textContent = r.installStatus || "正在下载 cloudflared...";
   } else {
     btnInstallCf.disabled = false;
     btnInstallCf.textContent = "一键安装";
     document.getElementById("txt-cf-hint").textContent = r.installError
-      ? ("安装失败：" + r.installError + "（可重试或改用 winget）")
-      : "点击下方「一键安装」将自动下载官方组件到用户目录，无需管理员权限。";
+      ? ("安装失败：" + r.installError + "（可重试或复制 winget 命令）")
+      : "点击下方「一键安装」将自动下载官方组件到用户目录（失败时自动回退 winget），无需管理员权限。";
   }
 
   setDot("dot-remote-main", r.running ? "green" : "gray");
-  document.getElementById("txt-remote-main-title").textContent = r.running
-    ? ("运行中 · " + modeLabel)
-    : "远程终端未开启";
+  document.getElementById("txt-remote-main-title").textContent = r.running ? ("运行中 · " + modeLabel) : "远程终端未开启";
   document.getElementById("txt-remote-main-sub").textContent = r.running
     ? ("启动于 " + (r.startedAt || "刚刚"))
     : (cfMissing ? "请先安装 cloudflared 组件" : "点击右侧「开启」生成加密远程 MCP 地址");
@@ -1144,22 +1155,41 @@ function applyStatus(st) {
     urlSec.style.display = "none";
   }
 
-  // Load saved remote config once so user typing isn't overwritten by polling
   if (!remoteConfigLoaded && r.config) {
     remoteConfigLoaded = true;
     setRemoteModeUI(r.config.mode || "quick");
     document.getElementById("inp-public-url").value = r.config.publicUrl || "";
     document.getElementById("inp-port").value = r.config.port || 18765;
     document.getElementById("lbl-port-hint").textContent = r.config.port || 18765;
-    if (r.config.hasToken) {
-      document.getElementById("inp-token").placeholder = "已保存 Token（留空保持不变）";
-    }
+    if (r.config.hasToken) document.getElementById("inp-token").placeholder = "已保存 Token（留空保持不变）";
   }
 
-  // Preregister list
+  // Hooks Tab
   renderPreregister(st.preregister);
+  const hc = st.hooksConfig || {};
+  const masterOn = hc.hooksEnabled !== false;
+  document.getElementById("chk-hooks-master").checked = masterOn;
+  document.getElementById("sel-max-turns").value = String(hc.maxConsecutiveAutoTurns || 8);
+  document.getElementById("sel-max-turns").disabled = !masterOn;
+  document.getElementById("chk-hooks-reattach").checked = hc.reattachEnabled !== false;
+  document.getElementById("chk-hooks-reattach").disabled = !masterOn;
+  document.getElementById("chk-hooks-wake").checked = hc.wakeEnabled !== false;
+  document.getElementById("chk-hooks-wake").disabled = !masterOn;
+  document.getElementById("chk-hooks-midturn").checked = !!hc.wakeAllowMidTurn;
+  document.getElementById("chk-hooks-midturn").disabled = !masterOn || (hc.wakeEnabled === false);
+  renderHookLogs(st.recentHookLogs);
 
-  // Automatic top alert banner (only if user hasn't dismissed & no manual toast active)
+  // Subagents Tab
+  const sub = st.subagents || {};
+  renderHarnesses(sub.harnesses);
+  const ac = sub.config || {};
+  document.getElementById("sel-default-model").value = ac.defaultModel || "";
+  document.getElementById("sel-cleanup").value = ac.defaultCleanup || "ttl:30m";
+  document.getElementById("chk-auto-gc").checked = ac.autoGcEnabled !== false;
+  document.getElementById("sel-idle-sec").value = String(ac.cleanupIdleSeconds !== undefined ? ac.cleanupIdleSeconds : 180);
+  document.getElementById("sel-idle-sec").disabled = ac.autoGcEnabled === false;
+
+  // Automatic Banner
   if (!bannerDismissed && !manualBannerTimer) {
     if (!h.running) {
       showBanner("orange", "本地终端服务未运行，点击右侧立即启动", "立即启动", startHelper);
@@ -1186,11 +1216,8 @@ async function startHelper() {
   btn.textContent = "启动中...";
   try {
     const res = await api("/api/helper/start", "POST");
-    if (res.ok) {
-      showBanner("green", "本地终端服务已就绪", null, null, 2400);
-    } else {
-      showBanner("red", res.error || "启动本地终端服务失败", null, null, 4500);
-    }
+    if (res.ok) showBanner("green", "本地终端服务已就绪", null, null, 2400);
+    else showBanner("red", res.error || "启动本地终端服务失败", null, null, 4500);
   } finally {
     btn.disabled = false;
     await refreshStatus();
@@ -1200,28 +1227,17 @@ async function startHelper() {
 async function installCloudflared() {
   switchTab("remote");
   const res = await api("/api/remote/install-cloudflared", "POST");
-  if (res.alreadyInstalled) {
-    showBanner("green", "cloudflared 已安装就绪", null, null, 2400);
-  } else if (res.ok) {
-    showBanner("blue", "正在后台下载 cloudflared 官方组件，请稍候...", null, null, 4000);
-  }
+  if (res.alreadyInstalled) showBanner("green", "cloudflared 已安装就绪", null, null, 2400);
+  else if (res.ok) showBanner("blue", "正在后台下载 cloudflared 官方组件，请稍候...", null, null, 4000);
   await refreshStatus();
 }
 
-// General tab bindings
+// Bindings
 document.getElementById("btn-helper-start").addEventListener("click", startHelper);
 document.getElementById("btn-goto-remote").addEventListener("click", function() { switchTab("remote"); });
 document.getElementById("btn-open-gemini").addEventListener("click", async function() {
-  await api("/api/gemini/open", "POST");
-  showBanner("blue", "正在打开 Gemini...", null, null, 2000);
-});
-document.getElementById("btn-copy-skill").addEventListener("click", async function() {
-  const res = await api("/api/skill/content");
-  if (res.ok && res.content) {
-    await copyText(res.content, "已复制 SKILL.md 内容，可直接导入 Gemini");
-  } else {
-    showBanner("orange", res.error || "未找到 SKILL.md", null, null, 3000);
-  }
+  const res = await api("/api/gemini/open", "POST");
+  showBanner("blue", res.focused ? "已切换到 Gemini 桌面端" : "正在启动 Gemini 桌面端...", null, null, 2000);
 });
 document.getElementById("btn-copy-cli").addEventListener("click", function() {
   copyText("python src\\cli.py status", "已复制 CLI 状态命令");
@@ -1231,39 +1247,17 @@ async function savePref(patch) {
   await api("/api/prefs", "POST", patch);
   await refreshStatus();
 }
-document.getElementById("chk-auto-approve").addEventListener("change", function(e) {
-  savePref({ autoApprove: e.target.checked });
-});
-document.getElementById("chk-prevent-sleep").addEventListener("change", function(e) {
-  savePref({ preventSleep: e.target.checked });
-});
+document.getElementById("chk-auto-approve").addEventListener("change", function(e) { savePref({ autoApprove: e.target.checked }); });
+document.getElementById("chk-prevent-sleep").addEventListener("change", function(e) { savePref({ preventSleep: e.target.checked }); });
 document.getElementById("sel-lang").addEventListener("change", function(e) {
+  applyLanguage(e.target.value);
   savePref({ language: e.target.value });
-  showBanner("green", "语言偏好已保存", null, null, 2000);
-});
-document.getElementById("chk-auto-wake").addEventListener("change", function(e) {
-  savePref({ autoWake: e.target.checked });
-});
-document.getElementById("chk-auto-reattach").addEventListener("change", function(e) {
-  savePref({ autoReattach: e.target.checked });
-});
-document.getElementById("sel-cleanup").addEventListener("change", function(e) {
-  savePref({ cleanupPolicy: e.target.value });
-});
-document.getElementById("chk-auto-gc").addEventListener("change", function(e) {
-  savePref({ autoGc: e.target.checked });
+  showBanner("green", "语言设置已应用", null, null, 2000);
 });
 
-// Logs dropdown menu & quit
-const logsMenu = document.getElementById("logs-menu");
-document.getElementById("btn-logs-menu").addEventListener("click", function(e) {
-  e.stopPropagation();
-  logsMenu.classList.toggle("open");
-});
-document.addEventListener("click", function() { logsMenu.classList.remove("open"); });
-logsMenu.querySelectorAll(".dropdown-item").forEach(function(item) {
+document.getElementById("logs-menu").querySelectorAll(".dropdown-item").forEach(function(item) {
   item.addEventListener("click", async function() {
-    logsMenu.classList.remove("open");
+    closeAllDropdowns();
     await api("/api/logs/open", "POST", { target: item.dataset.log });
   });
 });
@@ -1272,7 +1266,7 @@ document.getElementById("btn-quit").addEventListener("click", async function() {
   window.close();
 });
 
-// Remote tab bindings
+// Remote bindings
 document.getElementById("btn-install-cf").addEventListener("click", installCloudflared);
 document.getElementById("btn-copy-winget").addEventListener("click", function() {
   copyText("winget install --id Cloudflare.cloudflared -e", "已复制 winget 安装命令");
@@ -1280,18 +1274,15 @@ document.getElementById("btn-copy-winget").addEventListener("click", function() 
 document.getElementById("btn-open-cf-download").addEventListener("click", function() {
   api("/api/open-url", "POST", { url: "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/" });
 });
-
 document.querySelectorAll("#seg-mode button").forEach(function(b) {
   b.addEventListener("click", async function() {
     setRemoteModeUI(b.dataset.mode);
     await api("/api/remote/config", "POST", { mode: selectedRemoteMode });
   });
 });
-
 document.getElementById("inp-port").addEventListener("input", function(e) {
   document.getElementById("lbl-port-hint").textContent = e.target.value || "18765";
 });
-
 document.getElementById("btn-save-remote-cfg").addEventListener("click", async function() {
   const payload = {
     mode: selectedRemoteMode,
@@ -1308,7 +1299,6 @@ document.getElementById("btn-save-remote-cfg").addEventListener("click", async f
     await refreshStatus();
   }
 });
-
 document.getElementById("btn-remote-toggle").addEventListener("click", async function() {
   const btn = document.getElementById("btn-remote-toggle");
   const isRunning = currentStatus && currentStatus.remote && currentStatus.remote.running;
@@ -1321,36 +1311,27 @@ document.getElementById("btn-remote-toggle").addEventListener("click", async fun
     } else {
       await api("/api/remote/config", "POST", { mode: selectedRemoteMode });
       const res = await api("/api/remote/start", "POST");
-      if (res.ok) {
-        showBanner("green", "远程终端已开启，可复制链接接入 Gemini", null, null, 3000);
-      } else {
-        showBanner("red", res.error || "开启远程终端失败", null, null, 5000);
-      }
+      if (res.ok) showBanner("green", "远程终端已开启，可复制链接接入 Gemini", null, null, 3000);
+      else showBanner("red", res.error || "开启远程终端失败", null, null, 5000);
     }
   } finally {
     btn.disabled = false;
     await refreshStatus();
   }
 });
-
 document.getElementById("btn-copy-url").addEventListener("click", function() {
   const url = currentStatus && currentStatus.remote && currentStatus.remote.mcpUrl;
   if (url) copyText(url, "已复制远程 MCP 链接");
 });
 document.getElementById("btn-rotate-url").addEventListener("click", async function() {
   const btn = document.getElementById("btn-rotate-url");
-  btn.disabled = true;
-  btn.textContent = "轮换中...";
+  btn.disabled = true; btn.textContent = "轮换中...";
   try {
     const res = await api("/api/remote/rotate", "POST");
-    if (res.ok) {
-      showBanner("green", "密钥已轮换并重启隧道，请更新客户端链接", null, null, 3200);
-    } else {
-      showBanner("red", res.error || "轮换失败", null, null, 4500);
-    }
+    if (res.ok) showBanner("green", "密钥已轮换并重启隧道", null, null, 3000);
+    else showBanner("red", res.error || "轮换失败", null, null, 4500);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "轮换密钥";
+    btn.disabled = false; btn.textContent = "轮换密钥";
     await refreshStatus();
   }
 });
@@ -1358,104 +1339,96 @@ document.getElementById("btn-open-remote-log").addEventListener("click", functio
   api("/api/logs/open", "POST", { target: "remote" });
 });
 
-// Hooks sub-tabs & preregister
+// Hooks bindings
 document.querySelectorAll("#seg-hooks button").forEach(function(b) {
   b.addEventListener("click", function() {
-    document.querySelectorAll("#seg-hooks button").forEach(function(x) {
-      x.classList.toggle("active", x === b);
-    });
+    document.querySelectorAll("#seg-hooks button").forEach(function(x) { x.classList.toggle("active", x === b); });
     document.getElementById("hooks-preregister").style.display = b.dataset.sub === "preregister" ? "flex" : "none";
     document.getElementById("hooks-automation").style.display = b.dataset.sub === "automation" ? "flex" : "none";
   });
 });
-
 document.getElementById("chk-prereg-enabled").addEventListener("change", async function(e) {
-  await api("/api/preregister", "POST", { enabled: e.target.checked });
+  await api("/api/preregister", "POST", { enabled: e.target.checked }); await refreshStatus();
+});
+document.getElementById("chk-prereg-skill").addEventListener("change", async function(e) {
+  await api("/api/preregister", "POST", { prefillShellSkill: e.target.checked }); await refreshStatus();
+});
+document.querySelectorAll("#seg-prereg-mode button").forEach(function(b) {
+  b.addEventListener("click", async function() {
+    await api("/api/preregister", "POST", { mode: b.dataset.pmode }); await refreshStatus();
+  });
 });
 document.getElementById("btn-add-mcp").addEventListener("click", async function() {
   const name = document.getElementById("inp-mcp-name").value.trim();
-  const url = document.getElementById("inp-mcp-url").value.trim();
-  if (!url) {
-    showBanner("orange", "请输入 MCP 链接", null, null, 2200);
-    return;
-  }
-  const existing = (currentStatus && currentStatus.preregister && Array.isArray(currentStatus.preregister.servers))
-    ? currentStatus.preregister.servers.slice()
-    : [];
-  existing.push({ name: name || "Remote MCP", url: url });
-  await api("/api/preregister", "POST", { servers: existing });
+  if (!name) return;
+  const mcps = (currentStatus && currentStatus.preregister && Array.isArray(currentStatus.preregister.mcps))
+    ? currentStatus.preregister.mcps.slice() : [];
+  if (!mcps.some(function(x) { return x.name === name; })) mcps.push({ name: name, enabled: true });
+  await api("/api/preregister", "POST", { mcps: mcps });
   document.getElementById("inp-mcp-name").value = "";
-  document.getElementById("inp-mcp-url").value = "";
-  showBanner("green", "已添加到 MCP 预注册列表", null, null, 2200);
+  showBanner("green", "已添加 " + name, null, null, 2000);
   await refreshStatus();
 });
 
-// Sessions tab
-document.querySelectorAll("#session-filters .pill").forEach(function(p) {
-  p.addEventListener("click", function() {
-    sessionFilter = p.dataset.filter;
-    document.querySelectorAll("#session-filters .pill").forEach(function(x) {
-      x.classList.toggle("active", x === p);
-    });
-    renderSessions();
-  });
-});
+async function saveHooksCfg(patch) { await api("/api/hooks-config", "POST", patch); await refreshStatus(); }
+document.getElementById("chk-hooks-master").addEventListener("change", function(e) { saveHooksCfg({ hooksEnabled: e.target.checked }); });
+document.getElementById("sel-max-turns").addEventListener("change", function(e) { saveHooksCfg({ maxConsecutiveAutoTurns: parseInt(e.target.value, 10) || 8 }); });
+document.getElementById("chk-hooks-reattach").addEventListener("change", function(e) { saveHooksCfg({ reattachEnabled: e.target.checked }); });
+document.getElementById("chk-hooks-wake").addEventListener("change", function(e) { saveHooksCfg({ wakeEnabled: e.target.checked }); });
+document.getElementById("chk-hooks-midturn").addEventListener("change", function(e) { saveHooksCfg({ wakeAllowMidTurn: e.target.checked }); });
+document.getElementById("btn-open-approver-log").addEventListener("click", function() { api("/api/logs/open", "POST", { target: "app" }); });
+
+// Sessions bindings
 document.getElementById("inp-session-search").addEventListener("input", renderSessions);
+document.getElementById("sel-session-filter").addEventListener("change", renderSessions);
+document.getElementById("btn-session-sort").addEventListener("click", function() {
+  oldestFirst = !oldestFirst;
+  document.getElementById("btn-session-sort").textContent = oldestFirst ? "最旧优先" : "最新优先";
+  renderSessions();
+});
+document.getElementById("btn-sel-all").addEventListener("click", function() {
+  scannedSessions.forEach(function(s) { if (!s.isPinned) selectedSessionIds[s.id] = true; });
+  renderSessions();
+});
+document.getElementById("btn-sel-clear").addEventListener("click", function() {
+  selectedSessionIds = {};
+  renderSessions();
+});
 document.getElementById("btn-scan-sessions").addEventListener("click", async function() {
   const btn = document.getElementById("btn-scan-sessions");
-  btn.disabled = true;
-  btn.textContent = "扫描中...";
+  btn.disabled = true; btn.textContent = "扫描中...";
   try {
     const res = await api("/api/sessions/scan", "POST");
     scannedSessions = (res && Array.isArray(res.sessions)) ? res.sessions : [];
+    selectedSessionIds = {};
     renderSessions();
     showBanner(
       scannedSessions.length ? "green" : "orange",
-      scannedSessions.length ? ("已扫描到 " + scannedSessions.length + " 条会话项") : "未扫描到会话，请确认 Gemini 桌面端已打开",
-      null, null, 2600
+      scannedSessions.length ? ("已扫描到 " + scannedSessions.length + " 条会话项") : "未扫描到会话，请展开 Gemini 侧边栏后重试",
+      null, null, 2800
     );
   } finally {
-    btn.disabled = false;
-    btn.textContent = "扫描会话";
+    btn.disabled = false; btn.textContent = "扫描会话";
   }
 });
 
-// Subagents tab
-document.getElementById("btn-dispatch").addEventListener("click", async function() {
-  const prompt = document.getElementById("inp-dispatch-prompt").value.trim();
-  const newChat = document.getElementById("chk-dispatch-new").checked;
-  if (!prompt) {
-    showBanner("orange", "请输入要派发的指令内容", null, null, 2200);
-    return;
-  }
-  const btn = document.getElementById("btn-dispatch");
-  btn.disabled = true;
-  btn.textContent = "派发中...";
-  try {
-    const res = await api("/api/dispatch", "POST", { prompt: prompt, newChat: newChat });
-    if (res.ok) {
-      document.getElementById("inp-dispatch-prompt").value = "";
-      showBanner("green", "已派发指令到 Gemini 桌面端", null, null, 2600);
-    } else {
-      showBanner("red", "派发失败：未检测到可见的 Gemini 桌面端窗口", null, null, 3500);
-    }
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "派发任务";
-  }
+// Subagents bindings
+async function saveAgentCfg(patch) { await api("/api/subagents/config", "POST", patch); await refreshStatus(); }
+document.getElementById("sel-default-model").addEventListener("change", function(e) { saveAgentCfg({ defaultModel: e.target.value }); });
+document.getElementById("sel-cleanup").addEventListener("change", function(e) { saveAgentCfg({ defaultCleanup: e.target.value }); });
+document.getElementById("chk-auto-gc").addEventListener("change", function(e) { saveAgentCfg({ autoGcEnabled: e.target.checked }); });
+document.getElementById("sel-idle-sec").addEventListener("change", function(e) { saveAgentCfg({ cleanupIdleSeconds: parseInt(e.target.value, 10) }); });
+document.getElementById("btn-install-all-harness").addEventListener("click", async function() {
+  const res = await api("/api/subagents/harness", "POST", { client: "", remove: false });
+  if (res.ok) showBanner("green", "已全部接入检测到的外部工具", null, null, 2400);
+  else showBanner("red", res.error || "接入失败", null, null, 3500);
+  await refreshStatus();
 });
-
 document.getElementById("btn-copy-mcp-snippet").addEventListener("click", function() {
   const url = (currentStatus && currentStatus.remote && currentStatus.remote.mcpUrl)
     ? currentStatus.remote.mcpUrl
     : "https://<your-remote-mcp-url>/mcp";
-  const snippet = JSON.stringify({
-    mcpServers: {
-      "gemini-shell-bridge-remote": {
-        url: url
-      }
-    }
-  }, null, 2);
+  const snippet = JSON.stringify({ mcpServers: { "gemini-shell-bridge-remote": { url: url } } }, null, 2);
   copyText(snippet, "已复制通用 MCP JSON 配置");
 });
 

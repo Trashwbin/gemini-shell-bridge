@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,14 +12,13 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using System.Windows.Automation;
 
 namespace GeminiShellBridge
 {
     /// <summary>
     /// Native Windows system tray controller + loopback control-panel HTTP bridge.
-    /// Serves windows/ui/panel.html in a compact macOS-parity Edge --app window
-    /// (560x720) with real backend controls for Helper, Remote MCP, cloudflared
-    /// one-click install, UIA Approver, Hooks, Sessions, and Subagents.
+    /// Full macOS PreferencesPanel parity on Windows 10/11 with zero NuGet deps.
     /// </summary>
     public class TrayController : IDisposable
     {
@@ -72,8 +72,7 @@ namespace GeminiShellBridge
 
             try
             {
-                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                string dir = exeDir;
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
                 for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
                 {
                     if (File.Exists(Path.Combine(dir, "src", "bridge_helper.py")))
@@ -93,6 +92,12 @@ namespace GeminiShellBridge
 
             ApplyPrefsSideEffects(LoadPrefs());
             StartLocalServer();
+
+            // Auto-start local ConPTY helper in background just like macOS HelperSupervisor
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { StartOrRepairHelper(); } catch { }
+            });
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -123,24 +128,24 @@ namespace GeminiShellBridge
             return Path.Combine(_dataDir, "logs");
         }
 
-        private string GetPrefsPath()
-        {
-            return Path.Combine(_dataDir, "win-prefs.json");
-        }
+        private string GetPrefsPath() { return Path.Combine(_dataDir, "win-prefs.json"); }
+        private string GetRemoteConfigPath() { return Path.Combine(_dataDir, "remote-config.json"); }
+        private string GetRemoteStatePath() { return Path.Combine(_dataDir, "remote-state.json"); }
+        private string GetPreregisterPath() { return Path.Combine(_dataDir, "mcp-preregister.json"); }
+        private string GetHooksConfigPath() { return Path.Combine(_dataDir, "hooks-config.json"); }
+        private string GetAgentConfigPath() { return Path.Combine(_dataDir, "agent-config.json"); }
 
-        private string GetRemoteConfigPath()
+        private string ResolveSkillPath(string kind)
         {
-            return Path.Combine(_dataDir, "remote-config.json");
-        }
-
-        private string GetRemoteStatePath()
-        {
-            return Path.Combine(_dataDir, "remote-state.json");
-        }
-
-        private string GetPreregisterPath()
-        {
-            return Path.Combine(_dataDir, "mcp-preregister.json");
+            string sub = (kind == "gsb-agent") ? "gsb-agent" : "gsb";
+            string p1 = Path.Combine(_repoRoot, "skills", sub, "SKILL.md");
+            if (File.Exists(p1))
+                return p1;
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string p2 = Path.Combine(home, ".agents", "skills", sub, "SKILL.md");
+            if (File.Exists(p2))
+                return p2;
+            return p1;
         }
 
         private void StartLocalServer()
@@ -166,7 +171,7 @@ namespace GeminiShellBridge
             if (_listener == null)
                 throw new InvalidOperationException("Failed to bind local control panel HTTP port");
 
-            _httpThread = new Thread(HttpLoop);
+            _httpThread = new Thread(new ThreadStart(HttpLoop));
             _httpThread.IsBackground = true;
             _httpThread.Start();
         }
@@ -187,7 +192,7 @@ namespace GeminiShellBridge
                     try
                     {
                         string args = string.Format(
-                            "--app=\"{0}\" --window-size=560,720 --user-data-dir=\"{1}\" --no-first-run --disable-extensions",
+                            "--app=\"{0}\" --window-size=560,730 --user-data-dir=\"{1}\" --no-first-run --disable-extensions",
                             url,
                             userDataDir);
                         var psi = new ProcessStartInfo(edgeCandidates[i], args);
@@ -207,8 +212,6 @@ namespace GeminiShellBridge
 
         private void HttpLoop()
         {
-            var serializer = new JavaScriptSerializer();
-            serializer.MaxJsonLength = 16 * 1024 * 1024;
             while (!_stopped && _listener != null && _listener.IsListening)
             {
                 HttpListenerContext ctx = null;
@@ -221,8 +224,6 @@ namespace GeminiShellBridge
                     break;
                 }
 
-                // Dispatch each request on a thread-pool worker so slow operations
-                // (like starting remote tunnel) never block /api/status polling.
                 HttpListenerContext captured = ctx;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
@@ -330,16 +331,32 @@ namespace GeminiShellBridge
                 return;
             }
 
+            if (path == "/api/hooks-config" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                var cfg = LoadHooksConfig();
+                if (body != null)
+                {
+                    foreach (var kv in body)
+                        cfg[kv.Key] = kv.Value;
+                }
+                SaveJsonFile(GetHooksConfigPath(), cfg);
+                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "hooksConfig", cfg }
+                }));
+                return;
+            }
+
             if (path == "/api/preregister" && method == "POST")
             {
                 var body = ReadJsonBody(ctx.Request, serializer);
                 var data = LoadPreregister();
                 if (body != null)
                 {
-                    if (body.ContainsKey("enabled"))
-                        data["enabled"] = Convert.ToBoolean(body["enabled"]);
-                    if (body.ContainsKey("servers"))
-                        data["servers"] = body["servers"];
+                    foreach (var kv in body)
+                        data[kv.Key] = kv.Value;
                 }
                 SaveJsonFile(GetPreregisterPath(), data);
                 WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
@@ -387,26 +404,53 @@ namespace GeminiShellBridge
                 return;
             }
 
+            if (path == "/api/sessions/open" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                string title = (body != null && body.ContainsKey("title")) ? Convert.ToString(body["title"]) : "";
+                WriteJson(ctx.Response, 200, serializer.Serialize(OpenGeminiSessionByTitle(title)));
+                return;
+            }
+
+            if (path == "/api/subagents/config" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                var cfg = LoadAgentConfig();
+                if (body != null)
+                {
+                    foreach (var kv in body)
+                        cfg[kv.Key] = kv.Value;
+                }
+                SaveJsonFile(GetAgentConfigPath(), cfg);
+                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "config", cfg }
+                }));
+                return;
+            }
+
+            if (path == "/api/subagents/harness" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                string clientId = (body != null && body.ContainsKey("client")) ? Convert.ToString(body["client"]) : "";
+                bool remove = body != null && body.ContainsKey("remove") && Convert.ToBoolean(body["remove"]);
+                WriteJson(ctx.Response, 200, serializer.Serialize(ToggleSubagentHarness(clientId, remove)));
+                return;
+            }
+
+            if (path == "/api/skill/action" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                string kind = (body != null && body.ContainsKey("kind")) ? Convert.ToString(body["kind"]) : "gsb";
+                string action = (body != null && body.ContainsKey("action")) ? Convert.ToString(body["action"]) : "content";
+                WriteJson(ctx.Response, 200, serializer.Serialize(HandleSkillAction(kind, action)));
+                return;
+            }
+
             if (path == "/api/skill/content" && method == "GET")
             {
-                string skillPath = Path.Combine(_repoRoot, "skill", "SKILL.md");
-                if (File.Exists(skillPath))
-                {
-                    WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
-                    {
-                        { "ok", true },
-                        { "path", skillPath },
-                        { "content", File.ReadAllText(skillPath, Encoding.UTF8) }
-                    }));
-                }
-                else
-                {
-                    WriteJson(ctx.Response, 404, serializer.Serialize(new Dictionary<string, object>
-                    {
-                        { "ok", false },
-                        { "error", "SKILL.md not found" }
-                    }));
-                }
+                WriteJson(ctx.Response, 200, serializer.Serialize(HandleSkillAction("gsb", "content")));
                 return;
             }
 
@@ -415,10 +459,7 @@ namespace GeminiShellBridge
                 var body = ReadJsonBody(ctx.Request, serializer);
                 string target = (body != null && body.ContainsKey("target")) ? Convert.ToString(body["target"]) : "folder";
                 bool ok = OpenLogTarget(target);
-                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
-                {
-                    { "ok", ok }
-                }));
+                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object> { { "ok", ok } }));
                 return;
             }
 
@@ -484,7 +525,8 @@ namespace GeminiShellBridge
             var geminiWins = UiaSupport.FindGeminiWindows();
             bool uiaReady = sessionId > 0 && geminiWins.Count > 0;
 
-            string skillPath = Path.Combine(_repoRoot, "skill", "SKILL.md");
+            string gsbSkillPath = ResolveSkillPath("gsb");
+            string agentSkillPath = ResolveSkillPath("gsb-agent");
             string cliPath = Path.Combine(_repoRoot, "src", "cli.py");
 
             bool remoteRunning = remoteState != null;
@@ -549,8 +591,10 @@ namespace GeminiShellBridge
             };
             snapshot["skill"] = new Dictionary<string, object>
             {
-                { "exists", File.Exists(skillPath) },
-                { "path", skillPath }
+                { "exists", File.Exists(gsbSkillPath) },
+                { "path", gsbSkillPath },
+                { "agentSkillExists", File.Exists(agentSkillPath) },
+                { "agentSkillPath", agentSkillPath }
             };
             snapshot["cli"] = new Dictionary<string, object>
             {
@@ -559,7 +603,143 @@ namespace GeminiShellBridge
             };
             snapshot["prefs"] = prefs;
             snapshot["preregister"] = LoadPreregister();
+            snapshot["hooksConfig"] = LoadHooksConfig();
+            snapshot["recentHookLogs"] = ReadRecentLogLines(Path.Combine(GetLogDir(), "approver.log"), 12);
+            snapshot["subagents"] = new Dictionary<string, object>
+            {
+                { "harnesses", DetectExternalHarnesses() },
+                { "config", LoadAgentConfig() }
+            };
             return snapshot;
+        }
+
+        private Dictionary<string, object> HandleSkillAction(string kind, string action)
+        {
+            string skillPath = ResolveSkillPath(kind);
+            if (!File.Exists(skillPath))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "未找到 " + skillPath }
+                };
+            }
+            if (action == "open")
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(skillPath) { UseShellExecute = true });
+                    return new Dictionary<string, object> { { "ok", true }, { "path", skillPath } };
+                }
+                catch (Exception ex)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+            }
+            if (action == "reveal")
+            {
+                try
+                {
+                    Process.Start("explorer.exe", string.Format("/select,\"{0}\"", skillPath));
+                    return new Dictionary<string, object> { { "ok", true }, { "path", skillPath } };
+                }
+                catch (Exception ex)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "path", skillPath },
+                { "content", File.ReadAllText(skillPath, Encoding.UTF8) }
+            };
+        }
+
+        private List<Dictionary<string, object>> DetectExternalHarnesses()
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string sharedSkill = Path.Combine(home, ".agents", "skills", "gsb-agent", "SKILL.md");
+            bool sharedSkillInstalled = File.Exists(sharedSkill);
+
+            var defs = new[]
+            {
+                new[] { "claude", "Claude Code", Path.Combine(home, ".claude"), Path.Combine(home, ".claude", "skills", "gsb-agent", "SKILL.md"), "claude.exe" },
+                new[] { "codex", "Codex CLI", Path.Combine(home, ".codex"), sharedSkill, "codex.exe" },
+                new[] { "cursor", "Cursor", Path.Combine(home, ".cursor"), Path.Combine(home, ".cursor", "skills", "gsb-agent", "SKILL.md"), "cursor.exe" },
+                new[] { "opencode", "OpenCode", Path.Combine(home, ".config", "opencode"), sharedSkill, "opencode.exe" },
+                new[] { "windsurf", "Windsurf", Path.Combine(home, ".codeium", "windsurf"), sharedSkill, "windsurf.exe" },
+                new[] { "gemini_cli", "Gemini CLI", Path.Combine(home, ".gemini"), Path.Combine(home, ".gemini", "skills", "gsb-agent", "SKILL.md"), "gemini.exe" }
+            };
+
+            var list = new List<Dictionary<string, object>>();
+            for (int i = 0; i < defs.Length; i++)
+            {
+                string id = defs[i][0];
+                string name = defs[i][1];
+                string cfgDir = defs[i][2];
+                string skillTarget = defs[i][3];
+                string binName = defs[i][4];
+
+                bool detected = Directory.Exists(cfgDir) || !string.IsNullOrEmpty(FindInPath(binName));
+                bool skillInstalled = File.Exists(skillTarget) || (skillTarget == sharedSkill && sharedSkillInstalled);
+                list.Add(new Dictionary<string, object>
+                {
+                    { "id", id },
+                    { "name", name },
+                    { "detected", detected },
+                    { "registered", skillInstalled },
+                    { "skillPath", skillTarget }
+                });
+            }
+            return list;
+        }
+
+        private Dictionary<string, object> ToggleSubagentHarness(string clientId, bool remove)
+        {
+            string srcSkill = ResolveSkillPath("gsb-agent");
+            if (!remove && !File.Exists(srcSkill))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "未找到 skills\\gsb-agent\\SKILL.md" } };
+            }
+            var harnesses = DetectExternalHarnesses();
+            int affected = 0;
+            for (int i = 0; i < harnesses.Count; i++)
+            {
+                var h = harnesses[i];
+                string id = Convert.ToString(h["id"]);
+                bool detected = Convert.ToBoolean(h["detected"]);
+                if (!string.IsNullOrEmpty(clientId) && !string.Equals(id, clientId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.IsNullOrEmpty(clientId) && !detected)
+                    continue;
+
+                string target = Convert.ToString(h["skillPath"]);
+                try
+                {
+                    if (remove)
+                    {
+                        if (File.Exists(target))
+                        {
+                            File.Delete(target);
+                            affected++;
+                        }
+                    }
+                    else
+                    {
+                        string dir = Path.GetDirectoryName(target);
+                        if (!string.IsNullOrEmpty(dir))
+                            Directory.CreateDirectory(dir);
+                        File.Copy(srcSkill, target, true);
+                        affected++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+            }
+            return new Dictionary<string, object> { { "ok", true }, { "affected", affected } };
         }
 
         private Dictionary<string, object> CheckHelperStatus()
@@ -580,7 +760,9 @@ namespace GeminiShellBridge
                             pid = Convert.ToInt32(data["pid"]);
                         if (data.ContainsKey("port"))
                             port = Convert.ToInt32(data["port"]);
-                        if (pid > 0 && IsPidAlive(pid))
+                        if (port > 0 && IsTcpPortOpen(port))
+                            running = true;
+                        else if (pid > 0 && IsPidAlive(pid) && port <= 0)
                             running = true;
                     }
                 }
@@ -593,6 +775,27 @@ namespace GeminiShellBridge
                 { "port", port },
                 { "endpointFile", sockPath }
             };
+        }
+
+        private static bool IsTcpPortOpen(int port)
+        {
+            if (port <= 0 || port > 65535)
+                return false;
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect("127.0.0.1", port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(250, false))
+                        return false;
+                    client.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private Dictionary<string, object> StartOrRepairHelper()
@@ -652,14 +855,38 @@ namespace GeminiShellBridge
 
         private Dictionary<string, object> OpenGeminiDesktop()
         {
-            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string[] candidates = new[]
+            var wins = UiaSupport.FindGeminiWindows();
+            if (wins.Count > 0)
             {
-                Path.Combine(localApp, "Programs", "Gemini", "Gemini.exe"),
-                Path.Combine(localApp, "Gemini", "Gemini.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Gemini", "Gemini.exe")
-            };
-            for (int i = 0; i < candidates.Length; i++)
+                UiaSupport.FocusWindow(wins[0]);
+                return new Dictionary<string, object> { { "ok", true }, { "focused", true } };
+            }
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string googleGeminiDir = Path.Combine(localApp, "Google", "Gemini");
+            var candidates = new List<string>();
+            if (Directory.Exists(googleGeminiDir))
+            {
+                try
+                {
+                    string[] appDirs = Directory.GetDirectories(googleGeminiDir, "app-*");
+                    Array.Sort(appDirs);
+                    Array.Reverse(appDirs);
+                    for (int i = 0; i < appDirs.Length; i++)
+                    {
+                        candidates.Add(Path.Combine(appDirs[i], "Gemini.exe"));
+                        candidates.Add(Path.Combine(appDirs[i], "GeminiAppLauncher.exe"));
+                    }
+                }
+                catch { }
+                candidates.Add(Path.Combine(googleGeminiDir, "Gemini.exe"));
+                candidates.Add(Path.Combine(googleGeminiDir, "GeminiAppLauncher.exe"));
+            }
+            candidates.Add(Path.Combine(localApp, "Programs", "Gemini", "Gemini.exe"));
+            candidates.Add(Path.Combine(localApp, "Gemini", "Gemini.exe"));
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Gemini", "Gemini.exe"));
+
+            for (int i = 0; i < candidates.Count; i++)
             {
                 if (File.Exists(candidates[i]))
                 {
@@ -798,6 +1025,7 @@ namespace GeminiShellBridge
                 argList.Add(string.Format("\"{0}\"", publicUrl));
             }
 
+            Process gwProc = null;
             try
             {
                 var psi = new ProcessStartInfo(py, string.Join(" ", argList.ToArray()));
@@ -805,16 +1033,17 @@ namespace GeminiShellBridge
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.EnvironmentVariables["GSB_REMOTE_SECRET"] = secret;
+                psi.EnvironmentVariables["PYTHONUTF8"] = "1";
                 if (mode == "fixed" && !string.IsNullOrEmpty(tunnelToken))
                     psi.EnvironmentVariables["GSB_REMOTE_TUNNEL_TOKEN"] = tunnelToken;
-                Process.Start(psi);
+                gwProc = Process.Start(psi);
             }
             catch (Exception ex)
             {
                 return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
             }
 
-            for (int i = 0; i < 45; i++)
+            for (int i = 0; i < 90; i++)
             {
                 Thread.Sleep(400);
                 var st = ReadRunningRemoteState();
@@ -825,6 +1054,14 @@ namespace GeminiShellBridge
                         { "ok", true },
                         { "mode", Convert.ToString(st["mode"]) },
                         { "mcpUrl", Convert.ToString(st["mcp_url"]) }
+                    };
+                }
+                if (gwProc != null && gwProc.HasExited)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "远程网关提前退出 (exit=" + gwProc.ExitCode + ")，请查看远程访问日志" }
                     };
                 }
             }
@@ -902,7 +1139,7 @@ namespace GeminiShellBridge
                     }
                     var fi = new FileInfo(tmpExe);
                     if (!fi.Exists || fi.Length < 5 * 1024 * 1024)
-                        throw new InvalidOperationException("下载的文件不完整，请重试或改用 winget 安装");
+                        throw new InvalidOperationException("下载的文件不完整");
 
                     if (File.Exists(targetExe))
                         File.Delete(targetExe);
@@ -913,6 +1150,29 @@ namespace GeminiShellBridge
                 catch (Exception ex)
                 {
                     try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                    // Fallback to winget if GitHub direct download fails
+                    string winget = FindInPath("winget.exe");
+                    if (!string.IsNullOrEmpty(winget))
+                    {
+                        _cloudflaredInstallStatus = "直连下载受阻，正在通过 winget 安装 Cloudflare.cloudflared...";
+                        try
+                        {
+                            var psi = new ProcessStartInfo(winget, "install --id Cloudflare.cloudflared -e --accept-source-agreements --accept-package-agreements");
+                            psi.UseShellExecute = false;
+                            psi.CreateNoWindow = true;
+                            var proc = Process.Start(psi);
+                            if (proc != null)
+                                proc.WaitForExit(120000);
+                            if (!string.IsNullOrEmpty(FindCloudflared()))
+                            {
+                                _cloudflaredInstallStatus = "安装完成 (winget)";
+                                _cloudflaredInstallError = "";
+                                _installingCloudflared = false;
+                                return;
+                            }
+                        }
+                        catch { }
+                    }
                     _cloudflaredInstallError = ex.Message;
                     _cloudflaredInstallStatus = "";
                 }
@@ -929,35 +1189,53 @@ namespace GeminiShellBridge
             };
         }
 
+        private static readonly HashSet<string> ChromeNoiseLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Minimize", "Maximize", "Restore", "Close", "最小化", "最大化", "还原", "关闭",
+            "New chat", "新建对话", "发起新对话", "Settings", "设置", "Settings & help",
+            "Menu", "菜单", "Search", "搜索", "Gems", "Activity", "Help", "帮助"
+        };
+
         private Dictionary<string, object> ScanGeminiSessions()
         {
-            var dumps = UiaSupport.DumpGeminiWindows(160, 10);
+            var dumps = UiaSupport.DumpGeminiWindows(300, 14);
             var sessions = new List<Dictionary<string, object>>();
             for (int w = 0; w < dumps.Count; w++)
             {
                 UiaWindowDump win = dumps[w];
                 if (win == null || win.nodes == null)
                     continue;
-                var seen = new HashSet<string>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < win.nodes.Count; i++)
                 {
                     UiaNodeInfo n = win.nodes[i];
-                    string name = (n != null && n.name != null) ? n.name.Trim() : "";
-                    string ct = (n != null && n.controlType != null) ? n.controlType : "";
-                    if (string.IsNullOrEmpty(name) || name.Length < 2 || name.Length > 100)
+                    if (n == null || n.offscreen)
                         continue;
-                    if (ct.IndexOf("ListItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    string name = (n.name ?? "").Trim();
+                    string ct = n.controlType ?? "";
+                    if (name.Length < 2 || name.Length > 120)
+                        continue;
+                    if (ChromeNoiseLabels.Contains(name))
+                        continue;
+
+                    bool isCandidate =
+                        ct.IndexOf("ListItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         ct.IndexOf("TreeItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        ct.IndexOf("Hyperlink", StringComparison.OrdinalIgnoreCase) >= 0)
+                        ct.IndexOf("Hyperlink", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        (ct.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 && n.depth >= 4 && name.Length >= 4);
+
+                    if (isCandidate && seen.Add(name))
                     {
-                        if (seen.Add(name))
+                        bool isPinned = name.IndexOf("Pinned", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("置顶", StringComparison.Ordinal) >= 0;
+                        bool isSub = name.IndexOf("[gsb", StringComparison.OrdinalIgnoreCase) >= 0;
+                        sessions.Add(new Dictionary<string, object>
                         {
-                            sessions.Add(new Dictionary<string, object>
-                            {
-                                { "title", name },
-                                { "type", "history" }
-                            });
-                        }
+                            { "id", "win_" + sessions.Count },
+                            { "title", name },
+                            { "status", "idle" },
+                            { "isPinned", isPinned },
+                            { "isGsbSubagent", isSub }
+                        });
                     }
                 }
             }
@@ -967,6 +1245,28 @@ namespace GeminiShellBridge
                 { "windowCount", dumps.Count },
                 { "sessions", sessions }
             };
+        }
+
+        private Dictionary<string, object> OpenGeminiSessionByTitle(string title)
+        {
+            if (string.IsNullOrEmpty(title))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "empty title" } };
+            var wins = UiaSupport.FindGeminiWindows();
+            if (wins.Count == 0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Gemini 桌面端未运行" } };
+
+            UiaSupport.FocusWindow(wins[0]);
+            AutomationElement target = UiaSupport.FindFirstMatching(wins[0], delegate(AutomationElement el)
+            {
+                try
+                {
+                    return string.Equals((el.Current.Name ?? "").Trim(), title, StringComparison.OrdinalIgnoreCase);
+                }
+                catch { return false; }
+            }, 400);
+
+            bool ok = target != null && UiaSupport.TryInvoke(target);
+            return new Dictionary<string, object> { { "ok", ok } };
         }
 
         private bool OpenLogTarget(string target)
@@ -994,6 +1294,26 @@ namespace GeminiShellBridge
             {
                 return false;
             }
+        }
+
+        private static List<string> ReadRecentLogLines(string filePath, int maxLines)
+        {
+            var result = new List<string>();
+            if (!File.Exists(filePath))
+                return result;
+            try
+            {
+                string[] lines = File.ReadAllLines(filePath, Encoding.UTF8);
+                int start = Math.Max(0, lines.Length - maxLines);
+                for (int i = lines.Length - 1; i >= start; i--)
+                {
+                    string line = lines[i].Trim();
+                    if (!string.IsNullOrEmpty(line))
+                        result.Add(line);
+                }
+            }
+            catch { }
+            return result;
         }
 
         private void ApplyPrefsSideEffects(Dictionary<string, object> prefs)
@@ -1055,13 +1375,46 @@ namespace GeminiShellBridge
             {
                 { "autoApprove", true },
                 { "preventSleep", false },
-                { "language", "system" },
-                { "autoWake", true },
-                { "autoReattach", true },
-                { "cleanupPolicy", "30m" },
-                { "autoGc", true }
+                { "language", "system" }
             };
             var loaded = LoadJsonFile(GetPrefsPath());
+            if (loaded != null)
+            {
+                foreach (var kv in loaded)
+                    def[kv.Key] = kv.Value;
+            }
+            return def;
+        }
+
+        private Dictionary<string, object> LoadHooksConfig()
+        {
+            var def = new Dictionary<string, object>
+            {
+                { "hooksEnabled", true },
+                { "maxConsecutiveAutoTurns", 8 },
+                { "reattachEnabled", true },
+                { "wakeEnabled", true },
+                { "wakeAllowMidTurn", false }
+            };
+            var loaded = LoadJsonFile(GetHooksConfigPath());
+            if (loaded != null)
+            {
+                foreach (var kv in loaded)
+                    def[kv.Key] = kv.Value;
+            }
+            return def;
+        }
+
+        private Dictionary<string, object> LoadAgentConfig()
+        {
+            var def = new Dictionary<string, object>
+            {
+                { "defaultModel", "" },
+                { "defaultCleanup", "ttl:30m" },
+                { "autoGcEnabled", true },
+                { "cleanupIdleSeconds", 180 }
+            };
+            var loaded = LoadJsonFile(GetAgentConfigPath());
             if (loaded != null)
             {
                 foreach (var kv in loaded)
@@ -1078,16 +1431,20 @@ namespace GeminiShellBridge
 
         private Dictionary<string, object> LoadPreregister()
         {
-            var loaded = LoadJsonFile(GetPreregisterPath());
-            if (loaded == null)
+            var def = new Dictionary<string, object>
             {
-                loaded = new Dictionary<string, object>
-                {
-                    { "enabled", true },
-                    { "servers", new List<object>() }
-                };
+                { "enabled", true },
+                { "mode", "smart" },
+                { "prefillShellSkill", true },
+                { "mcps", new List<object>() }
+            };
+            var loaded = LoadJsonFile(GetPreregisterPath());
+            if (loaded != null)
+            {
+                foreach (var kv in loaded)
+                    def[kv.Key] = kv.Value;
             }
-            return loaded;
+            return def;
         }
 
         private Dictionary<string, object> ReadRunningRemoteState()
@@ -1121,6 +1478,11 @@ namespace GeminiShellBridge
                 if (File.Exists(candidates[i]))
                     return candidates[i];
             }
+            return FindInPath("cloudflared.exe");
+        }
+
+        private static string FindInPath(string exeName)
+        {
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             string[] dirs = pathEnv.Split(';');
             for (int i = 0; i < dirs.Length; i++)
@@ -1130,7 +1492,7 @@ namespace GeminiShellBridge
                     continue;
                 try
                 {
-                    string cand = Path.Combine(d, "cloudflared.exe");
+                    string cand = Path.Combine(d, exeName);
                     if (File.Exists(cand))
                         return cand;
                 }
@@ -1242,6 +1604,8 @@ namespace GeminiShellBridge
             }
         }
 
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private static void SaveJsonFile(string path, Dictionary<string, object> data)
         {
             string dir = Path.GetDirectoryName(path);
@@ -1250,7 +1614,7 @@ namespace GeminiShellBridge
             var serializer = new JavaScriptSerializer();
             string json = serializer.Serialize(data);
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, json, Encoding.UTF8);
+            File.WriteAllText(tmp, json, Utf8NoBom);
             if (File.Exists(path))
                 File.Delete(path);
             File.Move(tmp, path);
