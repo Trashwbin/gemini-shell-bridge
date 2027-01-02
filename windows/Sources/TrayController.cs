@@ -308,7 +308,7 @@ namespace GeminiShellBridge
 
             if (path == "/api/uia-dump")
             {
-                var dumps = UiaSupport.DumpGeminiWindows(160, 12);
+                var dumps = UiaSupport.DumpGeminiWindows(400, 16);
                 var payload = new Dictionary<string, object>();
                 payload["ok"] = true;
                 payload["sessionId"] = UiaSupport.CurrentSessionId();
@@ -482,13 +482,14 @@ namespace GeminiShellBridge
             {
                 var body = ReadJsonBody(ctx.Request, serializer);
                 string url = (body != null && body.ContainsKey("url")) ? Convert.ToString(body["url"]) : "";
+                string serverName = (body != null && body.ContainsKey("serverName")) ? Convert.ToString(body["serverName"]) : "Gemini Shell Bridge Remote (Windows)";
                 if (string.IsNullOrEmpty(url))
                 {
                     var st = ReadRunningRemoteState();
                     if (st != null && st.ContainsKey("mcp_url"))
                         url = Convert.ToString(st["mcp_url"]);
                 }
-                WriteJson(ctx.Response, 200, serializer.Serialize(GeminiSyncer.SyncRemoteMcp(url, "Gemini Shell Bridge Remote")));
+                WriteJson(ctx.Response, 200, serializer.Serialize(GeminiSyncer.SyncRemoteMcp(url, serverName)));
                 return;
             }
 
@@ -1342,14 +1343,15 @@ namespace GeminiShellBridge
                 return new Dictionary<string, object> { { "ok", false }, { "error", "Gemini 桌面端未运行" } };
 
             UiaSupport.FocusWindow(wins[0]);
-            AutomationElement target = UiaSupport.FindFirstMatching(wins[0], delegate(AutomationElement el)
+            AutomationElement doc = UiaSupport.FindGeminiDocument(wins[0]);
+            AutomationElement target = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
             {
                 try
                 {
                     return string.Equals((el.Current.Name ?? "").Trim(), title, StringComparison.OrdinalIgnoreCase);
                 }
                 catch { return false; }
-            }, 400);
+            }, 1200);
 
             bool ok = target != null && UiaSupport.TryInvoke(target);
             return new Dictionary<string, object> { { "ok", ok } };

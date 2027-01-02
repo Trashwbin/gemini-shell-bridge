@@ -14,19 +14,14 @@ namespace GeminiShellBridge
     /// Windows UI Automation sync engine mirroring macOS GeminiSkillSyncer.swift
     /// and RemoteMcpSyncer.swift:
     /// - Local SHA-256 skill sync state tracking (gemini-skill-state.json)
-    /// - Automated Skill sync to Gemini Desktop ("自定义 -> Skill")
-    /// - Automated Remote MCP sync & discovery ("自定义 -> 关联应用")
+    /// - Automated Skill sync to Gemini Desktop ("更多选项 -> 自定义 -> Skill")
+    /// - Automated Remote MCP sync & discovery ("更多选项 -> 自定义 -> 关联应用")
     /// </summary>
     public static class GeminiSyncer
     {
         private static readonly object _syncLock = new object();
         private static volatile bool _busy;
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
-
-        private static readonly string[] CustomizeHints = new[]
-        {
-            "自定义", "Customize", "Personalize", "设置和帮助", "Settings & help"
-        };
 
         private static readonly string[] SkillsTabHints = new[]
         {
@@ -35,7 +30,7 @@ namespace GeminiShellBridge
 
         private static readonly string[] ConnectedAppsHints = new[]
         {
-            "关联应用", "已关联的应用", "Connected apps", "Apps", "Extensions", "MCP"
+            "关联应用", "已关联的应用", "Connected apps", "Apps", "Extensions"
         };
 
         private static readonly string[] CreateSkillHints = new[]
@@ -45,12 +40,17 @@ namespace GeminiShellBridge
 
         private static readonly string[] ManualCreateHints = new[]
         {
-            "手动创建", "Create manually", "Manual"
+            "手动创建", "编写指令", "Create manually", "Manual", "Write instructions"
         };
 
         private static readonly string[] SaveButtonHints = new[]
         {
-            "保存", "Save", "更新", "Update", "完成", "Done"
+            "保存", "Save", "更新", "Update"
+        };
+
+        private static readonly string[] SavedButtonHints = new[]
+        {
+            "已保存", "Saved"
         };
 
         private static readonly string[] MoreOptionsHints = new[]
@@ -68,19 +68,41 @@ namespace GeminiShellBridge
             "创建自定义应用", "Create custom app", "添加自定义", "添加 MCP", "连接 MCP", "Add custom", "Add MCP", "Connect MCP"
         };
 
-        private static readonly string[] RemoteTabHints = new[]
-        {
-            "远端", "远程", "Remote", "URL", "SSE", "HTTP"
-        };
-
         private static readonly string[] ContinueButtonHints = new[]
         {
-            "继续", "下一步", "Continue", "Next"
+            "下一个", "继续", "下一步", "Next", "Continue"
         };
 
         private static readonly string[] ConnectButtonHints = new[]
         {
-            "连接", "确认", "保存", "Connect", "Confirm", "Save"
+            "关联", "连接", "允许", "保存", "确认", "Connect", "Link", "Allow", "Save", "Confirm"
+        };
+
+        private static readonly string[] CancelButtonHints = new[]
+        {
+            "取消", "Cancel", "关闭", "Close"
+        };
+
+        private static readonly string[] NewChatHints = new[]
+        {
+            "发起新对话", "新建对话", "New chat"
+        };
+
+        private static readonly string[] CustomAppsHeaderHints = new[]
+        {
+            "自定义应用", "Custom apps", "Custom"
+        };
+
+        private static readonly string[] SkillErrorHints = new[]
+        {
+            "安全审查", "未通过", "无法保存", "无法创建", "保存失败", "违反", "不符合", "上传失败",
+            "safety review", "safety check", "failed to save", "could not save",
+            "couldn't save", "unable to save", "cannot save", "violates", "not allowed"
+        };
+
+        private static readonly string[] NameConflictHints = new[]
+        {
+            "已关联使用此名称的应用", "已存在", "already connected", "already exists", "name is already"
         };
 
         public static Dictionary<string, object> ReadSkillLocalState(string dataDir, string skillPath)
@@ -102,14 +124,15 @@ namespace GeminiShellBridge
             result["exists"] = true;
             try
             {
-                byte[] rawBytes = File.ReadAllBytes(skillPath);
-                string sha = ComputeSha256Hex(rawBytes);
-                result["sha256"] = sha;
-
+                string rawText = File.ReadAllText(skillPath, Encoding.UTF8);
                 string name, desc, body;
-                ParseSkillMarkdown(Encoding.UTF8.GetString(rawBytes), out name, out desc, out body);
+                ParseSkillMarkdown(rawText, out name, out desc, out body);
                 if (!string.IsNullOrEmpty(name))
                     result["name"] = name;
+
+                string canonical = name + "\n" + desc + "\n" + body;
+                string sha = ComputeSha256Hex(Encoding.UTF8.GetBytes(canonical));
+                result["sha256"] = sha;
 
                 string statePath = Path.Combine(dataDir, "gemini-skill-state.json");
                 if (File.Exists(statePath))
@@ -118,8 +141,14 @@ namespace GeminiShellBridge
                     var st = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(statePath, Encoding.UTF8));
                     if (st != null)
                     {
-                        string savedSha = st.ContainsKey("sha256") ? Convert.ToString(st["sha256"]) : "";
-                        string savedAt = st.ContainsKey("syncedAt") ? Convert.ToString(st["syncedAt"]) : "";
+                        string savedSha = "";
+                        if (st.ContainsKey("content_sha")) savedSha = Convert.ToString(st["content_sha"]);
+                        else if (st.ContainsKey("sha256")) savedSha = Convert.ToString(st["sha256"]);
+
+                        string savedAt = "";
+                        if (st.ContainsKey("synced_at")) savedAt = Convert.ToString(st["synced_at"]);
+                        else if (st.ContainsKey("syncedAt")) savedAt = Convert.ToString(st["syncedAt"]);
+
                         if (!string.IsNullOrEmpty(savedSha))
                         {
                             result["installed"] = true;
@@ -153,119 +182,248 @@ namespace GeminiShellBridge
                 _busy = true;
             }
 
+            AutomationElement win = null;
             try
             {
-                byte[] rawBytes = File.ReadAllBytes(skillPath);
-                string sha = ComputeSha256Hex(rawBytes);
+                string rawText = File.ReadAllText(skillPath, Encoding.UTF8);
                 string name, desc, body;
-                ParseSkillMarkdown(Encoding.UTF8.GetString(rawBytes), out name, out desc, out body);
+                ParseSkillMarkdown(rawText, out name, out desc, out body);
                 if (string.IsNullOrEmpty(name))
                     name = "gsb";
+                string canonical = name + "\n" + desc + "\n" + body;
+                string sha = ComputeSha256Hex(Encoding.UTF8.GetBytes(canonical));
 
                 var wins = UiaSupport.FindGeminiWindows();
                 if (wins.Count == 0)
                     return ErrorResult("ax.block.not_running", "Gemini 桌面端未运行");
 
-                AutomationElement win = wins[0];
+                win = wins[0];
                 UiaSupport.FocusWindow(win);
                 Thread.Sleep(250);
 
+                // Step 1: Open Customize -> Skill
+                if (!EnsureCustomizeOpen(win))
+                    return ErrorResult("skill.err.open_skills", "无法打开 Gemini 的「自定义」页面");
+
                 AutomationElement doc = UiaSupport.FindGeminiDocument(win);
-                if (doc == null)
-                    return ErrorResult("skill.err.open_skills", "无法定位 Gemini 文档内容区");
-
-                // Step 1: Open Customize / 自定义 (handles collapsed sidebar & 更多选项 -> 自定义)
-                EnsureCustomizeOpen(win);
-
-                // Step 2: Open Skills / Skill tab
-                doc = UiaSupport.FindGeminiDocument(win);
                 AutomationElement skillsBtn = FindTabByHints(doc, SkillsTabHints, 1200) ?? FindInteractiveByHints(doc, SkillsTabHints, 1200);
                 if (skillsBtn == null)
                     return ErrorResult("skill.err.open_skills", "无法打开 Gemini 的「自定义 → Skill」页面");
 
                 UiaSupport.TryInvoke(skillsBtn);
-                Thread.Sleep(700);
 
-                // Step 3: Check if existing gsb skill card exists; else click 创建 -> 手动创建
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement existingSkill = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+                // Wait for Skills page to finish loading ("创建" button visible)
+                AutomationElement createBtn = WaitFor(4500, 150, delegate
                 {
-                    try
-                    {
-                        if (el.Current.IsOffscreen) return false;
-                        string n = (el.Current.Name ?? "").Trim();
-                        ControlType ct = el.Current.ControlType;
-                        bool clickable = ct == ControlType.Button || ct == ControlType.ListItem || ct == ControlType.Hyperlink;
-                        return clickable && (string.Equals(n, name, StringComparison.OrdinalIgnoreCase) ||
-                                             n.StartsWith(name + ",", StringComparison.OrdinalIgnoreCase) ||
-                                             n.StartsWith(name + " ", StringComparison.OrdinalIgnoreCase));
-                    }
-                    catch { return false; }
-                }, 1200);
+                    return FindExactInteractive(UiaSupport.FindGeminiDocument(win), CreateSkillHints, 1200);
+                });
+                if (createBtn == null)
+                    return ErrorResult("skill.err.no_create_btn", "未找到 Skill 页面的「创建」按钮");
 
-                if (existingSkill != null)
+                // Allow installed skill cards to materialize before deciding update vs create
+                Thread.Sleep(350);
+
+                // Step 2: Open existing gsb skill card, or click 创建 -> 手动创建
+                doc = UiaSupport.FindGeminiDocument(win);
+                AutomationElement existingSkill = FindExistingSkillCard(doc, name, 1400);
+                bool isUpdatingExisting = existingSkill != null;
+
+                if (isUpdatingExisting)
                 {
                     UiaSupport.TryInvoke(existingSkill);
-                    Thread.Sleep(500);
                 }
                 else
                 {
-                    AutomationElement createBtn = FindInteractiveByHints(doc, CreateSkillHints, 1200);
-                    if (createBtn == null)
-                        return ErrorResult("skill.err.no_create_btn", "未找到 Skill 页面的「创建」按钮");
                     UiaSupport.TryInvoke(createBtn);
-                    Thread.Sleep(450);
-
-                    doc = UiaSupport.FindGeminiDocument(win);
-                    AutomationElement manualBtn = FindInteractiveByHints(doc, ManualCreateHints, 800);
-                    if (manualBtn != null)
+                    AutomationElement manualBtn = WaitFor(3500, 120, delegate
                     {
+                        return FindInteractiveByHints(UiaSupport.FindGeminiDocument(win), ManualCreateHints, 1000);
+                    });
+                    if (manualBtn != null)
                         UiaSupport.TryInvoke(manualBtn);
-                        Thread.Sleep(500);
+                }
+
+                // Step 3: Wait for Skill Editor (Group name='Skill editor' + 3 Edit fields)
+                AutomationElement editorRoot = null;
+                List<AutomationElement> edits = null;
+                WaitFor(6500, 200, delegate
+                {
+                    AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                    AutomationElement er = FindSkillEditorRoot(d, 1000) ?? d;
+                    var list = CollectEditableFields(er, 1200, true);
+                    if (list.Count >= 3)
+                    {
+                        editorRoot = er;
+                        edits = list;
+                        return er;
+                    }
+                    return null;
+                });
+
+                if (edits == null || edits.Count < 3)
+                    return ErrorResult("skill.err.editor_not_ready", "Skill 编辑器未按时加载完成");
+
+                AutomationElement nameEdit = FindEditByNameHint(edits, new[] { "名称", "Name" }) ?? edits[0];
+                AutomationElement descEdit = FindEditByNameHint(edits, new[] { "说明", "描述", "Description" }) ?? edits[1];
+                AutomationElement instrEdit = FindEditByNameHint(edits, new[] { "指令", "Instructions" }) ?? edits[2];
+
+                string curName = NormalizeText(GetElementText(nameEdit));
+                string curDesc = NormalizeText(GetElementText(descEdit));
+                string curInstr = NormalizeText(GetElementText(instrEdit));
+                string wantName = NormalizeText(name);
+                string wantDesc = NormalizeText(desc);
+                string wantInstr = NormalizeText(body);
+
+                if (isUpdatingExisting && !string.IsNullOrEmpty(curName) &&
+                    !string.Equals(curName, wantName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return ErrorResult("skill.err.editor_not_ready", "打开的 Skill 名称不匹配：" + curName);
+                }
+
+                AutomationElement saveBtn = FindSkillSaveButton(editorRoot, 600);
+                if (isUpdatingExisting &&
+                    curName == wantName &&
+                    curDesc == wantDesc &&
+                    curInstr == wantInstr &&
+                    saveBtn != null &&
+                    IsSavedButton(saveBtn))
+                {
+                    string syncedAtNow = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    SaveSkillLocalState(dataDir, name, sha, syncedAtNow);
+                    ExitSkillEditorAndRestoreChat(win);
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "status", "up_to_date" },
+                        { "name", name },
+                        { "sha256", sha },
+                        { "syncedAt", syncedAtNow },
+                        { "upToDate", true },
+                        { "message", "Skill 已是最新版本" }
+                    };
+                }
+
+                // Step 4: Fill fields that differ (ValuePattern first, paste fallback if read-back differs)
+                if (curName != wantName)
+                    SetElementTextVerified(win, nameEdit, name);
+                if (curDesc != wantDesc)
+                    SetElementTextVerified(win, descEdit, desc);
+                if (curInstr != wantInstr)
+                    SetElementTextVerified(win, instrEdit, body);
+
+                // Wait for Save button to become enabled and NOT "已保存"
+                AutomationElement readySaveBtn = WaitFor(2500, 120, delegate
+                {
+                    AutomationElement er = FindSkillEditorRoot(UiaSupport.FindGeminiDocument(win), 1000) ?? UiaSupport.FindGeminiDocument(win);
+                    AutomationElement b = FindSkillSaveButton(er, 600);
+                    if (b != null)
+                    {
+                        try
+                        {
+                            if (b.Current.IsEnabled && !IsSavedButton(b))
+                                return b;
+                        }
+                        catch { }
+                    }
+                    return null;
+                });
+
+                // If React/Angular state didn't notice ValuePattern, re-paste instructions once
+                if (readySaveBtn == null)
+                {
+                    PasteIntoElement(win, instrEdit, body);
+                    readySaveBtn = WaitFor(2500, 120, delegate
+                    {
+                        AutomationElement er = FindSkillEditorRoot(UiaSupport.FindGeminiDocument(win), 1000) ?? UiaSupport.FindGeminiDocument(win);
+                        AutomationElement b = FindSkillSaveButton(er, 600);
+                        if (b != null)
+                        {
+                            try
+                            {
+                                if (b.Current.IsEnabled && !IsSavedButton(b))
+                                    return b;
+                            }
+                            catch { }
+                        }
+                        return null;
+                    });
+                }
+
+                if (readySaveBtn == null)
+                {
+                    // Check if already saved after edits
+                    AutomationElement erNow = FindSkillEditorRoot(UiaSupport.FindGeminiDocument(win), 1000) ?? UiaSupport.FindGeminiDocument(win);
+                    AutomationElement bNow = FindSkillSaveButton(erNow, 600);
+                    if (bNow != null && IsSavedButton(bNow))
+                    {
+                        string syncedAtEq = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                        SaveSkillLocalState(dataDir, name, sha, syncedAtEq);
+                        ExitSkillEditorAndRestoreChat(win);
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "status", "up_to_date" },
+                            { "name", name },
+                            { "sha256", sha },
+                            { "syncedAt", syncedAtEq },
+                            { "upToDate", true },
+                            { "message", "Skill 已是最新版本" }
+                        };
+                    }
+                    return ErrorResult("skill.err.save_disabled", "填入 Skill 内容后「保存」按钮仍不可用");
+                }
+
+                // Step 5: Click Save and wait for "已保存" / "Saved" (or error banner)
+                UiaSupport.TryInvoke(readySaveBtn);
+
+                string saveOutcome = null;
+                string saveErrorMsg = null;
+                DateTime saveDeadline = DateTime.UtcNow.AddSeconds(20);
+                while (DateTime.UtcNow < saveDeadline)
+                {
+                    Thread.Sleep(300);
+                    AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                    AutomationElement er = FindSkillEditorRoot(d, 1000);
+                    if (er == null)
+                    {
+                        // Editor closed back to Skills list
+                        if (FindExactInteractive(d, CreateSkillHints, 800) != null)
+                        {
+                            saveOutcome = "saved";
+                            break;
+                        }
+                        continue;
+                    }
+
+                    string errText = FindTextMatching(er, SkillErrorHints, 500);
+                    if (!string.IsNullOrEmpty(errText))
+                    {
+                        saveOutcome = "error";
+                        saveErrorMsg = errText;
+                        break;
+                    }
+
+                    AutomationElement b = FindSkillSaveButton(er, 500);
+                    if (b != null && IsSavedButton(b))
+                    {
+                        saveOutcome = "saved";
+                        break;
                     }
                 }
 
-                // Step 4: Locate editor inputs (Name, Description, Instructions)
-                doc = UiaSupport.FindGeminiDocument(win);
-                var edits = CollectEditableFields(doc, 1400);
-                if (edits.Count == 0)
-                    return ErrorResult("skill.err.editor_not_ready", "Skill 编辑器未按时加载完成");
-
-                if (edits.Count >= 3)
-                {
-                    SetElementText(edits[0], name);
-                    Thread.Sleep(120);
-                    SetElementText(edits[1], desc);
-                    Thread.Sleep(120);
-                    SetElementText(edits[2], body);
-                }
-                else if (edits.Count == 2)
-                {
-                    SetElementText(edits[0], name);
-                    Thread.Sleep(120);
-                    SetElementText(edits[1], body);
-                }
-                else
-                {
-                    SetElementText(edits[0], Encoding.UTF8.GetString(rawBytes));
-                }
-                Thread.Sleep(300);
-
-                // Step 5: Click Save
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement saveBtn = FindInteractiveByHints(doc, SaveButtonHints, 1200);
-                if (saveBtn == null || !saveBtn.Current.IsEnabled)
-                    return ErrorResult("skill.err.save_disabled", "填入 Skill 内容后「保存」按钮仍不可用");
-
-                UiaSupport.TryInvoke(saveBtn);
-                Thread.Sleep(1000);
+                if (saveOutcome == "error")
+                    return ErrorResult("skill.err.rejected", saveErrorMsg);
+                if (saveOutcome != "saved")
+                    return ErrorResult("skill.err.save_timeout", "等待 Gemini 保存 Skill 超时");
 
                 string syncedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
                 SaveSkillLocalState(dataDir, name, sha, syncedAt);
+                ExitSkillEditorAndRestoreChat(win);
 
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
+                    { "status", "synced" },
                     { "name", name },
                     { "sha256", sha },
                     { "syncedAt", syncedAt },
@@ -309,96 +467,267 @@ namespace GeminiShellBridge
                 UiaSupport.FocusWindow(win);
                 Thread.Sleep(250);
 
+                if (!EnsureCustomizeOpen(win))
+                    return ErrorResult("sync.err.open_customize", "无法打开 Gemini 的「自定义」页面");
+
                 AutomationElement doc = UiaSupport.FindGeminiDocument(win);
-                if (doc == null)
-                    return ErrorResult("sync.err.open_customize", "无法定位 Gemini 文档内容区");
-
-                EnsureCustomizeOpen(win);
-
-                doc = UiaSupport.FindGeminiDocument(win);
                 AutomationElement appsBtn = FindTabByHints(doc, ConnectedAppsHints, 1200) ?? FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
                 if (appsBtn != null)
-                {
                     UiaSupport.TryInvoke(appsBtn);
-                    Thread.Sleep(700);
-                }
 
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement addBtn = FindInteractiveByHints(doc, AddMcpButtonHints, 1200);
+                // Wait for "创建自定义应用" button
+                AutomationElement addBtn = WaitFor(4500, 150, delegate
+                {
+                    return FindInteractiveByHints(UiaSupport.FindGeminiDocument(win), AddMcpButtonHints, 1200);
+                });
                 if (addBtn == null)
-                    return ErrorResult("sync.err.no_add_btn", "未找到「自定义」添加 MCP 按钮（请先在 Gemini 中打开「自定义 → 关联应用」）");
+                    return ErrorResult("sync.err.no_add_btn", "未找到「创建自定义应用」按钮（请确认 Gemini 已打开「自定义 → 关联应用」）");
 
                 UiaSupport.TryInvoke(addBtn);
-                Thread.Sleep(600);
 
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement remoteTab = FindInteractiveByHints(doc, RemoteTabHints, 800);
-                if (remoteTab != null)
+                // Step 1: Modal "连接到 MCP 服务器" -> fill URL -> click "下一个"
+                AutomationElement modal = WaitFor(5000, 150, delegate
                 {
-                    UiaSupport.TryInvoke(remoteTab);
-                    Thread.Sleep(350);
+                    return FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                });
+                if (modal == null)
+                    return ErrorResult("sync.err.no_connect_modal", "点击「创建自定义应用」后未弹出连接窗口");
+
+                var edits = CollectEditableFields(modal, 400, true);
+                if (edits.Count == 0)
+                {
+                    DismissModalIfPresent(win);
+                    return ErrorResult("sync.err.no_url_input", "弹窗中未出现服务器 URL 输入框");
                 }
 
-                doc = UiaSupport.FindGeminiDocument(win);
-                var edits = CollectEditableFields(doc, 1000);
-                if (edits.Count == 0)
-                    return ErrorResult("sync.err.no_url_input", "弹窗中未出现服务器 URL 输入框");
+                AutomationElement urlInput = FindEditByNameHint(edits, new[] { "网址", "URL", "链接", "地址", "http" }) ?? edits[0];
+                SetElementTextVerified(win, urlInput, url);
 
-                // Prefer an edit whose name mentions URL/link/server, else first edit
-                AutomationElement urlInput = edits[0];
-                for (int i = 0; i < edits.Count; i++)
+                AutomationElement nextBtn = WaitFor(3000, 120, delegate
                 {
-                    string en = "";
-                    try { en = edits[i].Current.Name ?? ""; } catch { }
-                    if (en.IndexOf("URL", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        en.IndexOf("链接", StringComparison.Ordinal) >= 0 ||
-                        en.IndexOf("地址", StringComparison.Ordinal) >= 0 ||
-                        en.IndexOf("http", StringComparison.OrdinalIgnoreCase) >= 0)
+                    AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                    if (m == null) return null;
+                    AutomationElement b = FindExactInteractive(m, ContinueButtonHints, 300);
+                    try { return (b != null && b.Current.IsEnabled) ? b : null; }
+                    catch { return null; }
+                });
+                if (nextBtn == null)
+                {
+                    PasteIntoElement(win, urlInput, url);
+                    nextBtn = WaitFor(2500, 120, delegate
                     {
-                        urlInput = edits[i];
+                        AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                        if (m == null) return null;
+                        AutomationElement b = FindExactInteractive(m, ContinueButtonHints, 300);
+                        try { return (b != null && b.Current.IsEnabled) ? b : null; }
+                        catch { return null; }
+                    });
+                }
+                if (nextBtn == null)
+                {
+                    DismissModalIfPresent(win);
+                    return ErrorResult("sync.err.continue_disabled", "填入链接后「下一个」按钮仍不可用，请检查远程链接是否有效");
+                }
+
+                UiaSupport.TryInvoke(nextBtn);
+
+                // Step 2: Modal "关联此 MCP 服务器" -> toggle consent CheckBox (even if offscreen!) -> click "关联"
+                bool reachedReview = false;
+                AutomationElement consentCb = null;
+                DateTime step2Deadline = DateTime.UtcNow.AddSeconds(16);
+                while (DateTime.UtcNow < step2Deadline)
+                {
+                    Thread.Sleep(180);
+                    AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                    if (m == null) break;
+
+                    string mName = SafeName(m);
+                    if (IsReviewModalName(mName))
+                    {
+                        reachedReview = true;
+                        break;
+                    }
+
+                    // IMPORTANT: CheckBox may be offscreen=True below the scrollable consent fold!
+                    AutomationElement cb = UiaSupport.FindFirstMatching(m, delegate(AutomationElement el)
+                    {
+                        try { return el.Current.ControlType == ControlType.CheckBox && el.Current.IsEnabled; }
+                        catch { return false; }
+                    }, 300);
+                    if (cb != null)
+                    {
+                        consentCb = cb;
                         break;
                     }
                 }
 
-                SetElementText(urlInput, url);
-                Thread.Sleep(300);
-
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement contBtn = FindInteractiveByHints(doc, ContinueButtonHints, 1000);
-                if (contBtn != null)
+                if (!reachedReview)
                 {
-                    if (!contBtn.Current.IsEnabled)
-                        return ErrorResult("sync.err.continue_disabled", "填入链接后「继续」按钮仍不可用，请检查远程链接是否有效");
-                    UiaSupport.TryInvoke(contBtn);
-                    Thread.Sleep(1500);
+                    if (consentCb == null)
+                    {
+                        DismissModalIfPresent(win);
+                        return ErrorResult("sync.err.connect_timeout", "等待 MCP 授权确认窗口超时");
+                    }
+
+                    UiaSupport.TryInvoke(consentCb);
+                    Thread.Sleep(300);
+
+                    AutomationElement allowBtn = WaitFor(3500, 120, delegate
+                    {
+                        AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                        if (m == null) return null;
+                        AutomationElement b = FindExactInteractive(m, ConnectButtonHints, 300);
+                        try { return (b != null && b.Current.IsEnabled) ? b : null; }
+                        catch { return null; }
+                    });
+                    if (allowBtn == null)
+                    {
+                        DismissModalIfPresent(win);
+                        return ErrorResult("sync.err.connect_disabled", "勾选同意后「关联」按钮仍不可用");
+                    }
+
+                    UiaSupport.TryInvoke(allowBtn);
+                    Thread.Sleep(600);
+                    // Fallback to physical click if Chromium InvokePattern didn't trigger submission
+                    try
+                    {
+                        AutomationElement mCheck = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                        if (mCheck != null && !IsReviewModalName(SafeName(mCheck)))
+                        {
+                            AutomationElement bCheck = FindExactInteractive(mCheck, ConnectButtonHints, 300);
+                            if (bCheck != null && bCheck.Current.IsEnabled)
+                            {
+                                UiaSupport.FocusWindow(win);
+                                Thread.Sleep(100);
+                                UiaSupport.ClickElement(bCheck);
+                            }
+                        }
+                    }
+                    catch { }
                 }
 
-                // Check any consent checkbox if shown, then click Connect/Save
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement cb = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+                // Step 3: Modal "保存自定义应用" (wait for MCP handshake & tool discovery)
+                AutomationElement reviewModal = WaitFor(22000, 250, delegate
                 {
-                    try { return el.Current.ControlType == ControlType.CheckBox && el.Current.IsEnabled && !el.Current.IsOffscreen; }
-                    catch { return false; }
-                }, 800);
-                if (cb != null)
+                    AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                    if (m == null) return null;
+                    if (IsReviewModalName(SafeName(m)))
+                        return m;
+                    var reviewEdits = CollectEditableFields(m, 300, true);
+                    if (reviewEdits.Count > 0 && FindEditByNameHint(reviewEdits, new[] { "应用名称", "App name", "名称", "Name" }) != null)
+                        return m;
+                    return null;
+                });
+
+                if (reviewModal == null)
                 {
-                    UiaSupport.TryInvoke(cb);
-                    Thread.Sleep(250);
+                    AutomationElement curModal = FindModalWindow(UiaSupport.FindGeminiDocument(win), 300);
+                    if (curModal == null)
+                    {
+                        RestoreGeminiToNewChat(win);
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "status", "synced" },
+                            { "url", url },
+                            { "serverName", string.IsNullOrEmpty(serverName) ? "Gemini Shell Bridge Remote" : serverName },
+                            { "message", string.Format("已同步 {0} 到 Gemini 桌面端与网页版", string.IsNullOrEmpty(serverName) ? "Gemini Shell Bridge Remote" : serverName) }
+                        };
+                    }
+                    string curModalName = SafeName(curModal);
+                    DismissModalIfPresent(win);
+                    return ErrorResult("sync.err.discover_timeout", "等待远端 MCP 握手与工具发现超时（当前弹窗：" + curModalName + "）");
                 }
 
-                doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement connectBtn = FindInteractiveByHints(doc, ConnectButtonHints, 1000);
-                if (connectBtn != null && connectBtn.Current.IsEnabled)
+                string effectiveName = (serverName ?? "").Trim();
+                var appNameEdits = CollectEditableFields(reviewModal, 300, true);
+                AutomationElement appNameEdit = appNameEdits.Count > 0 ? appNameEdits[0] : null;
+                if (appNameEdit != null)
                 {
-                    UiaSupport.TryInvoke(connectBtn);
-                    Thread.Sleep(1200);
+                    string autoName = NormalizeText(GetElementText(appNameEdit));
+                    if (string.IsNullOrEmpty(effectiveName))
+                        effectiveName = string.IsNullOrEmpty(autoName) ? "Gemini Shell Bridge Remote" : autoName;
+                    else if (!string.Equals(autoName, effectiveName, StringComparison.Ordinal))
+                    {
+                        SetElementTextVerified(win, appNameEdit, effectiveName);
+                        Thread.Sleep(350);
+                    }
                 }
 
+                // Check for name conflict ("已关联使用此名称的应用。")
+                reviewModal = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                if (reviewModal != null)
+                {
+                    string conflict = FindTextMatching(reviewModal, NameConflictHints, 300);
+                    AutomationElement finalBtn = FindExactInteractive(reviewModal, ConnectButtonHints, 300);
+                    bool finalEnabled = false;
+                    try { finalEnabled = finalBtn != null && finalBtn.Current.IsEnabled; } catch { }
+
+                    if (!string.IsNullOrEmpty(conflict) && !finalEnabled)
+                    {
+                        DismissModalIfPresent(win);
+                        return ErrorResult(
+                            "sync.err.name_conflict",
+                            string.Format("已存在名为「{0}」的关联应用（{1}）。请指定不同的应用名称，或先在 Gemini「自定义 → 关联应用」中移除旧条目。", effectiveName, conflict));
+                    }
+
+                    if (finalBtn == null || !finalEnabled)
+                    {
+                        finalBtn = WaitFor(2500, 120, delegate
+                        {
+                            AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                            if (m == null) return null;
+                            AutomationElement b = FindExactInteractive(m, ConnectButtonHints, 300);
+                            try { return (b != null && b.Current.IsEnabled) ? b : null; }
+                            catch { return null; }
+                        });
+                    }
+
+                    if (finalBtn == null)
+                    {
+                        DismissModalIfPresent(win);
+                        return ErrorResult("sync.err.save_disabled", "「保存自定义应用」页面的「关联」按钮不可用");
+                    }
+
+                    UiaSupport.TryInvoke(finalBtn);
+                    Thread.Sleep(500);
+                    try
+                    {
+                        AutomationElement mCheck2 = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                        if (mCheck2 != null)
+                        {
+                            AutomationElement bCheck2 = FindExactInteractive(mCheck2, ConnectButtonHints, 300);
+                            if (bCheck2 != null && bCheck2.Current.IsEnabled)
+                            {
+                                UiaSupport.FocusWindow(win);
+                                Thread.Sleep(80);
+                                UiaSupport.ClickElement(bCheck2);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // Wait for modal to close
+                bool closed = WaitFor(12000, 200, delegate
+                {
+                    return FindModalWindow(UiaSupport.FindGeminiDocument(win), 300) == null ? win : null;
+                }) != null;
+
+                if (!closed)
+                {
+                    DismissModalIfPresent(win);
+                    return ErrorResult("sync.err.modal_not_closed", "点击「关联」后弹窗未按时关闭");
+                }
+
+                RestoreGeminiToNewChat(win);
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
+                    { "status", "synced" },
                     { "url", url },
-                    { "message", string.Format("已同步 {0} 到 Gemini 桌面端与网页版", string.IsNullOrEmpty(serverName) ? "Gemini Shell Bridge Remote" : serverName) }
+                    { "serverName", effectiveName },
+                    { "message", string.Format("已同步 {0} 到 Gemini 桌面端与网页版", effectiveName) }
                 };
             }
             catch (Exception ex)
@@ -433,19 +762,19 @@ namespace GeminiShellBridge
                 UiaSupport.FocusWindow(win);
                 Thread.Sleep(200);
 
+                if (!EnsureCustomizeOpen(win))
+                    return ErrorResult("sync.err.open_customize", "无法打开 Gemini 的「自定义」页面");
+
                 AutomationElement doc = UiaSupport.FindGeminiDocument(win);
-                if (doc == null)
-                    return ErrorResult("sync.err.open_customize", "无法定位 Gemini 文档内容区");
-
-                EnsureCustomizeOpen(win);
-
-                doc = UiaSupport.FindGeminiDocument(win);
                 AutomationElement appsBtn = FindTabByHints(doc, ConnectedAppsHints, 1200) ?? FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
                 if (appsBtn != null)
-                {
                     UiaSupport.TryInvoke(appsBtn);
-                    Thread.Sleep(700);
-                }
+
+                WaitFor(4000, 150, delegate
+                {
+                    return FindInteractiveByHints(UiaSupport.FindGeminiDocument(win), AddMcpButtonHints, 1200);
+                });
+                Thread.Sleep(250);
 
                 var dumps = UiaSupport.DumpGeminiWindows(1000, 22);
                 var discovered = new List<string>();
@@ -454,24 +783,43 @@ namespace GeminiShellBridge
                 for (int w = 0; w < dumps.Count; w++)
                 {
                     var nodes = dumps[w].nodes;
+                    bool inCustomSection = false;
                     for (int i = 0; i < nodes.Count; i++)
                     {
                         var n = nodes[i];
-                        if (n == null || n.offscreen)
-                            continue;
+                        if (n == null) continue;
                         string name = (n.name ?? "").Trim();
-                        if (name.Length < 3 || name.Length > 80)
-                            continue;
-                        if (name.IndexOf("MCP", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            name.IndexOf("Shell Bridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            name.IndexOf("Keenable", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            name.IndexOf("Remote", StringComparison.OrdinalIgnoreCase) >= 0)
+                        string ct = n.controlType ?? "";
+                        if (string.IsNullOrEmpty(name)) continue;
+
+                        if (ct == "Text" && GeminiLexicon.EqualsAny(name, CustomAppsHeaderHints))
                         {
-                            if (seen.Add(name))
+                            inCustomSection = true;
+                            continue;
+                        }
+                        if (!inCustomSection)
+                            continue;
+
+                        // Custom app cards live directly under "自定义应用" even when offscreen=True
+                        if (ct == "Button")
+                        {
+                            if (name.EndsWith("的更多选项", StringComparison.Ordinal) ||
+                                name.EndsWith("More options", StringComparison.OrdinalIgnoreCase) ||
+                                name.StartsWith("添加", StringComparison.Ordinal) ||
+                                name.StartsWith("Add ", StringComparison.OrdinalIgnoreCase) ||
+                                GeminiLexicon.EqualsAny(name, AddMcpButtonHints) ||
+                                GeminiLexicon.EqualsAny(name, new[] { "立即试用", "Try now", "Try it now", "关闭", "Close", "撤销", "Undo", "了解详情", "Learn more" }))
+                            {
+                                continue;
+                            }
+                            if (name.Length >= 2 && name.Length <= 80 && seen.Add(name))
                                 discovered.Add(name);
                         }
                     }
                 }
+
+                discovered.Sort(StringComparer.OrdinalIgnoreCase);
+                RestoreGeminiToNewChat(win);
 
                 return new Dictionary<string, object>
                 {
@@ -497,7 +845,23 @@ namespace GeminiShellBridge
             if (doc == null)
                 return false;
 
-            // Already on Customize page if Skill or Connected Apps TabItem is visible
+            // Dismiss any leftover modal dialog first
+            DismissModalIfPresent(win);
+
+            // If currently inside Skill editor, click its back button ("Skill")
+            doc = UiaSupport.FindGeminiDocument(win);
+            AutomationElement editorRoot = FindSkillEditorRoot(doc, 800);
+            if (editorRoot != null)
+            {
+                AutomationElement backBtn = FindExactInteractive(editorRoot, SkillsTabHints, 200);
+                if (backBtn != null)
+                {
+                    UiaSupport.TryInvoke(backBtn);
+                    Thread.Sleep(450);
+                }
+            }
+
+            doc = UiaSupport.FindGeminiDocument(win);
             if (FindTabByHints(doc, SkillsTabHints, 800) != null || FindTabByHints(doc, ConnectedAppsHints, 800) != null)
                 return true;
 
@@ -518,9 +882,10 @@ namespace GeminiShellBridge
                 if (moreBtn != null)
                 {
                     UiaSupport.TryInvoke(moreBtn);
-                    Thread.Sleep(500);
-                    doc = UiaSupport.FindGeminiDocument(win);
-                    custBtn = FindExactInteractive(doc, new[] { "自定义", "Customize" }, 1200);
+                    custBtn = WaitFor(2200, 120, delegate
+                    {
+                        return FindExactInteractive(UiaSupport.FindGeminiDocument(win), new[] { "自定义", "Customize" }, 1200);
+                    });
                 }
             }
 
@@ -528,14 +893,206 @@ namespace GeminiShellBridge
                 return false;
 
             UiaSupport.TryInvoke(custBtn);
-            for (int i = 0; i < 12; i++)
+            return WaitFor(4000, 150, delegate
             {
-                Thread.Sleep(250);
-                doc = UiaSupport.FindGeminiDocument(win);
-                if (FindTabByHints(doc, SkillsTabHints, 800) != null || FindTabByHints(doc, ConnectedAppsHints, 800) != null)
-                    return true;
+                AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                return FindTabByHints(d, SkillsTabHints, 800) ?? FindTabByHints(d, ConnectedAppsHints, 800);
+            }) != null;
+        }
+
+        private static void ExitSkillEditorAndRestoreChat(AutomationElement win)
+        {
+            try
+            {
+                AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                AutomationElement er = FindSkillEditorRoot(d, 800);
+                if (er != null)
+                {
+                    AutomationElement backBtn = FindExactInteractive(er, SkillsTabHints, 200);
+                    if (backBtn != null)
+                    {
+                        UiaSupport.TryInvoke(backBtn);
+                        Thread.Sleep(350);
+                    }
+                }
             }
-            return false;
+            catch { }
+            RestoreGeminiToNewChat(win);
+        }
+
+        private static void RestoreGeminiToNewChat(AutomationElement win)
+        {
+            try
+            {
+                AutomationElement d = UiaSupport.FindGeminiDocument(win);
+                AutomationElement newChat = FindExactInteractive(d, NewChatHints, 800);
+                if (newChat != null)
+                {
+                    UiaSupport.TryInvoke(newChat);
+                    Thread.Sleep(250);
+                }
+            }
+            catch { }
+        }
+
+        private static void DismissModalIfPresent(AutomationElement win)
+        {
+            try
+            {
+                AutomationElement m = FindModalWindow(UiaSupport.FindGeminiDocument(win), 400);
+                if (m != null)
+                {
+                    AutomationElement cancelBtn = FindExactInteractive(m, CancelButtonHints, 200);
+                    if (cancelBtn != null)
+                    {
+                        UiaSupport.TryInvoke(cancelBtn);
+                        Thread.Sleep(350);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static AutomationElement FindModalWindow(AutomationElement root, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Window)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return !string.IsNullOrEmpty(n);
+                }
+                catch { return false; }
+            }, maxNodes);
+        }
+
+        private static bool IsReviewModalName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("保存自定义应用", StringComparison.Ordinal) >= 0 ||
+                   name.IndexOf("Save custom app", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Review", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static AutomationElement FindSkillEditorRoot(AutomationElement root, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Group)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return string.Equals(n, "Skill editor", StringComparison.OrdinalIgnoreCase) ||
+                           n.IndexOf("Skill 编辑器", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+                catch { return false; }
+            }, maxNodes);
+        }
+
+        private static AutomationElement FindExistingSkillCard(AutomationElement root, string name, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    ControlType ct = el.Current.ControlType;
+                    if (ct != ControlType.Button && ct != ControlType.ListItem && ct != ControlType.Hyperlink)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    if (n.EndsWith("的更多选项", StringComparison.Ordinal) || n.EndsWith("More options", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    return string.Equals(n, name, StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith(name + ",", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith(name + "、", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith(name + " ", StringComparison.OrdinalIgnoreCase);
+                }
+                catch { return false; }
+            }, maxNodes);
+        }
+
+        private static AutomationElement FindSkillSaveButton(AutomationElement root, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Button)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    return GeminiLexicon.EqualsAny(n, SaveButtonHints) || GeminiLexicon.EqualsAny(n, SavedButtonHints);
+                }
+                catch { return false; }
+            }, maxNodes);
+        }
+
+        private static bool IsSavedButton(AutomationElement btn)
+        {
+            try
+            {
+                string n = (btn.Current.Name ?? "").Trim();
+                return GeminiLexicon.EqualsAny(n, SavedButtonHints);
+            }
+            catch { return false; }
+        }
+
+        private static AutomationElement FindEditByNameHint(List<AutomationElement> edits, string[] hints)
+        {
+            for (int i = 0; i < edits.Count; i++)
+            {
+                string n = SafeName(edits[i]);
+                if (GeminiLexicon.ContainsAny(n, hints))
+                    return edits[i];
+            }
+            return null;
+        }
+
+        private static string FindTextMatching(AutomationElement root, string[] hints, int maxNodes)
+        {
+            string found = null;
+            UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.ControlType != ControlType.Text)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    if (n.Length > 0 && n.Length <= 240 && GeminiLexicon.ContainsAny(n, hints))
+                    {
+                        found = n;
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }, maxNodes);
+            return found;
+        }
+
+        private static AutomationElement WaitFor(int timeoutMs, int pollMs, Func<AutomationElement> probe)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    AutomationElement hit = probe();
+                    if (hit != null)
+                        return hit;
+                }
+                catch { }
+                Thread.Sleep(pollMs);
+            }
+            return null;
+        }
+
+        private static string SafeName(AutomationElement el)
+        {
+            if (el == null) return "";
+            try { return (el.Current.Name ?? "").Trim(); }
+            catch { return ""; }
         }
 
         private static AutomationElement FindTabByHints(AutomationElement root, string[] hints, int maxNodes)
@@ -603,7 +1160,7 @@ namespace GeminiShellBridge
             }, maxNodes);
         }
 
-        private static List<AutomationElement> CollectEditableFields(AutomationElement root, int maxNodes)
+        private static List<AutomationElement> CollectEditableFields(AutomationElement root, int maxNodes, bool includeOffscreen)
         {
             var result = new List<AutomationElement>();
             if (root == null)
@@ -619,7 +1176,7 @@ namespace GeminiShellBridge
                 try
                 {
                     ControlType ct = cur.Current.ControlType;
-                    if (ct == ControlType.Edit && cur.Current.IsEnabled && !cur.Current.IsOffscreen)
+                    if (ct == ControlType.Edit && cur.Current.IsEnabled && (includeOffscreen || !cur.Current.IsOffscreen))
                     {
                         result.Add(cur);
                     }
@@ -636,14 +1193,41 @@ namespace GeminiShellBridge
             return result;
         }
 
-        private static bool SetElementText(AutomationElement el, string text)
+        private static string GetElementText(AutomationElement el)
+        {
+            if (el == null) return "";
+            try
+            {
+                object valObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
+                    return ((ValuePattern)valObj).Current.Value ?? "";
+            }
+            catch { }
+            try
+            {
+                object tpObj;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj))
+                    return ((TextPattern)tpObj).DocumentRange.GetText(-1) ?? "";
+            }
+            catch { }
+            return "";
+        }
+
+        private static string NormalizeText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+        }
+
+        private static bool SetElementTextVerified(AutomationElement win, AutomationElement el, string text)
         {
             if (el == null)
                 return false;
+            string want = NormalizeText(text);
             try
             {
                 el.SetFocus();
-                Thread.Sleep(80);
+                Thread.Sleep(60);
                 object valObj;
                 if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
                 {
@@ -651,27 +1235,68 @@ namespace GeminiShellBridge
                     if (!vp.Current.IsReadOnly)
                     {
                         vp.SetValue(text ?? "");
-                        return true;
+                        Thread.Sleep(100);
+                        if (NormalizeText(GetElementText(el)) == want)
+                            return true;
                     }
                 }
             }
             catch { }
 
+            return PasteIntoElement(win, el, text);
+        }
+
+        private static bool PasteIntoElement(AutomationElement win, AutomationElement el, string text)
+        {
+            if (el == null) return false;
+            string prevClip = GetClipboardTextSta();
             try
             {
-                SetClipboardTextSta(text ?? "");
-                el.SetFocus();
+                UiaSupport.FocusWindow(win);
+                try { el.SetFocus(); } catch { }
+                UiaSupport.ClickElement(el);
                 Thread.Sleep(80);
+
+                SetClipboardTextSta(text ?? "");
+                Thread.Sleep(40);
                 SendKeys.SendWait("^a");
-                Thread.Sleep(60);
+                Thread.Sleep(50);
+                SendKeys.SendWait("{BACKSPACE}");
+                Thread.Sleep(50);
                 SendKeys.SendWait("^v");
-                Thread.Sleep(120);
+                Thread.Sleep(160);
                 return true;
             }
             catch
             {
                 return false;
             }
+            finally
+            {
+                if (prevClip != null)
+                    SetClipboardTextSta(prevClip);
+            }
+        }
+
+        private static string GetClipboardTextSta()
+        {
+            string res = null;
+            var done = new ManualResetEvent(false);
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    if (Clipboard.ContainsText())
+                        res = Clipboard.GetText();
+                }
+                catch { }
+                finally { done.Set(); }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+            done.WaitOne(1500);
+            return res;
         }
 
         private static void SetClipboardTextSta(string text)
@@ -693,7 +1318,7 @@ namespace GeminiShellBridge
         {
             name = "gsb";
             desc = "";
-            body = content ?? "";
+            body = (content ?? "").Replace("\r\n", "\n").Trim();
             if (string.IsNullOrEmpty(content))
                 return;
             string norm = content.Replace("\r\n", "\n");
@@ -703,16 +1328,24 @@ namespace GeminiShellBridge
             if (endIdx < 0)
                 return;
             string fm = norm.Substring(4, endIdx - 4);
-            body = norm.Substring(endIdx + 5).TrimStart('\n');
+            body = norm.Substring(endIdx + 5).Trim();
             string[] lines = fm.Split('\n');
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].Trim();
                 if (line.StartsWith("name:", StringComparison.OrdinalIgnoreCase))
-                    name = line.Substring(5).Trim().Trim('"', '\'');
+                    name = StripYamlQuotes(line.Substring(5));
                 else if (line.StartsWith("description:", StringComparison.OrdinalIgnoreCase))
-                    desc = line.Substring(12).Trim().Trim('"', '\'');
+                    desc = StripYamlQuotes(line.Substring(12));
             }
+        }
+
+        private static string StripYamlQuotes(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            if (s.Length >= 2 && ((s[0] == '"' && s[s.Length - 1] == '"') || (s[0] == '\'' && s[s.Length - 1] == '\'')))
+                s = s.Substring(1, s.Length - 2).Trim();
+            return s;
         }
 
         private static string ComputeSha256Hex(byte[] data)
@@ -737,8 +1370,11 @@ namespace GeminiShellBridge
                 var data = new Dictionary<string, object>
                 {
                     { "name", name },
+                    { "installed", true },
                     { "sha256", sha256 },
-                    { "syncedAt", syncedAt }
+                    { "content_sha", sha256 },
+                    { "syncedAt", syncedAt },
+                    { "synced_at", syncedAt }
                 };
                 File.WriteAllText(path, ser.Serialize(data), Utf8NoBom);
             }
