@@ -520,6 +520,56 @@ class TestStandaloneAppAndCli(unittest.TestCase):
                 self.assertEqual(res_fix_id["status"], "registered")
                 self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
 
+    def test_inspect_connector_health_backfills_missing_or_stale_description(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "custom-local-mcp-servers.store"
+            backups = root / "backups"
+            fake_entry = root / "Applications" / "GeminiShellBridge.app" / "gemini-shell-bridge-mcp"
+            self._create_empty_gemini_store(store)
+
+            with mock.patch.object(config, "BRIDGE_ENTRYPOINT", fake_entry):
+                cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertTrue(cli.inspect_connector_health(store_path=store)["connector_ready"])
+
+                # Simulate upgraded Gemini store where ZSERVERDESCRIPTION exists and defaults to NULL
+                con = sqlite3.connect(str(store))
+                try:
+                    con.execute("ALTER TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER ADD COLUMN ZSERVERDESCRIPTION VARCHAR")
+                    con.commit()
+                finally:
+                    con.close()
+
+                health_null = cli.inspect_connector_health(store_path=store)
+                self.assertFalse(health_null["connector_ready"])
+                self.assertTrue(health_null["connector"]["has_description_column"])
+                self.assertIsNone(health_null["connector"]["description"])
+
+                res_fill = cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)
+                self.assertEqual(res_fill["status"], "registered")
+                health_filled = cli.inspect_connector_health(store_path=store)
+                self.assertTrue(health_filled["connector_ready"])
+                self.assertEqual(health_filled["connector"]["description"], config.LOCAL_SERVER_DESCRIPTION)
+
+                # Simulate outdated description text
+                con = sqlite3.connect(str(store))
+                try:
+                    con.execute(
+                        "UPDATE ZPERSISTENTCUSTOMLOCALMCPSERVER SET ZSERVERDESCRIPTION=? WHERE ZID=?",
+                        ("Old description", config.SERVER_ID),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+                self.assertFalse(cli.inspect_connector_health(store_path=store)["connector_ready"])
+                self.assertEqual(
+                    cli.ensure_local_mcp_registered(store_path=store, backup_dir=backups)["status"],
+                    "registered",
+                )
+                health_updated = cli.inspect_connector_health(store_path=store)
+                self.assertTrue(health_updated["connector_ready"])
+                self.assertEqual(health_updated["connector"]["description"], config.LOCAL_SERVER_DESCRIPTION)
+
     def test_cmd_install_restores_remote_even_if_sqlite_registration_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

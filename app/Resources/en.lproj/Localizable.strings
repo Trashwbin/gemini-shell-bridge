@@ -102,6 +102,8 @@
 "hooks.saved_info.text" = "For local macOS development, long conversations, or when local terminal tools are unavailable, consult the gsb skill for workspace and reconnection guidance before running local checks.";
 "hooks.saved_info.action" = "Copy & Open Settings";
 "hooks.banner.saved_info_copied" = "Instruction copied. Click \"+ Add\" in \"Instructions for Gemini\" and paste to save.";
+"hooks.banner.saved_info_open_failed" = "Instruction copied, but the browser could not be opened. Visit https://gemini.google.com/saved-info and paste it manually.";
+"hooks.banner.saved_info_copy_failed" = "Failed to copy the instruction. Select and copy it from the box above, then open https://gemini.google.com/saved-info.";
 "hooks.action.clear_queue" = "Clear Queue (%d)";
 "hooks.action.reset_breakers" = "Reset Limit (%d)";
 "hooks.banner.cleared_queue" = "Cleared %d queued item(s)";

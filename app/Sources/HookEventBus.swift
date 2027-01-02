@@ -4,15 +4,6 @@ import Foundation
 
 // MARK: - Unified Per-Conversation Hook Event Bus
 
-struct HookAuditEntry: Equatable {
-  let ts: Double
-  let reqId: String
-  let convId: String
-  let kind: String
-  let status: String
-  let reason: String
-}
-
 struct HookTrippedConversation: Equatable {
   let convId: String
   let consecutiveAutoDispatches: Int
@@ -24,7 +15,6 @@ struct HooksRuntimeSnapshot: Equatable {
   let isPaused: Bool
   let pendingDeferredCount: Int
   let trippedConversations: [HookTrippedConversation]
-  let recentLogs: [HookAuditEntry]
 }
 
 /// Watches `/tmp/gemini-shell-bridge-<uid>/hooks/pending/*.json` written by `gsb-hook`,
@@ -57,7 +47,6 @@ final class HookEventBus {
   private static let maxDeferredRequests: Int = 16
   private static let receiptRetentionSeconds: TimeInterval = 120.0
   private static let ownSendGraceSeconds: TimeInterval = 10.0
-  private static let maxAuditEntries: Int = 20
   private static let breakerRetentionSeconds: TimeInterval = 86400.0
 
   struct HookDeliveryPolicy: Decodable {
@@ -160,7 +149,6 @@ final class HookEventBus {
   private var breakerByConv: [String: ReattachBreakerState] = [:]
   private var autoDispatchByConv: [String: PersistedAutoDispatchState] = [:]
   private var wakeTimestampsByConv: [String: [Double]] = [:]
-  private var recentAuditEntries: [HookAuditEntry] = []
 
   private init(breakerStateURL: URL? = nil) {
     self.breakerStateURL = breakerStateURL
@@ -232,31 +220,6 @@ final class HookEventBus {
     NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
   }
 
-  private func appendAuditEntry(
-    reqId: String?,
-    convId: String,
-    kind: String,
-    status: String,
-    reason: String,
-    ts: Double = Date().timeIntervalSince1970
-  ) {
-    let entry = HookAuditEntry(
-      ts: ts,
-      reqId: reqId ?? "-",
-      convId: convId,
-      kind: kind,
-      status: status,
-      reason: reason
-    )
-    lock.lock()
-    recentAuditEntries.insert(entry, at: 0)
-    if recentAuditEntries.count > Self.maxAuditEntries {
-      recentAuditEntries.removeLast(recentAuditEntries.count - Self.maxAuditEntries)
-    }
-    lock.unlock()
-    notifyStateChanged()
-  }
-
   // MARK: - UI Observability & Kill Switch API
 
   func runtimeSnapshot() -> HooksRuntimeSnapshot {
@@ -265,7 +228,6 @@ final class HookEventBus {
     lock.lock()
     let paused = isPaused
     let pendingCount = deferredByKey.count
-    let logs = recentAuditEntries
 
     var trippedMap: [String: HookTrippedConversation] = [:]
     for (cid, state) in autoDispatchByConv
@@ -300,8 +262,7 @@ final class HookEventBus {
     return HooksRuntimeSnapshot(
       isPaused: paused,
       pendingDeferredCount: pendingCount,
-      trippedConversations: tripped,
-      recentLogs: logs
+      trippedConversations: tripped
     )
   }
 
@@ -671,7 +632,6 @@ final class HookEventBus {
       guard Self.isValidConvId(env.conv_id) else {
         fputs("[\(ts())] [hooks] rejected invalid conv_id=[\(env.conv_id)] file=\(name)\n", stderr)
         Self.writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "invalid_conv_id", tmpRoot: tmpRoot)
-        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "invalid_conv_id", ts: now)
         continue
       }
       let fallbackTtl = (env.kind == "wake") ? defaultWakeTtl : Self.defaultTtlSeconds
@@ -679,7 +639,6 @@ final class HookEventBus {
       if let reqTs = env.ts, reqTs > 0, (now - reqTs) > ttl {
         fputs("[\(ts())] [hooks] ignored stale event kind=\(env.kind) conv=\(env.conv_id) age=\(Int(now - reqTs))s\n", stderr)
         Self.writeHookResult(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "stale_event", tmpRoot: tmpRoot)
-        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "stale_event", ts: now)
         continue
       }
       envelopes.append(env)
@@ -858,13 +817,7 @@ final class HookEventBus {
         fallbackPrefill: shouldPrefill
       )
     }
-    appendAuditEntry(
-      reqId: entry.reqId,
-      convId: entry.convId,
-      kind: entry.kind,
-      status: statusWhenUnacked,
-      reason: reason
-    )
+    notifyStateChanged()
     fputs("[\(ts())] [hooks] dropped kind=\(entry.kind) conv=\(entry.convId) reason=\(reason)\n", stderr)
   }
 
@@ -1001,7 +954,6 @@ final class HookEventBus {
           reason: "hook_disabled_by_user",
           tmpRoot: tmpRoot
         )
-        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "hook_disabled_by_user", ts: now)
         continue
       }
       if pausedNow {
@@ -1014,7 +966,6 @@ final class HookEventBus {
           reason: "paused_by_user",
           tmpRoot: tmpRoot
         )
-        appendAuditEntry(reqId: env.req_id, convId: env.conv_id, kind: env.kind, status: "failed", reason: "paused_by_user", ts: now)
         continue
       }
 
@@ -1275,7 +1226,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
-      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "sent", reason: mode)
+      notifyStateChanged()
 
     case .deferred(let reason, let detail, let backoffSeconds, let isTurnInFlight):
       rollbackQuota()
@@ -1303,7 +1254,6 @@ final class HookEventBus {
           reason: "waiting_for_turn_idle",
           tmpRoot: tmpRoot
         )
-        appendAuditEntry(reqId: nextEntry.reqId, convId: nextEntry.convId, kind: nextEntry.kind, status: "queued", reason: "waiting_for_turn_idle")
         nextEntry.ackedQueued = true
       }
       deferForRetry(
@@ -1327,7 +1277,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
-      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "manual", reason: reason)
+      notifyStateChanged()
 
     case .failed(let reason, let title):
       if entry.ackedQueued {
@@ -1349,7 +1299,7 @@ final class HookEventBus {
           tmpRoot: tmpRoot
         )
       }
-      appendAuditEntry(reqId: entry.reqId, convId: entry.convId, kind: entry.kind, status: "failed", reason: reason)
+      notifyStateChanged()
     }
   }
 }

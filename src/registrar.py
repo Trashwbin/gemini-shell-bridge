@@ -152,6 +152,7 @@ def inspect_registration(store_path: Path | None = None) -> dict | None:
     return {
         "id": row[0],
         "name": row[1],
+        "has_description_column": "ZSERVERDESCRIPTION" in cols,
         "description": row[7],
         "command": row[2],
         "sandbox": sandbox,

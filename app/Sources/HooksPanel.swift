@@ -9,6 +9,10 @@ final class HooksTabView: NSView {
     case automation = 1
   }
 
+  private final class FlippedClipView: NSClipView {
+    override var isFlipped: Bool { true }
+  }
+
   private let preregisterStore: McpPreregisterStore
   private let hooksStore: HooksConfigStore
   private let onBanner: (PanelBannerMessage) -> Void
@@ -28,6 +32,7 @@ final class HooksTabView: NSView {
   // Emergency actions (appear only when non-zero) & Saved Info helper
   private var clearQueueBtn: NSButton!
   private var resetBreakersBtn: NSButton!
+  private var savedInfoPreviewBox: NSView?
   private var savedInfoPreviewLabel: NSTextField!
 
   private var notificationTokens: [NSObjectProtocol] = []
@@ -71,6 +76,19 @@ final class HooksTabView: NSView {
     let nc = NotificationCenter.default
     for token in notificationTokens {
       nc.removeObserver(token)
+    }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateSavedInfoPreviewAppearance()
+  }
+
+  private func updateSavedInfoPreviewAppearance() {
+    guard let box = savedInfoPreviewBox else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      box.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+      box.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
     }
   }
 
@@ -173,6 +191,11 @@ final class HooksTabView: NSView {
     if headerTrailing.isEmpty {
       headerRow = headerLbl
     } else {
+      headerLbl.lineBreakMode = .byTruncatingTail
+      headerLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      for v in headerTrailing {
+        v.setContentCompressionResistancePriority(.required, for: .horizontal)
+      }
       let row = NSStackView(views: [headerLbl, Self.makeFlexSpacer()] + headerTrailing)
       row.orientation = .horizontal
       row.alignment = .centerY
@@ -304,10 +327,10 @@ final class HooksTabView: NSView {
     let previewBox = NSView()
     previewBox.wantsLayer = true
     previewBox.layer?.cornerRadius = 6
-    previewBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
     previewBox.layer?.borderWidth = 0.5
-    previewBox.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
     previewBox.translatesAutoresizingMaskIntoConstraints = false
+    savedInfoPreviewBox = previewBox
+    updateSavedInfoPreviewAppearance()
 
     savedInfoPreviewLabel = NSTextField(wrappingLabelWithString: L10n.t("hooks.saved_info.text"))
     savedInfoPreviewLabel.font = NSFont.systemFont(ofSize: 12)
@@ -372,18 +395,36 @@ final class HooksTabView: NSView {
       wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
       wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      wakeCard.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor),
+      wakeCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
-    return container
+
+    let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+
+    let clip = FlippedClipView()
+    clip.drawsBackground = false
+    scroll.contentView = clip
+    scroll.documentView = container
+
+    NSLayoutConstraint.activate([
+      container.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+      container.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+      container.topAnchor.constraint(equalTo: clip.topAnchor),
+    ])
+    return scroll
   }
 
   private func observeNotifications() {
     let nc = NotificationCenter.default
     let t1 = nc.addObserver(forName: HookEventBus.stateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.reloadAutomationAndLogs()
+      self?.reloadAutomation()
     }
     let t2 = nc.addObserver(forName: HooksConfigStore.configDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.reloadAutomationAndLogs()
+      self?.reloadAutomation()
     }
     notificationTokens = [t1, t2]
   }
@@ -398,10 +439,10 @@ final class HooksTabView: NSView {
 
   func reloadUI() {
     preregisterView.reloadUI()
-    reloadAutomationAndLogs()
+    reloadAutomation()
   }
 
-  private func reloadAutomationAndLogs() {
+  private func reloadAutomation() {
     let cfg = hooksStore.snapshot()
     masterSwitch.state = cfg.hooksEnabled ? .on : .off
     reattachSwitch.state = cfg.reattachEnabled ? .on : .off
@@ -437,8 +478,6 @@ final class HooksTabView: NSView {
     } else {
       resetBreakersBtn.isHidden = true
     }
-
-    savedInfoPreviewLabel.stringValue = L10n.t("hooks.saved_info.text")
   }
 
   // MARK: - Actions
@@ -495,14 +534,28 @@ final class HooksTabView: NSView {
     let text = L10n.t("hooks.saved_info.text")
     let pb = NSPasteboard.general
     pb.clearContents()
-    pb.setString(text, forType: .string)
-    if let url = URL(string: Self.savedInfoURLString) {
-      NSWorkspace.shared.open(url)
+    let copied = pb.setString(text, forType: .string)
+    guard copied else {
+      onBanner(PanelBannerMessage(
+        level: .error,
+        text: L10n.t("hooks.banner.saved_info_copy_failed"),
+        autoDismissSeconds: 5.0
+      ))
+      return
     }
-    onBanner(PanelBannerMessage(
-      level: .success,
-      text: L10n.t("hooks.banner.saved_info_copied"),
-      autoDismissSeconds: 4.5
-    ))
+    let opened = URL(string: Self.savedInfoURLString).map { NSWorkspace.shared.open($0) } ?? false
+    if opened {
+      onBanner(PanelBannerMessage(
+        level: .success,
+        text: L10n.t("hooks.banner.saved_info_copied"),
+        autoDismissSeconds: 4.5
+      ))
+    } else {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: L10n.t("hooks.banner.saved_info_open_failed"),
+        autoDismissSeconds: 5.5
+      ))
+    }
   }
 }

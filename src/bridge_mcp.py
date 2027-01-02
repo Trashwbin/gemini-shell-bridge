@@ -122,7 +122,11 @@ def handle_message(msg: dict) -> None:
                 CLIENT_INFO["name"] = client_name
                 if client_ver:
                     CLIENT_INFO["version"] = client_ver
-        init_res = mcp_core.build_initialize_result(transport="local")
+        client_ver = params.get("protocolVersion")
+        init_res = mcp_core.build_initialize_result(
+            transport="local",
+            client_protocol_version=client_ver if isinstance(client_ver, str) else None,
+        )
         audit_log.write_audit_event(
             "mcp.init",
             transport="local",

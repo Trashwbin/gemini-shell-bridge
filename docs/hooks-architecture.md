@@ -228,7 +228,7 @@
 
 - **风险背景**：后台自动向聊天框发消息若缺少透明日志和紧急刹车，极易引发用户不信任。
 - **实现规范**：
-  - `HookEventBus` 提供线程安全快照接口 `runtimeSnapshot() -> HooksRuntimeSnapshot`（待派发数、是否暂停、熔断会话列表、最近 20 条环形审计记录 `HookAuditEntry`），供 `HooksPanel` 实时渲染。
+  - `HookEventBus` 提供线程安全快照接口 `runtimeSnapshot() -> HooksRuntimeSnapshot`（待派发数、是否暂停、熔断会话列表），供 `HooksPanel` 实时渲染。
   - 关闭 `HooksPanel` 上的总开关或分项开关后，新事件直接返回 `hook_disabled_by_user`（`HookEventBus` 亦预留 `setPaused` 接口返回 `paused_by_user`）；点击 **「清空队列」** 时，立即清空 `deferredByKey`，并对所有已 `ackedQueued` 的条目调用 `SafeTurnDispatcher.notifyQueuedTerminalFailure(..., reason: "cancelled_by_user")`，确保无悬空等待。
 
 ### 7.4 加固点 4：防递归唤醒守卫与严格 TTL 过期丢弃

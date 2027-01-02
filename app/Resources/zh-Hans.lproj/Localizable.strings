@@ -102,6 +102,8 @@
 "hooks.saved_info.text" = "进行本机 macOS 开发、长对话续接或本地终端工具断开时，请先参考 gsb 技能中的协作与重连说明，再开始本地操作。";
 "hooks.saved_info.action" = "复制并打开设置";
 "hooks.banner.saved_info_copied" = "指令已复制，请在「你向 Gemini 提供的指令」页面点「+ 添加」粘贴保存。";
+"hooks.banner.saved_info_open_failed" = "指令已复制，但无法自动打开浏览器，请手动访问 https://gemini.google.com/saved-info 粘贴保存。";
+"hooks.banner.saved_info_copy_failed" = "复制指令失败，请从上方预览框手动复制并访问 https://gemini.google.com/saved-info。";
 "hooks.action.clear_queue" = "清空队列 (%d)";
 "hooks.action.reset_breakers" = "重置上限 (%d)";
 "hooks.banner.cleared_queue" = "已清空 %d 条待发送任务";
