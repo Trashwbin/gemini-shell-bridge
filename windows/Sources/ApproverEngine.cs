@@ -424,6 +424,120 @@ namespace GeminiShellBridge
             return valWords.Length > 0;
         }
 
+        private static readonly HashSet<string> AskModePlaceholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "问问 Gemini", "Ask Gemini"
+        };
+
+        private static readonly HashSet<string> TaskModePlaceholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "描述任务", "Describe a task"
+        };
+
+        private static bool IsModeButtonSelected(AutomationElement el)
+        {
+            if (el == null) return false;
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                {
+                    if (((TogglePattern)pat).Current.ToggleState == ToggleState.On)
+                        return true;
+                }
+            }
+            catch { }
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                {
+                    if (((SelectionItemPattern)pat).Current.IsSelected)
+                        return true;
+                }
+            }
+            catch { }
+            try
+            {
+                string cls = el.Current.ClassName ?? "";
+                if (cls.IndexOf("selected", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("active", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("checked", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            catch { }
+            try
+            {
+                AutomationElement parent = TreeWalker.ControlViewWalker.GetParent(el);
+                if (parent != null)
+                {
+                    string pcls = parent.Current.ClassName ?? "";
+                    if (pcls.IndexOf("selected", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        pcls.IndexOf("active", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        pcls.IndexOf("checked", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsTaskModeSelected(AutomationElement doc, string normalizedComposerText)
+        {
+            if (AskModePlaceholders.Contains(normalizedComposerText))
+                return false;
+            if (TaskModePlaceholders.Contains(normalizedComposerText))
+                return true;
+
+            if (doc == null)
+                return true;
+
+            bool sawAsk = false;
+            bool askSelected = false;
+            bool sawTask = false;
+            bool taskSelected = false;
+
+            UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.IsOffscreen)
+                        return false;
+                    ControlType ct = el.Current.ControlType;
+                    if (ct != ControlType.Button && ct != ControlType.RadioButton && ct != ControlType.TabItem)
+                        return false;
+                    string n = (el.Current.Name ?? "").Trim();
+                    if (string.Equals(n, "对话", StringComparison.Ordinal) ||
+                        string.Equals(n, "Ask", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(n, "Chat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawAsk = true;
+                        if (IsModeButtonSelected(el))
+                            askSelected = true;
+                    }
+                    else if (string.Equals(n, "任务", StringComparison.Ordinal) ||
+                             string.Equals(n, "Task", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(n, "Tasks", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(n, "Assign", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawTask = true;
+                        if (IsModeButtonSelected(el))
+                            taskSelected = true;
+                    }
+                    if (sawAsk && sawTask)
+                        return true;
+                }
+                catch { }
+                return false;
+            }, 600);
+
+            if (askSelected)
+                return false;
+            if (sawTask && !taskSelected)
+                return false;
+            return true;
+        }
+
         private bool MaybePrefillComposer(AutomationElement win, int winIdx)
         {
             if (win == null || GeminiSyncer.IsBusy)
@@ -454,13 +568,18 @@ namespace GeminiShellBridge
             if (winTitle.IndexOf("[gsb", StringComparison.OrdinalIgnoreCase) >= 0)
                 return false;
 
+            string currentVal = UiaSupport.GetElementText(composer);
+            string trimmedVal = CollapseSpaces(currentVal);
+
+            // Mirror macOS ApproverEngine.isTaskModeSelected: never prefill Ask / 对话 mode on new chats.
+            if (isNewChat && !IsTaskModeSelected(doc, trimmedVal))
+                return false;
+
             string viewKey = isNewChat ? "new_chat" : (string.IsNullOrEmpty(winTitle) ? ("win_" + winIdx) : ("title:" + winTitle));
             int pid = 0;
             try { pid = win.Current.ProcessId; } catch { }
             string winKey = pid + "|" + winIdx;
 
-            string currentVal = UiaSupport.GetElementText(composer);
-            string trimmedVal = CollapseSpaces(currentVal);
             bool composerEmpty = IsComposerEffectivelyEmpty(trimmedVal);
 
             DateTime now = DateTime.UtcNow;
