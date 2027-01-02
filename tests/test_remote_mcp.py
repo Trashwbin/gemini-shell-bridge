@@ -374,6 +374,9 @@ class TestRemoteHttpGatewayIntegration(unittest.TestCase):
         init_res = json.loads(data)["result"]
         self.assertEqual(init_res["protocolVersion"], "2025-11-25")
         self.assertEqual(init_res["serverInfo"]["name"], config.REMOTE_SERVER_NAME)
+        self.assertEqual(init_res["serverInfo"]["title"], config.REMOTE_SERVER_NAME)
+        self.assertEqual(init_res["serverInfo"]["description"], config.REMOTE_SERVER_DESCRIPTION)
+        self.assertEqual(init_res["serverInfo"]["websiteUrl"], config.SERVER_WEBSITE_URL)
         self.assertEqual(init_res["serverInfo"]["icons"][0]["src"], f"{self.public_origin}/favicon.png")
         self.assertIn("Remote HTTP gateway", init_res["instructions"])
 

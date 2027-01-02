@@ -98,18 +98,29 @@ def build_initialize_result(
         )
         server_info: dict = {
             "name": config.REMOTE_SERVER_NAME,
-            "title": config.REMOTE_SERVER_NAME,
             "version": config.SERVER_VERSION,
         }
+        if version >= "2025-06-18":
+            server_info["title"] = config.REMOTE_SERVER_NAME
+            server_info["description"] = config.REMOTE_SERVER_DESCRIPTION
+            server_info["websiteUrl"] = config.SERVER_WEBSITE_URL
         if icons:
             server_info["icons"] = icons
         instructions = config.REMOTE_MCP_INSTRUCTIONS
     else:
-        version = config.MCP_PROTOCOL_VERSION
+        version = (
+            client_protocol_version
+            if client_protocol_version in config.SUPPORTED_MCP_PROTOCOL_VERSIONS
+            else config.MCP_PROTOCOL_VERSION
+        )
         server_info = {
             "name": config.SERVER_ID,
             "version": config.SERVER_VERSION,
         }
+        if version >= "2025-06-18":
+            server_info["title"] = config.SERVER_NAME
+            server_info["description"] = config.LOCAL_SERVER_DESCRIPTION
+            server_info["websiteUrl"] = config.SERVER_WEBSITE_URL
         instructions = config.MCP_SERVER_INSTRUCTIONS
 
     return {

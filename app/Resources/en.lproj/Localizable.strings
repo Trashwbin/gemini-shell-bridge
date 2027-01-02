@@ -96,23 +96,18 @@
 "hooks.max_auto_turns" = "Consecutive wake limit";
 "hooks.max_auto_turns.subtitle" = "Max consecutive auto-wakes per chat before waiting for your reply";
 "hooks.turns_count" = "%d times";
-"hooks.logs.title" = "Recent Activity";
 "hooks.logs.open_approver" = "View Log";
-"hooks.logs.empty" = "No recent activity";
+"hooks.section.saved_info" = "Instructions for Gemini";
+"hooks.saved_info.subtitle" = "Click \"+ Add\" in \"Instructions for Gemini\" and paste this to help trigger the gsb skill in long chats or after compaction.";
+"hooks.saved_info.text" = "For local macOS development, long conversations, or when local terminal tools are unavailable, consult the gsb skill for workspace and reconnection guidance before running local checks.";
+"hooks.saved_info.action" = "Copy & Open Settings";
+"hooks.banner.saved_info_copied" = "Instruction copied. Click \"+ Add\" in \"Instructions for Gemini\" and paste to save.";
+"hooks.banner.saved_info_open_failed" = "Instruction copied, but the browser could not be opened. Visit https://gemini.google.com/saved-info and paste it manually.";
+"hooks.banner.saved_info_copy_failed" = "Failed to copy the instruction. Select and copy it from the box above, then open https://gemini.google.com/saved-info.";
 "hooks.action.clear_queue" = "Clear Queue (%d)";
 "hooks.action.reset_breakers" = "Reset Limit (%d)";
 "hooks.banner.cleared_queue" = "Cleared %d queued item(s)";
 "hooks.banner.reset_breakers" = "Reset wake limit for %d chat(s)";
-"hooks.kind.reattach" = "Compaction re-attach";
-"hooks.kind.wake" = "Background wake";
-"hooks.status.sent" = "Sent";
-"hooks.status.queued" = "Waiting for idle";
-"hooks.status.manual" = "Prefilled";
-"hooks.status.disabled" = "Disabled";
-"hooks.status.tripped" = "Limit reached";
-"hooks.status.expired" = "Expired";
-"hooks.status.cancelled" = "Cancelled";
-"hooks.status.failed" = "Not sent";
 
 /* General Tab */
 "general.ax" = "Accessibility";

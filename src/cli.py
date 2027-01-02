@@ -646,6 +646,10 @@ def inspect_connector_health(
         and reg.get("ops_sha256") == expected_ops_sha
         and reg.get("args_valid", True) is True
         and reg.get("readonly_consistent", True) is True
+        and (
+            not reg.get("has_description_column", False)
+            or reg.get("description") == config.LOCAL_SERVER_DESCRIPTION
+        )
     )
     return {
         "gemini_store_exists": store_exists,

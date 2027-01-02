@@ -9,6 +9,10 @@ final class HooksTabView: NSView {
     case automation = 1
   }
 
+  private final class FlippedClipView: NSClipView {
+    override var isFlipped: Bool { true }
+  }
+
   private let preregisterStore: McpPreregisterStore
   private let hooksStore: HooksConfigStore
   private let onBanner: (PanelBannerMessage) -> Void
@@ -25,20 +29,17 @@ final class HooksTabView: NSView {
   private var wakeMidTurnSwitch: NSSwitch!
   private var maxTurnsPopup: NSPopUpButton!
 
-  // Recent activity card (single-column list; queue/limit actions appear only when non-zero)
+  // Emergency actions (appear only when non-zero) & Saved Info helper
   private var clearQueueBtn: NSButton!
   private var resetBreakersBtn: NSButton!
-  private var logsStack: NSStackView!
+  private var savedInfoPreviewBox: NSView?
+  private var savedInfoPreviewLabel: NSTextField!
 
   private var notificationTokens: [NSObjectProtocol] = []
   private var currentSubView: SubView = .preregister
 
   private static let maxTurnOptions = [3, 5, 8, 10, 15, 20]
-  private static let timeFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss"
-    return f
-  }()
+  private static let savedInfoURLString = "https://gemini.google.com/saved-info"
 
   init(
     preregisterStore: McpPreregisterStore = .shared,
@@ -78,16 +79,17 @@ final class HooksTabView: NSView {
     }
   }
 
-  private static func makeDot() -> NSView {
-    let dot = NSView()
-    dot.wantsLayer = true
-    dot.layer?.cornerRadius = 4
-    dot.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      dot.widthAnchor.constraint(equalToConstant: 8),
-      dot.heightAnchor.constraint(equalToConstant: 8),
-    ])
-    return dot
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateSavedInfoPreviewAppearance()
+  }
+
+  private func updateSavedInfoPreviewAppearance() {
+    guard let box = savedInfoPreviewBox else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      box.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+      box.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
+    }
   }
 
   private static func makeSeparator() -> NSBox {
@@ -180,16 +182,29 @@ final class HooksTabView: NSView {
     ])
   }
 
-  private final class FlippedClipView: NSClipView {
-    override var isFlipped: Bool { true }
-  }
-
-  private func makeSectionCard(title: String, rows: [NSView]) -> NSView {
+  private func makeSectionCard(title: String, headerTrailing: [NSView] = [], rows: [NSView]) -> NSView {
     let headerLbl = NSTextField(labelWithString: title)
     headerLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
     headerLbl.textColor = .secondaryLabelColor
 
-    var arranged: [NSView] = [headerLbl]
+    let headerRow: NSView
+    if headerTrailing.isEmpty {
+      headerRow = headerLbl
+    } else {
+      headerLbl.lineBreakMode = .byTruncatingTail
+      headerLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      for v in headerTrailing {
+        v.setContentCompressionResistancePriority(.required, for: .horizontal)
+      }
+      let row = NSStackView(views: [headerLbl, Self.makeFlexSpacer()] + headerTrailing)
+      row.orientation = .horizontal
+      row.alignment = .centerY
+      row.spacing = 6
+      row.translatesAutoresizingMaskIntoConstraints = false
+      headerRow = row
+    }
+
+    var arranged: [NSView] = [headerRow]
     for (idx, row) in rows.enumerated() {
       if idx > 0 {
         arranged.append(Self.makeSeparator())
@@ -212,7 +227,21 @@ final class HooksTabView: NSView {
   private func buildAutomationView() -> NSView {
     let container = NSView()
 
-    // Section 1: General (master switch + consecutive wake limit)
+    // Section 1: General (master switch + consecutive wake limit + on-demand queue/limit actions)
+    clearQueueBtn = NSButton(title: "", target: self, action: #selector(onClearQueue))
+    clearQueueBtn.bezelStyle = .rounded
+    clearQueueBtn.controlSize = .mini
+    clearQueueBtn.isHidden = true
+
+    resetBreakersBtn = NSButton(title: "", target: self, action: #selector(onResetBreakers))
+    resetBreakersBtn.bezelStyle = .rounded
+    resetBreakersBtn.controlSize = .mini
+    resetBreakersBtn.isHidden = true
+
+    let openLogBtn = NSButton(title: L10n.t("hooks.logs.open_approver"), target: self, action: #selector(onOpenLogClicked))
+    openLogBtn.bezelStyle = .rounded
+    openLogBtn.controlSize = .mini
+
     let (masterRow, mSw) = makeSwitchRow(
       title: L10n.t("hooks.master_enable"),
       subtitle: L10n.t("hooks.master_enable.subtitle"),
@@ -250,6 +279,7 @@ final class HooksTabView: NSView {
 
     let generalCard = makeSectionCard(
       title: L10n.t("hooks.section.general"),
+      headerTrailing: [clearQueueBtn, resetBreakersBtn, openLogBtn],
       rows: [masterRow, maxRow]
     )
 
@@ -286,36 +316,87 @@ final class HooksTabView: NSView {
       rows: [wakeRow, wakeMidTurnRow]
     )
 
-    // Section 4: Recent Activity (single-column clean list)
-    let logsTitle = NSTextField(labelWithString: L10n.t("hooks.logs.title"))
-    logsTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    // Section 4: Gemini Saved Info helper (copy instruction & open browser)
+    let savedInfoSub = NSTextField(wrappingLabelWithString: L10n.t("hooks.saved_info.subtitle"))
+    savedInfoSub.font = NSFont.systemFont(ofSize: 11)
+    savedInfoSub.textColor = .secondaryLabelColor
+    savedInfoSub.maximumNumberOfLines = 3
+    savedInfoSub.lineBreakMode = .byWordWrapping
+    savedInfoSub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-    clearQueueBtn = NSButton(title: "", target: self, action: #selector(onClearQueue))
-    clearQueueBtn.bezelStyle = .rounded
-    clearQueueBtn.controlSize = .small
-    clearQueueBtn.isHidden = true
+    let previewBox = NSView()
+    previewBox.wantsLayer = true
+    previewBox.layer?.cornerRadius = 6
+    previewBox.layer?.borderWidth = 0.5
+    previewBox.translatesAutoresizingMaskIntoConstraints = false
+    savedInfoPreviewBox = previewBox
+    updateSavedInfoPreviewAppearance()
 
-    resetBreakersBtn = NSButton(title: "", target: self, action: #selector(onResetBreakers))
-    resetBreakersBtn.bezelStyle = .rounded
-    resetBreakersBtn.controlSize = .small
-    resetBreakersBtn.isHidden = true
+    savedInfoPreviewLabel = NSTextField(wrappingLabelWithString: L10n.t("hooks.saved_info.text"))
+    savedInfoPreviewLabel.font = NSFont.systemFont(ofSize: 12)
+    savedInfoPreviewLabel.textColor = .labelColor
+    savedInfoPreviewLabel.isSelectable = true
+    savedInfoPreviewLabel.maximumNumberOfLines = 0
+    savedInfoPreviewLabel.lineBreakMode = .byWordWrapping
+    savedInfoPreviewLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    savedInfoPreviewLabel.translatesAutoresizingMaskIntoConstraints = false
+    previewBox.addSubview(savedInfoPreviewLabel)
+    NSLayoutConstraint.activate([
+      savedInfoPreviewLabel.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 8),
+      savedInfoPreviewLabel.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 10),
+      savedInfoPreviewLabel.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -10),
+      savedInfoPreviewLabel.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -8),
+    ])
 
-    let openLogBtn = NSButton(title: L10n.t("hooks.logs.open_approver"), target: self, action: #selector(onOpenLogClicked))
-    openLogBtn.bezelStyle = .rounded
-    openLogBtn.controlSize = .small
+    let addSavedInfoBtn = NSButton(
+      title: L10n.t("hooks.saved_info.action"),
+      target: self,
+      action: #selector(onCopyAndOpenSavedInfo)
+    )
+    addSavedInfoBtn.bezelStyle = .rounded
+    addSavedInfoBtn.controlSize = .small
 
-    let logsHeader = NSStackView(views: [logsTitle, Self.makeFlexSpacer(), clearQueueBtn, resetBreakersBtn, openLogBtn])
-    logsHeader.orientation = .horizontal
-    logsHeader.alignment = .centerY
-    logsHeader.spacing = 6
-    logsHeader.translatesAutoresizingMaskIntoConstraints = false
+    let actionRow = NSStackView(views: [Self.makeFlexSpacer(), addSavedInfoBtn])
+    actionRow.orientation = .horizontal
+    actionRow.alignment = .centerY
+    actionRow.translatesAutoresizingMaskIntoConstraints = false
 
-    logsStack = NSStackView()
-    logsStack.orientation = .vertical
-    logsStack.alignment = .leading
-    logsStack.spacing = 6
-    logsStack.edgeInsets = NSEdgeInsets(top: 4, left: 2, bottom: 4, right: 2)
-    logsStack.translatesAutoresizingMaskIntoConstraints = false
+    let savedInfoStack = NSStackView(views: [savedInfoSub, previewBox, actionRow])
+    savedInfoStack.orientation = .vertical
+    savedInfoStack.alignment = .leading
+    savedInfoStack.spacing = 8
+    for v in savedInfoStack.arrangedSubviews {
+      v.widthAnchor.constraint(equalTo: savedInfoStack.widthAnchor).isActive = true
+    }
+
+    let savedInfoCard = makeSectionCard(
+      title: L10n.t("hooks.section.saved_info"),
+      rows: [savedInfoStack]
+    )
+
+    container.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(generalCard)
+    container.addSubview(savedInfoCard)
+    container.addSubview(reattachCard)
+    container.addSubview(wakeCard)
+    NSLayoutConstraint.activate([
+      generalCard.topAnchor.constraint(equalTo: container.topAnchor),
+      generalCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      generalCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      savedInfoCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
+      savedInfoCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      savedInfoCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      reattachCard.topAnchor.constraint(equalTo: savedInfoCard.bottomAnchor, constant: 8),
+      reattachCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      reattachCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
+      wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      wakeCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+    ])
 
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
@@ -327,70 +408,23 @@ final class HooksTabView: NSView {
     let clip = FlippedClipView()
     clip.drawsBackground = false
     scroll.contentView = clip
-    scroll.documentView = logsStack
+    scroll.documentView = container
+
     NSLayoutConstraint.activate([
-      logsStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-      logsStack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
-      logsStack.topAnchor.constraint(equalTo: clip.topAnchor),
+      container.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+      container.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+      container.topAnchor.constraint(equalTo: clip.topAnchor),
     ])
-
-    let sep = Self.makeSeparator()
-    let logsCardContent = NSView()
-    logsCardContent.translatesAutoresizingMaskIntoConstraints = false
-    logsCardContent.addSubview(logsHeader)
-    logsCardContent.addSubview(sep)
-    logsCardContent.addSubview(scroll)
-    NSLayoutConstraint.activate([
-      logsHeader.topAnchor.constraint(equalTo: logsCardContent.topAnchor),
-      logsHeader.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
-      logsHeader.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
-
-      sep.topAnchor.constraint(equalTo: logsHeader.bottomAnchor, constant: 8),
-      sep.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
-      sep.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
-
-      scroll.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 8),
-      scroll.leadingAnchor.constraint(equalTo: logsCardContent.leadingAnchor),
-      scroll.trailingAnchor.constraint(equalTo: logsCardContent.trailingAnchor),
-      scroll.bottomAnchor.constraint(equalTo: logsCardContent.bottomAnchor),
-    ])
-    let logsCard = makeGlassCard(content: logsCardContent)
-    logsCard.setContentHuggingPriority(.defaultLow, for: .vertical)
-    logsCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
-    container.translatesAutoresizingMaskIntoConstraints = false
-    container.addSubview(generalCard)
-    container.addSubview(reattachCard)
-    container.addSubview(wakeCard)
-    container.addSubview(logsCard)
-    NSLayoutConstraint.activate([
-      generalCard.topAnchor.constraint(equalTo: container.topAnchor),
-      generalCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      generalCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-
-      reattachCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
-      reattachCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      reattachCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-
-      wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
-      wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-
-      logsCard.topAnchor.constraint(equalTo: wakeCard.bottomAnchor, constant: 10),
-      logsCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      logsCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      logsCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-    ])
-    return container
+    return scroll
   }
 
   private func observeNotifications() {
     let nc = NotificationCenter.default
     let t1 = nc.addObserver(forName: HookEventBus.stateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.reloadAutomationAndLogs()
+      self?.reloadAutomation()
     }
     let t2 = nc.addObserver(forName: HooksConfigStore.configDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.reloadAutomationAndLogs()
+      self?.reloadAutomation()
     }
     notificationTokens = [t1, t2]
   }
@@ -405,10 +439,10 @@ final class HooksTabView: NSView {
 
   func reloadUI() {
     preregisterView.reloadUI()
-    reloadAutomationAndLogs()
+    reloadAutomation()
   }
 
-  private func reloadAutomationAndLogs() {
+  private func reloadAutomation() {
     let cfg = hooksStore.snapshot()
     masterSwitch.state = cfg.hooksEnabled ? .on : .off
     reattachSwitch.state = cfg.reattachEnabled ? .on : .off
@@ -443,89 +477,6 @@ final class HooksTabView: NSView {
       resetBreakersBtn.isHidden = false
     } else {
       resetBreakersBtn.isHidden = true
-    }
-
-    rebuildLogsList(snap.recentLogs)
-  }
-
-  private static func localizedKind(_ kind: String) -> String {
-    if kind == CompactionReattachHook.kind {
-      return L10n.t("hooks.kind.reattach")
-    }
-    if kind == "wake" {
-      return L10n.t("hooks.kind.wake")
-    }
-    return kind
-  }
-
-  private static func localizedOutcome(status: String, reason: String) -> (text: String, color: NSColor) {
-    switch status {
-    case "sent":
-      return (L10n.t("hooks.status.sent"), .systemGreen)
-    case "queued":
-      return (L10n.t("hooks.status.queued"), .controlAccentColor)
-    case "manual":
-      return (L10n.t("hooks.status.manual"), .systemOrange)
-    default:
-      if reason == "hook_disabled_by_user" || reason == "paused_by_user" {
-        return (L10n.t("hooks.status.disabled"), .tertiaryLabelColor)
-      }
-      if reason == "circuit_breaker_tripped" {
-        return (L10n.t("hooks.status.tripped"), .systemOrange)
-      }
-      if reason == "expired" || reason.hasPrefix("expired(") || reason == "stale_event" {
-        return (L10n.t("hooks.status.expired"), .secondaryLabelColor)
-      }
-      if reason == "cancelled_by_user" {
-        return (L10n.t("hooks.status.cancelled"), .secondaryLabelColor)
-      }
-      return (L10n.t("hooks.status.failed"), .systemRed)
-    }
-  }
-
-  private func rebuildLogsList(_ logs: [HookAuditEntry]) {
-    for v in logsStack.arrangedSubviews {
-      logsStack.removeArrangedSubview(v)
-      v.removeFromSuperview()
-    }
-
-    if logs.isEmpty {
-      let empty = NSTextField(labelWithString: L10n.t("hooks.logs.empty"))
-      empty.font = NSFont.systemFont(ofSize: 12)
-      empty.textColor = .secondaryLabelColor
-      logsStack.addArrangedSubview(empty)
-      return
-    }
-
-    for entry in logs {
-      let outcome = Self.localizedOutcome(status: entry.status, reason: entry.reason)
-      let dot = Self.makeDot()
-      dot.layer?.backgroundColor = outcome.color.cgColor
-
-      let summaryLbl = NSTextField(
-        labelWithString: "\(Self.localizedKind(entry.kind)) · \(outcome.text)"
-      )
-      summaryLbl.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-      summaryLbl.textColor = .labelColor
-      summaryLbl.lineBreakMode = .byTruncatingTail
-      summaryLbl.toolTip = "\(entry.convId) · \(entry.kind) · \(entry.status) (\(entry.reason))"
-      summaryLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-      let timeStr = Self.timeFormatter.string(from: Date(timeIntervalSince1970: entry.ts))
-      let timeLbl = NSTextField(labelWithString: timeStr)
-      timeLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-      timeLbl.textColor = .tertiaryLabelColor
-      timeLbl.setContentHuggingPriority(.required, for: .horizontal)
-
-      let row = NSStackView(views: [dot, summaryLbl, Self.makeFlexSpacer(), timeLbl])
-      row.orientation = .horizontal
-      row.alignment = .centerY
-      row.spacing = 8
-      row.translatesAutoresizingMaskIntoConstraints = false
-      logsStack.addArrangedSubview(row)
-      let widthConstraint = row.widthAnchor.constraint(equalTo: logsStack.widthAnchor, constant: -4)
-      widthConstraint.priority = .defaultHigh
-      widthConstraint.isActive = true
     }
   }
 
@@ -577,5 +528,34 @@ final class HooksTabView: NSView {
 
   @objc private func onOpenLogClicked() {
     onOpenApproverLog()
+  }
+
+  @objc private func onCopyAndOpenSavedInfo() {
+    let text = L10n.t("hooks.saved_info.text")
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    let copied = pb.setString(text, forType: .string)
+    guard copied else {
+      onBanner(PanelBannerMessage(
+        level: .error,
+        text: L10n.t("hooks.banner.saved_info_copy_failed"),
+        autoDismissSeconds: 5.0
+      ))
+      return
+    }
+    let opened = URL(string: Self.savedInfoURLString).map { NSWorkspace.shared.open($0) } ?? false
+    if opened {
+      onBanner(PanelBannerMessage(
+        level: .success,
+        text: L10n.t("hooks.banner.saved_info_copied"),
+        autoDismissSeconds: 4.5
+      ))
+    } else {
+      onBanner(PanelBannerMessage(
+        level: .warning,
+        text: L10n.t("hooks.banner.saved_info_open_failed"),
+        autoDismissSeconds: 5.5
+      ))
+    }
   }
 }

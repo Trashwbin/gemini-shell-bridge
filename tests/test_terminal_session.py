@@ -879,6 +879,64 @@ class TestMcpStdioAndRegistrar(unittest.TestCase):
             insp2 = registrar.inspect_registration(store_path=store)
             assert insp2 is not None
             self.assertTrue(insp2["readonly_auto_allow"])
+            self.assertFalse(insp2["has_description_column"])
+            self.assertIsNone(insp2["description"])
+
+    def test_register_writes_server_description_and_local_server_info(self) -> None:
+        from src import mcp_core
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "store.sqlite"
+            backups = Path(td) / "backups"
+            con = sqlite3.connect(str(store))
+            try:
+                con.execute("create table Z_PRIMARYKEY (Z_ENT integer, Z_NAME varchar, Z_SUPER integer, Z_MAX integer)")
+                con.execute("insert into Z_PRIMARYKEY values (1, 'PersistentCustomLocalMcpServer', 0, 0)")
+                con.execute(
+                    """create table ZPERSISTENTCUSTOMLOCALMCPSERVER (
+                        Z_PK integer primary key, Z_ENT integer, Z_OPT integer, ZISBUNDLED integer,
+                        ZID varchar unique, ZNAME varchar, ZSERVERDESCRIPTION varchar, ZCOMMAND varchar,
+                        ZARGUMENTS blob, ZENVIRONMENTVARIABLES blob,
+                        ZSANDBOXCONFIGDATA blob, ZSUPPORTEDOPERATIONSDATA blob
+                    )"""
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            registrar.register(readonly_auto_allow=False, store_path=store, backup_dir=backups)
+            insp = registrar.inspect_registration(store_path=store)
+            assert insp is not None
+            self.assertTrue(insp["has_description_column"])
+            self.assertEqual(insp["description"], config.LOCAL_SERVER_DESCRIPTION)
+
+            registrar.register(readonly_auto_allow=True, store_path=store, backup_dir=backups)
+            insp2 = registrar.inspect_registration(store_path=store)
+            assert insp2 is not None
+            self.assertTrue(insp2["has_description_column"])
+            self.assertEqual(insp2["description"], config.LOCAL_SERVER_DESCRIPTION)
+
+        local_init_legacy = mcp_core.build_initialize_result(transport="local")
+        self.assertEqual(local_init_legacy["protocolVersion"], "2024-11-05")
+        self.assertNotIn("title", local_init_legacy["serverInfo"])
+        self.assertNotIn("description", local_init_legacy["serverInfo"])
+        self.assertNotIn("websiteUrl", local_init_legacy["serverInfo"])
+
+        local_init_2024 = mcp_core.build_initialize_result(
+            transport="local",
+            client_protocol_version="2024-11-05",
+        )
+        self.assertEqual(local_init_2024["protocolVersion"], "2024-11-05")
+        self.assertNotIn("title", local_init_2024["serverInfo"])
+
+        local_init = mcp_core.build_initialize_result(
+            transport="local",
+            client_protocol_version="2025-11-25",
+        )
+        self.assertEqual(local_init["protocolVersion"], "2025-11-25")
+        self.assertEqual(local_init["serverInfo"]["title"], config.SERVER_NAME)
+        self.assertEqual(local_init["serverInfo"]["description"], config.LOCAL_SERVER_DESCRIPTION)
+        self.assertEqual(local_init["serverInfo"]["websiteUrl"], config.SERVER_WEBSITE_URL)
 
 
 if __name__ == "__main__":
