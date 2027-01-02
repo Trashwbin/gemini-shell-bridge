@@ -9,10 +9,6 @@ final class HooksTabView: NSView {
     case automation = 1
   }
 
-  private final class FlippedClipView: NSClipView {
-    override var isFlipped: Bool { true }
-  }
-
   private let preregisterStore: McpPreregisterStore
   private let hooksStore: HooksConfigStore
   private let onBanner: (PanelBannerMessage) -> Void
@@ -395,27 +391,11 @@ final class HooksTabView: NSView {
       wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
       wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      wakeCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      wakeCard.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor),
     ])
-
-    let scroll = NSScrollView()
-    scroll.hasVerticalScroller = true
-    scroll.autohidesScrollers = true
-    scroll.borderType = .noBorder
-    scroll.drawsBackground = false
-    scroll.translatesAutoresizingMaskIntoConstraints = false
-
-    let clip = FlippedClipView()
-    clip.drawsBackground = false
-    scroll.contentView = clip
-    scroll.documentView = container
-
-    NSLayoutConstraint.activate([
-      container.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-      container.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
-      container.topAnchor.constraint(equalTo: clip.topAnchor),
-    ])
-    return scroll
+    // Keep glass cards outside NSScrollView: on macOS 26, wrapping NSGlassEffectView
+    // in a clip/scroll view clips shadows and introduces grey backdrop banding (see be003bb).
+    return container
   }
 
   private func observeNotifications() {
