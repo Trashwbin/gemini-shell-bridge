@@ -384,3 +384,9 @@ func isNewTaskComposerDescription(_ desc: String) -> Bool {
     || low.contains("assign")
     || low.contains("task")
 }
+
+func isAskComposerDescription(_ desc: String) -> Bool {
+  if isNewTaskComposerDescription(desc) { return false }
+  let low = desc.lowercased()
+  return desc.contains("问问") || low.contains("ask gemini")
+}
