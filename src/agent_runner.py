@@ -28,12 +28,13 @@ import threading
 import time
 from typing import Any, Iterator
 
-from src import config, registrar
+from src import audit_log, config, registrar
 
 LEDGER_VERSION = 1
 DEFAULT_CLEANUP_POLICY = "ttl:30m"
 DEFAULT_TIMEOUT_MIN = 15
-DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC = 150
+DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC = 600
+FIRST_ACTIVITY_WARN_SEC = 300
 DEFAULT_DISK_RETENTION_DAYS = 7
 DEFAULT_CLEANUP_IDLE_SECONDS = 180
 SUGGESTED_POLL_SECONDS = 60
@@ -498,8 +499,149 @@ def format_result_for_delivery(result_path: Path) -> dict[str, Any]:
     }
 
 
-def _is_task_started(task_dir: Path, result_path: Path, turn_started: float) -> bool:
-    """Return True once the subagent has shown real tool activity for the current turn."""
+_WORKSPACE_SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".next",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".cache",
+})
+_WORKSPACE_SCAN_MAX_DEPTH = 4
+_WORKSPACE_SCAN_MAX_ENTRIES = 2000
+_AUDIT_TAIL_MAX_BYTES = 256 * 1024
+
+
+_TRIVIAL_ANCHOR_TOKENS = frozenset({
+    "done",
+    "end",
+    "ok",
+    "thanks",
+    "thank you",
+    "\u8c22\u8c22",
+    "\u5b8c\u6210",
+    "\u7ed3\u675f",
+})
+
+
+def _extract_turn_anchor(text: str, *, max_len: int = 48) -> str:
+    """Return a distinctive trailing snippet of the sent prompt to anchor reply detection."""
+    lines = [" ".join(ln.split()) for ln in str(text or "").splitlines()]
+    candidates = [ln for ln in lines if ln]
+    if not candidates:
+        return ""
+    for line in reversed(candidates):
+        stripped = line.strip("`*-_=~#> ")
+        if len(stripped) < 4:
+            continue
+        if stripped.lower() in _TRIVIAL_ANCHOR_TOKENS:
+            continue
+        if not any(ch.isalnum() for ch in stripped):
+            continue
+        tail = line[-max_len:].lstrip() if len(line) > max_len else line
+        if len(tail) >= 4:
+            return tail
+    fallback = candidates[-1]
+    if len(fallback) > max_len:
+        fallback = fallback[-max_len:].lstrip()
+    return fallback if len(fallback) >= 4 else ""
+
+
+def _snapshot_workspace_activity(dirs: list[str] | tuple[str, ...] | None) -> float:
+    """Return the latest file mtime across `dirs` (bounded, skips heavy build/vcs folders)."""
+    if not dirs:
+        return 0.0
+    latest = 0.0
+    seen = 0
+    for raw_dir in dirs:
+        root_str = str(raw_dir or "").strip()
+        if not root_str or not os.path.isdir(root_str):
+            continue
+        root_depth = root_str.rstrip(os.sep).count(os.sep)
+        try:
+            for cur_root, subdirs, files in os.walk(root_str, followlinks=False):
+                cur_depth = cur_root.rstrip(os.sep).count(os.sep) - root_depth
+                if cur_depth >= _WORKSPACE_SCAN_MAX_DEPTH:
+                    subdirs[:] = []
+                else:
+                    subdirs[:] = [d for d in subdirs if d not in _WORKSPACE_SKIP_DIRS]
+                for name in files:
+                    if name == ".DS_Store":
+                        continue
+                    seen += 1
+                    if seen > _WORKSPACE_SCAN_MAX_ENTRIES:
+                        return latest
+                    try:
+                        mt = os.stat(os.path.join(cur_root, name)).st_mtime
+                        if mt > latest:
+                            latest = mt
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return latest
+
+
+def _parse_iso_ts(raw: Any) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _has_audit_activity(task_id: str, turn_started: float) -> bool:
+    """Return True if audit.jsonl records a shell.exec/shell.write for `task_id` in this turn."""
+    if not task_id:
+        return False
+    path = audit_log.resolve_audit_log()
+    if not path.is_file():
+        return False
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > _AUDIT_TAIL_MAX_BYTES:
+                fh.seek(size - _AUDIT_TAIL_MAX_BYTES)
+                fh.readline()
+            chunk = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    cutoff = turn_started - 1.0
+    for line in reversed(chunk.splitlines()):
+        if task_id not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("taskId") != task_id:
+            continue
+        if obj.get("event") not in {"shell.exec", "shell.write"}:
+            continue
+        if _parse_iso_ts(obj.get("ts")) >= cutoff:
+            return True
+    return False
+
+
+def _is_task_started(
+    task_dir: Path,
+    result_path: Path,
+    turn_started: float,
+    *,
+    task_id: str = "",
+    dirs: list[str] | tuple[str, ...] | None = None,
+    baseline_mtime: float | None = None,
+    check_passive: bool = False,
+) -> bool:
+    """Return True once the subagent has shown real passive activity for the current turn."""
     started_path = task_dir / "started"
     if started_path.is_file():
         return True
@@ -510,6 +652,14 @@ def _is_task_started(task_dir: Path, result_path: Path, turn_started: float) -> 
                 return True
         except OSError:
             pass
+    if check_passive:
+        if task_id and _has_audit_activity(task_id, turn_started):
+            return True
+        if dirs:
+            cur_mtime = _snapshot_workspace_activity(dirs)
+            threshold = max(turn_started - 1.0, float(baseline_mtime or 0.0))
+            if cur_mtime > threshold:
+                return True
     return False
 
 
@@ -519,11 +669,11 @@ def compose_task_prompt(
     prompt: str,
     result_path: Path,
     role: str = "",
-    started_path: Path | None = None,
+    started_path: Path | None = None,  # kept for backward-compatible kwargs
     extra_dirs: list[str] | None = None,
 ) -> str:
+    del started_path
     role_line = f"Role: {role}\n" if role.strip() else ""
-    s_path = started_path or (result_path.parent / "started")
     mounted_dirs: list[str] = []
     for d in [workspace_dir, *(extra_dirs or [])]:
         s = str(d or "").strip()
@@ -541,7 +691,7 @@ def compose_task_prompt(
         f"{extra_dirs_line}"
         f"Deliverable: {result_path}\n\n"
         "Instructions:\n"
-        f"1. On Turn 1, call `client:connect_folders(Paths={connect_paths_json})` directly (skip `client:find_folders`) to mount the workspace and unlock Gemini native file tools (`client:view_file`, `client:replace_file_content`, `client:multi_replace_file_content`, `client:write_to_file`, `client:grep_search`, `client:find_by_name`, `client:list_dir`) for day-to-day reading and editing. In parallel on Turn 1, run `touch {s_path}` via `shell.exec` to mark execution started immediately (even for read-only tasks). If folder connection is declined or unavailable, fall back cleanly to `shell.exec`.\n"
+        f"1. On Turn 1, call `client:connect_folders(Paths={connect_paths_json})` directly (skip `client:find_folders`) to mount the workspace and unlock Gemini native file tools (`client:view_file`, `client:replace_file_content`, `client:multi_replace_file_content`, `client:write_to_file`, `client:grep_search`, `client:find_by_name`, `client:list_dir`) for day-to-day reading and editing. If folder connection is declined or unavailable, fall back cleanly to `shell.exec`.\n"
         f"2. Use Gemini Shell Bridge (`shell.exec`) for host commands, tests/builds, `git`, complex `rg`, paths outside the mounted directories, and writing the full Markdown report to `{result_path}` (space-free path; do not modify unrelated files in the target repository).\n"
         "3. Required deliverable format:\n"
         "   - First line: `status: ok` (or `status: partial` / `status: blocked`)\n"
@@ -553,12 +703,12 @@ def compose_task_prompt(
 
 
 def compose_followup_prompt(*, message: str, result_path: Path, started_path: Path | None = None) -> str:
-    s_path = started_path or (result_path.parent / "started")
+    del started_path
     return (
-        f"Follow-up instructions:\n{message.strip()}\n\n"
-        f"Immediately at the start of this follow-up turn, run `touch {s_path}` via `shell.exec` to mark execution started. "
         f"When finished, overwrite `{result_path}` with the updated full Markdown report "
-        "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line).\n"
+        "(first line `status: ok|partial|blocked`, last line `DONE` alone on its own line).\n\n"
+        "Follow-up instructions:\n"
+        f"{message.strip()}\n"
     )
 
 
@@ -851,6 +1001,8 @@ def spawn_task(
     os.chmod(brief_path, 0o600)
     now = time.time()
     alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
+    turn_anchor = _extract_turn_anchor(composed)
+    baseline_mtime = _snapshot_workspace_activity(mounted_dirs)
 
     # Record dispatching state before AX call so interrupted runs are visible.
     entry: dict[str, Any] = {
@@ -866,6 +1018,9 @@ def spawn_task(
         "reason": None,
         "started": False,
         "started_at": None,
+        "activity_warning": None,
+        "turn_anchor": turn_anchor,
+        "baseline_mtime": baseline_mtime,
         "cleanup_policy": policy,
         "timeout_min": eff_timeout,
         "first_activity_timeout_sec": eff_first_activity,
@@ -1093,6 +1248,10 @@ def send_followup(
     failed_backup.unlink(missing_ok=True)
 
     now = time.time()
+    turn_anchor = _extract_turn_anchor(composed)
+    raw_dirs = task.get("dirs")
+    watch_dirs = list(raw_dirs) if isinstance(raw_dirs, list) and raw_dirs else ([str(task.get("dir"))] if task.get("dir") else [])
+    baseline_mtime = _snapshot_workspace_activity(watch_dirs)
     def _reset_running(tasks: dict[str, Any]) -> None:
         t = tasks.get(task_id)
         if not t:
@@ -1102,6 +1261,9 @@ def send_followup(
         t["reason"] = None
         t["started"] = False
         t["started_at"] = None
+        t["activity_warning"] = None
+        t["turn_anchor"] = turn_anchor
+        t["baseline_mtime"] = baseline_mtime
         t["error"] = None
         t["turn"] = next_turn
         t["nudge_count"] = 0
@@ -1482,6 +1644,7 @@ def _finalize_monitor_terminal(
     error: str | None = None,
     reason: str | None = None,
     started: bool | None = None,
+    protect_cleanup: bool = False,
 ) -> None:
     """Unified terminal finalizer for `_monitor`: updates ledger, executes L1 after_done deletion,
     writes meta.json, and fires optional CLI `--on-done` callback."""
@@ -1495,6 +1658,7 @@ def _finalize_monitor_terminal(
             t["runner_pid"] = None
             return dict(t)
         t["status"] = status
+        t["activity_warning"] = None
         if outcome is not None:
             t["outcome"] = outcome
         if error is not None:
@@ -1503,10 +1667,16 @@ def _finalize_monitor_terminal(
             t["reason"] = reason
         if started is not None:
             t["started"] = started
+        if protect_cleanup:
+            t["cleanup_policy"] = "keep"
         t["finished_at"] = t.get("finished_at") or now
         t["last_active_at"] = now
         policy = str(t.get("cleanup_policy") or DEFAULT_CLEANUP_POLICY)
-        t["delete_after"] = None if bool(t.get("human_adopted")) else compute_delete_after(policy, float(t["finished_at"]))
+        t["delete_after"] = (
+            None
+            if (bool(t.get("human_adopted")) or protect_cleanup)
+            else compute_delete_after(policy, float(t["finished_at"]))
+        )
         return dict(t)
 
     final_task = mutate_ledger(_set_terminal)
@@ -1593,9 +1763,20 @@ def run_monitor(task_id: str) -> int:
     cfg = load_agent_config()
     raw_fa = task.get("first_activity_timeout_sec", cfg["default_first_activity_timeout_sec"])
     first_activity_timeout_sec = int(raw_fa) if isinstance(raw_fa, (int, float)) and not isinstance(raw_fa, bool) else DEFAULT_FIRST_ACTIVITY_TIMEOUT_SEC
+    first_activity_warn_sec = (
+        0
+        if first_activity_timeout_sec <= 0
+        else min(FIRST_ACTIVITY_WARN_SEC, max(1, first_activity_timeout_sec // 2))
+    )
     turn_started = float(task.get("last_active_at") or time.time())
     deadline = turn_started + timeout_sec
     has_started = bool(task.get("started"))
+    warned = bool(task.get("activity_warning"))
+    turn_anchor = str(task.get("turn_anchor") or "")
+    raw_dirs = task.get("dirs")
+    watch_dirs = list(raw_dirs) if isinstance(raw_dirs, list) and raw_dirs else ([str(task.get("dir"))] if task.get("dir") else [])
+    raw_bm = task.get("baseline_mtime")
+    baseline_mtime = float(raw_bm) if isinstance(raw_bm, (int, float)) and not isinstance(raw_bm, bool) else _snapshot_workspace_activity(watch_dirs)
 
     # Keep host awake while this monitor process is alive (if user enabled keep-awake); caffeinate exits with us.
     caffeinate_proc: subprocess.Popen | None = None
@@ -1620,11 +1801,37 @@ def run_monitor(task_id: str) -> int:
 
     last_heartbeat = 0.0
     last_probe = 0.0
+    last_passive_check = 0.0
     idle_streak = 0
     missing_streak = 0
+    did_warn_peek = False
+    did_stop_peek = False
+    did_attention_peek = False
     raw_nudge_at = task.get("nudge_sent_at")
     nudge_sent_at: float | None = float(raw_nudge_at) if raw_nudge_at is not None else None
     nudge_count = int(task.get("nudge_count") or 0)
+
+    def _mark_started_now(ts_now: float) -> None:
+        nonlocal has_started, warned
+        if has_started:
+            return
+        has_started = True
+        warned = False
+        def _mark_started(tasks: dict[str, Any]) -> None:
+            t = tasks.get(task_id)
+            if isinstance(t, dict) and not t.get("started"):
+                t["started"] = True
+                t["started_at"] = ts_now
+                t["activity_warning"] = None
+        mutate_ledger(_mark_started)
+
+    def _probe_args(*, peek: bool = False) -> list[str]:
+        args = ["--conv-id", conv_id]
+        if turn_anchor:
+            args.extend(["--anchor", turn_anchor])
+        if peek:
+            args.append("--peek")
+        return args
 
     try:
         while not stop_requested:
@@ -1668,15 +1875,21 @@ def run_monitor(task_id: str) -> int:
                 )
                 return 0
 
-            # 1b. Track Stage-1 -> Stage-2 transition (first tool activity / started marker).
-            if not has_started and _is_task_started(tdir, result_path, turn_started):
-                has_started = True
-                def _mark_started(tasks: dict[str, Any]) -> None:
-                    t = tasks.get(task_id)
-                    if isinstance(t, dict) and not t.get("started"):
-                        t["started"] = True
-                        t["started_at"] = now
-                mutate_ledger(_mark_started)
+            # 1b. Track Stage-1 -> Stage-2 transition via passive markers / audit.jsonl / workspace mtime.
+            if not has_started:
+                do_passive = (now - last_passive_check) >= 15.0
+                if do_passive:
+                    last_passive_check = now
+                if _is_task_started(
+                    tdir,
+                    result_path,
+                    turn_started,
+                    task_id=task_id,
+                    dirs=watch_dirs,
+                    baseline_mtime=baseline_mtime,
+                    check_passive=do_passive,
+                ):
+                    _mark_started_now(now)
 
             # 1c. Fast-fail if ApproverEngine observed `chat.failedTurnErrorView` for this turn.
             if failed_turn_path.is_file():
@@ -1706,27 +1919,120 @@ def run_monitor(task_id: str) -> int:
                 except OSError:
                     pass
 
-            # 3a. Stage-1 first-activity timeout: fast-fail tasks stuck before any tool call.
+            # 3a. Stage-1 warning at ~5m (default) without killing: peek chat once for reply or failed_turn.
+            if (
+                not has_started
+                and first_activity_warn_sec > 0
+                and (now - turn_started) >= first_activity_warn_sec
+                and (now - turn_started) < first_activity_timeout_sec
+            ):
+                if not did_warn_peek and conv_id.startswith("sidebar.conversation.") and turn_anchor:
+                    did_warn_peek = True
+                    warn_probe = invoke_app_subcommand("agent-probe", _probe_args(peek=True), timeout=15.0)
+                    if warn_probe.get("failed_turn"):
+                        _finalize_monitor_terminal(
+                            task_id=task_id,
+                            conv_id=conv_id,
+                            meta_path=meta_path,
+                            on_done_cmd=on_done_cmd,
+                            status="failed",
+                            outcome="blocked",
+                            reason="failed_turn",
+                            started=False,
+                            error="Gemini reported a failed/cancelled turn (chat.failedTurnErrorView)",
+                        )
+                        return 0
+                    if warn_probe.get("has_reply"):
+                        _mark_started_now(now)
+                if not has_started and not warned:
+                    warned = True
+                    warn_msg = (
+                        f"no activity detected after {first_activity_warn_sec}s; "
+                        f"will stop at {first_activity_timeout_sec}s unless reply/file/tool activity appears"
+                    )
+                    print(f"[{time.strftime('%H:%M:%S')}] [warn] task={task_id} {warn_msg}", file=sys.stderr, flush=True)
+                    def _set_warn(tasks: dict[str, Any]) -> None:
+                        t = tasks.get(task_id)
+                        if isinstance(t, dict) and not t.get("started") and t.get("status") == "running":
+                            t["activity_warning"] = warn_msg
+                    mutate_ledger(_set_warn)
+
+            # 3a-stop. Stage-1 timeout at ~10m (default): re-check passive signals + chat reply before stopping.
             if not has_started and first_activity_timeout_sec > 0 and (now - turn_started) >= first_activity_timeout_sec:
-                if conv_id.startswith("sidebar.conversation."):
-                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
-                _finalize_monitor_terminal(
+                if _is_task_started(
+                    tdir,
+                    result_path,
+                    turn_started,
                     task_id=task_id,
-                    conv_id=conv_id,
-                    meta_path=meta_path,
-                    on_done_cmd=on_done_cmd,
-                    status="failed",
-                    outcome="blocked",
-                    reason="stuck_at_start",
-                    started=False,
-                    error=f"stuck at start: no tool activity within {first_activity_timeout_sec}s",
-                )
-                return 0
+                    dirs=watch_dirs,
+                    baseline_mtime=baseline_mtime,
+                    check_passive=True,
+                ):
+                    _mark_started_now(now)
+                elif not did_stop_peek and conv_id.startswith("sidebar.conversation.") and turn_anchor:
+                    did_stop_peek = True
+                    stop_probe = invoke_app_subcommand("agent-probe", _probe_args(peek=True), timeout=15.0)
+                    if stop_probe.get("failed_turn"):
+                        _finalize_monitor_terminal(
+                            task_id=task_id,
+                            conv_id=conv_id,
+                            meta_path=meta_path,
+                            on_done_cmd=on_done_cmd,
+                            status="failed",
+                            outcome="blocked",
+                            reason="failed_turn",
+                            started=False,
+                            error="Gemini reported a failed/cancelled turn (chat.failedTurnErrorView)",
+                        )
+                        return 0
+                    if stop_probe.get("has_reply"):
+                        _mark_started_now(now)
+
+                if not has_started:
+                    stop_ok = True
+                    stop_status = "none"
+                    if conv_id.startswith("sidebar.conversation."):
+                        stop_res = invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                        stop_ok = bool(stop_res.get("ok"))
+                        stop_status = str(stop_res.get("status") or "error")
+                        print(
+                            f"[{time.strftime('%H:%M:%S')}] [agent-stop] task={task_id} ok={stop_ok} status={stop_status}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    err_msg = f"stuck at start: no activity within {first_activity_timeout_sec}s"
+                    if not stop_ok:
+                        err_msg += f" (agent-stop status={stop_status}; cleanup protected)"
+                    _finalize_monitor_terminal(
+                        task_id=task_id,
+                        conv_id=conv_id,
+                        meta_path=meta_path,
+                        on_done_cmd=on_done_cmd,
+                        status="failed",
+                        outcome="blocked",
+                        reason="stuck_at_start",
+                        started=False,
+                        error=err_msg,
+                        protect_cleanup=not stop_ok,
+                    )
+                    return 0
 
             # 3b. Stage-2 hard timeout (stop active Gemini generation before finalizing).
             if now >= deadline:
+                stop_ok = True
+                stop_status = "none"
                 if conv_id.startswith("sidebar.conversation."):
-                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                    stop_res = invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                    stop_ok = bool(stop_res.get("ok"))
+                    stop_status = str(stop_res.get("status") or "error")
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] [agent-stop] task={task_id} stage=2 ok={stop_ok} status={stop_status}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                err_msg = f"timed out after {timeout_sec // 60}m without DONE sentinel"
+                if not stop_ok:
+                    err_msg += f" (agent-stop status={stop_status}; cleanup protected)"
                 _finalize_monitor_terminal(
                     task_id=task_id,
                     conv_id=conv_id,
@@ -1736,14 +2042,30 @@ def run_monitor(task_id: str) -> int:
                     outcome="blocked",
                     reason="hard_timeout",
                     started=has_started,
-                    error=f"timed out after {timeout_sec // 60}m without DONE sentinel",
+                    error=err_msg,
+                    protect_cleanup=not stop_ok,
                 )
                 return 0
 
-            # 4. Read-only sidebar probe every 15s (starting 25s after turn start) to detect idle-without-DONE.
+            # 4. Read-only sidebar probe every 15s (starting 25s after turn start) to detect idle-without-DONE / reply.
             if conv_id.startswith("sidebar.conversation.") and (now - turn_started) >= 25.0 and (now - last_probe) >= 15.0:
                 last_probe = now
-                probe = invoke_app_subcommand("agent-probe", ["--conv-id", conv_id], timeout=12.0)
+                probe = invoke_app_subcommand("agent-probe", _probe_args(peek=False), timeout=12.0)
+                if probe.get("failed_turn"):
+                    _finalize_monitor_terminal(
+                        task_id=task_id,
+                        conv_id=conv_id,
+                        meta_path=meta_path,
+                        on_done_cmd=on_done_cmd,
+                        status="failed",
+                        outcome="blocked",
+                        reason="failed_turn",
+                        started=has_started,
+                        error="Gemini reported a failed/cancelled turn (chat.failedTurnErrorView)",
+                    )
+                    return 0
+                if not has_started and probe.get("has_reply"):
+                    _mark_started_now(now)
                 if probe.get("ok") and not probe.get("exists"):
                     missing_streak += 1
                     if missing_streak >= 3:
@@ -1772,6 +2094,26 @@ def run_monitor(task_id: str) -> int:
                 elif probe.get("ok") and probe.get("exists"):
                     missing_streak = 0
                     p_state = str(probe.get("state") or "")
+                    if p_state == "needs_attention" and not did_attention_peek and turn_anchor:
+                        did_attention_peek = True
+                        attn_probe = invoke_app_subcommand("agent-probe", _probe_args(peek=True), timeout=15.0)
+                        if attn_probe.get("failed_turn"):
+                            _finalize_monitor_terminal(
+                                task_id=task_id,
+                                conv_id=conv_id,
+                                meta_path=meta_path,
+                                on_done_cmd=on_done_cmd,
+                                status="failed",
+                                outcome="blocked",
+                                reason="failed_turn",
+                                started=has_started,
+                                error="Gemini reported a failed/cancelled turn (chat.failedTurnErrorView)",
+                            )
+                            return 0
+                        if not has_started and attn_probe.get("has_reply"):
+                            _mark_started_now(now)
+                    elif p_state != "needs_attention":
+                        did_attention_peek = False
                     if p_state in {"ready", "idle"}:
                         idle_streak += 1
                     else:

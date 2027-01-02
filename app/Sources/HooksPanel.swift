@@ -9,10 +9,6 @@ final class HooksTabView: NSView {
     case automation = 1
   }
 
-  private final class FlippedClipView: NSClipView {
-    override var isFlipped: Bool { true }
-  }
-
   private let preregisterStore: McpPreregisterStore
   private let hooksStore: HooksConfigStore
   private let onBanner: (PanelBannerMessage) -> Void
@@ -214,11 +210,14 @@ final class HooksTabView: NSView {
     let stack = NSStackView(views: arranged)
     stack.orientation = .vertical
     stack.alignment = .leading
-    stack.spacing = 8
+    stack.spacing = 6
     for v in stack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
-    let card = makeGlassCard(content: stack)
+    let card = makeGlassCard(
+      content: stack,
+      padding: NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+    )
     card.setContentHuggingPriority(.required, for: .vertical)
     card.setContentCompressionResistancePriority(.required, for: .vertical)
     return card
@@ -342,10 +341,10 @@ final class HooksTabView: NSView {
     savedInfoPreviewLabel.translatesAutoresizingMaskIntoConstraints = false
     previewBox.addSubview(savedInfoPreviewLabel)
     NSLayoutConstraint.activate([
-      savedInfoPreviewLabel.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 8),
+      savedInfoPreviewLabel.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 6),
       savedInfoPreviewLabel.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 10),
       savedInfoPreviewLabel.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -10),
-      savedInfoPreviewLabel.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -8),
+      savedInfoPreviewLabel.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -6),
     ])
 
     let addSavedInfoBtn = NSButton(
@@ -364,7 +363,7 @@ final class HooksTabView: NSView {
     let savedInfoStack = NSStackView(views: [savedInfoSub, previewBox, actionRow])
     savedInfoStack.orientation = .vertical
     savedInfoStack.alignment = .leading
-    savedInfoStack.spacing = 8
+    savedInfoStack.spacing = 6
     for v in savedInfoStack.arrangedSubviews {
       v.widthAnchor.constraint(equalTo: savedInfoStack.widthAnchor).isActive = true
     }
@@ -384,38 +383,22 @@ final class HooksTabView: NSView {
       generalCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       generalCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
-      savedInfoCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
+      savedInfoCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 6),
       savedInfoCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       savedInfoCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
-      reattachCard.topAnchor.constraint(equalTo: savedInfoCard.bottomAnchor, constant: 8),
+      reattachCard.topAnchor.constraint(equalTo: savedInfoCard.bottomAnchor, constant: 6),
       reattachCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       reattachCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
-      wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
+      wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 6),
       wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      wakeCard.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      wakeCard.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor),
     ])
-
-    let scroll = NSScrollView()
-    scroll.hasVerticalScroller = true
-    scroll.autohidesScrollers = true
-    scroll.borderType = .noBorder
-    scroll.drawsBackground = false
-    scroll.translatesAutoresizingMaskIntoConstraints = false
-
-    let clip = FlippedClipView()
-    clip.drawsBackground = false
-    scroll.contentView = clip
-    scroll.documentView = container
-
-    NSLayoutConstraint.activate([
-      container.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-      container.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
-      container.topAnchor.constraint(equalTo: clip.topAnchor),
-    ])
-    return scroll
+    // Keep glass cards outside NSScrollView: on macOS 26, wrapping NSGlassEffectView
+    // in a clip/scroll view clips shadows and introduces grey backdrop banding (see be003bb).
+    return container
   }
 
   private func observeNotifications() {

@@ -99,6 +99,7 @@ HOOK_SCRIPT_PATH = MEDIA_TMP_ROOT / "gsb-hook"
 HOOKS_DIR = MEDIA_TMP_ROOT / "hooks"
 HOOKS_PENDING_DIR = HOOKS_DIR / "pending"
 HOOKS_RESULTS_DIR = HOOKS_DIR / "results"
+HOOKS_WATCHES_DIR = HOOKS_DIR / "watches"
 
 LOG_DIR = Path(os.environ.get("GSB_LOG_DIR") or (Path.home() / "Library/Logs" / APP_NAME))
 HELPER_LOG = LOG_DIR / "helper.log"
@@ -170,8 +171,8 @@ MCP_SERVER_INSTRUCTIONS = (
     "and `shell.write` to send input, wait, resize, or terminate. "
     "For short finite tasks (~<=60s: builds, tests, installs, scripts) returning `status='running'`, wait with "
     "`shell.write(sessionId, waitForExit=true, yieldMs=15000)` until `status != 'running'` (15s stays safely under ~20s client tool timeouts). "
-    f"For multi-minute background jobs, attach `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` "
-    "and yield the turn cleanly so HookEventBus wakes this conversation when done. "
+    f"For multi-minute background jobs, start the command or watcher script via `shell.exec`, then from Gemini's built-in terminal (`client:run_command`) run `{HOOK_SCRIPT_PATH} wake --session <sessionId> --message '...'` "
+    "and yield the turn cleanly so HookEventBus wakes this conversation with exit status when done. "
     "Leave intentional persistent services (dev servers/watchers) `running` once confirmed ready. "
     "If output is truncated, read `logFile` instead of re-running the command. "
     f"URLs: {_ENCODED_URL_RULE}"
@@ -238,7 +239,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
                 "- Exec vs shell: pass executable in `command` and argv in `args`; for pipes/redirects/shell syntax use `command='/bin/zsh'`, `args=['-lc', '<script>']`. "
                 "Do NOT use trailing `&` to background—start foreground and let `yieldMs` return `status='running'` + `sessionId`.\n"
                 "- Waiting: `yieldMs` (default 10000, max 55000) only caps this call's wait and never kills the process (`timeoutMs` is the optional hard kill timeout). "
-                f"For short finite tasks (~<=60s) returning `running`, poll with `shell.write(sessionId, waitForExit=true, yieldMs=15000)`; for multi-minute jobs, hook `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` and yield the turn instead of spin-polling.\n"
+                f"For short finite tasks (~<=60s) returning `running`, poll with `shell.write(sessionId, waitForExit=true, yieldMs=15000)`; for multi-minute jobs, run `{HOOK_SCRIPT_PATH} wake --session <sessionId> --message '...'` from `client:run_command` and yield the turn instead of spin-polling.\n"
                 "- Output & files: returns cleaned head+tail output (or rendered screen for full-screen TUIs) plus `logFile` when truncated (read `logFile` instead of re-running). "
                 f"Use `returnFiles` to stage files under {MEDIA_TMP_DIR}/ and attach images (<=5MB)."
             ),
@@ -325,7 +326,7 @@ def get_tools(readonly_auto_allow: bool = False) -> list[dict]:
             "description": (
                 "Continue a running session from `shell.exec`: wait for completion, send input, resize, or signal.\n"
                 "- Waiting for finite tasks: set `waitForExit=true` (omit `chars`, `yieldMs` defaults to 15000, max 55000) to sleep quietly until the process exits or `yieldMs` elapses without being interrupted by log bursts. "
-                f"For short tasks (~<=60s), repeat until `status != 'running'`; for multi-minute jobs, attach `{HOOK_SCRIPT_PATH} wake --conv <conv_id> --message '...'` and end the turn instead of spin-polling or running `sleep`. "
+                f"For short tasks (~<=60s), repeat until `status != 'running'`; for multi-minute jobs, run `{HOOK_SCRIPT_PATH} wake --session <sessionId> --message '...'` from `client:run_command` and end the turn instead of spin-polling or running `sleep`. "
                 "If several polls stay `running` with growing `idleMs` and no new output, inspect recent output for an interactive prompt before sending input or `signal='interrupt'`.\n"
                 "- Streaming / interactive input: leave `waitForExit=false` to return shortly after new output arrives; pass `chars` to type (`\\r`/`\\n` Enter, `\\u0003` Ctrl-C, `\\u0004` Ctrl-D), "
                 "`signal` ('interrupt', 'terminate', 'kill'), or `resize` ({cols, rows})."

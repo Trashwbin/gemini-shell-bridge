@@ -10,6 +10,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -124,11 +125,13 @@ while [ "$ROOT" != "/" ] && [ "${{ROOT%/}}" != "$ROOT" ]; do
 done
 PENDING_DIR="$ROOT/hooks/pending"
 RESULTS_DIR="$ROOT/hooks/results"
+WATCHES_DIR="$ROOT/hooks/watches"
 
 usage() {{
   cat <<'EOF'
 usage:
   gsb-hook reattach [conv_id | --conv <id>] [--wait <secs>]
+  gsb-hook wake --session <id> [--session <id> ...] --message <text> [--wait <secs>]
   gsb-hook wake --message <text> [--conv <id>] [--wait <secs>]
   gsb-hook status <req_id>
 EOF
@@ -197,7 +200,7 @@ normalize_int() {{
 }}
 
 check_runtime_dirs() {{
-  for DIR in "$ROOT" "$ROOT/hooks" "$PENDING_DIR" "$RESULTS_DIR"; do
+  for DIR in "$ROOT" "$ROOT/hooks" "$PENDING_DIR" "$RESULTS_DIR" "$WATCHES_DIR"; do
     if [ ! -d "$DIR" ] || [ -L "$DIR" ] || [ ! -O "$DIR" ]; then
       echo "gsb-hook: bridge hook directory unavailable: $DIR" >&2
       exit 1
@@ -312,13 +315,20 @@ case "$SUBCMD" in
       printf '\n'
       exit 0
     fi
-    for P in "$PENDING_DIR"/*.json; do
+    for P in "$PENDING_DIR"/*.json "$WATCHES_DIR"/*.json; do
       if [ -f "$P" ] && [ ! -L "$P" ]; then
         BASE="${{P##*/}}"
         REST="${{BASE#*-}}"
         CAND="${{REST%%-c_*.json}}"
         if [ "$CAND" = "$REQ_ID" ] && [ "$CAND" != "$REST" ]; then
-          printf '{{"req_id":"%s","status":"pending","reason":"in_pending_dir"}}\n' "$REQ_ID"
+          case "$P" in
+            "$WATCHES_DIR"/*)
+              printf '{{"req_id":"%s","status":"pending","reason":"in_watches_dir"}}\n' "$REQ_ID"
+              ;;
+            *)
+              printf '{{"req_id":"%s","status":"pending","reason":"in_pending_dir"}}\n' "$REQ_ID"
+              ;;
+          esac
           exit 0
         fi
       fi
@@ -399,6 +409,8 @@ case "$SUBCMD" in
     RAW_ARG=""
     CONV_SPECIFIED=0
     MSG_TEXT=""
+    SIDS_JSON=""
+    SESSION_COUNT=0
     WAIT_SECS="${{GSB_HOOK_WAIT_SECS:-8}}"
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -411,6 +423,40 @@ case "$SUBCMD" in
         --conv=*)
           RAW_ARG="${{1#--conv=}}"
           CONV_SPECIFIED=1
+          ;;
+        --session)
+          shift
+          [ "$#" -gt 0 ] || {{ echo "gsb-hook: missing value for --session" >&2; exit 2; }}
+          SID="$1"
+          case "$SID" in
+            ses_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+            *)
+              echo "gsb-hook: invalid session id: $SID" >&2
+              exit 2
+              ;;
+          esac
+          if [ -n "$SIDS_JSON" ]; then
+            SIDS_JSON="$SIDS_JSON,\\"$SID\\""
+          else
+            SIDS_JSON="\\"$SID\\""
+          fi
+          SESSION_COUNT=$((SESSION_COUNT + 1))
+          ;;
+        --session=*)
+          SID="${{1#--session=}}"
+          case "$SID" in
+            ses_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+            *)
+              echo "gsb-hook: invalid session id: $SID" >&2
+              exit 2
+              ;;
+          esac
+          if [ -n "$SIDS_JSON" ]; then
+            SIDS_JSON="$SIDS_JSON,\\"$SID\\""
+          else
+            SIDS_JSON="\\"$SID\\""
+          fi
+          SESSION_COUNT=$((SESSION_COUNT + 1))
           ;;
         --message)
           shift
@@ -452,6 +498,10 @@ case "$SUBCMD" in
       echo "gsb-hook: wake message exceeds 15360 bytes" >&2
       exit 2
     fi
+    if [ "$SESSION_COUNT" -gt 16 ]; then
+      echo "gsb-hook: too many --session arguments (max 16)" >&2
+      exit 2
+    fi
 
     WAIT_SECS="$(normalize_int "$WAIT_SECS" "wait seconds" 60)"
     resolve_conv_id "$RAW_ARG" "$CONV_SPECIFIED"
@@ -459,26 +509,40 @@ case "$SUBCMD" in
 
     TS="$(/bin/date +%s)"
     REQ_ID="$(make_req_id "$TS")"
-    TMP_FILE="$PENDING_DIR/.tmp.$REQ_ID"
-    DST_FILE="$PENDING_DIR/$TS-$REQ_ID-$RAW_CONV.json"
-    trap '/bin/rm -f "$TMP_FILE"' EXIT
-
     MSG_ESC="$(json_escape "$MSG_TEXT")"
     if [ "${{#MSG_ESC}}" -gt 15360 ]; then
       echo "gsb-hook: escaped wake message exceeds 15360 bytes" >&2
       exit 2
     fi
     SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
-    umask 077
-    set -C
-    printf '{{"schema_version":1,"req_id":"%s","kind":"wake","source":"%s","conv_id":"%s","ts":%s,"message":"%s","delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":false}}}}\n' \
-      "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$TS" "$MSG_ESC" > "$TMP_FILE"
-    set +C
-    /bin/mv -f "$TMP_FILE" "$DST_FILE"
-    TMP_FILE=""
 
-    echo "gsb-hook: queued wake for $CONV_ID req_id=$REQ_ID" || true
-    wait_for_receipt "$REQ_ID" "$DST_FILE" "$WAIT_SECS"
+    if [ "$SESSION_COUNT" -gt 0 ]; then
+      TMP_FILE="$WATCHES_DIR/.tmp.$REQ_ID"
+      DST_FILE="$WATCHES_DIR/$TS-$REQ_ID-$RAW_CONV.json"
+      trap '/bin/rm -f "$TMP_FILE"' EXIT
+      umask 077
+      set -C
+      printf '{{"schema_version":1,"req_id":"%s","kind":"wake_on_session","source":"%s","conv_id":"%s","session_ids":[%s],"ts":%s,"message":"%s"}}\n' \
+        "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$SIDS_JSON" "$TS" "$MSG_ESC" > "$TMP_FILE"
+      set +C
+      /bin/mv -f "$TMP_FILE" "$DST_FILE"
+      TMP_FILE=""
+      echo "gsb-hook: queued wake_on_session for $CONV_ID req_id=$REQ_ID sessions=[$SIDS_JSON]" || true
+      wait_for_receipt "$REQ_ID" "$DST_FILE" "$WAIT_SECS"
+    else
+      TMP_FILE="$PENDING_DIR/.tmp.$REQ_ID"
+      DST_FILE="$PENDING_DIR/$TS-$REQ_ID-$RAW_CONV.json"
+      trap '/bin/rm -f "$TMP_FILE"' EXIT
+      umask 077
+      set -C
+      printf '{{"schema_version":1,"req_id":"%s","kind":"wake","source":"%s","conv_id":"%s","ts":%s,"message":"%s","delivery":{{"ensure_mcp_mentions":[],"allow_background_switch":true,"fallback_prefill":false}}}}\n' \
+        "$REQ_ID" "$SRC_ESC" "$CONV_ID" "$TS" "$MSG_ESC" > "$TMP_FILE"
+      set +C
+      /bin/mv -f "$TMP_FILE" "$DST_FILE"
+      TMP_FILE=""
+      echo "gsb-hook: queued wake for $CONV_ID req_id=$REQ_ID" || true
+      wait_for_receipt "$REQ_ID" "$DST_FILE" "$WAIT_SECS"
+    fi
     ;;
 
   *)
@@ -498,6 +562,7 @@ def ensure_hook_script(tmp_root: Path | None = None) -> Path:
     ensure_private_dir(root / "hooks")
     ensure_private_dir(root / "hooks" / "pending")
     ensure_private_dir(root / "hooks" / "results")
+    ensure_private_dir(root / "hooks" / "watches")
 
     # Zero backward compatibility: best-effort remove legacy pre-release reattach artifacts.
     for legacy_name in ("gsb-reattach", "reattach.json", "last_mcp_call.json"):
@@ -550,7 +615,7 @@ def maybe_heal_hook_script(tmp_root: Path | None = None) -> bool:
             and st.st_size > 0
         )
         dirs_ok = True
-        for sub in (root, root / "hooks", root / "hooks" / "pending", root / "hooks" / "results"):
+        for sub in (root, root / "hooks", root / "hooks" / "pending", root / "hooks" / "results", root / "hooks" / "watches"):
             dst = os.lstat(sub)
             if not (
                 stat.S_ISDIR(dst.st_mode)
@@ -1091,6 +1156,363 @@ def serve_connection(conn: socket.socket, manager: TerminalManager | None = None
             pass
         CONN_SEMAPHORE.release()
 
+_WATCH_SESSION_ID_RE = re.compile(r"^ses_[0-9a-f]{16}$")
+_WATCH_CONV_ID_RE = re.compile(r"^sidebar\.conversation\.c_[A-Za-z0-9_-]{1,128}$")
+_WATCH_REQ_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_WATCH_BYTES = 16 * 1024
+_MAX_WATCHES_TOTAL = 64
+_MAX_WATCHES_PER_SESSION = 8
+_MAX_PENDING_ENVELOPE_BYTES = 16 * 1024 - 256
+
+
+class _SessionWatch:
+    __slots__ = ("req_id", "conv_id", "session_ids", "message", "results")
+
+    def __init__(self, req_id: str, conv_id: str, session_ids: list[str], message: str, results: dict[str, dict]) -> None:
+        self.req_id = req_id
+        self.conv_id = conv_id
+        self.session_ids = session_ids
+        self.message = message
+        self.results = results
+
+
+class SessionWakeWatcher:
+    """Host-side bridge consuming hooks/watches/*.json and enqueueing wakes on session exit."""
+
+    def __init__(
+        self,
+        manager: TerminalManager,
+        *,
+        tmp_root: Path | None = None,
+        data_dir: Path | None = None,
+        log_fn=None,
+    ) -> None:
+        self.manager = manager
+        self.tmp_root = tmp_root or config.MEDIA_TMP_ROOT
+        self.data_dir = data_dir or config.DATA_DIR
+        self._log = log_fn or log
+        self._lock = threading.Lock()
+        self._watches: dict[str, _SessionWatch] = {}
+        self._by_session: dict[str, set[str]] = {}
+
+    def _verify_private_dir(self, path: Path) -> bool:
+        try:
+            st = os.lstat(path)
+            return (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == os.getuid()
+                and stat.S_IMODE(st.st_mode) == 0o700
+            )
+        except OSError:
+            return False
+
+    def _write_json_atomic(self, directory: Path, filename: str, payload: dict) -> None:
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        tmp_path = directory / f".tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        dst_path = directory / filename
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _write_receipt(self, req_id: str, conv_id: str, status: str, reason: str) -> None:
+        results_dir = self.tmp_root / "hooks" / "results"
+        if not self._verify_private_dir(results_dir):
+            return
+        payload = {
+            "req_id": req_id,
+            "conv_id": conv_id,
+            "kind": "wake_on_session",
+            "status": status,
+            "reason": reason,
+            "ts": int(time.time()),
+        }
+        try:
+            self._write_json_atomic(results_dir, f"{req_id}.json", payload)
+        except OSError as exc:
+            self._log(f"watch receipt write failed for {req_id}: {exc}")
+
+    def _is_wake_enabled(self) -> bool:
+        cfg_path = self.data_dir / "hooks-config.json"
+        if not cfg_path.is_file() or cfg_path.is_symlink():
+            return True
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+        if not isinstance(cfg, dict):
+            return True
+        if cfg.get("hooks_enabled") is False or cfg.get("wake_enabled") is False:
+            return False
+        return True
+
+    def _format_summary_lines(self, session_ids: list[str], results: dict[str, dict]) -> str:
+        lines: list[str] = []
+        for sid in session_ids:
+            snap = results.get(sid) or {}
+            st = str(snap.get("status") or "exited")
+            code = snap.get("exitCode")
+            sig = snap.get("signal")
+            elapsed_ms = snap.get("elapsedMs")
+            log_file = snap.get("logFile")
+            parts = [f"session={sid}", f"status={st}"]
+            if code is not None:
+                parts.append(f"exitCode={code}")
+            if sig:
+                parts.append(f"signal={sig}")
+            if isinstance(elapsed_ms, (int, float)):
+                parts.append(f"elapsed={elapsed_ms / 1000.0:.1f}s")
+            if log_file:
+                parts.append(f"log={log_file}")
+            lines.append("[" + " ".join(parts) + "]")
+        return "\n".join(lines)
+
+    def _enqueue_pending_wake(self, conv_id: str, base_message: str, session_ids: list[str], results: dict[str, dict]) -> None:
+        pending_dir = self.tmp_root / "hooks" / "pending"
+        if not self._verify_private_dir(pending_dir):
+            self._log(f"watch pending dir unavailable for {conv_id}")
+            return
+        raw_conv = conv_id.removeprefix("sidebar.conversation.")
+        ts = int(time.time())
+        wake_req_id = f"{os.getpid()}-{ts}-{secrets.token_hex(4)}"
+        suffix = "\n\n" + self._format_summary_lines(session_ids, results)
+
+        def _build_payload(text: str) -> dict:
+            return {
+                "schema_version": 1,
+                "req_id": wake_req_id,
+                "kind": "wake",
+                "source": "session_watch",
+                "conv_id": conv_id,
+                "ts": ts,
+                "message": text,
+                "delivery": {
+                    "ensure_mcp_mentions": [],
+                    "allow_background_switch": True,
+                    "fallback_prefill": False,
+                },
+            }
+
+        def _encode(text: str) -> tuple[dict, bytes]:
+            obj = _build_payload(text)
+            return obj, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        def _fit_utf8(prefix: str, tail: str, marker: str = "...") -> tuple[dict, bytes]:
+            obj, raw = _encode(prefix + tail)
+            if len(raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                return obj, raw
+            # Binary search exact character boundary so UTF-8 JSON envelope always fits.
+            lo, hi = 0, len(prefix)
+            best: tuple[dict, bytes] | None = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = (prefix[:mid].rstrip() + marker) if mid > 0 else ""
+                c_obj, c_raw = _encode(cand + tail)
+                if len(c_raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                    best = (c_obj, c_raw)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is not None:
+                return best
+            # Extreme fallback: trim suffix itself by UTF-8 byte-safe binary search.
+            clean_tail = tail.strip()
+            lo, hi = 0, len(clean_tail)
+            best_tail = _encode("")
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                c_obj, c_raw = _encode(clean_tail[:mid])
+                if len(c_raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                    best_tail = (c_obj, c_raw)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best_tail
+
+        payload, _encoded = _fit_utf8(base_message.strip(), suffix)
+
+        try:
+            self._write_json_atomic(pending_dir, f"{ts}-{wake_req_id}-{raw_conv}.json", payload)
+            self._log(f"wake_on_session fired conv={conv_id} req_id={wake_req_id} sessions={','.join(session_ids)}")
+        except OSError as exc:
+            self._log(f"wake_on_session enqueue failed conv={conv_id}: {exc}")
+
+    def _consume_watch_file(self, path: Path) -> dict | None:
+        raw = b""
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+                raw = os.read(fd, _MAX_WATCH_BYTES + 1)
+            finally:
+                os.close(fd)
+        except OSError:
+            return None
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not raw or len(raw) > _MAX_WATCH_BYTES:
+            return None
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _register_watch(self, env: dict) -> None:
+        req_id = env.get("req_id")
+        conv_id = env.get("conv_id")
+        message = env.get("message")
+        raw_sids = env.get("session_ids")
+        if not isinstance(req_id, str) or not _WATCH_REQ_ID_RE.fullmatch(req_id):
+            return
+        if not isinstance(conv_id, str) or not _WATCH_CONV_ID_RE.fullmatch(conv_id):
+            self._write_receipt(req_id, str(conv_id or ""), "failed", "invalid_conv_id")
+            return
+        if env.get("schema_version") != 1 or env.get("kind") != "wake_on_session":
+            self._write_receipt(req_id, conv_id, "failed", "invalid_watch_schema")
+            return
+        if not isinstance(message, str) or not message.strip() or len(message) > 15360:
+            self._write_receipt(req_id, conv_id, "failed", "invalid_message")
+            return
+        if not isinstance(raw_sids, list) or not raw_sids or len(raw_sids) > 16:
+            self._write_receipt(req_id, conv_id, "failed", "invalid_session_ids")
+            return
+
+        dedup_sids: list[str] = []
+        seen: set[str] = set()
+        for item in raw_sids:
+            if not isinstance(item, str) or not _WATCH_SESSION_ID_RE.fullmatch(item):
+                self._write_receipt(req_id, conv_id, "failed", "invalid_session_id")
+                return
+            if item not in seen:
+                seen.add(item)
+                dedup_sids.append(item)
+
+        if not self._is_wake_enabled():
+            self._write_receipt(req_id, conv_id, "failed", "hook_disabled_by_user")
+            return
+
+        results: dict[str, dict] = {}
+        running_sids: list[str] = []
+        for sid in dedup_sids:
+            state, snap = self.manager.get_session_exit_snapshot(sid)
+            if state == "missing":
+                self._write_receipt(req_id, conv_id, "failed", "session_not_found")
+                return
+            if state == "exited" and snap is not None:
+                results[sid] = snap
+            else:
+                running_sids.append(sid)
+
+        if not running_sids:
+            self._enqueue_pending_wake(conv_id, message, dedup_sids, results)
+            self._write_receipt(req_id, conv_id, "fired_immediately", "session_already_exited")
+            return
+
+        with self._lock:
+            if len(self._watches) >= _MAX_WATCHES_TOTAL:
+                self._write_receipt(req_id, conv_id, "failed", "watch_limit_reached")
+                return
+            for sid in running_sids:
+                if len(self._by_session.get(sid, ())) >= _MAX_WATCHES_PER_SESSION:
+                    self._write_receipt(req_id, conv_id, "failed", "session_watch_limit_reached")
+                    return
+            watch = _SessionWatch(req_id, conv_id, dedup_sids, message, results)
+            self._watches[req_id] = watch
+            for sid in running_sids:
+                self._by_session.setdefault(sid, set()).add(req_id)
+
+        # Double-check after registration to close the register-vs-exit race window cleanly.
+        fire_now: _SessionWatch | None = None
+        for sid in running_sids:
+            state, snap = self.manager.get_session_exit_snapshot(sid)
+            if state == "exited" and snap is not None:
+                done_watch = self._record_exit_for_watch(req_id, snap)
+                if done_watch is not None:
+                    fire_now = done_watch
+                    break
+
+        if fire_now is not None:
+            self._enqueue_pending_wake(fire_now.conv_id, fire_now.message, fire_now.session_ids, fire_now.results)
+            self._write_receipt(req_id, conv_id, "fired_immediately", "session_already_exited")
+        else:
+            self._write_receipt(req_id, conv_id, "watching", "attached_to_session")
+
+    def _record_exit_for_watch(self, req_id: str, snapshot: dict) -> _SessionWatch | None:
+        sid = str(snapshot.get("sessionId") or "")
+        with self._lock:
+            watch = self._watches.get(req_id)
+            if watch is None:
+                return None
+            if sid in self._by_session:
+                self._by_session[sid].discard(req_id)
+                if not self._by_session[sid]:
+                    self._by_session.pop(sid, None)
+            watch.results[sid] = snapshot
+            if len(watch.results) >= len(watch.session_ids):
+                self._watches.pop(req_id, None)
+                return watch
+        return None
+
+    def on_session_exit(self, snapshot: dict) -> None:
+        if self.manager._shutting_down.is_set():
+            return
+        sid = str(snapshot.get("sessionId") or "")
+        if not sid:
+            return
+        to_fire: list[_SessionWatch] = []
+        with self._lock:
+            req_ids = list(self._by_session.pop(sid, ()))
+            for req_id in req_ids:
+                watch = self._watches.get(req_id)
+                if watch is None:
+                    continue
+                watch.results[sid] = snapshot
+                if len(watch.results) >= len(watch.session_ids):
+                    self._watches.pop(req_id, None)
+                    to_fire.append(watch)
+        for watch in to_fire:
+            self._enqueue_pending_wake(watch.conv_id, watch.message, watch.session_ids, watch.results)
+
+    def poll_watch_dir(self) -> int:
+        hooks_dir = self.tmp_root / "hooks"
+        watches_dir = hooks_dir / "watches"
+        if not (self._verify_private_dir(self.tmp_root) and self._verify_private_dir(hooks_dir) and self._verify_private_dir(watches_dir)):
+            return 0
+        try:
+            names = sorted(n for n in os.listdir(watches_dir) if n.endswith(".json") and not n.startswith("."))
+        except OSError:
+            return 0
+        handled = 0
+        for name in names:
+            env = self._consume_watch_file(watches_dir / name)
+            if env is not None:
+                self._register_watch(env)
+                handled += 1
+        return handled
+
+    def clear_on_shutdown(self) -> None:
+        with self._lock:
+            dropped = len(self._watches)
+            self._watches.clear()
+            self._by_session.clear()
+        if dropped:
+            self._log(f"dropped {dropped} pending session watch(es) during helper shutdown")
+
+
 def main() -> int:
     ensure_private_dir(config.DATA_DIR)
     try:
@@ -1109,6 +1531,9 @@ def main() -> int:
         log(f"startup aborted: {exc}")
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+    wake_watcher = SessionWakeWatcher(TERMINAL_MANAGER)
+    TERMINAL_MANAGER.set_exit_listener(wake_watcher.on_session_exit)
 
     sock_path = str(config.SOCKET_PATH)
     if os.path.exists(sock_path) or os.path.islink(sock_path):
@@ -1158,9 +1583,17 @@ def main() -> int:
         while not stop_event.is_set():
             _maybe_heal_if_due()
             try:
+                wake_watcher.poll_watch_dir()
+            except Exception as exc:
+                log(f"warning: watch dir poll failed: {exc}")
+            try:
                 conn, _ = srv.accept()
             except socket.timeout:
                 _maybe_heal_if_due()
+                try:
+                    wake_watcher.poll_watch_dir()
+                except Exception as exc:
+                    log(f"warning: watch dir poll failed: {exc}")
                 continue
             except OSError as e:
                 if not stop_event.is_set():
@@ -1178,6 +1611,7 @@ def main() -> int:
         if stop_signal:
             log(f"received signal {stop_signal[0]}, shutting down")
         TERMINAL_MANAGER.shutdown_all()
+        wake_watcher.clear_on_shutdown()
         try:
             srv.close()
         finally:
