@@ -703,7 +703,7 @@ class TestSessionWakeWatcher(unittest.TestCase):
         })})
         watcher = bridge_helper.SessionWakeWatcher(mgr, tmp_root=self.root, data_dir=self.data_dir)
         env = {"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_big01/workspace"}
-        big_msg = "x" * 15000
+        big_msg = "中文" * 2500  # 15000 UTF-8 bytes (passes CLI 15360B cap, triggers envelope trim with suffix)
         self.assertEqual(self._run_hook(["wake", "--session", sid, "--message", big_msg, "--wait", "0"], env).returncode, 0)
         watcher.poll_watch_dir()
         pending = list((self.root / "hooks" / "pending").glob("*.json"))
@@ -711,7 +711,22 @@ class TestSessionWakeWatcher(unittest.TestCase):
         raw = pending[0].read_bytes()
         self.assertLessEqual(len(raw), 16 * 1024 - 256)
         wake = json.loads(raw.decode("utf-8"))
+        self.assertIn("中文", wake["message"])
         self.assertIn(f"session={sid} status=exited exitCode=2", wake["message"])
+
+    def test_cli_session_survives_custom_ifs(self) -> None:
+        sid1 = "ses_1234567890abcdef"
+        sid2 = "ses_fedcba0987654321"
+        ok = self._run_hook(
+            ["wake", "--session", sid1, "--session", sid2, "--message", "ifs ok", "--wait", "0"],
+            env_extra={
+                "IFS": ",",
+                "GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_ifs01/workspace",
+            },
+        )
+        self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+        payload = json.loads(next((self.root / "hooks" / "watches").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(payload["session_ids"], [sid1, sid2])
 
 
 if __name__ == "__main__":

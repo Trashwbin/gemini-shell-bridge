@@ -409,7 +409,7 @@ case "$SUBCMD" in
     RAW_ARG=""
     CONV_SPECIFIED=0
     MSG_TEXT=""
-    SESSION_IDS=""
+    SIDS_JSON=""
     SESSION_COUNT=0
     WAIT_SECS="${{GSB_HOOK_WAIT_SECS:-8}}"
     while [ "$#" -gt 0 ]; do
@@ -435,7 +435,11 @@ case "$SUBCMD" in
               exit 2
               ;;
           esac
-          SESSION_IDS="$SESSION_IDS $SID"
+          if [ -n "$SIDS_JSON" ]; then
+            SIDS_JSON="$SIDS_JSON,\\"$SID\\""
+          else
+            SIDS_JSON="\\"$SID\\""
+          fi
           SESSION_COUNT=$((SESSION_COUNT + 1))
           ;;
         --session=*)
@@ -447,7 +451,11 @@ case "$SUBCMD" in
               exit 2
               ;;
           esac
-          SESSION_IDS="$SESSION_IDS $SID"
+          if [ -n "$SIDS_JSON" ]; then
+            SIDS_JSON="$SIDS_JSON,\\"$SID\\""
+          else
+            SIDS_JSON="\\"$SID\\""
+          fi
           SESSION_COUNT=$((SESSION_COUNT + 1))
           ;;
         --message)
@@ -509,14 +517,6 @@ case "$SUBCMD" in
     SRC_ESC="$(json_escape "$RESOLVED_SOURCE")"
 
     if [ "$SESSION_COUNT" -gt 0 ]; then
-      SIDS_JSON=""
-      for SID in $SESSION_IDS; do
-        if [ -n "$SIDS_JSON" ]; then
-          SIDS_JSON="$SIDS_JSON,\\"$SID\\""
-        else
-          SIDS_JSON="\\"$SID\\""
-        fi
-      done
       TMP_FILE="$WATCHES_DIR/.tmp.$REQ_ID"
       DST_FILE="$WATCHES_DIR/$TS-$REQ_ID-$RAW_CONV.json"
       trap '/bin/rm -f "$TMP_FILE"' EXIT
@@ -1302,17 +1302,43 @@ class SessionWakeWatcher:
                 },
             }
 
-        payload = _build_payload(msg)
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(encoded) > _MAX_PENDING_ENVELOPE_BYTES:
-            # Preserve exit summary suffix; trim base_message cleanly to fit HookEventBus's 16 KB cap.
-            budget = max(64, len(base_message) - (len(encoded) - _MAX_PENDING_ENVELOPE_BYTES) - 64)
-            trimmed_base = base_message[:budget].rstrip() + "..."
-            msg = trimmed_base + suffix
-            payload = _build_payload(msg)
-            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if len(encoded) > _MAX_PENDING_ENVELOPE_BYTES:
-                payload = _build_payload(suffix.strip()[:4096])
+        def _encode(text: str) -> tuple[dict, bytes]:
+            obj = _build_payload(text)
+            return obj, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        def _fit_utf8(prefix: str, tail: str, marker: str = "...") -> tuple[dict, bytes]:
+            obj, raw = _encode(prefix + tail)
+            if len(raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                return obj, raw
+            # Binary search exact character boundary so UTF-8 JSON envelope always fits.
+            lo, hi = 0, len(prefix)
+            best: tuple[dict, bytes] | None = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = (prefix[:mid].rstrip() + marker) if mid > 0 else ""
+                c_obj, c_raw = _encode(cand + tail)
+                if len(c_raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                    best = (c_obj, c_raw)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is not None:
+                return best
+            # Extreme fallback: trim suffix itself by UTF-8 byte-safe binary search.
+            clean_tail = tail.strip()
+            lo, hi = 0, len(clean_tail)
+            best_tail = _encode("")
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                c_obj, c_raw = _encode(clean_tail[:mid])
+                if len(c_raw) <= _MAX_PENDING_ENVELOPE_BYTES:
+                    best_tail = (c_obj, c_raw)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best_tail
+
+        payload, _encoded = _fit_utf8(base_message.strip(), suffix)
 
         try:
             self._write_json_atomic(pending_dir, f"{ts}-{wake_req_id}-{raw_conv}.json", payload)

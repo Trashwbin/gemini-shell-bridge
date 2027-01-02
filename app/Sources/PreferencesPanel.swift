@@ -2086,7 +2086,7 @@ final class PreferencesPanelController: NSObject, NSWindowDelegate {
     win.isMovableByWindowBackground = true
     win.backgroundColor = .clear
     win.isOpaque = false
-    win.minSize = NSSize(width: 516, height: 636)
+    win.minSize = NSSize(width: 516, height: 690)
     win.isReleasedWhenClosed = false
     win.hidesOnDeactivate = false
     win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]

@@ -411,7 +411,7 @@ final class SafeTurnDispatcher {
     return AXValueGetType(axVal) == .cfRange && AXValueGetValue(axVal, .cfRange, &range) && range.length > 0
   }
 
-  private static func findComposer(in window: AXUIElement) -> AXUIElement? {
+  static func findComposer(in window: AXUIElement) -> AXUIElement? {
     AXSupport.findInChatAreaPruned(in: window, maxNodes: 260) { el in
       guard AXSupport.axRole(el) == (kAXTextAreaRole as String) else { return false }
       return isComposerDescription(AXSupport.axDesc(el)) || AXSupport.axEnabled(el)

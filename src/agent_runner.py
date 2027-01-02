@@ -515,16 +515,39 @@ _WORKSPACE_SCAN_MAX_ENTRIES = 2000
 _AUDIT_TAIL_MAX_BYTES = 256 * 1024
 
 
+_TRIVIAL_ANCHOR_TOKENS = frozenset({
+    "done",
+    "end",
+    "ok",
+    "thanks",
+    "thank you",
+    "\u8c22\u8c22",
+    "\u5b8c\u6210",
+    "\u7ed3\u675f",
+})
+
+
 def _extract_turn_anchor(text: str, *, max_len: int = 48) -> str:
-    """Return a compact trailing snippet of the sent prompt to anchor reply detection."""
+    """Return a distinctive trailing snippet of the sent prompt to anchor reply detection."""
     lines = [" ".join(ln.split()) for ln in str(text or "").splitlines()]
-    non_empty = [ln for ln in lines if ln]
-    if not non_empty:
+    candidates = [ln for ln in lines if ln]
+    if not candidates:
         return ""
-    tail = non_empty[-1]
-    if len(tail) > max_len:
-        tail = tail[-max_len:].lstrip()
-    return tail if len(tail) >= 4 else ""
+    for line in reversed(candidates):
+        stripped = line.strip("`*-_=~#> ")
+        if len(stripped) < 4:
+            continue
+        if stripped.lower() in _TRIVIAL_ANCHOR_TOKENS:
+            continue
+        if not any(ch.isalnum() for ch in stripped):
+            continue
+        tail = line[-max_len:].lstrip() if len(line) > max_len else line
+        if len(tail) >= 4:
+            return tail
+    fallback = candidates[-1]
+    if len(fallback) > max_len:
+        fallback = fallback[-max_len:].lstrip()
+    return fallback if len(fallback) >= 4 else ""
 
 
 def _snapshot_workspace_activity(dirs: list[str] | tuple[str, ...] | None) -> float:
@@ -1743,7 +1766,7 @@ def run_monitor(task_id: str) -> int:
     first_activity_warn_sec = (
         0
         if first_activity_timeout_sec <= 0
-        else (FIRST_ACTIVITY_WARN_SEC if first_activity_timeout_sec >= 600 else max(30, first_activity_timeout_sec // 2))
+        else min(FIRST_ACTIVITY_WARN_SEC, max(1, first_activity_timeout_sec // 2))
     )
     turn_started = float(task.get("last_active_at") or time.time())
     deadline = turn_started + timeout_sec
@@ -1996,8 +2019,20 @@ def run_monitor(task_id: str) -> int:
 
             # 3b. Stage-2 hard timeout (stop active Gemini generation before finalizing).
             if now >= deadline:
+                stop_ok = True
+                stop_status = "none"
                 if conv_id.startswith("sidebar.conversation."):
-                    invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                    stop_res = invoke_app_subcommand("agent-stop", ["--conv-id", conv_id], timeout=15.0)
+                    stop_ok = bool(stop_res.get("ok"))
+                    stop_status = str(stop_res.get("status") or "error")
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] [agent-stop] task={task_id} stage=2 ok={stop_ok} status={stop_status}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                err_msg = f"timed out after {timeout_sec // 60}m without DONE sentinel"
+                if not stop_ok:
+                    err_msg += f" (agent-stop status={stop_status}; cleanup protected)"
                 _finalize_monitor_terminal(
                     task_id=task_id,
                     conv_id=conv_id,
@@ -2007,7 +2042,8 @@ def run_monitor(task_id: str) -> int:
                     outcome="blocked",
                     reason="hard_timeout",
                     started=has_started,
-                    error=f"timed out after {timeout_sec // 60}m without DONE sentinel",
+                    error=err_msg,
+                    protect_cleanup=not stop_ok,
                 )
                 return 0
 

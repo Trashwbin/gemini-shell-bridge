@@ -1318,6 +1318,33 @@ enum AgentDispatcher {
     )
   }
 
+  private static func selectAndWaitConversation(
+    convId: String,
+    in window: AXUIElement,
+    allowScrollSearch: Bool = true,
+    timeout: TimeInterval = 2.0
+  ) -> (found: Bool, selectedBtn: AXUIElement?) {
+    guard let convBtn = findConversationButton(
+      convId: convId,
+      in: window,
+      allowScrollTopRetry: true,
+      allowScrollSearch: allowScrollSearch
+    ) else {
+      return (false, nil)
+    }
+    if AXSupport.isConversationRowSelected(convBtn) {
+      return (true, convBtn)
+    }
+    _ = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
+    let confirmed: AXUIElement? = AXSupport.waitFor(timeout: timeout, pollMs: 80) {
+      guard let fresh = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) else {
+        return nil
+      }
+      return AXSupport.isConversationRowSelected(fresh) ? fresh : nil
+    }
+    return (true, confirmed)
+  }
+
   static func stopConversation(convId: String) -> AgentActionResult {
     guard AXIsProcessTrusted() else {
       return AgentActionResult(ok: false, conv_id: convId, status: "error", message: "Accessibility not trusted")
@@ -1349,23 +1376,32 @@ enum AgentDispatcher {
       }
     }
 
-    guard let convBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: true) else {
+    let sel = selectAndWaitConversation(convId: convId, in: window, allowScrollSearch: true, timeout: 2.0)
+    guard sel.found else {
       return AgentActionResult(ok: true, conv_id: convId, status: "missing", message: "Conversation already gone")
     }
-    _ = AXUIElementPerformAction(convBtn, kAXPressAction as CFString)
-    usleep(300_000)
+    guard sel.selectedBtn != nil else {
+      fputs("[\(ts())] [agent-stop] conv=\(convId) status=switch_failed ok=false\n", stderr)
+      return AgentActionResult(ok: false, conv_id: convId, status: "switch_failed", message: "Failed to verify target conversation selection before stopping")
+    }
 
     if let stopBtn = AXSupport.waitFor(timeout: 2.5, pollMs: 80, { findStopButton(in: window) }) {
       let err = AXUIElementPerformAction(stopBtn, kAXPressAction as CFString)
-      usleep(200_000)
-      if err == .success {
-        fputs("[\(ts())] [agent-stop] conv=\(convId) status=stopped ok=true\n", stderr)
-        return AgentActionResult(ok: true, conv_id: convId, status: "stopped", message: "Stopped active generation")
+      let benignAxErr = (err == .success || err.rawValue == -25200 || err.rawValue == -25205)
+      if benignAxErr {
+        let gone = AXSupport.waitFor(timeout: 1.0, pollMs: 80) {
+          findStopButton(in: window) == nil ? true : nil
+        } ?? false
+        if err == .success || gone {
+          fputs("[\(ts())] [agent-stop] conv=\(convId) status=stopped ok=true axErr=\(err.rawValue) gone=\(gone)\n", stderr)
+          return AgentActionResult(ok: true, conv_id: convId, status: "stopped", message: "Stopped active generation")
+        }
       }
       fputs("[\(ts())] [agent-stop] conv=\(convId) status=stop_press_failed err=\(err.rawValue)\n", stderr)
       return AgentActionResult(ok: false, conv_id: convId, status: "stop_press_failed", message: "Failed to press stop button (err=\(err.rawValue))")
     }
-    let stateLabel = AXSupport.axLabel(convBtn)
+    let freshBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false)
+    let stateLabel = freshBtn.map { AXSupport.axLabel($0) } ?? ""
     let stateLower = stateLabel.lowercased()
     if stateLabel.contains("进行中") || stateLower.contains("in progress") || stateLower.contains("working") || stateLower.contains("generating") {
       fputs("[\(ts())] [agent-stop] conv=\(convId) status=stop_not_found ok=false label=[\(stateLabel)]\n", stderr)
@@ -2295,12 +2331,27 @@ enum AgentDispatcher {
     return false
   }
 
+  private static func classifySidebarState(_ label: String) -> String {
+    let lower = label.lowercased()
+    if isNeedsAttentionSidebarLabel(label) {
+      return "needs_attention"
+    }
+    if label.contains("进行中") || lower.contains("in progress") || lower.contains("working") || lower.contains("generating") {
+      return "running"
+    }
+    if label.contains("准备就绪") || lower.contains("ready") {
+      return "ready"
+    }
+    return "idle"
+  }
+
   /// Depth-first read of the active conversation's chat area after `anchor`.
   /// Returns `(hasReply, failedTurn)` without mutating focus or sidebar state.
-  static func inspectChatAfterAnchor(in window: AXUIElement, anchor: String, maxNodes: Int = 800) -> (hasReply: Bool, failedTurn: Bool) {
+  static func inspectChatAfterAnchor(in window: AXUIElement, anchor: String, maxNodes: Int = 2400) -> (hasReply: Bool, failedTurn: Bool) {
     let normAnchor = collapseWhitespace(anchor)
+    let composerRoot = SafeTurnDispatcher.findComposer(in: window).flatMap { composerContainer(for: $0) }
     var entries: [(depth: Int, role: String, id: String, text: String)] = []
-    entries.reserveCapacity(160)
+    entries.reserveCapacity(240)
     var failedTurn = false
 
     // Iterative DFS preserves document top-to-bottom order so `anchorIdx` reliably splits prompt vs reply.
@@ -2308,6 +2359,9 @@ enum AgentDispatcher {
     var visited = 0
     while let (cur, depth) = stack.popLast(), visited < maxNodes {
       visited += 1
+      if let compRoot = composerRoot, CFEqual(cur, compRoot) {
+        continue
+      }
       let (role, id) = AXSupport.axRoleAndId(cur)
       if depth > 0 {
         if role == "AXOutline"
@@ -2380,7 +2434,7 @@ enum AgentDispatcher {
   }
 
   /// Fast read-only probe of a sidebar conversation's status without locking or switching views
-  /// (unless `peek` is true and the conversation is in the background, used sparingly at 5m/10m checkpoints).
+  /// (unless `peek` is true and the conversation is in the background or hidden, used sparingly at 5m/10m checkpoints).
   static func probeConversation(convId: String, anchor: String = "", peek: Bool = false) -> AgentProbeResult {
     guard AXIsProcessTrusted() else {
       return AgentProbeResult(
@@ -2401,37 +2455,35 @@ enum AgentDispatcher {
       )
     }
     AXUIElementSetMessagingTimeout(window, 0.8)
-    guard let btn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) else {
+    let hasAnchor = !anchor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+    var exists = false
+    var label = ""
+    var selected = false
+    var state = "missing"
+    var hasReply: Bool? = nil
+    var failedTurn: Bool? = nil
+
+    if let btn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: false) {
+      exists = true
+      label = AXSupport.axLabel(btn)
+      selected = AXSupport.isConversationRowSelected(btn)
+      state = classifySidebarState(label)
+    } else if !(peek && hasAnchor) {
       return AgentProbeResult(
         ok: true, conv_id: convId, exists: false, state: "missing", selected: false, label: "",
         message: "not in visible sidebar rows"
       )
     }
-    let label = AXSupport.axLabel(btn)
-    let lower = label.lowercased()
-    let selected = AXSupport.isConversationRowSelected(btn)
-    let state: String
-    if isNeedsAttentionSidebarLabel(label) {
-      state = "needs_attention"
-    } else if label.contains("进行中") || lower.contains("in progress") || lower.contains("working") || lower.contains("generating") {
-      state = "running"
-    } else if label.contains("准备就绪") || lower.contains("ready") {
-      state = "ready"
-    } else {
-      state = "idle"
-    }
 
-    var hasReply: Bool? = nil
-    var failedTurn: Bool? = nil
-    let shouldInspectActive = selected && !anchor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    if shouldInspectActive {
+    if exists && selected && hasAnchor {
       let chatCheck = inspectChatAfterAnchor(in: window, anchor: anchor)
       hasReply = chatCheck.hasReply
       failedTurn = chatCheck.failedTurn
       if chatCheck.failedTurn {
         markTaskFailedTurnIfTracked(convId: convId)
       }
-    } else if peek && !selected && !anchor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    } else if peek && !selected && hasAnchor {
       let geminiFront = AXSupport.runOnMainSync {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.GeminiMacOS"
       }
@@ -2452,17 +2504,32 @@ enum AgentDispatcher {
             _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
           }
         }
-        if let targetBtn = findConversationButton(convId: convId, in: window, allowScrollTopRetry: true) {
-          _ = AXUIElementPerformAction(targetBtn, kAXPressAction as CFString)
-          usleep(280_000)
+        let sel = selectAndWaitConversation(convId: convId, in: window, allowScrollSearch: true, timeout: 2.0)
+        if !sel.found {
+          exists = false
+          state = "missing"
+        } else if let confirmedBtn = sel.selectedBtn {
+          exists = true
+          label = AXSupport.axLabel(confirmedBtn)
+          state = classifySidebarState(label)
+          usleep(180_000)
           let chatCheck = inspectChatAfterAnchor(in: window, anchor: anchor)
           hasReply = chatCheck.hasReply
           failedTurn = chatCheck.failedTurn
           if chatCheck.failedTurn {
             markTaskFailedTurnIfTracked(convId: convId)
           }
+        } else {
+          fputs("[\(ts())] [agent-probe] peek switch unconfirmed conv=\(convId)\n", stderr)
         }
       }
+    }
+
+    if !exists {
+      return AgentProbeResult(
+        ok: true, conv_id: convId, exists: false, state: "missing", selected: false, label: "",
+        message: "not in sidebar"
+      )
     }
 
     return AgentProbeResult(
@@ -2654,6 +2721,9 @@ enum AgentDispatcher {
                 // Never delete a conversation that Gemini still reports as running or needing attention.
                 let liveProbe = probeConversation(convId: item.convId)
                 if liveProbe.ok && (liveProbe.state == "running" || liveProbe.state == "needs_attention") {
+                  gcStateLock.lock()
+                  gcNextRetryAt[item.taskId] = Date().addingTimeInterval(120.0)
+                  gcStateLock.unlock()
                   fputs("[\(ts())] [agent-gc] skipped task=\(item.taskId) conv=\(item.convId) reason=still_\(liveProbe.state)\n", stderr)
                   return
                 }

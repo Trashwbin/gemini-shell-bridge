@@ -2629,6 +2629,106 @@ class TestPassiveActivityDetection(_IsolatedAgentEnvMixin, unittest.TestCase):
                 )
             )
 
+    def test_extract_turn_anchor_skips_trivial_tail_lines(self) -> None:
+        text = "Please inspect ContourMap.tsx and report risks\nDONE\n----\n```\n"
+        self.assertEqual(
+            agent_runner._extract_turn_anchor(text),
+            "Please inspect ContourMap.tsx and report risks",
+        )
+
+    def test_short_30s_timeout_emits_warning_at_15s_and_stage2_protects_on_stop_fail(self) -> None:
+        base_now = 1_700_000_000.0
+        tid = "t_warn_30s"
+        tdir = agent_runner.ensure_task_dir(tid)
+        rpath = tdir / "result.md"
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid,
+                {
+                    "task_id": tid,
+                    "conv_id": "sidebar.conversation.c_w30",
+                    "dir": str(self.ws),
+                    "dirs": [str(self.ws)],
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 15,
+                    "first_activity_timeout_sec": 30,
+                    "started": False,
+                    "started_at": None,
+                    "activity_warning": None,
+                    "turn_anchor": "",
+                    "baseline_mtime": base_now - 5.0,
+                    "reason": None,
+                    "created_at": base_now,
+                    "last_active_at": base_now,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(rpath),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        clock = [base_now + 16.0]
+
+        def fake_sleep(_sec: float) -> None:
+            clock[0] += 16.0
+
+        def fake_ax(subcmd: str, extra_args: list[str], *, timeout: float = 45.0) -> dict:
+            if subcmd == "agent-stop":
+                return {"ok": True, "status": "idle"}
+            return {"ok": True, "exists": True, "state": "running"}
+
+        with mock.patch.object(agent_runner.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(agent_runner.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(agent_runner, "invoke_app_subcommand", side_effect=fake_ax), \
+             mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            agent_runner.run_monitor(tid)
+        # Warning should have been written before finalization cleared it.
+        entry = agent_runner.load_ledger()["tasks"][tid]
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["reason"], "stuck_at_start")
+
+        # Stage-2 hard timeout with failed stop must protect cleanup.
+        tid2 = "t_stage2_stop_fail"
+        tdir2 = agent_runner.ensure_task_dir(tid2)
+        agent_runner.mutate_ledger(
+            lambda tasks: tasks.__setitem__(
+                tid2,
+                {
+                    "task_id": tid2,
+                    "conv_id": "sidebar.conversation.c_s2f",
+                    "dir": str(self.ws),
+                    "dirs": [str(self.ws)],
+                    "status": "running",
+                    "cleanup_policy": "ttl:30m",
+                    "timeout_min": 2,
+                    "first_activity_timeout_sec": 60,
+                    "started": True,
+                    "started_at": base_now,
+                    "reason": None,
+                    "created_at": base_now - 200.0,
+                    "last_active_at": base_now - 200.0,
+                    "finished_at": None,
+                    "delete_after": None,
+                    "cleaned_at": None,
+                    "result_path": str(tdir2 / "result.md"),
+                    "runner_pid": os.getpid(),
+                },
+            )
+        )
+        with mock.patch.object(
+            agent_runner,
+            "invoke_app_subcommand",
+            return_value={"ok": False, "status": "switch_failed"},
+        ), mock.patch.object(agent_runner, "_is_prevent_sleep_enabled", return_value=False):
+            agent_runner.run_monitor(tid2)
+        e2 = agent_runner.load_ledger()["tasks"][tid2]
+        self.assertEqual(e2["status"], "timed_out")
+        self.assertEqual(e2["cleanup_policy"], "keep")
+        self.assertIsNone(e2["delete_after"])
+        self.assertIn("switch_failed", e2["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
