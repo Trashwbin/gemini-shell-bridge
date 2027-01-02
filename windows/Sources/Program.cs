@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -108,13 +109,22 @@ namespace GeminiShellBridge
             return report;
         }
 
+        private const int ATTACH_PARENT_PROCESS = -1;
+
+        [DllImport("kernel32.dll")]
+        private static extern bool AttachConsole(int dwProcessId);
+
         [STAThread]
         public static int Main(string[] args)
         {
-            Console.OutputEncoding = Encoding.UTF8;
+            string cmd = (args != null && args.Length > 0) ? args[0].ToLowerInvariant() : "panel";
+            if (cmd != "panel")
+            {
+                try { AttachConsole(ATTACH_PARENT_PROCESS); } catch { }
+                try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            }
             string dataDir = GetDataDir();
             string mediaRoot = GetMediaRoot();
-            string cmd = (args != null && args.Length > 0) ? args[0].ToLowerInvariant() : "panel";
             var serializer = new JavaScriptSerializer();
             serializer.MaxJsonLength = 16 * 1024 * 1024;
 

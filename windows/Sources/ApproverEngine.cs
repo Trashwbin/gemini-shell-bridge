@@ -347,6 +347,27 @@ namespace GeminiShellBridge
             return greeting != null;
         }
 
+        private static readonly HashSet<string> ComposerPlaceholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "描述任务", "问问 Gemini", "为 Gemini 输入提示", "输入提示", "输入消息", "开始输入",
+            "Describe a task", "Ask Gemini", "Enter a prompt for Gemini", "Enter a prompt here", "Type a prompt", "Message Gemini"
+        };
+
+        private static string NormalizeComposerText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+                return "";
+            return raw.Replace("\u200B", "").Replace("\uFEFF", "").Replace("\u00A0", " ").Trim();
+        }
+
+        private static bool IsComposerEffectivelyEmpty(string raw)
+        {
+            string s = NormalizeComposerText(raw);
+            if (string.IsNullOrEmpty(s))
+                return true;
+            return ComposerPlaceholders.Contains(s);
+        }
+
         private bool MaybePrefillComposer(AutomationElement win, int winIdx)
         {
             if (win == null || GeminiSyncer.IsBusy)
@@ -359,7 +380,7 @@ namespace GeminiShellBridge
             if (!enabled || string.IsNullOrEmpty(targetSuffix))
                 return false;
 
-            string trimmedTarget = targetSuffix.Trim();
+            string trimmedTarget = NormalizeComposerText(targetSuffix);
             AutomationElement doc = UiaSupport.FindGeminiDocument(win);
             if (doc == null || IsOnCustomizeOrModal(doc))
                 return false;
@@ -383,7 +404,8 @@ namespace GeminiShellBridge
             string winKey = pid + "|" + winIdx;
 
             string currentVal = UiaSupport.GetElementText(composer);
-            string trimmedVal = (currentVal ?? "").Trim();
+            string trimmedVal = NormalizeComposerText(currentVal);
+            bool composerEmpty = IsComposerEffectivelyEmpty(trimmedVal);
 
             DateTime now = DateTime.UtcNow;
             lock (_prefillLock)
@@ -395,7 +417,7 @@ namespace GeminiShellBridge
                     _prefillState[winKey] = st;
                 }
 
-                if (!string.IsNullOrEmpty(trimmedVal))
+                if (!composerEmpty)
                 {
                     if (string.Equals(trimmedVal, trimmedTarget, StringComparison.OrdinalIgnoreCase))
                     {
@@ -413,12 +435,13 @@ namespace GeminiShellBridge
                 if (st.DidPrefill && !st.SawUserTextSincePrefill)
                     return false;
 
-                if ((now - st.LastAttemptUtc).TotalSeconds < 2.5)
+                if ((now - st.LastAttemptUtc).TotalSeconds < 2.0)
                     return false;
                 st.LastAttemptUtc = now;
             }
 
             bool wrote = false;
+            string method = "";
             bool isFg = UiaSupport.IsWindowForeground(win);
             try
             {
@@ -430,9 +453,12 @@ namespace GeminiShellBridge
                     {
                         vp.SetValue(targetSuffix);
                         Thread.Sleep(80);
-                        string readBack = (UiaSupport.GetElementText(composer) ?? "").Trim();
-                        if (string.Equals(readBack, trimmedTarget, StringComparison.OrdinalIgnoreCase))
+                        string readBack = NormalizeComposerText(UiaSupport.GetElementText(composer));
+                        if (!IsComposerEffectivelyEmpty(readBack) && readBack.IndexOf("@", StringComparison.Ordinal) >= 0)
+                        {
                             wrote = true;
+                            method = "uia";
+                        }
                     }
                 }
             }
@@ -445,14 +471,17 @@ namespace GeminiShellBridge
                 try
                 {
                     composer.SetFocus();
-                    Thread.Sleep(50);
+                    Thread.Sleep(60);
                     UiaSupport.SetClipboardTextSta(targetSuffix);
                     Thread.Sleep(30);
                     SendKeys.SendWait("^v");
-                    Thread.Sleep(100);
-                    string readBack = (UiaSupport.GetElementText(composer) ?? "").Trim();
-                    if (string.Equals(readBack, trimmedTarget, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(readBack))
+                    Thread.Sleep(120);
+                    string readBack = NormalizeComposerText(UiaSupport.GetElementText(composer));
+                    if (!IsComposerEffectivelyEmpty(readBack) && readBack.IndexOf("@", StringComparison.Ordinal) >= 0)
+                    {
                         wrote = true;
+                        method = "paste";
+                    }
                 }
                 catch { }
                 finally
@@ -485,7 +514,7 @@ namespace GeminiShellBridge
                     }
                     _prefillCount++;
                 }
-                Log(string.Format("[prefill #{0}] pid={1} mode={2} view={3} caret=0 text=[{4}]", _prefillCount, pid, mode, viewKey, targetSuffix));
+                Log(string.Format("[prefill #{0}] pid={1} mode={2} view={3} via={4} caret=0 text=[{5}]", _prefillCount, pid, mode, viewKey, method, targetSuffix));
                 return true;
             }
 

@@ -1329,8 +1329,35 @@ namespace GeminiShellBridge
                     }
                 }
 
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int scanStart = 0;
+                int scanEnd = win.nodes.Count;
                 for (int i = 0; i < win.nodes.Count; i++)
+                {
+                    UiaNodeInfo n = win.nodes[i];
+                    if (n == null || n.offscreen)
+                        continue;
+                    string nm = (n.name ?? "").Trim();
+                    string ct = n.controlType ?? "";
+                    if ((ct.IndexOf("Group", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         ct.IndexOf("List", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         ct.IndexOf("Region", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        (string.Equals(nm, "近期对话", StringComparison.Ordinal) ||
+                         string.Equals(nm, "Recent", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(nm, "Recent chats", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(nm, "Chats", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        scanStart = i + 1;
+                        int baseDepth = n.depth;
+                        int j = scanStart;
+                        while (j < win.nodes.Count && win.nodes[j] != null && win.nodes[j].depth > baseDepth)
+                            j++;
+                        scanEnd = j;
+                        break;
+                    }
+                }
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = scanStart; i < scanEnd; i++)
                 {
                     UiaNodeInfo n = win.nodes[i];
                     if (n == null || n.offscreen)
@@ -1345,8 +1372,7 @@ namespace GeminiShellBridge
                     bool isCandidate =
                         ct.IndexOf("ListItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         ct.IndexOf("TreeItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        ct.IndexOf("Hyperlink", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        (ct.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 && n.depth >= 6 && name.Length >= 4);
+                        ct.IndexOf("Hyperlink", StringComparison.OrdinalIgnoreCase) >= 0;
 
                     if (isCandidate && seen.Add(name))
                     {

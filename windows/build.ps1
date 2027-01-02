@@ -39,7 +39,7 @@ $refs = @(
 $compileArgs = @(
     "/nologo",
     "/optimize+",
-    "/target:exe",
+    "/target:winexe",
     "/platform:x64",
     "/utf8output",
     "/out:$OutPath"
