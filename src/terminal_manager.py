@@ -759,6 +759,7 @@ class TerminalManager:
         self.exited_ttl_sec = exited_ttl_sec
         self._stage_files_fn = stage_files_fn
         self._log = log_fn or (lambda _msg: None)
+        self._exit_listener: Callable[[dict], None] | None = None
 
         self.boot_id = secrets.token_hex(6)
         self._lock = threading.Lock()
@@ -927,8 +928,47 @@ class TerminalManager:
             )
         return resolved
 
-    def _on_session_exit(self, _session_id: str) -> None:
+    def set_exit_listener(self, listener: Callable[[dict], None] | None) -> None:
+        self._exit_listener = listener
+
+    def _build_exit_snapshot(self, sess: TerminalSession) -> dict:
+        with sess.cond:
+            end_ref = sess.finished_at if sess.finished_at is not None else time.monotonic()
+            return {
+                "sessionId": sess.session_id,
+                "status": sess.status,
+                "exitCode": sess.exit_code,
+                "signal": sess.signal_name,
+                "elapsedMs": int((end_ref - sess.started_at) * 1000),
+                "logFile": str(sess.log_path),
+            }
+
+    def get_session_exit_snapshot(self, session_id: str) -> tuple[str, dict | None]:
+        """Return ('missing', None), ('running', None), or ('exited', snapshot)."""
+        with self._lock:
+            self._evict_expired_sessions_locked()
+            sess = self._sessions.get(session_id)
+        if sess is None:
+            return "missing", None
+        with sess.cond:
+            if sess.status == "running":
+                return "running", None
+        return "exited", self._build_exit_snapshot(sess)
+
+    def _on_session_exit(self, session_id: str) -> None:
         self._write_state_file()
+        listener = self._exit_listener
+        if listener is None or self._shutting_down.is_set():
+            return
+        with self._lock:
+            sess = self._sessions.get(session_id)
+        if sess is None:
+            return
+        try:
+            snapshot = self._build_exit_snapshot(sess)
+            listener(snapshot)
+        except Exception as exc:
+            self._log(f"exit listener failed for {session_id}: {exc}")
 
     def _audit_session_exit(self, sess: TerminalSession) -> None:
         with sess.cond:

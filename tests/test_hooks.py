@@ -524,5 +524,195 @@ class TestHookBusAndCli(unittest.TestCase):
             self.assertGreater(script.stat().st_size, 100)
 
 
+class TestSessionWakeWatcher(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gsb-watch-test-")
+        self.root = Path(self._tmp.name)
+        os.chmod(self.root, 0o700)
+        self.data_dir = self.root / "data"
+        self.data_dir.mkdir(mode=0o700)
+        self.script = bridge_helper.ensure_hook_script(tmp_root=self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_hook(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.root),
+            "GSB_MEDIA_TMP_ROOT": str(self.root),
+        }
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run([str(self.script), *args], env=env, capture_output=True, text=True, timeout=15)
+
+    def _make_fake_manager(self, states: dict[str, tuple[str, dict | None]]):
+        class _FakeMgr:
+            def __init__(self, initial):
+                self._states = dict(initial)
+                self._shutting_down = threading.Event()
+
+            def get_session_exit_snapshot(self, sid: str):
+                return self._states.get(sid, ("missing", None))
+
+        return _FakeMgr(states)
+
+    def test_cli_session_validation_watch_enqueue_and_status(self) -> None:
+        bad = self._run_hook(
+            ["wake", "--session", "not-a-session", "--message", "done", "--wait", "0"],
+            env_extra={"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_real1234/workspace"},
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("invalid session id", bad.stderr)
+
+        sid1 = "ses_0123456789abcdef"
+        sid2 = "ses_fedcba9876543210"
+        ok = self._run_hook(
+            ["wake", "--session", sid1, f"--session={sid2}", "--message", "build done", "--wait", "0"],
+            env_extra={"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_real1234/workspace"},
+        )
+        self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+        self.assertIn("queued wake_on_session for sidebar.conversation.c_real1234", ok.stdout)
+
+        watch_files = list((self.root / "hooks" / "watches").glob("*.json"))
+        self.assertEqual(len(watch_files), 1)
+        payload = json.loads(watch_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(payload["kind"], "wake_on_session")
+        self.assertEqual(payload["conv_id"], "sidebar.conversation.c_real1234")
+        self.assertEqual(payload["session_ids"], [sid1, sid2])
+        self.assertEqual(payload["source"], "env:GEMINI_WORKSPACE_DIR")
+
+        st = self._run_hook(["status", payload["req_id"]])
+        self.assertEqual(st.returncode, 0)
+        self.assertEqual(json.loads(st.stdout)["reason"], "in_watches_dir")
+
+        # Also assert docs/config/skill no longer instruct cloud /working_dir/ ID extraction for wake.
+        skill_text = (Path(__file__).resolve().parent.parent / "skills" / "gsb" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("wake --conv", skill_text)
+        self.assertNotIn("$(", skill_text)
+        self.assertIn("wake --session", skill_text)
+        self.assertIn("wake --session", config.MCP_SERVER_INSTRUCTIONS)
+
+    def test_watcher_all_settled_aggregation_and_exit_summary(self) -> None:
+        sid1 = "ses_1111111111111111"
+        sid2 = "ses_2222222222222222"
+        mgr = self._make_fake_manager({sid1: ("running", None), sid2: ("running", None)})
+        watcher = bridge_helper.SessionWakeWatcher(mgr, tmp_root=self.root, data_dir=self.data_dir)
+
+        r = self._run_hook(
+            ["wake", "--session", sid1, "--session", sid2, "--session", sid1, "--message", "all checks done", "--wait", "0"],
+            env_extra={"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_agg001/workspace"},
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        req_id = json.loads(next((self.root / "hooks" / "watches").glob("*.json")).read_text(encoding="utf-8"))["req_id"]
+
+        self.assertEqual(watcher.poll_watch_dir(), 1)
+        receipt = json.loads((self.root / "hooks" / "results" / f"{req_id}.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "watching")
+        self.assertEqual(receipt["reason"], "attached_to_session")
+        self.assertEqual(list((self.root / "hooks" / "pending").glob("*.json")), [])
+
+        # First session exits -> still waiting for second session.
+        watcher.on_session_exit({
+            "sessionId": sid1,
+            "status": "exited",
+            "exitCode": 0,
+            "signal": None,
+            "elapsedMs": 12500,
+            "logFile": "/tmp/s1.log",
+        })
+        self.assertEqual(list((self.root / "hooks" / "pending").glob("*.json")), [])
+
+        # Second session exits -> combined wake enqueued once into hooks/pending/.
+        watcher.on_session_exit({
+            "sessionId": sid2,
+            "status": "exited",
+            "exitCode": 1,
+            "signal": None,
+            "elapsedMs": 30000,
+            "logFile": "/tmp/s2.log",
+        })
+        pending = list((self.root / "hooks" / "pending").glob("*.json"))
+        self.assertEqual(len(pending), 1)
+        wake = json.loads(pending[0].read_text(encoding="utf-8"))
+        self.assertEqual(wake["kind"], "wake")
+        self.assertEqual(wake["conv_id"], "sidebar.conversation.c_agg001")
+        self.assertEqual(wake["source"], "session_watch")
+        self.assertIn("all checks done", wake["message"])
+        self.assertIn(f"session={sid1} status=exited exitCode=0 elapsed=12.5s log=/tmp/s1.log", wake["message"])
+        self.assertIn(f"session={sid2} status=exited exitCode=1 elapsed=30.0s log=/tmp/s2.log", wake["message"])
+
+    def test_watcher_already_exited_missing_disabled_and_shutdown_guard(self) -> None:
+        sid_done = "ses_aaaaaaaaaaaaaaaa"
+        sid_miss = "ses_bbbbbbbbbbbbbbbb"
+        sid_run = "ses_cccccccccccccccc"
+        snap_done = {
+            "sessionId": sid_done,
+            "status": "exited",
+            "exitCode": 0,
+            "signal": None,
+            "elapsedMs": 4200,
+            "logFile": "/tmp/done.log",
+        }
+        mgr = self._make_fake_manager({sid_done: ("exited", snap_done), sid_run: ("running", None)})
+        watcher = bridge_helper.SessionWakeWatcher(mgr, tmp_root=self.root, data_dir=self.data_dir)
+        env = {"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_edge01/workspace"}
+
+        # 1) Already exited -> fired_immediately (closes lost-wakeup race).
+        self.assertEqual(self._run_hook(["wake", "--session", sid_done, "--message", "done", "--wait", "0"], env).returncode, 0)
+        req_done = json.loads(next((self.root / "hooks" / "watches").glob("*.json")).read_text(encoding="utf-8"))["req_id"]
+        watcher.poll_watch_dir()
+        self.assertEqual(json.loads((self.root / "hooks" / "results" / f"{req_done}.json").read_text())["status"], "fired_immediately")
+        self.assertEqual(len(list((self.root / "hooks" / "pending").glob("*.json"))), 1)
+
+        # 2) Missing session -> failed/session_not_found.
+        self.assertEqual(self._run_hook(["wake", "--session", sid_miss, "--message", "miss", "--wait", "0"], env).returncode, 0)
+        req_miss = json.loads(next((self.root / "hooks" / "watches").glob("*.json")).read_text(encoding="utf-8"))["req_id"]
+        watcher.poll_watch_dir()
+        rec_miss = json.loads((self.root / "hooks" / "results" / f"{req_miss}.json").read_text())
+        self.assertEqual(rec_miss["status"], "failed")
+        self.assertEqual(rec_miss["reason"], "session_not_found")
+
+        # 3) Shutdown suppresses spurious wake broadcasts.
+        self.assertEqual(self._run_hook(["wake", "--session", sid_run, "--message", "run", "--wait", "0"], env).returncode, 0)
+        watcher.poll_watch_dir()
+        mgr._shutting_down.set()
+        watcher.on_session_exit({"sessionId": sid_run, "status": "signaled", "exitCode": None, "signal": "SIGTERM"})
+        self.assertEqual(len(list((self.root / "hooks" / "pending").glob("*.json"))), 1)
+        watcher.clear_on_shutdown()
+        mgr._shutting_down.clear()
+
+        # 4) User disabled wake in hooks-config.json -> hook_disabled_by_user.
+        (self.data_dir / "hooks-config.json").write_text(json.dumps({"hooks_enabled": True, "wake_enabled": False}), encoding="utf-8")
+        self.assertEqual(self._run_hook(["wake", "--session", sid_run, "--message", "blocked", "--wait", "0"], env).returncode, 0)
+        req_dis = json.loads(next((self.root / "hooks" / "watches").glob("*.json")).read_text(encoding="utf-8"))["req_id"]
+        watcher.poll_watch_dir()
+        rec_dis = json.loads((self.root / "hooks" / "results" / f"{req_dis}.json").read_text())
+        self.assertEqual(rec_dis["status"], "failed")
+        self.assertEqual(rec_dis["reason"], "hook_disabled_by_user")
+
+    def test_watcher_truncates_oversized_base_message_preserving_summary(self) -> None:
+        sid = "ses_dddddddddddddddd"
+        mgr = self._make_fake_manager({sid: ("exited", {
+            "sessionId": sid,
+            "status": "exited",
+            "exitCode": 2,
+            "signal": None,
+            "elapsedMs": 900,
+            "logFile": "/tmp/big.log",
+        })})
+        watcher = bridge_helper.SessionWakeWatcher(mgr, tmp_root=self.root, data_dir=self.data_dir)
+        env = {"GEMINI_WORKSPACE_DIR": "/Users/abin/.gemini/tasks/users/user1/c_big01/workspace"}
+        big_msg = "x" * 15000
+        self.assertEqual(self._run_hook(["wake", "--session", sid, "--message", big_msg, "--wait", "0"], env).returncode, 0)
+        watcher.poll_watch_dir()
+        pending = list((self.root / "hooks" / "pending").glob("*.json"))
+        self.assertEqual(len(pending), 1)
+        raw = pending[0].read_bytes()
+        self.assertLessEqual(len(raw), 16 * 1024 - 256)
+        wake = json.loads(raw.decode("utf-8"))
+        self.assertIn(f"session={sid} status=exited exitCode=2", wake["message"])
+
+
 if __name__ == "__main__":
     unittest.main()
