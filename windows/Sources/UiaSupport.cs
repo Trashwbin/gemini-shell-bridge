@@ -120,6 +120,22 @@ namespace GeminiShellBridge
             return windows;
         }
 
+        public static AutomationElement FindGeminiDocument(AutomationElement win)
+        {
+            if (win == null)
+                return null;
+            try
+            {
+                var doc = win.FindFirst(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                if (doc != null)
+                    return doc;
+            }
+            catch { }
+            return win;
+        }
+
         public static List<UiaWindowDump> DumpGeminiWindows(int maxNodesPerWindow, int maxDepth)
         {
             var dumps = new List<UiaWindowDump>();
@@ -144,7 +160,8 @@ namespace GeminiShellBridge
                         dump.processName = "Gemini";
                         dump.sessionId = -1;
                     }
-                    WalkSubtree(win, 0, maxDepth, maxNodesPerWindow, dump.nodes);
+                    AutomationElement root = FindGeminiDocument(win);
+                    WalkSubtree(root, 0, maxDepth, maxNodesPerWindow, dump.nodes);
                     dump.nodeCount = dump.nodes.Count;
                     dumps.Add(dump);
                 }
@@ -229,6 +246,16 @@ namespace GeminiShellBridge
                 if (el.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
                 {
                     ((InvokePattern)patObj).Invoke();
+                    return true;
+                }
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out patObj))
+                {
+                    ((SelectionItemPattern)patObj).Select();
+                    return true;
+                }
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out patObj))
+                {
+                    ((TogglePattern)patObj).Toggle();
                     return true;
                 }
             }

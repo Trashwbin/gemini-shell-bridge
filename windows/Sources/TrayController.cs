@@ -282,6 +282,24 @@ namespace GeminiShellBridge
                 return;
             }
 
+            if (path == "/api/i18n" && method == "GET")
+            {
+                var prefs = LoadPrefs();
+                string reqLang = ctx.Request.QueryString["lang"];
+                if (string.IsNullOrEmpty(reqLang) && prefs.ContainsKey("language"))
+                    reqLang = Convert.ToString(prefs["language"]);
+                string effectiveLang;
+                var strings = L10nLoader.LoadStrings(_repoRoot, reqLang, out effectiveLang);
+                WriteJson(ctx.Response, 200, serializer.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "language", string.IsNullOrEmpty(reqLang) ? "system" : reqLang },
+                    { "effectiveLanguage", effectiveLang },
+                    { "strings", strings }
+                }));
+                return;
+            }
+
             if (path == "/api/preflight")
             {
                 WriteJson(ctx.Response, 200, serializer.Serialize(Program.BuildPreflightReport(_dataDir)));
@@ -454,6 +472,50 @@ namespace GeminiShellBridge
                 return;
             }
 
+            if (path == "/api/sync/skill" && method == "POST")
+            {
+                WriteJson(ctx.Response, 200, serializer.Serialize(GeminiSyncer.SyncGeminiSkill(_dataDir, ResolveSkillPath("gsb"))));
+                return;
+            }
+
+            if (path == "/api/sync/remote-mcp" && method == "POST")
+            {
+                var body = ReadJsonBody(ctx.Request, serializer);
+                string url = (body != null && body.ContainsKey("url")) ? Convert.ToString(body["url"]) : "";
+                if (string.IsNullOrEmpty(url))
+                {
+                    var st = ReadRunningRemoteState();
+                    if (st != null && st.ContainsKey("mcp_url"))
+                        url = Convert.ToString(st["mcp_url"]);
+                }
+                WriteJson(ctx.Response, 200, serializer.Serialize(GeminiSyncer.SyncRemoteMcp(url, "Gemini Shell Bridge Remote")));
+                return;
+            }
+
+            if (path == "/api/preregister/scan-remote" && method == "POST")
+            {
+                var res = GeminiSyncer.DiscoverRemoteMcps();
+                if (res.ContainsKey("ok") && Convert.ToBoolean(res["ok"]) && res.ContainsKey("mcps"))
+                {
+                    var prereg = LoadPreregister();
+                    prereg["remoteMcps"] = res["mcps"];
+                    SaveJsonFile(GetPreregisterPath(), prereg);
+                }
+                WriteJson(ctx.Response, 200, serializer.Serialize(res));
+                return;
+            }
+
+            if (path == "/api/logs/unified" && method == "GET")
+            {
+                string source = ctx.Request.QueryString["source"] ?? "all";
+                int limit = 150;
+                int parsedLimit;
+                if (int.TryParse(ctx.Request.QueryString["limit"] ?? "", out parsedLimit) && parsedLimit > 0 && parsedLimit <= 500)
+                    limit = parsedLimit;
+                WriteJson(ctx.Response, 200, serializer.Serialize(BuildUnifiedLogs(source, limit)));
+                return;
+            }
+
             if (path == "/api/logs/open" && method == "POST")
             {
                 var body = ReadJsonBody(ctx.Request, serializer);
@@ -589,13 +651,10 @@ namespace GeminiShellBridge
                 { "geminiWindowCount", geminiWins.Count },
                 { "approverRunning", approverRunning }
             };
-            snapshot["skill"] = new Dictionary<string, object>
-            {
-                { "exists", File.Exists(gsbSkillPath) },
-                { "path", gsbSkillPath },
-                { "agentSkillExists", File.Exists(agentSkillPath) },
-                { "agentSkillPath", agentSkillPath }
-            };
+            var skillState = GeminiSyncer.ReadSkillLocalState(_dataDir, gsbSkillPath);
+            skillState["agentSkillExists"] = File.Exists(agentSkillPath);
+            skillState["agentSkillPath"] = agentSkillPath;
+            snapshot["skill"] = skillState;
             snapshot["cli"] = new Dictionary<string, object>
             {
                 { "available", File.Exists(cliPath) && !string.IsNullOrEmpty(pyPath) },
@@ -1192,13 +1251,40 @@ namespace GeminiShellBridge
         private static readonly HashSet<string> ChromeNoiseLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "Minimize", "Maximize", "Restore", "Close", "最小化", "最大化", "还原", "关闭",
-            "New chat", "新建对话", "发起新对话", "Settings", "设置", "Settings & help",
-            "Menu", "菜单", "Search", "搜索", "Gems", "Activity", "Help", "帮助"
+            "New chat", "新建对话", "发起新对话", "开启临时对话", "Settings", "设置", "Settings & help", "设置和帮助",
+            "Menu", "主菜单", "菜单", "Search", "搜索", "搜索对话内容", "Search for chats", "Gems", "Activity", "Help", "帮助",
+            "关闭边栏", "打开边栏", "隐藏边栏", "显示边栏", "Close sidebar", "Open sidebar", "Collapse menu", "Expand menu",
+            "已安排", "Scheduled", "更多选项", "More options", "自定义", "Customize", "新建笔记本", "New notebook",
+            "打开笔记本操作菜单", "展开“笔记本”", "收起“笔记本”", "笔记本", "Notebooks", "Gemini", "Google Gemini",
+            "任务", "Tasks", "我的内容", "My stuff", "升级", "Upgrade", "发送", "Send", "停止", "Stop", "添加文件", "Add files",
+            "麦克风", "Microphone", "工具", "Tools", "模型", "Model"
         };
+
+        private static bool IsSessionChromeNoise(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return true;
+            if (ChromeNoiseLabels.Contains(name))
+                return true;
+            if (name.StartsWith("打开笔记本", StringComparison.Ordinal) ||
+                name.StartsWith("展开“", StringComparison.Ordinal) ||
+                name.StartsWith("收起“", StringComparison.Ordinal) ||
+                name.StartsWith("展开/收起", StringComparison.Ordinal) ||
+                name.StartsWith("Gemini – ", StringComparison.Ordinal) ||
+                name.StartsWith("Gemini - ", StringComparison.Ordinal) ||
+                name.StartsWith("Open notebook", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("More options", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith("操作菜单", StringComparison.Ordinal) ||
+                name.EndsWith("选项", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return false;
+        }
 
         private Dictionary<string, object> ScanGeminiSessions()
         {
-            var dumps = UiaSupport.DumpGeminiWindows(300, 14);
+            var dumps = UiaSupport.DumpGeminiWindows(1200, 26);
             var sessions = new List<Dictionary<string, object>>();
             for (int w = 0; w < dumps.Count; w++)
             {
@@ -1215,14 +1301,14 @@ namespace GeminiShellBridge
                     string ct = n.controlType ?? "";
                     if (name.Length < 2 || name.Length > 120)
                         continue;
-                    if (ChromeNoiseLabels.Contains(name))
+                    if (IsSessionChromeNoise(name))
                         continue;
 
                     bool isCandidate =
                         ct.IndexOf("ListItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         ct.IndexOf("TreeItem", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         ct.IndexOf("Hyperlink", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        (ct.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 && n.depth >= 4 && name.Length >= 4);
+                        (ct.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 && n.depth >= 6 && name.Length >= 4);
 
                     if (isCandidate && seen.Add(name))
                     {
@@ -1294,6 +1380,101 @@ namespace GeminiShellBridge
             {
                 return false;
             }
+        }
+
+        private Dictionary<string, object> BuildUnifiedLogs(string sourceFilter, int limit)
+        {
+            string logDir = GetLogDir();
+            var entries = new List<Dictionary<string, object>>();
+            var sources = new[]
+            {
+                new[] { "approver", Path.Combine(logDir, "approver.log") },
+                new[] { "helper", Path.Combine(logDir, "helper.log") },
+                new[] { "remote", Path.Combine(logDir, "remote.log") },
+                new[] { "audit", Path.Combine(logDir, "audit.jsonl") }
+            };
+            var ser = new JavaScriptSerializer();
+            string filter = (sourceFilter ?? "all").Trim().ToLowerInvariant();
+
+            for (int s = 0; s < sources.Length; s++)
+            {
+                string srcName = sources[s][0];
+                string filePath = sources[s][1];
+                if (filter != "all" && filter != srcName)
+                    continue;
+                if (!File.Exists(filePath))
+                    continue;
+                try
+                {
+                    string[] lines = File.ReadAllLines(filePath, Encoding.UTF8);
+                    int start = Math.Max(0, lines.Length - limit);
+                    for (int i = start; i < lines.Length; i++)
+                    {
+                        string raw = (lines[i] ?? "").Trim();
+                        if (string.IsNullOrEmpty(raw))
+                            continue;
+                        string ts = "";
+                        string msg = raw;
+                        string level = "info";
+
+                        if (srcName == "audit" && raw.StartsWith("{"))
+                        {
+                            try
+                            {
+                                var obj = ser.Deserialize<Dictionary<string, object>>(raw);
+                                if (obj != null)
+                                {
+                                    ts = obj.ContainsKey("ts") ? Convert.ToString(obj["ts"]).Replace("T", " ").Replace("Z", "") : "";
+                                    if (ts.Length > 19) ts = ts.Substring(0, 19);
+                                    string ev = obj.ContainsKey("event") ? Convert.ToString(obj["event"]) : "audit";
+                                    string cmd = obj.ContainsKey("cmd") ? Convert.ToString(obj["cmd"]) : "";
+                                    string st = obj.ContainsKey("status") ? Convert.ToString(obj["status"]) : "";
+                                    string exitVal = obj.ContainsKey("exit") && obj["exit"] != null ? (" exit=" + Convert.ToString(obj["exit"])) : "";
+                                    string msVal = obj.ContainsKey("ms") && obj["ms"] != null ? (" (" + Convert.ToString(obj["ms"]) + "ms)") : "";
+                                    msg = string.Format("{0} {1} {2}{3}{4}", ev, cmd, st, exitVal, msVal).Trim();
+                                    if (ev.IndexOf("fail", StringComparison.OrdinalIgnoreCase) >= 0 || st == "error")
+                                        level = "warn";
+                                }
+                            }
+                            catch { }
+                        }
+                        else if (raw.Length >= 19 && raw[4] == '-' && raw[7] == '-' && raw[10] == ' ')
+                        {
+                            ts = raw.Substring(0, 19);
+                            msg = raw.Length > 20 ? raw.Substring(20).Trim() : "";
+                        }
+
+                        if (msg.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 || msg.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0)
+                            level = "error";
+                        else if (msg.IndexOf("warn", StringComparison.OrdinalIgnoreCase) >= 0)
+                            level = "warn";
+
+                        entries.Add(new Dictionary<string, object>
+                        {
+                            { "source", srcName },
+                            { "ts", ts },
+                            { "level", level },
+                            { "message", msg }
+                        });
+                    }
+                }
+                catch { }
+            }
+
+            entries.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+            {
+                return string.CompareOrdinal(Convert.ToString(b["ts"]), Convert.ToString(a["ts"]));
+            });
+            if (entries.Count > limit)
+                entries = entries.GetRange(0, limit);
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "logDir", logDir },
+                { "count", entries.Count },
+                { "entries", entries }
+            };
         }
 
         private static List<string> ReadRecentLogLines(string filePath, int maxLines)
