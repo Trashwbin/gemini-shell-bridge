@@ -353,26 +353,26 @@ final class HooksTabView: NSView {
 
     container.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(generalCard)
+    container.addSubview(savedInfoCard)
     container.addSubview(reattachCard)
     container.addSubview(wakeCard)
-    container.addSubview(savedInfoCard)
     NSLayoutConstraint.activate([
       generalCard.topAnchor.constraint(equalTo: container.topAnchor),
       generalCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       generalCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
-      reattachCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
+      savedInfoCard.topAnchor.constraint(equalTo: generalCard.bottomAnchor, constant: 8),
+      savedInfoCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      savedInfoCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+      reattachCard.topAnchor.constraint(equalTo: savedInfoCard.bottomAnchor, constant: 8),
       reattachCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       reattachCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
 
       wakeCard.topAnchor.constraint(equalTo: reattachCard.bottomAnchor, constant: 8),
       wakeCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
       wakeCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-
-      savedInfoCard.topAnchor.constraint(equalTo: wakeCard.bottomAnchor, constant: 8),
-      savedInfoCard.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      savedInfoCard.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      savedInfoCard.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor),
+      wakeCard.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor),
     ])
     return container
   }
