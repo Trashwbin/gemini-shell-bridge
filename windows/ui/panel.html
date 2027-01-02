@@ -800,6 +800,8 @@ let selectedSessionIds = {};
 let oldestFirst = true;
 let selectedRemoteMode = "quick";
 let remoteConfigLoaded = false;
+let remoteBusy = false;
+let consecutiveStatusErrors = 0;
 
 async function api(path, method, body) {
   const opts = { method: method || "GET", headers: { "X-GSB-Token": TOKEN } };
@@ -1143,9 +1145,11 @@ function applyStatus(st) {
     : (cfMissing ? "请先安装 cloudflared 组件" : "点击右侧「开启」生成加密远程 MCP 地址");
 
   const btnToggle = document.getElementById("btn-remote-toggle");
-  btnToggle.textContent = r.running ? "停止" : "开启";
-  btnToggle.className = r.running ? "btn danger" : "btn primary";
-  btnToggle.disabled = !r.running && cfMissing;
+  if (!remoteBusy) {
+    btnToggle.textContent = r.running ? "停止" : "开启";
+    btnToggle.className = r.running ? "btn danger" : "btn primary";
+    btnToggle.disabled = !r.running && cfMissing;
+  }
 
   const urlSec = document.getElementById("remote-url-section");
   if (r.running && r.mcpUrl) {
@@ -1206,8 +1210,16 @@ function applyStatus(st) {
 async function refreshStatus() {
   try {
     const st = await api("/api/status");
-    if (st && st.ok) applyStatus(st);
-  } catch (e) {}
+    if (st && st.ok) {
+      consecutiveStatusErrors = 0;
+      applyStatus(st);
+    }
+  } catch (e) {
+    consecutiveStatusErrors++;
+    if (consecutiveStatusErrors >= 2) {
+      showBanner("red", "控制面板后台服务已断开，请重新启动 GeminiShellBridge.exe", null, null);
+    }
+  }
 }
 
 async function startHelper() {
@@ -1300,8 +1312,10 @@ document.getElementById("btn-save-remote-cfg").addEventListener("click", async f
   }
 });
 document.getElementById("btn-remote-toggle").addEventListener("click", async function() {
+  if (remoteBusy) return;
   const btn = document.getElementById("btn-remote-toggle");
   const isRunning = currentStatus && currentStatus.remote && currentStatus.remote.running;
+  remoteBusy = true;
   btn.disabled = true;
   btn.textContent = isRunning ? "停止中..." : "开启中...";
   try {
@@ -1312,9 +1326,13 @@ document.getElementById("btn-remote-toggle").addEventListener("click", async fun
       await api("/api/remote/config", "POST", { mode: selectedRemoteMode });
       const res = await api("/api/remote/start", "POST");
       if (res.ok) showBanner("green", "远程终端已开启，可复制链接接入 Gemini", null, null, 3000);
-      else showBanner("red", res.error || "开启远程终端失败", null, null, 5000);
+      else showBanner("red", res.error || "开启远程终端失败", null, null, 6000);
     }
+  } catch (e) {
+    showBanner("red", "无法连接本地控制面板服务，请确认 GeminiShellBridge.exe 正在运行", null, null, 6000);
+    btn.textContent = isRunning ? "停止" : "开启";
   } finally {
+    remoteBusy = false;
     btn.disabled = false;
     await refreshStatus();
   }
