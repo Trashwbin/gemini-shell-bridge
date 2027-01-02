@@ -368,6 +368,62 @@ namespace GeminiShellBridge
             return ComposerPlaceholders.Contains(s);
         }
 
+        private static string CollapseSpaces(string raw)
+        {
+            string s = NormalizeComposerText(raw);
+            if (string.IsNullOrEmpty(s))
+                return "";
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static bool IsOnlyPrefillContent(string normalizedVal, string normalizedTarget)
+        {
+            if (string.IsNullOrEmpty(normalizedVal))
+                return true;
+            if (string.Equals(normalizedVal, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // Strip '@' and collapse spaces so rich-text mention chips or partial deletions match
+            string cleanVal = CollapseSpaces(normalizedVal.Replace("@", " "));
+            string cleanTarget = CollapseSpaces(normalizedTarget.Replace("@", " "));
+            if (string.IsNullOrEmpty(cleanVal))
+                return true;
+            if (cleanTarget.IndexOf(cleanVal, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // Also handle doubled/repeated prefill or reordered mention chips:
+            // every space-separated token in composer must exist in target.
+            var targetWords = new HashSet<string>(
+                cleanTarget.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries),
+                StringComparer.OrdinalIgnoreCase);
+            string[] valWords = cleanVal.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < valWords.Length; i++)
+            {
+                if (!targetWords.Contains(valWords[i]))
+                    return false;
+            }
+            return valWords.Length > 0;
+        }
+
         private bool MaybePrefillComposer(AutomationElement win, int winIdx)
         {
             if (win == null || GeminiSyncer.IsBusy)
@@ -380,7 +436,7 @@ namespace GeminiShellBridge
             if (!enabled || string.IsNullOrEmpty(targetSuffix))
                 return false;
 
-            string trimmedTarget = NormalizeComposerText(targetSuffix);
+            string trimmedTarget = CollapseSpaces(targetSuffix);
             AutomationElement doc = UiaSupport.FindGeminiDocument(win);
             if (doc == null || IsOnCustomizeOrModal(doc))
                 return false;
@@ -404,7 +460,7 @@ namespace GeminiShellBridge
             string winKey = pid + "|" + winIdx;
 
             string currentVal = UiaSupport.GetElementText(composer);
-            string trimmedVal = NormalizeComposerText(currentVal);
+            string trimmedVal = CollapseSpaces(currentVal);
             bool composerEmpty = IsComposerEffectivelyEmpty(trimmedVal);
 
             DateTime now = DateTime.UtcNow;
@@ -419,23 +475,20 @@ namespace GeminiShellBridge
 
                 if (!composerEmpty)
                 {
-                    if (string.Equals(trimmedVal, trimmedTarget, StringComparison.OrdinalIgnoreCase))
+                    st.DidPrefill = true;
+                    if (!IsOnlyPrefillContent(trimmedVal, trimmedTarget))
                     {
-                        st.DidPrefill = true;
-                    }
-                    else
-                    {
-                        st.DidPrefill = true;
+                        // User typed real non-prefill text; once composer clears again (after send), allow re-prefill.
                         st.SawUserTextSincePrefill = true;
                     }
                     return false;
                 }
 
-                // Composer is empty: respect intentional manual clear until chat switch or next send
+                // Composer is empty: respect intentional manual clear until chat switch or next real user message.
                 if (st.DidPrefill && !st.SawUserTextSincePrefill)
                     return false;
 
-                if ((now - st.LastAttemptUtc).TotalSeconds < 2.0)
+                if ((now - st.LastAttemptUtc).TotalSeconds < 2.5)
                     return false;
                 st.LastAttemptUtc = now;
             }
@@ -452,9 +505,9 @@ namespace GeminiShellBridge
                     if (!vp.Current.IsReadOnly)
                     {
                         vp.SetValue(targetSuffix);
-                        Thread.Sleep(80);
-                        string readBack = NormalizeComposerText(UiaSupport.GetElementText(composer));
-                        if (!IsComposerEffectivelyEmpty(readBack) && readBack.IndexOf("@", StringComparison.Ordinal) >= 0)
+                        Thread.Sleep(180);
+                        string readBack = CollapseSpaces(UiaSupport.GetElementText(composer));
+                        if (!IsComposerEffectivelyEmpty(readBack))
                         {
                             wrote = true;
                             method = "uia";
@@ -466,28 +519,37 @@ namespace GeminiShellBridge
 
             if (!wrote && isFg)
             {
-                // Foreground clipboard-paste fallback for rich contenteditable composers
-                string prevClip = UiaSupport.GetClipboardTextSta();
-                try
+                // Re-check composer is STILL effectively empty before pasting so we never double-insert.
+                string beforePaste = CollapseSpaces(UiaSupport.GetElementText(composer));
+                if (!IsComposerEffectivelyEmpty(beforePaste))
                 {
-                    composer.SetFocus();
-                    Thread.Sleep(60);
-                    UiaSupport.SetClipboardTextSta(targetSuffix);
-                    Thread.Sleep(30);
-                    SendKeys.SendWait("^v");
-                    Thread.Sleep(120);
-                    string readBack = NormalizeComposerText(UiaSupport.GetElementText(composer));
-                    if (!IsComposerEffectivelyEmpty(readBack) && readBack.IndexOf("@", StringComparison.Ordinal) >= 0)
-                    {
-                        wrote = true;
-                        method = "paste";
-                    }
+                    wrote = true;
+                    method = "uia-late";
                 }
-                catch { }
-                finally
+                else
                 {
-                    if (prevClip != null)
-                        UiaSupport.SetClipboardTextSta(prevClip);
+                    string prevClip = UiaSupport.GetClipboardTextSta();
+                    try
+                    {
+                        composer.SetFocus();
+                        Thread.Sleep(60);
+                        UiaSupport.SetClipboardTextSta(targetSuffix);
+                        Thread.Sleep(30);
+                        SendKeys.SendWait("^v");
+                        Thread.Sleep(160);
+                        string readBack = CollapseSpaces(UiaSupport.GetElementText(composer));
+                        if (!IsComposerEffectivelyEmpty(readBack))
+                        {
+                            wrote = true;
+                            method = "paste";
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (prevClip != null)
+                            UiaSupport.SetClipboardTextSta(prevClip);
+                    }
                 }
             }
 
