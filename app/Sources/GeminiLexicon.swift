@@ -32,6 +32,8 @@ final class GeminiLexicon {
     let skipLabels: Set<String>
     let submitLabels: Set<String>
     let whatsNextTerms: [String]
+    let newTaskComposerTerms: [String]
+    let askComposerTerms: [String]
     // Model selector & zero-popup switching
     let nextModelMenuLabels: Set<String>
     let nextModelTooltipTerms: [String]
@@ -391,6 +393,17 @@ final class GeminiLexicon {
       fallbacks: ["接下来做什么", "下一步做什么", "what's next"]
     )
 
+    let newTaskComposer = collectNormalizedTerms(
+      appKeys: ["CHAT_INPUT_PLACEHOLDER_ASSIGN_TASK"],
+      fallbacks: ["分配任务", "assign a task"]
+    )
+
+    let askComposer = collectNormalizedTerms(
+      appKeys: ["TALK_TO_GEMINI", "ASK_GEMINI_BUTTON"],
+      sharedKeys: ["UserInputPlaceholderStandardModeConcise"],
+      fallbacks: ["问问 gemini", "ask gemini"]
+    )
+
     // Model selector & zero-popup switching
     let nextModelMenu = collectNormalizedSet(
       appKeys: ["MENU_NEXT_MODEL"],
@@ -447,6 +460,8 @@ final class GeminiLexicon {
       skipLabels: skip,
       submitLabels: submit,
       whatsNextTerms: whatsNext,
+      newTaskComposerTerms: newTaskComposer,
+      askComposerTerms: askComposer,
       nextModelMenuLabels: nextModelMenu,
       nextModelTooltipTerms: nextModelTooltip,
       modelSelectorChooseTemplates: modelSelectorTemplates,

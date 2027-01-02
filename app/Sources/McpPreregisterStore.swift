@@ -570,15 +570,34 @@ final class ConversationModeStore {
     loadFromDiskLocked()
   }
 
-  private func loadFromDiskLocked() {
-    guard let data = try? Data(contentsOf: fileURL),
-          let decoded = try? JSONDecoder().decode(Payload.self, from: data) else {
-      return
+  private static func dedupeKeepingLast(_ ids: [String], excluding: Set<String> = []) -> [String] {
+    var seen = excluding
+    var rev: [String] = []
+    for id in ids.reversed() {
+      guard id.hasPrefix("sidebar.conversation."), seen.insert(id).inserted else { continue }
+      rev.append(id)
     }
-    taskOrder = Array(decoded.taskConvIds.suffix(Self.maxIdsPerList))
-    askOrder = Array(decoded.askConvIds.suffix(Self.maxIdsPerList))
-    taskSet = Set(taskOrder)
-    askSet = Set(askOrder)
+    return Array(rev.reversed().suffix(Self.maxIdsPerList))
+  }
+
+  private func loadFromDiskLocked() {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: fileURL.path) else { return }
+    do {
+      let data = try Data(contentsOf: fileURL)
+      let decoded = try JSONDecoder().decode(Payload.self, from: data)
+      // Preserve existing `mode(for:)` precedence (ask wins over task if a corrupted file lists both),
+      // and dedupe keeping the newest occurrence so order arrays and sets stay strictly consistent.
+      let cleanAsk = Self.dedupeKeepingLast(decoded.askConvIds)
+      let cleanAskSet = Set(cleanAsk)
+      let cleanTask = Self.dedupeKeepingLast(decoded.taskConvIds, excluding: cleanAskSet)
+      askOrder = cleanAsk
+      askSet = cleanAskSet
+      taskOrder = cleanTask
+      taskSet = Set(cleanTask)
+    } catch {
+      fputs("[\(ts())] [mode-tag] warning: failed to decode \(fileURL.path): \(error)\n", stderr)
+    }
   }
 
   private func saveToDiskLocked() {

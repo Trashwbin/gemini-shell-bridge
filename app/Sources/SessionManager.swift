@@ -100,6 +100,12 @@ final class SessionStore {
     return (cleaned.isEmpty || cleaned == L10n.t("sessions.untitled")) ? nil : cleaned
   }
 
+  func cachedConversationIds() -> Set<String> {
+    lock.lock()
+    defer { lock.unlock() }
+    return Set(items.map(\.id))
+  }
+
   func replaceFromFullScan(_ result: SessionScanResult) {
     guard result.ok else { return }
     let now = Date()

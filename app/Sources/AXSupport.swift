@@ -496,6 +496,18 @@ enum AXSupport {
     return []
   }
 
+  @_silgen_name("_AXUIElementGetWindow")
+  private static func axElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+  /// Returns the stable WindowServer CGWindowID for an AX window when available.
+  static func axWindowID(_ window: AXUIElement) -> CGWindowID? {
+    var wid: CGWindowID = 0
+    guard axElementGetWindow(window, &wid) == .success, wid != 0 else {
+      return nil
+    }
+    return wid
+  }
+
   @discardableResult
   static func press(_ el: AXUIElement) -> Bool {
     AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
