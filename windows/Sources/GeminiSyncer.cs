@@ -53,9 +53,19 @@ namespace GeminiShellBridge
             "保存", "Save", "更新", "Update", "完成", "Done"
         };
 
+        private static readonly string[] MoreOptionsHints = new[]
+        {
+            "更多选项", "More options", "More"
+        };
+
+        private static readonly string[] OpenSidebarHints = new[]
+        {
+            "打开边栏", "显示边栏", "Open sidebar", "Expand menu"
+        };
+
         private static readonly string[] AddMcpButtonHints = new[]
         {
-            "添加自定义", "添加 MCP", "连接 MCP", "自定义", "Add custom", "Add MCP", "Connect MCP", "Custom"
+            "创建自定义应用", "Create custom app", "添加自定义", "添加 MCP", "连接 MCP", "Add custom", "Add MCP", "Connect MCP"
         };
 
         private static readonly string[] RemoteTabHints = new[]
@@ -164,29 +174,30 @@ namespace GeminiShellBridge
                 if (doc == null)
                     return ErrorResult("skill.err.open_skills", "无法定位 Gemini 文档内容区");
 
-                // Step 1: Open Customize / 自定义
-                EnsureCustomizeOpen(doc);
-                Thread.Sleep(450);
+                // Step 1: Open Customize / 自定义 (handles collapsed sidebar & 更多选项 -> 自定义)
+                EnsureCustomizeOpen(win);
 
                 // Step 2: Open Skills / Skill tab
                 doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement skillsBtn = FindInteractiveByHints(doc, SkillsTabHints, 1200);
+                AutomationElement skillsBtn = FindTabByHints(doc, SkillsTabHints, 1200) ?? FindInteractiveByHints(doc, SkillsTabHints, 1200);
                 if (skillsBtn == null)
                     return ErrorResult("skill.err.open_skills", "无法打开 Gemini 的「自定义 → Skill」页面");
 
                 UiaSupport.TryInvoke(skillsBtn);
-                Thread.Sleep(600);
+                Thread.Sleep(700);
 
-                // Step 3: Check if existing gsb skill row exists; else click Create -> Manual
+                // Step 3: Check if existing gsb skill card exists; else click 创建 -> 手动创建
                 doc = UiaSupport.FindGeminiDocument(win);
                 AutomationElement existingSkill = UiaSupport.FindFirstMatching(doc, delegate(AutomationElement el)
                 {
                     try
                     {
+                        if (el.Current.IsOffscreen) return false;
                         string n = (el.Current.Name ?? "").Trim();
                         ControlType ct = el.Current.ControlType;
                         bool clickable = ct == ControlType.Button || ct == ControlType.ListItem || ct == ControlType.Hyperlink;
                         return clickable && (string.Equals(n, name, StringComparison.OrdinalIgnoreCase) ||
+                                             n.StartsWith(name + ",", StringComparison.OrdinalIgnoreCase) ||
                                              n.StartsWith(name + " ", StringComparison.OrdinalIgnoreCase));
                     }
                     catch { return false; }
@@ -302,15 +313,14 @@ namespace GeminiShellBridge
                 if (doc == null)
                     return ErrorResult("sync.err.open_customize", "无法定位 Gemini 文档内容区");
 
-                EnsureCustomizeOpen(doc);
-                Thread.Sleep(450);
+                EnsureCustomizeOpen(win);
 
                 doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement appsBtn = FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
+                AutomationElement appsBtn = FindTabByHints(doc, ConnectedAppsHints, 1200) ?? FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
                 if (appsBtn != null)
                 {
                     UiaSupport.TryInvoke(appsBtn);
-                    Thread.Sleep(600);
+                    Thread.Sleep(700);
                 }
 
                 doc = UiaSupport.FindGeminiDocument(win);
@@ -427,15 +437,14 @@ namespace GeminiShellBridge
                 if (doc == null)
                     return ErrorResult("sync.err.open_customize", "无法定位 Gemini 文档内容区");
 
-                EnsureCustomizeOpen(doc);
-                Thread.Sleep(450);
+                EnsureCustomizeOpen(win);
 
                 doc = UiaSupport.FindGeminiDocument(win);
-                AutomationElement appsBtn = FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
+                AutomationElement appsBtn = FindTabByHints(doc, ConnectedAppsHints, 1200) ?? FindInteractiveByHints(doc, ConnectedAppsHints, 1200);
                 if (appsBtn != null)
                 {
                     UiaSupport.TryInvoke(appsBtn);
-                    Thread.Sleep(600);
+                    Thread.Sleep(700);
                 }
 
                 var dumps = UiaSupport.DumpGeminiWindows(1000, 22);
@@ -482,13 +491,92 @@ namespace GeminiShellBridge
             }
         }
 
-        private static void EnsureCustomizeOpen(AutomationElement doc)
+        private static bool EnsureCustomizeOpen(AutomationElement win)
         {
-            AutomationElement custBtn = FindInteractiveByHints(doc, CustomizeHints, 1200);
-            if (custBtn != null)
+            AutomationElement doc = UiaSupport.FindGeminiDocument(win);
+            if (doc == null)
+                return false;
+
+            // Already on Customize page if Skill or Connected Apps TabItem is visible
+            if (FindTabByHints(doc, SkillsTabHints, 800) != null || FindTabByHints(doc, ConnectedAppsHints, 800) != null)
+                return true;
+
+            // Expand sidebar if collapsed
+            AutomationElement openSidebar = FindInteractiveByHints(doc, OpenSidebarHints, 800);
+            if (openSidebar != null)
             {
-                UiaSupport.TryInvoke(custBtn);
+                UiaSupport.TryInvoke(openSidebar);
+                Thread.Sleep(400);
+                doc = UiaSupport.FindGeminiDocument(win);
             }
+
+            // Direct Customize button or nested inside "更多选项" / "More options" menu
+            AutomationElement custBtn = FindExactInteractive(doc, new[] { "自定义", "Customize" }, 1200);
+            if (custBtn == null)
+            {
+                AutomationElement moreBtn = FindExactInteractive(doc, MoreOptionsHints, 1200);
+                if (moreBtn != null)
+                {
+                    UiaSupport.TryInvoke(moreBtn);
+                    Thread.Sleep(500);
+                    doc = UiaSupport.FindGeminiDocument(win);
+                    custBtn = FindExactInteractive(doc, new[] { "自定义", "Customize" }, 1200);
+                }
+            }
+
+            if (custBtn == null)
+                return false;
+
+            UiaSupport.TryInvoke(custBtn);
+            for (int i = 0; i < 12; i++)
+            {
+                Thread.Sleep(250);
+                doc = UiaSupport.FindGeminiDocument(win);
+                if (FindTabByHints(doc, SkillsTabHints, 800) != null || FindTabByHints(doc, ConnectedAppsHints, 800) != null)
+                    return true;
+            }
+            return false;
+        }
+
+        private static AutomationElement FindTabByHints(AutomationElement root, string[] hints, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.IsOffscreen)
+                        return false;
+                    if (el.Current.ControlType != ControlType.TabItem)
+                        return false;
+                    string name = (el.Current.Name ?? "").Trim();
+                    return GeminiLexicon.ContainsAny(name, hints);
+                }
+                catch { return false; }
+            }, maxNodes);
+        }
+
+        private static AutomationElement FindExactInteractive(AutomationElement root, string[] labels, int maxNodes)
+        {
+            return UiaSupport.FindFirstMatching(root, delegate(AutomationElement el)
+            {
+                try
+                {
+                    if (el.Current.IsOffscreen)
+                        return false;
+                    ControlType ct = el.Current.ControlType;
+                    bool interactive =
+                        ct == ControlType.Button ||
+                        ct == ControlType.MenuItem ||
+                        ct == ControlType.TabItem ||
+                        ct == ControlType.Hyperlink ||
+                        ct == ControlType.ListItem;
+                    if (!interactive)
+                        return false;
+                    string name = (el.Current.Name ?? "").Trim();
+                    return GeminiLexicon.EqualsAny(name, labels);
+                }
+                catch { return false; }
+            }, maxNodes);
         }
 
         private static AutomationElement FindInteractiveByHints(AutomationElement root, string[] hints, int maxNodes)

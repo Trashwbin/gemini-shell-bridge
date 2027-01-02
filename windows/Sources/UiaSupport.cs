@@ -44,7 +44,15 @@ namespace GeminiShellBridge
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int x, int y);
+
+        [DllImport("user32.dll")]
+        private static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
         private const int SW_RESTORE = 9;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
 
         public static int CurrentSessionId()
         {
@@ -256,6 +264,46 @@ namespace GeminiShellBridge
                 if (el.TryGetCurrentPattern(TogglePattern.Pattern, out patObj))
                 {
                     ((TogglePattern)patObj).Toggle();
+                    return true;
+                }
+                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out patObj))
+                {
+                    ((ExpandCollapsePattern)patObj).Expand();
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return ClickElement(el);
+        }
+
+        public static bool ClickElement(AutomationElement el)
+        {
+            if (el == null)
+                return false;
+            try
+            {
+                System.Windows.Point pt;
+                if (el.TryGetClickablePoint(out pt))
+                {
+                    SetCursorPos((int)pt.X, (int)pt.Y);
+                    Thread.Sleep(40);
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(25);
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    return true;
+                }
+                Rect r = el.Current.BoundingRectangle;
+                if (!r.IsEmpty && r.Width > 2 && r.Height > 2 && !double.IsInfinity(r.X) && !double.IsNaN(r.X))
+                {
+                    int cx = (int)(r.X + r.Width / 2.0);
+                    int cy = (int)(r.Y + r.Height / 2.0);
+                    SetCursorPos(cx, cy);
+                    Thread.Sleep(40);
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(25);
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
                     return true;
                 }
             }

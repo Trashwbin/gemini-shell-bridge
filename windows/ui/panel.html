@@ -2,891 +2,886 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Gemini Shell Bridge</title>
 <style>
   :root {
-    --bg: #f6f7f9;
-    --card: #ffffff;
-    --text: #1c1d21;
-    --muted: #666a75;
-    --border: #e5e7ec;
-    --accent: #0078d4;
-    --accent-hover: #006cbe;
-    --ok: #107c10;
-    --ok-bg: #e7f6e7;
-    --warn: #b45309;
-    --warn-bg: #fef3c7;
-    --err: #c42b1c;
-    --err-bg: #fde7e9;
-    --radius: 10px;
+    color-scheme: light dark;
+    --bg: #f3f4f6;
+    --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.08), transparent 45%),
+                   radial-gradient(circle at 88% 10%, rgba(16,185,129,0.06), transparent 40%),
+                   #f3f4f6;
+    --card: rgba(255, 255, 255, 0.88);
+    --card-border: rgba(15, 23, 42, 0.08);
+    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.04);
+    --sep: rgba(15, 23, 42, 0.075);
+    --text: #0f172a;
+    --muted: #64748b;
+    --muted-2: #94a3b8;
+    --tab-track: rgba(15, 23, 42, 0.06);
+    --tab-pill: #ffffff;
+    --tab-pill-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.06);
+    --btn-bg: rgba(255, 255, 255, 0.92);
+    --btn-border: rgba(15, 23, 42, 0.12);
+    --btn-hover: #f8fafc;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --green: #22c55e;
+    --orange: #f59e0b;
+    --red: #ef4444;
+    --red-soft: rgba(239, 68, 68, 0.1);
+    --gray: #94a3b8;
+    --input-bg: rgba(255, 255, 255, 0.95);
+    --switch-off: rgba(15, 23, 42, 0.16);
+    --banner-bg: rgba(255, 255, 255, 0.92);
   }
+
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #1e1f22;
-      --card: #282a2e;
-      --text: #f1f3f5;
-      --muted: #9aa0a6;
-      --border: #3a3d45;
-      --accent: #4da3ff;
-      --accent-hover: #6cb4ff;
-      --ok: #54d169;
-      --ok-bg: #1d3522;
-      --warn: #f5b942;
-      --warn-bg: #3b2f13;
-      --err: #ff7b72;
-      --err-bg: #3f1d1f;
+      --bg: #16181d;
+      --bg-gradient: radial-gradient(circle at 18% 0%, rgba(59,130,246,0.14), transparent 45%),
+                     radial-gradient(circle at 88% 10%, rgba(16,185,129,0.09), transparent 42%),
+                     #16181d;
+      --card: rgba(32, 35, 42, 0.86);
+      --card-border: rgba(255, 255, 255, 0.085);
+      --card-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+      --sep: rgba(255, 255, 255, 0.075);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --muted-2: #64748b;
+      --tab-track: rgba(255, 255, 255, 0.07);
+      --tab-pill: rgba(255, 255, 255, 0.14);
+      --tab-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+      --btn-bg: rgba(255, 255, 255, 0.08);
+      --btn-border: rgba(255, 255, 255, 0.13);
+      --btn-hover: rgba(255, 255, 255, 0.13);
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --accent-soft: rgba(59, 130, 246, 0.18);
+      --red-soft: rgba(239, 68, 68, 0.16);
+      --input-bg: rgba(15, 17, 21, 0.72);
+      --switch-off: rgba(255, 255, 255, 0.18);
+      --banner-bg: rgba(36, 40, 48, 0.94);
     }
   }
+
   * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background: var(--bg);
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg-gradient);
+    background-attachment: fixed;
     color: var(--text);
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-    font-size: 13px;
-    line-height: 1.45;
+    font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-size: 13px; line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
     user-select: none;
   }
-  .topbar {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    background: var(--card);
-    border-bottom: 1px solid var(--border);
-    padding: 10px 14px 0;
-  }
-  .header-row {
+
+  .window {
+    max-width: 544px;
+    margin: 0 auto;
+    min-height: 100vh;
+    padding: 14px 16px 14px;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 10px;
+    flex-direction: column;
+    gap: 10px;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 600;
-    font-size: 14px;
+
+  .tabbar {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    height: 36px;
+    padding: 3px;
+    border-radius: 11.5px;
+    background: var(--tab-track);
+    border: 1px solid var(--card-border);
+    backdrop-filter: blur(14px);
+    flex-shrink: 0;
   }
-  .brand-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--ok);
+  .tab-indicator {
+    position: absolute;
+    top: 3px; bottom: 3px; left: 3px;
+    width: calc((100% - 6px) / 5);
+    border-radius: 8.5px;
+    background: var(--tab-pill);
+    box-shadow: var(--tab-pill-shadow);
+    border: 0.5px solid var(--card-border);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
   }
-  .ver {
-    font-size: 11px;
+  .tab-btn {
+    position: relative; z-index: 1;
+    border: 0; background: transparent;
     color: var(--muted);
-    font-weight: 400;
+    font-family: inherit;
+    font-size: 12.5px; font-weight: 500;
+    cursor: pointer; border-radius: 8.5px;
+    transition: color 0.16s ease;
+    padding: 0 4px; white-space: nowrap;
   }
-  .tabs {
-    display: flex;
-    gap: 4px;
-  }
-  .tab {
-    flex: 1;
-    text-align: center;
-    padding: 7px 6px 8px;
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    border-bottom: 2px solid transparent;
-    border-radius: 6px 6px 0 0;
-    transition: all 0.12s;
-  }
-  .tab:hover { color: var(--text); }
-  .tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-  .container {
-    padding: 12px 14px 20px;
-  }
-  .banner {
+  .tab-btn.active { color: var(--text); font-weight: 600; }
+  .tab-btn:hover:not(.active) { color: var(--text); }
+
+  .alert-banner {
     display: none;
-    padding: 8px 11px;
-    border-radius: 8px;
-    font-size: 12px;
-    margin-bottom: 10px;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
+    padding: 8px 11px;
+    border-radius: 11px;
+    background: var(--banner-bg);
+    border: 1px solid var(--card-border);
+    box-shadow: var(--card-shadow);
+    font-size: 12px;
+    flex-shrink: 0;
   }
-  .banner.show { display: flex; }
-  .banner.info { background: rgba(0,120,212,0.12); color: var(--accent); }
-  .banner.ok { background: var(--ok-bg); color: var(--ok); }
-  .banner.warn { background: var(--warn-bg); color: var(--warn); }
-  .banner.err { background: var(--err-bg); color: var(--err); }
-  .banner-close {
-    border: none;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    font-size: 14px;
-    padding: 0 4px;
+  .alert-banner.show { display: flex; }
+  .alert-banner .msg { flex: 1; min-width: 0; word-break: break-word; }
+  .alert-close {
+    border: 0; background: transparent; color: var(--muted);
+    cursor: pointer; font-size: 15px; line-height: 1;
+    padding: 2px 4px; border-radius: 6px;
   }
-  .pane { display: none; }
-  .pane.active { display: block; }
+  .alert-close:hover { background: var(--tab-track); color: var(--text); }
+
+  .tab-body { flex: 1; display: flex; flex-direction: column; gap: 10px; }
+  .pane { display: none; flex-direction: column; gap: 10px; flex: 1; }
+  .pane.active { display: flex; }
+
   .card {
     background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    margin-bottom: 10px;
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    box-shadow: var(--card-shadow);
+    backdrop-filter: blur(16px);
     overflow: visible;
   }
-  .section-title {
-    font-size: 11.5px;
-    font-weight: 600;
+  .card.warn {
+    border-color: rgba(245, 158, 11, 0.35);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), var(--card));
+  }
+  .card-section-title {
+    font-size: 11.5px; font-weight: 600;
     color: var(--muted);
-    padding: 2px 4px 6px;
+    padding: 2px 6px 0;
   }
+
   .row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 9px 12px;
-    gap: 10px;
-    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 9.5px 14px; min-height: 42px;
   }
-  .row:last-child { border-bottom: none; }
-  .row-left { min-width: 0; flex: 1; }
-  .row-title { font-weight: 500; font-size: 13px; }
-  .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
-  .row-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 99px;
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-  .pill.ok { background: var(--ok-bg); color: var(--ok); }
-  .pill.warn { background: var(--warn-bg); color: var(--warn); }
-  .pill.err { background: var(--err-bg); color: var(--err); }
-  .pill.muted { background: rgba(128,128,128,0.14); color: var(--muted); }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-  button.btn {
-    border: 1px solid var(--border);
-    background: var(--card);
+  .row + .row { border-top: 1px solid var(--sep); }
+  .row-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .row-text { display: flex; flex-direction: column; min-width: 0; }
+  .row-title { font-size: 13px; font-weight: 500; color: var(--text); }
+  .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; word-break: break-all; }
+  .row-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+  .status-text { font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--gray); }
+  .dot.green { background: var(--green); box-shadow: 0 0 0 2.5px rgba(34, 197, 94, 0.18); }
+  .dot.orange { background: var(--orange); box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.18); }
+  .dot.red { background: var(--red); box-shadow: 0 0 0 2.5px rgba(239, 68, 68, 0.18); }
+  .dot.blue { background: var(--accent); box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.2); }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--btn-border);
+    background: var(--btn-bg);
     color: var(--text);
-    padding: 5px 10px;
-    border-radius: 6px;
-    font-size: 12px;
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 5px 10px; border-radius: 8px;
     cursor: pointer;
-    font-family: inherit;
-    transition: background 0.12s;
+    transition: background 0.14s ease, opacity 0.14s ease;
+    white-space: nowrap;
   }
-  button.btn:hover:not(:disabled) { background: rgba(128,128,128,0.1); }
-  button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  button.btn.primary {
-    background: var(--accent);
-    color: #fff;
-    border-color: var(--accent);
-  }
-  button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
-  button.btn.danger { color: var(--err); border-color: rgba(196,43,28,0.35); }
-  button.btn.sm { padding: 3px 8px; font-size: 11.5px; }
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 36px;
-    height: 20px;
-  }
+  .btn:hover:not(:disabled) { background: var(--btn-hover); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn.danger { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.25); color: var(--red); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
+  .btn.ghost:hover:not(:disabled) { background: var(--tab-track); color: var(--text); }
+  .btn.sm { padding: 3.5px 9px; font-size: 11.5px; border-radius: 7px; }
+
+  .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
-    position: absolute;
-    cursor: pointer;
-    inset: 0;
-    background: #b7bcc7;
-    border-radius: 20px;
-    transition: 0.18s;
+    position: absolute; inset: 0; border-radius: 999px;
+    background: var(--switch-off); cursor: pointer;
+    transition: background 0.18s ease;
   }
-  .slider:before {
-    position: absolute;
-    content: "";
-    height: 14px;
-    width: 14px;
-    left: 3px;
-    bottom: 3px;
-    background: #fff;
-    border-radius: 50%;
-    transition: 0.18s;
+  .slider::before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.24);
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  input:checked + .slider { background: var(--accent); }
-  input:checked + .slider:before { transform: translateX(16px); }
-  input[type="text"], input[type="password"], input[type="number"], select {
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    border-radius: 6px;
-    padding: 5px 8px;
-    font-size: 12.5px;
-    font-family: inherit;
-    outline: none;
-  }
-  input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus {
-    border-color: var(--accent);
-  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(16px); }
+
   .seg {
     display: inline-flex;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 7px;
+    background: var(--tab-track);
+    border: 1px solid var(--card-border);
+    border-radius: 8.5px;
     padding: 2px;
     gap: 2px;
   }
+  .seg.full { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .seg button {
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    padding: 4px 10px;
-    border-radius: 5px;
-    font-size: 12px;
-    cursor: pointer;
-    font-family: inherit;
+    border: 0; background: transparent; color: var(--muted);
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 4.5px 12px; border-radius: 6.5px; cursor: pointer;
   }
   .seg button.active {
-    background: var(--card);
+    background: var(--tab-pill);
     color: var(--text);
     font-weight: 600;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    box-shadow: var(--tab-pill-shadow);
   }
+
+  select, input[type="text"], input[type="password"], input[type="number"] {
+    font-family: inherit; font-size: 12px; color: var(--text);
+    background: var(--input-bg); border: 1px solid var(--btn-border);
+    border-radius: 8px; padding: 5.5px 8.5px; outline: none; user-select: text;
+  }
+  select:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }
+
   .url-box {
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 11.5px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 7px 9px;
-    word-break: break-all;
-    user-select: text;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 11.5px; padding: 8px 10px; border-radius: 9px;
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    word-break: break-all; user-select: text;
+  }
+  .form-grid {
+    display: flex; flex-direction: column; gap: 9px;
+    padding: 10px 14px 12px; border-top: 1px solid var(--sep);
+  }
+  .field { display: grid; grid-template-columns: 78px 1fr; align-items: center; gap: 8px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+
+  .footer {
+    margin-top: auto; padding-top: 4px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; color: var(--muted);
   }
   .dropdown { position: relative; display: inline-block; }
   .dropdown-menu {
-    display: none;
-    position: absolute;
-    right: 0;
-    top: calc(100% + 4px);
-    min-width: 190px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.16);
-    z-index: 50;
-    padding: 4px;
+    display: none; position: absolute; right: 0; top: 30px; min-width: 178px;
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 11px; box-shadow: 0 10px 28px rgba(0,0,0,0.2);
+    backdrop-filter: blur(18px); padding: 4px; z-index: 50;
   }
-  .dropdown-menu.up { top: auto; bottom: calc(100% + 4px); left: 0; right: auto; }
+  .dropdown-menu.up { top: auto; bottom: 30px; left: 0; right: auto; }
   .dropdown.open .dropdown-menu { display: block; }
   .dropdown-item {
-    display: block;
-    width: 100%;
-    text-align: left;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    padding: 6px 9px;
-    border-radius: 5px;
-    font-size: 12px;
-    cursor: pointer;
-    font-family: inherit;
+    width: 100%; text-align: left; border: 0; background: transparent;
+    color: var(--text); font-family: inherit; font-size: 12px;
+    padding: 6.5px 10px; border-radius: 7px; cursor: pointer; display: block;
   }
-  .dropdown-item:hover { background: rgba(128,128,128,0.12); }
-  .dropdown-sep { height: 1px; background: var(--border); margin: 4px 2px; }
-  .filter-bar { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+  .dropdown-item:hover { background: var(--accent); color: #fff; }
+  .dropdown-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
+
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 5px; }
   .chip {
-    border: 1px solid var(--border);
+    border: 1px solid var(--card-border);
     background: var(--card);
     color: var(--muted);
-    padding: 3px 9px;
+    padding: 3.5px 10px;
     border-radius: 99px;
+    font-family: inherit;
     font-size: 11.5px;
     cursor: pointer;
+    transition: all 0.14s ease;
   }
-  .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .chip:hover { color: var(--text); }
+  .chip.active { background: var(--accent); color: #fff; border-color: transparent; }
+
   .list-scroll { max-height: 300px; overflow-y: auto; }
   .session-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 11px;
-    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 14px; border-top: 1px solid var(--sep);
   }
-  .session-row:last-child { border-bottom: none; }
   .session-title {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: pointer;
+    flex: 1; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    cursor: pointer; font-size: 12.5px;
   }
   .session-title:hover { color: var(--accent); }
+  .badge {
+    font-size: 10px; font-weight: 600; padding: 1.5px 6px; border-radius: 5px;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .badge.pin { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+
+  .mcp-group-hdr {
+    font-size: 11px; font-weight: 600; color: var(--muted);
+    padding: 6px 14px 4px;
+    background: var(--tab-track);
+    border-top: 1px solid var(--sep);
+  }
   .log-box {
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 11px;
-    background: var(--bg);
-    border-radius: 6px;
-    padding: 8px;
-    max-height: 150px;
-    overflow-y: auto;
-    user-select: text;
-    white-space: pre-wrap;
-    word-break: break-all;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 11px; color: var(--muted);
+    background: var(--input-bg); border: 1px solid var(--card-border);
+    border-radius: 9px; padding: 8px 10px;
+    max-height: 150px; overflow-y: auto;
+    user-select: text; white-space: pre-wrap; word-break: break-all;
   }
-  .footer-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 10px;
-    padding: 4px 2px;
-  }
-  .field-grid {
-    display: grid;
-    grid-template-columns: 84px 1fr;
-    gap: 8px;
-    align-items: center;
-    padding: 10px 12px;
-  }
-  .field-label { font-size: 12px; color: var(--muted); }
+  .empty-state { padding: 18px 14px; text-align: center; color: var(--muted); font-size: 12px; }
+
   .modal-backdrop {
-    display: none;
-    position: fixed;
-    inset: 0;
-    background: rgba(0,0,0,0.45);
-    z-index: 100;
-    align-items: center;
-    justify-content: center;
-    padding: 14px;
+    display: none; position: fixed; inset: 0;
+    background: rgba(15, 23, 42, 0.42);
+    backdrop-filter: blur(4px);
+    z-index: 100; align-items: center; justify-content: center; padding: 14px;
   }
   .modal-backdrop.open { display: flex; }
   .modal {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    width: 100%;
-    max-width: 530px;
-    max-height: 84vh;
-    display: flex;
-    flex-direction: column;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 14px; width: 100%; max-width: 520px; max-height: 84vh;
+    display: flex; flex-direction: column;
+    box-shadow: 0 18px 42px rgba(0,0,0,0.28);
+    backdrop-filter: blur(20px);
   }
   .modal-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border);
-    font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 14px; border-bottom: 1px solid var(--sep); font-weight: 600;
   }
-  .modal-body {
-    padding: 10px 12px;
-    overflow-y: auto;
-    flex: 1;
-  }
+  .modal-body { padding: 10px 14px 14px; overflow-y: auto; flex: 1; }
   .ulog-row {
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 11px;
-    padding: 4px 6px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    gap: 6px;
-    align-items: baseline;
-    user-select: text;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 11px; padding: 5px 8px;
+    border-bottom: 1px solid var(--sep);
+    display: flex; gap: 6px; align-items: baseline; user-select: text;
   }
   .ulog-row:last-child { border-bottom: none; }
   .ulog-src {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 1px 5px;
-    border-radius: 4px;
-    flex-shrink: 0;
-    text-transform: uppercase;
+    font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+    flex-shrink: 0; text-transform: uppercase;
   }
-  .ulog-src.approver { background: rgba(0,120,212,0.14); color: var(--accent); }
-  .ulog-src.helper { background: var(--ok-bg); color: var(--ok); }
-  .ulog-src.remote { background: var(--warn-bg); color: var(--warn); }
-  .ulog-src.audit { background: rgba(128,128,128,0.18); color: var(--muted); }
+  .ulog-src.approver { background: var(--accent-soft); color: var(--accent); }
+  .ulog-src.helper { background: rgba(34,197,94,0.14); color: var(--green); }
+  .ulog-src.remote { background: rgba(245,158,11,0.16); color: var(--orange); }
+  .ulog-src.audit { background: var(--tab-track); color: var(--muted); }
   .ulog-ts { color: var(--muted); flex-shrink: 0; font-size: 10.5px; }
   .ulog-msg { flex: 1; word-break: break-all; }
-  .ulog-row.error .ulog-msg { color: var(--err); }
-  .ulog-row.warn .ulog-msg { color: var(--warn); }
-  .mcp-group-hdr {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-    padding: 6px 12px 4px;
-    background: rgba(128,128,128,0.06);
-    border-bottom: 1px solid var(--border);
-  }
+  .ulog-row.error .ulog-msg { color: var(--red); }
+  .ulog-row.warn .ulog-msg { color: var(--orange); }
 </style>
 </head>
 <body>
-
-<div class="topbar">
-  <div class="header-row">
-    <div class="brand">
-      <span class="brand-dot" id="hdr-dot"></span>
-      <span>Gemini Shell Bridge</span>
-      <span class="ver" id="hdr-ver">v--</span>
-    </div>
-    <button class="btn sm" onclick="refreshStatus(true)" id="btn-refresh">↻</button>
-  </div>
-  <!-- Exact macOS 5-tab order: 通用 | Hooks | 会话管理 | 远程终端 | 子代理 -->
-  <div class="tabs">
-    <button class="tab active" data-tab="general" data-i18n="tab.general">通用</button>
-    <button class="tab" data-tab="hooks" data-i18n="tab.hooks">Hooks</button>
-    <button class="tab" data-tab="sessions" data-i18n="tab.sessions">会话管理</button>
-    <button class="tab" data-tab="remote" data-i18n="tab.remote">远程终端</button>
-    <button class="tab" data-tab="subagents" data-i18n="tab.subagents">子代理</button>
-  </div>
-</div>
-
-<div class="container">
-  <div id="banner" class="banner">
-    <span id="banner-text"></span>
-    <button class="banner-close" onclick="hideBanner()" data-i18n-title="banner.close_tooltip">×</button>
+<div class="window">
+  <!-- Exact macOS 5-tab floating pill bar: 通用 | Hooks | 会话管理 | 远程终端 | 子代理 -->
+  <div class="tabbar" role="tablist">
+    <div class="tab-indicator" id="tab-indicator"></div>
+    <button class="tab-btn active" data-tab="general" data-idx="0" data-i18n="tab.general">通用</button>
+    <button class="tab-btn" data-tab="hooks" data-idx="1" data-i18n="tab.hooks">Hooks</button>
+    <button class="tab-btn" data-tab="sessions" data-idx="2" data-i18n="tab.sessions">会话管理</button>
+    <button class="tab-btn" data-tab="remote" data-idx="3" data-i18n="tab.remote">远程终端</button>
+    <button class="tab-btn" data-tab="subagents" data-idx="4" data-i18n="tab.subagents">子代理</button>
   </div>
 
-  <!-- 1. 通用 (General) -->
-  <div id="pane-general" class="pane active">
-    <div class="card">
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.helper">本地终端服务</div>
-          <div class="row-sub" id="helper-sub">--</div>
+  <div class="alert-banner" id="alert-banner">
+    <span class="dot blue" id="alert-dot"></span>
+    <span class="msg" id="alert-msg"></span>
+    <button class="alert-close" onclick="hideBanner()" data-i18n-title="banner.close_tooltip">&times;</button>
+  </div>
+
+  <div class="tab-body">
+    <!-- 1. 通用 (General) -->
+    <section class="pane active" id="pane-general">
+      <div class="card">
+        <div class="row">
+          <div class="row-left">
+            <span class="dot" id="dot-helper"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.helper">本地终端服务</span>
+              <span class="row-sub" id="sub-helper">--</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-text" id="txt-helper">--</span>
+            <button class="btn sm" id="btn-helper-repair" onclick="repairHelper()" data-i18n="general.service_repair">立即修复</button>
+          </div>
         </div>
-        <div class="row-right">
-          <span class="pill muted" id="helper-pill"><span class="dot"></span>--</span>
-          <button class="btn sm" id="btn-helper-repair" onclick="repairHelper()" data-i18n="general.service_repair">立即修复</button>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.skill_title">终端 Skill（必装）</div>
-          <div class="row-sub" id="skill-sub">--</div>
-        </div>
-        <div class="row-right">
-          <span class="pill muted" id="skill-pill"><span class="dot"></span>--</span>
-          <button class="btn sm primary" id="btn-skill-sync" onclick="syncGeminiSkill()" data-i18n="general.skill_sync_btn">接入 Gemini</button>
-          <div class="dropdown" id="dd-skill">
-            <button class="btn sm" onclick="toggleDropdown('dd-skill')" data-i18n-title="general.skill_menu_tooltip">SKILL.md ▾</button>
-            <div class="dropdown-menu">
-              <button class="dropdown-item" onclick="skillAction('gsb','copy')" data-i18n="general.skill_copy">复制 SKILL.md 内容</button>
-              <button class="dropdown-item" onclick="skillAction('gsb','open')" data-i18n="general.skill_open">打开 SKILL.md 文件</button>
-              <button class="dropdown-item" onclick="skillAction('gsb','reveal')" data-i18n="general.skill_reveal">在资源管理器中显示 Skill 目录</button>
+
+        <div class="row">
+          <div class="row-left">
+            <span class="dot" id="dot-skill"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.skill_title">终端 Skill（必装）</span>
+              <span class="row-sub" id="sub-skill">--</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-text" id="txt-skill">--</span>
+            <button class="btn sm primary" id="btn-skill-sync" onclick="syncGeminiSkill()" data-i18n="general.skill_sync_btn">接入 Gemini</button>
+            <div class="dropdown" id="dd-skill">
+              <button class="btn sm" onclick="toggleDropdown('dd-skill')" data-i18n-title="general.skill_menu_tooltip">SKILL.md ▾</button>
+              <div class="dropdown-menu">
+                <button class="dropdown-item" onclick="skillAction('gsb','copy')" data-i18n="general.skill_copy">复制 SKILL.md 内容</button>
+                <button class="dropdown-item" onclick="skillAction('gsb','open')" data-i18n="general.skill_open">打开 SKILL.md 文件</button>
+                <button class="dropdown-item" onclick="skillAction('gsb','reveal')" data-i18n="general.skill_reveal">在资源管理器中显示 Skill 目录</button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.gemini">Gemini 桌面端</div>
-          <div class="row-sub" id="gemini-sub">--</div>
-        </div>
-        <div class="row-right">
-          <span class="pill muted" id="gemini-pill"><span class="dot"></span>--</span>
-          <button class="btn sm" onclick="openGemini()" data-i18n="ax.action.open_gemini">打开 Gemini</button>
-        </div>
-      </div>
-    </div>
 
-    <div class="card">
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.auto_approve">自动审批确认卡片</div>
-        </div>
-        <div class="row-right">
-          <label class="switch">
-            <input type="checkbox" id="chk-auto-approve" onchange="savePref('autoApprove', this.checked)" />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.prevent_sleep">运行时保持 Windows 唤醒</div>
-          <div class="row-sub" id="sleep-sub" data-i18n="general.prevent_sleep.idle">远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）</div>
-        </div>
-        <div class="row-right">
-          <label class="switch">
-            <input type="checkbox" id="chk-prevent-sleep" onchange="savePref('preventSleep', this.checked)" />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="lang.label">界面语言</div>
-        </div>
-        <div class="row-right">
-          <select id="sel-lang" onchange="changeLanguage(this.value)">
-            <option value="system" data-i18n="lang.follow_system">跟随系统</option>
-            <option value="zh-Hans">简体中文</option>
-            <option value="en">English</option>
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="general.cli_title">gsb 命令行</div>
-          <div class="row-sub" id="cli-sub">--</div>
-        </div>
-        <div class="row-right">
-          <span class="pill muted" id="cli-pill">--</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="footer-bar">
-      <div style="display:flex;gap:6px;align-items:center;">
-        <div class="dropdown" id="dd-logs">
-          <button class="btn sm" onclick="toggleDropdown('dd-logs')"><span data-i18n="general.logs">日志</span> ▾</button>
-          <div class="dropdown-menu up">
-            <button class="dropdown-item" onclick="openUnifiedLogs('all')">聚合日志（实时）</button>
-            <div class="dropdown-sep"></div>
-            <button class="dropdown-item" onclick="openLog('audit')" data-i18n="general.log.audit">命令审计记录</button>
-            <button class="dropdown-item" onclick="openLog('app')" data-i18n="general.log.approver">应用运行日志</button>
-            <button class="dropdown-item" onclick="openLog('helper')" data-i18n="general.log.helper">终端执行日志</button>
-            <button class="dropdown-item" onclick="openLog('remote')" data-i18n="general.log.remote">远程访问日志</button>
-            <div class="dropdown-sep"></div>
-            <button class="dropdown-item" onclick="openLog('folder')" data-i18n="general.log.open_dir">打开日志文件夹</button>
+        <div class="row">
+          <div class="row-left">
+            <span class="dot" id="dot-gemini"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.gemini">Gemini 桌面端</span>
+              <span class="row-sub" id="sub-gemini">--</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-text" id="txt-gemini">--</span>
+            <button class="btn sm" onclick="openGemini()" data-i18n="ax.action.open_gemini">打开 Gemini</button>
           </div>
         </div>
-        <button class="btn sm" onclick="openUnifiedLogs('all')">聚合日志</button>
       </div>
-      <button class="btn sm danger" onclick="quitApp()" data-i18n="general.stop_assistant">退出 Gemini Shell Bridge</button>
-    </div>
-  </div>
 
-  <!-- 2. Hooks (MCP 预注册 | 防压缩与唤醒) -->
-  <div id="pane-hooks" class="pane">
-    <div style="margin-bottom:10px;display:flex;justify-content:center;">
-      <div class="seg">
+      <div class="card">
+        <div class="row">
+          <div class="row-left">
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.auto_approve">自动审批确认卡片</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <label class="switch">
+              <input type="checkbox" id="chk-auto-approve" onchange="savePref('autoApprove', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-left">
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.prevent_sleep">运行时保持 Windows 唤醒</span>
+              <span class="row-sub" id="sub-sleep" data-i18n="general.prevent_sleep.idle">远程隧道、终端会话或子任务运行时防止系统休眠（允许息屏）</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <label class="switch">
+              <input type="checkbox" id="chk-prevent-sleep" onchange="savePref('preventSleep', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-left">
+            <div class="row-text">
+              <span class="row-title" data-i18n="lang.label">界面语言</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <select id="sel-lang" onchange="changeLanguage(this.value)">
+              <option value="system" data-i18n="lang.follow_system">跟随系统</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-left">
+            <span class="dot" id="dot-cli"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="general.cli_title">gsb 命令行</span>
+              <span class="row-sub" id="sub-cli">--</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-text" id="txt-cli">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="footer">
+        <div class="btn-row">
+          <div class="dropdown" id="dd-logs">
+            <button class="btn sm" onclick="toggleDropdown('dd-logs')"><span data-i18n="general.logs">日志</span> ▾</button>
+            <div class="dropdown-menu up">
+              <button class="dropdown-item" onclick="openUnifiedLogs('all')">聚合日志（实时）</button>
+              <div class="dropdown-sep"></div>
+              <button class="dropdown-item" onclick="openLog('audit')" data-i18n="general.log.audit">命令审计记录</button>
+              <button class="dropdown-item" onclick="openLog('app')" data-i18n="general.log.approver">应用运行日志</button>
+              <button class="dropdown-item" onclick="openLog('helper')" data-i18n="general.log.helper">终端执行日志</button>
+              <button class="dropdown-item" onclick="openLog('remote')" data-i18n="general.log.remote">远程访问日志</button>
+              <div class="dropdown-sep"></div>
+              <button class="dropdown-item" onclick="openLog('folder')" data-i18n="general.log.open_dir">打开日志文件夹</button>
+            </div>
+          </div>
+          <button class="btn sm" onclick="openUnifiedLogs('all')">聚合日志</button>
+          <span id="hdr-ver" style="opacity:0.75;">v--</span>
+        </div>
+        <button class="btn sm danger" onclick="quitApp()" data-i18n="general.stop_assistant">退出 Gemini Shell Bridge</button>
+      </div>
+    </section>
+
+    <!-- 2. Hooks (MCP 预注册 | 防压缩与唤醒) -->
+    <section class="pane" id="pane-hooks">
+      <div class="seg full">
         <button id="hooks-seg-prereg" class="active" onclick="switchHooksSub('prereg')" data-i18n="hooks.seg.preregister">MCP 预注册</button>
         <button id="hooks-seg-auto" onclick="switchHooksSub('auto')" data-i18n="hooks.seg.automation">防压缩与唤醒</button>
       </div>
-    </div>
 
-    <div id="hooks-sub-prereg">
-      <div class="card">
-        <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="prereg.auto_enable">自动预注册</div>
-            <div class="row-sub" data-i18n="prereg.prefill_tooltip">仅在新建「任务模式」会话的空输入框中预填 @MCP（光标位于最前）；长会话压缩后由技能触发自动重挂</div>
+      <div id="hooks-sub-prereg" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="prereg.auto_enable">自动预注册</span>
+                <span class="row-sub" data-i18n="prereg.prefill_tooltip">仅在新建「任务模式」会话的空输入框中预填 @MCP（光标位于最前）；长会话压缩后由技能触发自动重挂</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-prereg-enable" onchange="savePrereg({enabled: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
           </div>
-          <div class="row-right">
-            <label class="switch">
-              <input type="checkbox" id="chk-prereg-enable" onchange="savePrereg({enabled: this.checked})" />
-              <span class="slider"></span>
-            </label>
+
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="prereg.mode_label">预填模式</span>
+                <span class="row-sub" id="prereg-mode-desc" data-i18n="prereg.mode.smart_desc">仅在新建「任务模式」会话预填 @MCP，长会话压缩后自动重挂（默认）</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <div class="seg">
+                <button id="prereg-mode-smart" class="active" onclick="setPreregMode('smart')" data-i18n="prereg.mode.smart">智能模式</button>
+                <button id="prereg-mode-always" onclick="setPreregMode('always')" data-i18n="prereg.mode.always">每轮预填</button>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="prereg.mode_label">预填模式</div>
-            <div class="row-sub" id="prereg-mode-desc" data-i18n="prereg.mode.smart_desc">仅在新建「任务模式」会话预填 @MCP，长会话压缩后自动重挂（默认）</div>
-          </div>
-          <div class="row-right">
-            <div class="seg">
-              <button id="prereg-mode-smart" class="active" onclick="setPreregMode('smart')" data-i18n="prereg.mode.smart">智能模式</button>
-              <button id="prereg-mode-always" onclick="setPreregMode('always')" data-i18n="prereg.mode.always">每轮预填</button>
+
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="prereg.prefill_shell_skill">同时预填终端 Skill（@gsb）</span>
+                <span class="row-sub" id="prereg-skill-desc" data-i18n="prereg.prefill_shell_skill_desc">随 MCP 一起附带 @gsb，让 AI 立即加载终端工作流规范</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-prereg-skill" onchange="savePrereg({prefillShellSkill: this.checked})" />
+                <span class="slider"></span>
+              </label>
             </div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="row">
+            <div class="row-left"><span class="row-title" data-i18n="prereg.list_title">Gemini 自定义 MCP</span></div>
+            <div class="row-right">
+              <button class="btn sm" id="btn-scan-remote" onclick="scanRemoteMcps()" data-i18n="prereg.scan_remote" data-i18n-title="prereg.scan_remote_tooltip">扫描远端</button>
+            </div>
+          </div>
+          <div class="row">
+            <input type="text" id="inp-prereg-mcp" style="flex:1;" data-i18n-placeholder="prereg.manual_placeholder" placeholder="手动添加 MCP 名称" />
+            <button class="btn sm primary" onclick="addPreregMcp()" data-i18n="common.add">添加</button>
+          </div>
+          <div id="prereg-list"></div>
+        </div>
+      </div>
+
+      <div id="hooks-sub-auto" style="display:none;flex-direction:column;gap:10px;">
+        <div class="card-section-title" data-i18n="hooks.section.general">通用</div>
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="hooks.master_enable">自动续接与唤醒</span>
+                <span class="row-sub" data-i18n="hooks.master_enable.subtitle">允许在对话空闲时自动重连 MCP 或唤醒后台任务，不影响 MCP 预注册</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-hooks-master" onchange="saveHooksConfig({hooksEnabled: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="hooks.max_auto_turns">连续唤醒次数上限</span>
+                <span class="row-sub" data-i18n="hooks.max_auto_turns.subtitle">单会话未收到新回复前，最多连续自动唤醒的次数</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <select id="sel-hooks-max" onchange="saveHooksConfig({maxConsecutiveAutoTurns: parseInt(this.value,10)})">
+                <option value="3">3</option>
+                <option value="5">5</option>
+                <option value="8">8</option>
+                <option value="12">12</option>
+                <option value="20">20</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-section-title" data-i18n="hooks.section.reattach">防压缩</div>
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="hooks.reattach_enable">防压缩自动重连</span>
+                <span class="row-sub" data-i18n="hooks.reattach_enable.subtitle">长会话触发上下文压缩后，自动补挂已启用的 MCP 并继续任务</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-hooks-reattach" onchange="saveHooksConfig({reattachEnabled: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-section-title" data-i18n="hooks.section.wake">后台唤醒</div>
+        <div class="card">
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="hooks.wake_enable">后台任务完成唤醒</span>
+                <span class="row-sub" data-i18n="hooks.wake_enable.subtitle">耗时命令或子代理结束后，自动发送续接消息</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-hooks-wake" onchange="saveHooksConfig({wakeEnabled: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-left">
+              <div class="row-text">
+                <span class="row-title" data-i18n="hooks.wake_mid_turn">生成中立即发送唤醒</span>
+                <span class="row-sub" data-i18n="hooks.wake_mid_turn.subtitle">开启后，后台唤醒不再等待当前回复结束（可能打断正在进行的回答）</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <label class="switch">
+                <input type="checkbox" id="chk-hooks-midturn" onchange="saveHooksConfig({wakeAllowMidTurn: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <div class="row-left"><span class="row-title" data-i18n="hooks.logs.title">最近记录</span></div>
+            <div class="row-right">
+              <button class="btn sm" onclick="openUnifiedLogs('approver')" data-i18n="hooks.logs.open_approver">查看日志</button>
+            </div>
+          </div>
+          <div style="padding:0 14px 12px;">
+            <div class="log-box" id="hooks-log-box">--</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 会话管理 (Sessions) -->
+    <section class="pane" id="pane-sessions">
+      <div class="btn-row" style="flex-wrap:nowrap;">
+        <input type="text" id="inp-session-search" style="flex:1;" data-i18n-placeholder="sessions.search_placeholder" placeholder="搜索会话标题…" oninput="renderSessions()" />
+        <button class="btn sm" id="btn-session-sort" onclick="toggleSessionSort()" data-i18n="sessions.sort.oldest" data-i18n-title="sessions.sort.tooltip">最旧在前 ↓</button>
+        <button class="btn sm primary" id="btn-session-scan" onclick="scanSessions()" data-i18n="sessions.scan">扫描会话</button>
+      </div>
+
+      <div class="filter-bar">
+        <button class="chip active" data-sfilter="all" onclick="setSessionFilter('all')" data-i18n="sessions.filter.all">全部</button>
+        <button class="chip" data-sfilter="idle" onclick="setSessionFilter('idle')" data-i18n="sessions.filter.idle">普通历史</button>
+        <button class="chip" data-sfilter="ready" onclick="setSessionFilter('ready')" data-i18n="sessions.filter.ready">准备就绪</button>
+        <button class="chip" data-sfilter="running" onclick="setSessionFilter('running')" data-i18n="sessions.filter.running">进行中</button>
+        <button class="chip" data-sfilter="attention" onclick="setSessionFilter('attention')" data-i18n="sessions.filter.attention">需要注意</button>
+        <button class="chip" data-sfilter="pinned" onclick="setSessionFilter('pinned')" data-i18n="sessions.filter.pinned">置顶</button>
+        <button class="chip" data-sfilter="subagent" onclick="setSessionFilter('subagent')" data-i18n="sessions.filter.subagent">GSB 子任务</button>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <span class="row-sub" id="session-summary" style="margin:0;">--</span>
+          <div class="row-right">
+            <button class="btn sm" onclick="selectAllSessions()" data-i18n="sessions.select_all" data-i18n-title="sessions.select_all.tooltip">全选当前</button>
+            <button class="btn sm" onclick="clearSessionSelection()" data-i18n="sessions.clear_selection">取消选择</button>
+          </div>
+        </div>
+        <div class="list-scroll" id="session-list">
+          <div class="empty-state" data-i18n="sessions.empty.initial">点击右上角「扫描会话」后台读取 Gemini 侧边栏列表</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 远程终端 (Remote) -->
+    <section class="pane" id="pane-remote">
+      <div id="cf-card" class="card warn" style="display:none;">
         <div class="row">
           <div class="row-left">
-            <div class="row-title" data-i18n="prereg.prefill_shell_skill">同时预填终端 Skill（@gsb）</div>
-            <div class="row-sub" id="prereg-skill-desc" data-i18n="prereg.prefill_shell_skill_desc">随 MCP 一起附带 @gsb，让 AI 立即加载终端工作流规范</div>
+            <span class="dot orange"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="remote.cf_required">需安装 cloudflared 才能开启远程终端</span>
+              <span class="row-sub" id="cf-install-sub">winget install --id Cloudflare.cloudflared -e</span>
+            </div>
           </div>
           <div class="row-right">
-            <label class="switch">
-              <input type="checkbox" id="chk-prereg-skill" onchange="savePrereg({prefillShellSkill: this.checked})" />
-              <span class="slider"></span>
-            </label>
+            <button class="btn sm primary" id="btn-cf-install" onclick="installCloudflared()" data-i18n="remote.cf_install">一键安装</button>
+            <button class="btn sm" onclick="copyText('winget install --id Cloudflare.cloudflared -e', t('remote.cf_cmd_copied'))" data-i18n="remote.cf_copy_cmd">复制命令</button>
+            <button class="btn sm" onclick="openUrl('https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/')" data-i18n="remote.cf_download">前往下载</button>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div class="row">
-          <div class="row-left"><div class="row-title" data-i18n="prereg.list_title">Gemini 自定义 MCP</div></div>
+          <div class="row-left">
+            <span class="dot" id="dot-remote"></span>
+            <div class="row-text">
+              <span class="row-title" data-i18n="tab.remote">远程终端</span>
+              <span class="row-sub" id="sub-remote">--</span>
+            </div>
+          </div>
           <div class="row-right">
-            <button class="btn sm" id="btn-scan-remote" onclick="scanRemoteMcps()" data-i18n="prereg.scan_remote" data-i18n-title="prereg.scan_remote_tooltip">扫描远端</button>
+            <span class="status-text" id="txt-remote">--</span>
+            <button class="btn sm primary" id="btn-remote-toggle" onclick="toggleRemote()">开启</button>
           </div>
         </div>
-        <div class="row">
-          <input type="text" id="inp-prereg-mcp" style="flex:1;" data-i18n-placeholder="prereg.manual_placeholder" placeholder="手动添加 MCP 名称" />
-          <button class="btn sm primary" onclick="addPreregMcp()" data-i18n="common.add">添加</button>
-        </div>
-        <div id="prereg-list"></div>
-      </div>
-    </div>
 
-    <div id="hooks-sub-auto" style="display:none;">
-      <div class="section-title" data-i18n="hooks.section.general">通用</div>
+        <div id="remote-url-row" style="display:none; padding: 0 14px 12px;">
+          <div class="url-box" id="remote-url-text"></div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button class="btn sm" onclick="copyRemoteUrl()" data-i18n="remote.copy_url">复制链接</button>
+            <button class="btn sm" id="btn-remote-rotate" onclick="rotateRemote()" data-i18n="remote.rotate_url">轮换链接</button>
+            <button class="btn sm primary" id="btn-remote-sync" onclick="syncRemoteToGemini()" data-i18n="remote.sync_gemini">同步到 Gemini</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="row-left"><span class="row-title" data-i18n="remote.tunnel_mode">隧道模式</span></div>
+          <div class="row-right">
+            <div class="seg">
+              <button id="mode-quick" class="active" onclick="selectRemoteMode('quick')" data-i18n="remote.mode.quick">临时隧道</button>
+              <button id="mode-fixed" onclick="selectRemoteMode('fixed')" data-i18n="remote.mode.fixed">固定域名</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="fixed-fields" class="form-grid" style="display:none;">
+          <div class="field">
+            <label data-i18n="remote.field.domain">公网域名</label>
+            <input type="text" id="inp-public-url" placeholder="https://mcp.example.com" />
+          </div>
+          <div class="field">
+            <label data-i18n="remote.field.token">Token</label>
+            <input type="password" id="inp-tunnel-token" data-i18n-placeholder="remote.placeholder.token" placeholder="粘贴 Token 或整条 cloudflared tunnel run --token 命令" />
+          </div>
+          <div class="field">
+            <label data-i18n="remote.field.port">本地端口</label>
+            <input type="number" id="inp-port" value="18765" min="1" max="65535" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span class="hint" id="remote-fixed-hint"></span>
+            <button class="btn sm primary" onclick="saveRemoteConfig()" data-i18n="remote.save_config">保存配置</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 子代理 (Subagents) -->
+    <section class="pane" id="pane-subagents">
       <div class="card">
         <div class="row">
           <div class="row-left">
-            <div class="row-title" data-i18n="hooks.master_enable">自动续接与唤醒</div>
-            <div class="row-sub" data-i18n="hooks.master_enable.subtitle">允许在对话空闲时自动重连 MCP 或唤醒后台任务，不影响 MCP 预注册</div>
+            <div class="row-text">
+              <span class="row-title" data-i18n="subagent.harnesses.title">外部 AI 工具接入</span>
+              <span class="row-sub" id="harness-ratio">--</span>
+            </div>
+          </div>
+          <div class="row-right">
+            <button class="btn sm primary" onclick="harnessAction('', false)" data-i18n="subagent.harnesses.install_all">一键接入</button>
+            <div class="dropdown" id="dd-agent-skill">
+              <button class="btn sm" onclick="toggleDropdown('dd-agent-skill')" data-i18n-title="subagent.harnesses.skill_tooltip"><span data-i18n="subagent.harnesses.skill">Skill</span> ▾</button>
+              <div class="dropdown-menu">
+                <button class="dropdown-item" onclick="skillAction('gsb-agent','copy')" data-i18n="subagent.skill.copy">复制 SKILL.md 内容</button>
+                <button class="dropdown-item" onclick="skillAction('gsb-agent','open')" data-i18n="subagent.skill.open">打开 SKILL.md 文件</button>
+                <button class="dropdown-item" onclick="skillAction('gsb-agent','reveal')" data-i18n="subagent.skill.reveal">在资源管理器中显示 Skill 目录</button>
+              </div>
+            </div>
+            <button class="btn sm" onclick="copyGenericMcpSnippet()" data-i18n="subagent.harnesses.copy_snippet" data-i18n-title="subagent.harnesses.copy_tooltip">复制通用配置</button>
+          </div>
+        </div>
+        <div id="harness-list"></div>
+      </div>
+
+      <div class="card-section-title" data-i18n="subagent.cfg.title">子代理设置与回收</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-left"><span class="row-title" data-i18n="subagent.cfg.default_model">默认模型</span></div>
+          <div class="row-right">
+            <select id="sel-agent-model" onchange="saveAgentConfig({defaultModel: this.value})">
+              <option value="" data-i18n="subagent.cfg.model_follow">跟随 Gemini 当前模型</option>
+              <option value="Gemini 2.5 Pro">Gemini 2.5 Pro</option>
+              <option value="Gemini 2.5 Flash">Gemini 2.5 Flash</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-left"><span class="row-title" data-i18n="subagent.cfg.default_cleanup">默认清理策略</span></div>
+          <div class="row-right">
+            <select id="sel-agent-cleanup" onchange="saveAgentConfig({defaultCleanup: this.value})">
+              <option value="after_done" data-i18n="subagent.cleanup.after_done">完成后立即清理</option>
+              <option value="ttl:30m" data-i18n="subagent.cleanup.30m">保留 30 分钟</option>
+              <option value="ttl:2h" data-i18n="subagent.cleanup.2h">保留 2 小时</option>
+              <option value="keep" data-i18n="subagent.cleanup.keep">永久保留</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-left">
+            <div class="row-text">
+              <span class="row-title" data-i18n="subagent.cfg.auto_gc">后台自动回收过期会话</span>
+              <span class="row-sub" data-i18n="subagent.cfg.auto_gc_sub">仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点</span>
+            </div>
           </div>
           <div class="row-right">
             <label class="switch">
-              <input type="checkbox" id="chk-hooks-master" onchange="saveHooksConfig({hooksEnabled: this.checked})" />
+              <input type="checkbox" id="chk-agent-gc" onchange="saveAgentConfig({autoGcEnabled: this.checked})" />
               <span class="slider"></span>
             </label>
           </div>
         </div>
         <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="hooks.max_auto_turns">连续唤醒次数上限</div>
-            <div class="row-sub" data-i18n="hooks.max_auto_turns.subtitle">单会话未收到新回复前，最多连续自动唤醒的次数</div>
-          </div>
+          <div class="row-left"><span class="row-title" data-i18n="subagent.cfg.idle_threshold">防打扰空闲阈值</span></div>
           <div class="row-right">
-            <select id="sel-hooks-max" onchange="saveHooksConfig({maxConsecutiveAutoTurns: parseInt(this.value,10)})">
-              <option value="3">3</option>
-              <option value="5">5</option>
-              <option value="8">8</option>
-              <option value="12">12</option>
-              <option value="20">20</option>
+            <select id="sel-agent-idle" onchange="saveAgentConfig({cleanupIdleSeconds: parseInt(this.value,10)})">
+              <option value="0" data-i18n="subagent.idle.0">0 秒（不等待空闲）</option>
+              <option value="60" data-i18n="subagent.idle.60">60 秒（1 分钟）</option>
+              <option value="180" data-i18n="subagent.idle.180">180 秒（3 分钟）</option>
+              <option value="300" data-i18n="subagent.idle.300">300 秒（5 分钟）</option>
+              <option value="600" data-i18n="subagent.idle.600">600 秒（10 分钟）</option>
             </select>
           </div>
         </div>
       </div>
-
-      <div class="section-title" data-i18n="hooks.section.reattach">防压缩</div>
-      <div class="card">
-        <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="hooks.reattach_enable">防压缩自动重连</div>
-            <div class="row-sub" data-i18n="hooks.reattach_enable.subtitle">长会话触发上下文压缩后，自动补挂已启用的 MCP 并继续任务</div>
-          </div>
-          <div class="row-right">
-            <label class="switch">
-              <input type="checkbox" id="chk-hooks-reattach" onchange="saveHooksConfig({reattachEnabled: this.checked})" />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div class="section-title" data-i18n="hooks.section.wake">后台唤醒</div>
-      <div class="card">
-        <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="hooks.wake_enable">后台任务完成唤醒</div>
-            <div class="row-sub" data-i18n="hooks.wake_enable.subtitle">耗时命令或子代理结束后，自动发送续接消息</div>
-          </div>
-          <div class="row-right">
-            <label class="switch">
-              <input type="checkbox" id="chk-hooks-wake" onchange="saveHooksConfig({wakeEnabled: this.checked})" />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-        <div class="row">
-          <div class="row-left">
-            <div class="row-title" data-i18n="hooks.wake_mid_turn">生成中立即发送唤醒</div>
-            <div class="row-sub" data-i18n="hooks.wake_mid_turn.subtitle">开启后，后台唤醒不再等待当前回复结束（可能打断正在进行的回答）</div>
-          </div>
-          <div class="row-right">
-            <label class="switch">
-              <input type="checkbox" id="chk-hooks-midturn" onchange="saveHooksConfig({wakeAllowMidTurn: this.checked})" />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="row">
-          <div class="row-left"><div class="row-title" data-i18n="hooks.logs.title">最近记录</div></div>
-          <div class="row-right">
-            <button class="btn sm" onclick="openUnifiedLogs('approver')" data-i18n="hooks.logs.open_approver">查看日志</button>
-          </div>
-        </div>
-        <div style="padding:8px 12px 10px;">
-          <div class="log-box" id="hooks-log-box">--</div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 3. 会话管理 (Sessions) -->
-  <div id="pane-sessions" class="pane">
-    <div style="display:flex;gap:6px;margin-bottom:6px;">
-      <input type="text" id="inp-session-search" style="flex:1;" data-i18n-placeholder="sessions.search_placeholder" placeholder="搜索会话标题…" oninput="renderSessions()" />
-      <button class="btn sm" id="btn-session-sort" onclick="toggleSessionSort()" data-i18n="sessions.sort.oldest" data-i18n-title="sessions.sort.tooltip">最旧在前 ↓</button>
-      <button class="btn sm primary" id="btn-session-scan" onclick="scanSessions()" data-i18n="sessions.scan">扫描会话</button>
-    </div>
-
-    <div class="filter-bar">
-      <button class="chip active" data-sfilter="all" onclick="setSessionFilter('all')" data-i18n="sessions.filter.all">全部</button>
-      <button class="chip" data-sfilter="idle" onclick="setSessionFilter('idle')" data-i18n="sessions.filter.idle">普通历史</button>
-      <button class="chip" data-sfilter="ready" onclick="setSessionFilter('ready')" data-i18n="sessions.filter.ready">准备就绪</button>
-      <button class="chip" data-sfilter="running" onclick="setSessionFilter('running')" data-i18n="sessions.filter.running">进行中</button>
-      <button class="chip" data-sfilter="attention" onclick="setSessionFilter('attention')" data-i18n="sessions.filter.attention">需要注意</button>
-      <button class="chip" data-sfilter="pinned" onclick="setSessionFilter('pinned')" data-i18n="sessions.filter.pinned">置顶</button>
-      <button class="chip" data-sfilter="subagent" onclick="setSessionFilter('subagent')" data-i18n="sessions.filter.subagent">GSB 子任务</button>
-    </div>
-
-    <div class="card">
-      <div class="row" style="padding:7px 11px;">
-        <div class="row-sub" id="session-summary" style="margin:0;">--</div>
-        <div class="row-right">
-          <button class="btn sm" onclick="selectAllSessions()" data-i18n="sessions.select_all" data-i18n-title="sessions.select_all.tooltip">全选当前</button>
-          <button class="btn sm" onclick="clearSessionSelection()" data-i18n="sessions.clear_selection">取消选择</button>
-        </div>
-      </div>
-      <div class="list-scroll" id="session-list">
-        <div class="row"><div class="row-sub" data-i18n="sessions.empty.initial">点击右上角「扫描会话」后台读取 Gemini 侧边栏列表</div></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 4. 远程终端 (Remote) -->
-  <div id="pane-remote" class="pane">
-    <div id="cf-card" class="card" style="display:none;">
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="remote.cf_required">需安装 cloudflared 才能开启远程终端</div>
-          <div class="row-sub" id="cf-install-sub">winget install --id Cloudflare.cloudflared -e</div>
-        </div>
-        <div class="row-right">
-          <button class="btn sm primary" id="btn-cf-install" onclick="installCloudflared()" data-i18n="remote.cf_install">一键安装</button>
-          <button class="btn sm" onclick="copyText('winget install --id Cloudflare.cloudflared -e', t('remote.cf_cmd_copied'))" data-i18n="remote.cf_copy_cmd">复制命令</button>
-          <button class="btn sm" onclick="openUrl('https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/')" data-i18n="remote.cf_download">前往下载</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="tab.remote">远程终端</div>
-          <div class="row-sub" id="remote-status-sub">--</div>
-        </div>
-        <div class="row-right">
-          <span class="pill muted" id="remote-pill"><span class="dot"></span>--</span>
-          <button class="btn sm primary" id="btn-remote-toggle" onclick="toggleRemote()">开启</button>
-        </div>
-      </div>
-      <div id="remote-url-row" style="display:none; padding: 0 12px 10px;">
-        <div class="url-box" id="remote-url-text"></div>
-        <div style="display:flex;gap:6px;margin-top:8px;">
-          <button class="btn sm" onclick="copyRemoteUrl()" data-i18n="remote.copy_url">复制链接</button>
-          <button class="btn sm" id="btn-remote-rotate" onclick="rotateRemote()" data-i18n="remote.rotate_url">轮换链接</button>
-          <button class="btn sm primary" id="btn-remote-sync" onclick="syncRemoteToGemini()" data-i18n="remote.sync_gemini">同步到 Gemini</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="row">
-        <div class="row-left"><div class="row-title" data-i18n="remote.tunnel_mode">隧道模式</div></div>
-        <div class="row-right">
-          <div class="seg">
-            <button id="mode-quick" class="active" onclick="selectRemoteMode('quick')" data-i18n="remote.mode.quick">临时隧道</button>
-            <button id="mode-fixed" onclick="selectRemoteMode('fixed')" data-i18n="remote.mode.fixed">固定域名</button>
-          </div>
-        </div>
-      </div>
-      <div id="fixed-fields" style="display:none;">
-        <div class="field-grid">
-          <div class="field-label" data-i18n="remote.field.domain">公网域名</div>
-          <input type="text" id="inp-public-url" placeholder="https://mcp.example.com" />
-          <div class="field-label" data-i18n="remote.field.token">Token</div>
-          <input type="password" id="inp-tunnel-token" data-i18n-placeholder="remote.placeholder.token" placeholder="粘贴 Token 或整条 cloudflared tunnel run --token 命令" />
-          <div class="field-label" data-i18n="remote.field.port">本地端口</div>
-          <input type="number" id="inp-port" value="18765" min="1" max="65535" />
-        </div>
-        <div style="padding:0 12px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <div class="row-sub" id="remote-fixed-hint" style="margin:0;"></div>
-          <button class="btn sm primary" onclick="saveRemoteConfig()" data-i18n="remote.save_config">保存配置</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 5. 子代理 (Subagents) -->
-  <div id="pane-subagents" class="pane">
-    <div class="card">
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="subagent.harnesses.title">外部 AI 工具接入</div>
-          <div class="row-sub" id="harness-ratio">--</div>
-        </div>
-        <div class="row-right">
-          <button class="btn sm primary" onclick="harnessAction('', false)" data-i18n="subagent.harnesses.install_all">一键接入</button>
-          <div class="dropdown" id="dd-agent-skill">
-            <button class="btn sm" onclick="toggleDropdown('dd-agent-skill')" data-i18n-title="subagent.harnesses.skill_tooltip"><span data-i18n="subagent.harnesses.skill">Skill</span> ▾</button>
-            <div class="dropdown-menu">
-              <button class="dropdown-item" onclick="skillAction('gsb-agent','copy')" data-i18n="subagent.skill.copy">复制 SKILL.md 内容</button>
-              <button class="dropdown-item" onclick="skillAction('gsb-agent','open')" data-i18n="subagent.skill.open">打开 SKILL.md 文件</button>
-              <button class="dropdown-item" onclick="skillAction('gsb-agent','reveal')" data-i18n="subagent.skill.reveal">在资源管理器中显示 Skill 目录</button>
-            </div>
-          </div>
-          <button class="btn sm" onclick="copyGenericMcpSnippet()" data-i18n="subagent.harnesses.copy_snippet" data-i18n-title="subagent.harnesses.copy_tooltip">复制通用配置</button>
-        </div>
-      </div>
-      <div id="harness-list"></div>
-    </div>
-
-    <div class="section-title" data-i18n="subagent.cfg.title">子代理设置与回收</div>
-    <div class="card">
-      <div class="row">
-        <div class="row-left"><div class="row-title" data-i18n="subagent.cfg.default_model">默认模型</div></div>
-        <div class="row-right">
-          <select id="sel-agent-model" onchange="saveAgentConfig({defaultModel: this.value})">
-            <option value="" data-i18n="subagent.cfg.model_follow">跟随 Gemini 当前模型</option>
-            <option value="Gemini 2.5 Pro">Gemini 2.5 Pro</option>
-            <option value="Gemini 2.5 Flash">Gemini 2.5 Flash</option>
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left"><div class="row-title" data-i18n="subagent.cfg.default_cleanup">默认清理策略</div></div>
-        <div class="row-right">
-          <select id="sel-agent-cleanup" onchange="saveAgentConfig({defaultCleanup: this.value})">
-            <option value="after_done" data-i18n="subagent.cleanup.after_done">完成后立即清理</option>
-            <option value="ttl:30m" data-i18n="subagent.cleanup.30m">保留 30 分钟</option>
-            <option value="ttl:2h" data-i18n="subagent.cleanup.2h">保留 2 小时</option>
-            <option value="keep" data-i18n="subagent.cleanup.keep">永久保留</option>
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left">
-          <div class="row-title" data-i18n="subagent.cfg.auto_gc">后台自动回收过期会话</div>
-          <div class="row-sub" data-i18n="subagent.cfg.auto_gc_sub">仅在用户离开且 Gemini 处于后台时静默回收，不抢焦点</div>
-        </div>
-        <div class="row-right">
-          <label class="switch">
-            <input type="checkbox" id="chk-agent-gc" onchange="saveAgentConfig({autoGcEnabled: this.checked})" />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </div>
-      <div class="row">
-        <div class="row-left"><div class="row-title" data-i18n="subagent.cfg.idle_threshold">防打扰空闲阈值</div></div>
-        <div class="row-right">
-          <select id="sel-agent-idle" onchange="saveAgentConfig({cleanupIdleSeconds: parseInt(this.value,10)})">
-            <option value="0" data-i18n="subagent.idle.0">0 秒（不等待空闲）</option>
-            <option value="60" data-i18n="subagent.idle.60">60 秒（1 分钟）</option>
-            <option value="180" data-i18n="subagent.idle.180">180 秒（3 分钟）</option>
-            <option value="300" data-i18n="subagent.idle.300">300 秒（5 分钟）</option>
-            <option value="600" data-i18n="subagent.idle.600">600 秒（10 分钟）</option>
-          </select>
-        </div>
-      </div>
-    </div>
+    </section>
   </div>
 </div>
 
@@ -895,14 +890,14 @@
   <div class="modal">
     <div class="modal-head">
       <span id="log-modal-title">聚合日志</span>
-      <div style="display:flex;gap:6px;align-items:center;">
+      <div class="btn-row">
         <button class="btn sm" onclick="loadUnifiedLogs()">↻</button>
         <button class="btn sm" onclick="openLog('folder')" data-i18n="general.log.open_dir">打开日志文件夹</button>
         <button class="btn sm" onclick="closeUnifiedLogs()" data-i18n="common.close">关闭</button>
       </div>
     </div>
     <div class="modal-body">
-      <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+      <div class="btn-row" style="margin-bottom:8px;">
         <button class="chip active" data-lsrc="all" onclick="setLogSource('all')" data-i18n="sessions.filter.all">全部</button>
         <button class="chip" data-lsrc="approver" onclick="setLogSource('approver')">approver</button>
         <button class="chip" data-lsrc="helper" onclick="setLogSource('helper')">helper</button>
@@ -910,7 +905,7 @@
         <button class="chip" data-lsrc="audit" onclick="setLogSource('audit')">audit</button>
         <input type="text" id="inp-ulog-filter" style="flex:1;min-width:110px;" placeholder="Filter..." oninput="renderUnifiedLogs()" />
       </div>
-      <div id="ulog-list" style="border:1px solid var(--border);border-radius:8px;max-height:55vh;overflow-y:auto;"></div>
+      <div id="ulog-list" style="border:1px solid var(--card-border);border-radius:10px;max-height:55vh;overflow-y:auto;background:var(--input-bg);"></div>
     </div>
   </div>
 </div>
@@ -980,12 +975,14 @@ function api(path, method, body) {
 }
 
 function showBanner(text, kind) {
-  const el = document.getElementById("banner");
-  el.className = "banner show " + (kind || "info");
-  document.getElementById("banner-text").textContent = text;
+  const el = document.getElementById("alert-banner");
+  const dot = document.getElementById("alert-dot");
+  dot.className = "dot " + (kind === "ok" ? "green" : (kind === "err" ? "red" : (kind === "warn" ? "orange" : "blue")));
+  document.getElementById("alert-msg").textContent = text;
+  el.classList.add("show");
 }
 function hideBanner() {
-  document.getElementById("banner").className = "banner";
+  document.getElementById("alert-banner").classList.remove("show");
 }
 
 function toggleDropdown(id) {
@@ -1000,20 +997,21 @@ document.addEventListener("click", (e) => {
   }
 });
 
-document.querySelectorAll(".tab").forEach(btn => {
+// Floating sliding pill tabbar
+document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    const idx = parseInt(btn.dataset.idx, 10) || 0;
+    document.getElementById("tab-indicator").style.transform = `translateX(${idx * 100}%)`;
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".pane").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById("pane-" + btn.dataset.tab).classList.add("active");
   });
 });
 
-function setPill(id, cls, text) {
+function setDot(id, color) {
   const el = document.getElementById(id);
-  if (!el) return;
-  el.className = "pill " + cls;
-  el.innerHTML = '<span class="dot"></span>' + escapeHtml(text);
+  if (el) el.className = "dot" + (color ? (" " + color) : "");
 }
 
 function escapeHtml(s) {
@@ -1023,53 +1021,57 @@ function escapeHtml(s) {
 function renderStatus(s) {
   LAST_STATUS = s;
   document.getElementById("hdr-ver").textContent = "v" + (s.version || "0.1.0");
-  document.getElementById("hdr-dot").style.background = (s.helper && s.helper.running) ? "var(--ok)" : "var(--warn)";
 
   // 1. General
   const h = s.helper || {};
-  setPill("helper-pill", h.running ? "ok" : "warn", h.running ? t("ax.state.running") : t("ax.state.not_running"));
-  document.getElementById("helper-sub").textContent = h.running
+  setDot("dot-helper", h.running ? "green" : "orange");
+  document.getElementById("txt-helper").textContent = h.running ? t("ax.state.running") : t("ax.state.not_running");
+  document.getElementById("sub-helper").textContent = h.running
     ? ("PID " + h.pid + (h.port ? (" · 127.0.0.1:" + h.port) : ""))
     : t("general.service_unhealthy");
   document.getElementById("btn-helper-repair").style.display = h.running ? "none" : "inline-block";
 
   const sk = s.skill || {};
   if (!sk.exists) {
-    setPill("skill-pill", "warn", t("general.skill_not_installed"));
-    document.getElementById("skill-sub").textContent = t("general.skill_missing");
+    setDot("dot-skill", "orange");
+    document.getElementById("txt-skill").textContent = t("general.skill_not_installed");
+    document.getElementById("sub-skill").textContent = t("general.skill_missing");
     document.getElementById("btn-skill-sync").textContent = t("general.skill_sync_btn");
   } else if (sk.installed && sk.upToDate) {
-    setPill("skill-pill", "ok", t("general.skill_synced"));
-    document.getElementById("skill-sub").textContent = sk.syncedAt ? ("gsb · " + sk.syncedAt.replace("T", " ").replace("Z", "")) : "gsb";
+    setDot("dot-skill", "green");
+    document.getElementById("txt-skill").textContent = t("general.skill_synced");
+    document.getElementById("sub-skill").textContent = sk.syncedAt ? ("gsb · " + sk.syncedAt.replace("T", " ").replace("Z", "")) : "gsb";
     document.getElementById("btn-skill-sync").textContent = t("general.skill_resync_btn");
   } else if (sk.installed && !sk.upToDate) {
-    setPill("skill-pill", "warn", t("general.skill_update_needed"));
-    document.getElementById("skill-sub").textContent = sk.path || "skills\\gsb\\SKILL.md";
+    setDot("dot-skill", "orange");
+    document.getElementById("txt-skill").textContent = t("general.skill_update_needed");
+    document.getElementById("sub-skill").textContent = sk.path || "skills\\gsb\\SKILL.md";
     document.getElementById("btn-skill-sync").textContent = t("general.skill_update_btn");
   } else {
-    setPill("skill-pill", "muted", t("general.skill_not_installed"));
-    document.getElementById("skill-sub").textContent = sk.path || "skills\\gsb\\SKILL.md";
+    setDot("dot-skill", "");
+    document.getElementById("txt-skill").textContent = t("general.skill_not_installed");
+    document.getElementById("sub-skill").textContent = sk.path || "skills\\gsb\\SKILL.md";
     document.getElementById("btn-skill-sync").textContent = t("general.skill_sync_btn");
   }
   document.getElementById("btn-skill-sync").disabled = SKILL_BUSY || !sk.exists;
 
   const uia = s.uia || {};
   const gRunning = (uia.geminiWindowCount || 0) > 0;
-  setPill("gemini-pill", gRunning ? "ok" : "muted", gRunning ? t("ax.state.running") : t("ax.state.not_running"));
-  document.getElementById("gemini-sub").textContent = gRunning
-    ? (uia.geminiWindowCount + " window(s)")
-    : t("ax.block.not_running");
+  setDot("dot-gemini", gRunning ? "green" : "");
+  document.getElementById("txt-gemini").textContent = gRunning ? t("ax.state.running") : t("ax.state.not_running");
+  document.getElementById("sub-gemini").textContent = gRunning ? (uia.geminiWindowCount + " window(s)") : t("ax.block.not_running");
 
   const prefs = s.prefs || {};
   document.getElementById("chk-auto-approve").checked = prefs.autoApprove !== false;
   const preventSleep = !!prefs.preventSleep;
   document.getElementById("chk-prevent-sleep").checked = preventSleep;
-  document.getElementById("sleep-sub").textContent = preventSleep ? t("general.prevent_sleep.idle") : t("general.prevent_sleep.off");
+  document.getElementById("sub-sleep").textContent = preventSleep ? t("general.prevent_sleep.idle") : t("general.prevent_sleep.off");
   document.getElementById("sel-lang").value = prefs.language || "system";
 
   const cli = s.cli || {};
-  setPill("cli-pill", cli.available ? "ok" : "muted", cli.available ? t("general.mcp_connected") : t("general.mcp_not_connected"));
-  document.getElementById("cli-sub").textContent = cli.available ? t("general.cli_installed", cli.path) : t("general.cli_not_installed");
+  setDot("dot-cli", cli.available ? "green" : "");
+  document.getElementById("txt-cli").textContent = cli.available ? t("general.mcp_connected") : t("general.mcp_not_connected");
+  document.getElementById("sub-cli").textContent = cli.available ? t("general.cli_installed", cli.path) : t("general.cli_not_installed");
 
   // 2. Hooks
   const pr = s.preregister || {};
@@ -1111,10 +1113,9 @@ function renderStatus(s) {
   }
 
   const modeLabel = rem.mode === "fixed" ? t("remote.mode.fixed") : t("remote.mode.quick");
-  setPill("remote-pill", rem.running ? "ok" : "muted", rem.running ? t("remote.status.running", modeLabel) : t("remote.status.off"));
-  document.getElementById("remote-status-sub").textContent = rem.running
-    ? (rem.publicOrigin || rem.mcpUrl || modeLabel)
-    : t("remote.status.off");
+  setDot("dot-remote", rem.running ? "green" : "");
+  document.getElementById("txt-remote").textContent = rem.running ? t("remote.status.running", modeLabel) : t("remote.status.off");
+  document.getElementById("sub-remote").textContent = rem.running ? (rem.publicOrigin || rem.mcpUrl || modeLabel) : t("remote.status.off");
   const btnRem = document.getElementById("btn-remote-toggle");
   btnRem.disabled = REMOTE_BUSY || (!rem.running && !rem.cloudflaredInstalled);
   btnRem.textContent = REMOTE_BUSY ? t("common.processing") : (rem.running ? t("common.stop") : t("remote.enable"));
@@ -1146,21 +1147,18 @@ function renderStatus(s) {
   document.getElementById("sel-agent-idle").value = String(ac.cleanupIdleSeconds !== undefined ? ac.cleanupIdleSeconds : 180);
 }
 
-async function refreshStatus(manual) {
+async function refreshStatus() {
   try {
     const s = await api("/api/status", "GET");
     if (s && s.ok) renderStatus(s);
-    if (manual) showBanner(t("general.helper_ready"), "ok");
-  } catch (e) {
-    if (manual) showBanner(String(e), "err");
-  }
+  } catch (e) {}
 }
 
 async function repairHelper() {
   showBanner(t("general.starting_helper"), "info");
   const r = await api("/api/helper/start", "POST", {});
   showBanner(r.ok ? t("general.helper_ready") : (r.error || "Failed"), r.ok ? "ok" : "err");
-  refreshStatus(false);
+  refreshStatus();
 }
 
 async function syncGeminiSkill() {
@@ -1175,27 +1173,27 @@ async function syncGeminiSkill() {
     showBanner(String(e), "err");
   } finally {
     SKILL_BUSY = false;
-    refreshStatus(false);
+    refreshStatus();
   }
 }
 
 async function openGemini() {
   const r = await api("/api/gemini/open", "POST", {});
   if (!r.ok) showBanner(r.error || t("banner.open_gemini_failed"), "err");
-  setTimeout(() => refreshStatus(false), 1200);
+  setTimeout(() => refreshStatus(), 1200);
 }
 
 async function savePref(key, value) {
   const body = {};
   body[key] = value;
   await api("/api/prefs", "POST", body);
-  refreshStatus(false);
+  refreshStatus();
 }
 
 async function changeLanguage(lang) {
   await api("/api/prefs", "POST", { language: lang });
   await loadI18n(lang);
-  refreshStatus(false);
+  refreshStatus();
 }
 
 async function skillAction(kind, action) {
@@ -1252,7 +1250,7 @@ function selectRemoteMode(mode) {
 function applyRemoteModeUi() {
   document.getElementById("mode-quick").classList.toggle("active", REMOTE_MODE === "quick");
   document.getElementById("mode-fixed").classList.toggle("active", REMOTE_MODE === "fixed");
-  document.getElementById("fixed-fields").style.display = REMOTE_MODE === "fixed" ? "block" : "none";
+  document.getElementById("fixed-fields").style.display = REMOTE_MODE === "fixed" ? "flex" : "none";
 }
 async function saveRemoteConfig() {
   const publicUrl = document.getElementById("inp-public-url").value.trim();
@@ -1260,7 +1258,7 @@ async function saveRemoteConfig() {
   const port = parseInt(document.getElementById("inp-port").value, 10) || 18765;
   const r = await api("/api/remote/config", "POST", { mode: REMOTE_MODE, publicUrl, tunnelToken, port });
   showBanner(r.ok ? t("remote.saved_ok") : t("remote.err.save_failed", r.error || ""), r.ok ? "ok" : "err");
-  refreshStatus(false);
+  refreshStatus();
 }
 async function toggleRemote() {
   if (REMOTE_BUSY) return;
@@ -1275,7 +1273,7 @@ async function toggleRemote() {
     showBanner(String(e), "err");
   } finally {
     REMOTE_BUSY = false;
-    await refreshStatus(false);
+    await refreshStatus();
   }
 }
 async function rotateRemote() {
@@ -1290,7 +1288,7 @@ async function rotateRemote() {
     showBanner(String(e), "err");
   } finally {
     REMOTE_BUSY = false;
-    await refreshStatus(false);
+    await refreshStatus();
   }
 }
 async function syncRemoteToGemini() {
@@ -1306,7 +1304,7 @@ async function syncRemoteToGemini() {
     showBanner(String(e), "err");
   } finally {
     REMOTE_BUSY = false;
-    await refreshStatus(false);
+    await refreshStatus();
   }
 }
 function copyRemoteUrl() {
@@ -1316,23 +1314,23 @@ function copyRemoteUrl() {
 async function installCloudflared() {
   showBanner(t("remote.cf_installing_banner"), "info");
   await api("/api/remote/install-cloudflared", "POST", {});
-  refreshStatus(false);
+  refreshStatus();
 }
 
 // Hooks
 function switchHooksSub(which) {
   document.getElementById("hooks-seg-prereg").classList.toggle("active", which === "prereg");
   document.getElementById("hooks-seg-auto").classList.toggle("active", which === "auto");
-  document.getElementById("hooks-sub-prereg").style.display = which === "prereg" ? "block" : "none";
-  document.getElementById("hooks-sub-auto").style.display = which === "auto" ? "block" : "none";
+  document.getElementById("hooks-sub-prereg").style.display = which === "prereg" ? "flex" : "none";
+  document.getElementById("hooks-sub-auto").style.display = which === "auto" ? "flex" : "none";
 }
 async function saveHooksConfig(patch) {
   await api("/api/hooks-config", "POST", patch);
-  refreshStatus(false);
+  refreshStatus();
 }
 async function savePrereg(patch) {
   await api("/api/preregister", "POST", patch);
-  refreshStatus(false);
+  refreshStatus();
 }
 function setPreregMode(mode) {
   savePrereg({ mode });
@@ -1341,20 +1339,20 @@ function renderPreregList(remoteMcps, manualMcps) {
   const box = document.getElementById("prereg-list");
   let html = '<div class="mcp-group-hdr">' + escapeHtml(t("prereg.section.remote")) + '</div>';
   if (!remoteMcps || !remoteMcps.length) {
-    html += '<div class="row"><div class="row-sub">' + escapeHtml(t("prereg.empty.remote")) + '</div></div>';
+    html += '<div class="row"><span class="row-sub">' + escapeHtml(t("prereg.empty.remote")) + '</span></div>';
   } else {
     html += remoteMcps.map(m => (
-      '<div class="row"><div class="row-title">@' + escapeHtml(m) + '</div>' +
-      '<span class="pill ok"><span class="dot"></span>MCP</span></div>'
+      '<div class="row"><span class="row-title">@' + escapeHtml(m) + '</span>' +
+      '<span class="badge">MCP</span></div>'
     )).join("");
   }
 
   html += '<div class="mcp-group-hdr">' + escapeHtml(t("prereg.section.other")) + '</div>';
   if (!manualMcps || !manualMcps.length) {
-    html += '<div class="row"><div class="row-sub">' + escapeHtml(t("hooks.logs.empty")) + '</div></div>';
+    html += '<div class="row"><span class="row-sub">' + escapeHtml(t("hooks.logs.empty")) + '</span></div>';
   } else {
     html += manualMcps.map((m, idx) => (
-      '<div class="row"><div class="row-title">@' + escapeHtml(m) + '</div>' +
+      '<div class="row"><span class="row-title">@' + escapeHtml(m) + '</span>' +
       '<button class="btn sm danger" onclick="removePreregMcp(' + idx + ')">' + escapeHtml(t("common.remove")) + '</button></div>'
     )).join("");
   }
@@ -1373,7 +1371,7 @@ async function scanRemoteMcps() {
   } finally {
     btn.disabled = false;
     btn.textContent = t("prereg.scan_remote");
-    refreshStatus(false);
+    refreshStatus();
   }
 }
 async function addPreregMcp() {
@@ -1441,12 +1439,12 @@ function renderSessions() {
     ? t("sessions.summary.total_selected", SESSION_ITEMS.length, SESSION_SELECTED.size, "", "")
     : t("sessions.summary.total_shown", SESSION_ITEMS.length, list.length, "", "");
   if (!list.length) {
-    box.innerHTML = '<div class="row"><div class="row-sub">' + escapeHtml(SESSION_ITEMS.length ? t("sessions.empty.no_match") : t("sessions.empty.initial")) + '</div></div>';
+    box.innerHTML = '<div class="empty-state">' + escapeHtml(SESSION_ITEMS.length ? t("sessions.empty.no_match") : t("sessions.empty.initial")) + '</div>';
     return;
   }
   box.innerHTML = list.map(it => {
     const chk = SESSION_SELECTED.has(it.id) ? "checked" : "";
-    const tag = it.isGsbSubagent ? '<span class="pill muted">GSB</span>' : (it.isPinned ? '<span class="pill warn">' + escapeHtml(t("sessions.filter.pinned")) + '</span>' : "");
+    const tag = it.isGsbSubagent ? '<span class="badge">GSB</span>' : (it.isPinned ? '<span class="badge pin">' + escapeHtml(t("sessions.filter.pinned")) + '</span>' : "");
     return '<div class="session-row">' +
       '<input type="checkbox" ' + chk + ' onchange="toggleSessionCheck(\'' + escapeHtml(it.id) + '\', this.checked)" />' +
       '<div class="session-title" title="' + escapeHtml(t("sessions.open_tooltip")) + '" onclick="openSession(\'' + escapeHtml(it.title).replace(/'/g, "\\'") + '\')">' + escapeHtml(it.title) + '</div>' +
@@ -1483,14 +1481,17 @@ function renderHarnesses(list) {
 
   const box = document.getElementById("harness-list");
   if (!detected.length) {
-    box.innerHTML = '<div class="row"><div class="row-sub">' + escapeHtml(t("subagent.empty_detected")) + '</div></div>';
+    box.innerHTML = '<div class="empty-state">' + escapeHtml(t("subagent.empty_detected")) + '</div>';
     return;
   }
   box.innerHTML = detected.map(h => (
     '<div class="row">' +
-      '<div class="row-left"><div class="row-title">' + escapeHtml(h.name) + '</div><div class="row-sub">' + escapeHtml(h.skillPath) + '</div></div>' +
+      '<div class="row-left">' +
+        '<span class="dot ' + (h.registered ? 'green' : '') + '"></span>' +
+        '<div class="row-text"><span class="row-title">' + escapeHtml(h.name) + '</span><span class="row-sub">' + escapeHtml(h.skillPath) + '</span></div>' +
+      '</div>' +
       '<div class="row-right">' +
-        '<span class="pill ' + (h.registered ? 'ok' : 'muted') + '"><span class="dot"></span>' + escapeHtml(h.registered ? t("subagent.status.connected") : t("subagent.status.not_connected")) + '</span>' +
+        '<span class="status-text">' + escapeHtml(h.registered ? t("subagent.status.connected") : t("subagent.status.not_connected")) + '</span>' +
         '<button class="btn sm ' + (h.registered ? 'danger' : 'primary') + '" onclick="harnessAction(\'' + escapeHtml(h.id) + '\',' + (h.registered ? 'true' : 'false') + ')">' + escapeHtml(h.registered ? t("common.remove") : t("subagent.action.connect")) + '</button>' +
       '</div>' +
     '</div>'
@@ -1499,7 +1500,7 @@ function renderHarnesses(list) {
 async function harnessAction(clientId, remove) {
   const r = await api("/api/subagents/harness", "POST", { client: clientId, remove });
   showBanner(r.ok ? (remove ? t("subagent.banner.removed", clientId || "All") : t("subagent.banner.connected_all")) : (r.error || "Failed"), r.ok ? "ok" : "err");
-  refreshStatus(false);
+  refreshStatus();
 }
 function copyGenericMcpSnippet() {
   const py = (LAST_STATUS && LAST_STATUS.pythonPath) || "python";
@@ -1516,7 +1517,7 @@ function copyGenericMcpSnippet() {
 }
 async function saveAgentConfig(patch) {
   await api("/api/subagents/config", "POST", patch);
-  refreshStatus(false);
+  refreshStatus();
 }
 
 // Unified Logs Modal
@@ -1537,13 +1538,13 @@ function setLogSource(src) {
 }
 async function loadUnifiedLogs() {
   const box = document.getElementById("ulog-list");
-  box.innerHTML = '<div class="row"><div class="row-sub">' + escapeHtml(t("common.checking")) + '</div></div>';
+  box.innerHTML = '<div class="empty-state">' + escapeHtml(t("common.checking")) + '</div>';
   try {
     const r = await api("/api/logs/unified?source=" + encodeURIComponent(ULOG_SOURCE) + "&limit=200", "GET");
     ULOG_ENTRIES = (r && r.entries) ? r.entries : [];
     renderUnifiedLogs();
   } catch (e) {
-    box.innerHTML = '<div class="row"><div class="row-sub">' + escapeHtml(String(e)) + '</div></div>';
+    box.innerHTML = '<div class="empty-state">' + escapeHtml(String(e)) + '</div>';
   }
 }
 function renderUnifiedLogs() {
@@ -1554,7 +1555,7 @@ function renderUnifiedLogs() {
   });
   const box = document.getElementById("ulog-list");
   if (!list.length) {
-    box.innerHTML = '<div class="row"><div class="row-sub">' + escapeHtml(t("hooks.logs.empty")) + '</div></div>';
+    box.innerHTML = '<div class="empty-state">' + escapeHtml(t("hooks.logs.empty")) + '</div>';
     return;
   }
   box.innerHTML = list.map(it => (
@@ -1566,8 +1567,8 @@ function renderUnifiedLogs() {
   )).join("");
 }
 
-loadI18n().then(() => refreshStatus(false));
-setInterval(() => refreshStatus(false), 3000);
+loadI18n().then(() => refreshStatus());
+setInterval(() => refreshStatus(), 3000);
 </script>
 </body>
 </html>
